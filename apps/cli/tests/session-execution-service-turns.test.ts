@@ -2723,11 +2723,11 @@ describe('SessionExecutionService', () => {
       acknowledgedSteer:
         completion === 'stalled-steer-request'
           ? {
-              provider: 'codex',
+              transport: 'request' as const,
               requestMethod: '_session/steering',
               appliedNotificationMethod: 'codex/steerApplied',
-              upstreamTurn: 'same',
-              configPolicy: 'active',
+              upstreamTurn: 'same' as const,
+              configPolicy: 'active' as const,
             }
           : null,
       closeListener: () => {},
@@ -2739,7 +2739,8 @@ describe('SessionExecutionService', () => {
     });
     if (lateApplied) {
       vi.spyOn(agentClient, 'getAcknowledgedSteerCapability').mockReturnValue({
-        provider: 'codex',
+        transport: 'request',
+        requestMethod: '_session/steering',
         appliedNotificationMethod: 'codex/steerApplied',
         upstreamTurn: 'same',
         configPolicy: 'active',

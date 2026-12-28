@@ -89,12 +89,13 @@ impl LoroSessionRunner {
         else {
             return Ok(());
         };
-        let (port, active_turn_config) = {
+        let (port, active_turn_config, expected_gen, expected_active_turn_id, steer_config_mutex) = {
             let guard = slot.lock();
             let SessionPhase::Running(running) = &guard.state.phase else {
                 return Ok(());
             };
             if running.cancelling
+                || guard.turn_cancel.is_cancelled()
                 || !expected_turn_matches_active(
                     expected_turn_id,
                     &running.invocation.turn_id,
@@ -109,7 +110,13 @@ impl LoroSessionRunner {
             if warm.exited.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            (Arc::clone(&warm.port), guard.active_turn_config.clone())
+            (
+                Arc::clone(&warm.port),
+                guard.active_turn_config.clone(),
+                running.generation,
+                running.invocation.turn_id.clone(),
+                Arc::clone(&guard.steer_config_mutex),
+            )
         };
 
         let Some(policy) = port.steer_config_policy() else {
@@ -137,10 +144,47 @@ impl LoroSessionRunner {
                     || non_empty_trimmed(turn.mode_id.as_deref()).is_some()
                     || !turn.config_option_values.is_empty();
                 if has_run_config {
-                    let rejected = crate::turn_robustness::apply_turn_config_options_with_warnings(
-                        &port, turn,
-                    )
-                    .await;
+                    let _cfg_guard = steer_config_mutex.lock().await;
+                    let still_owned = {
+                        let guard = slot.lock();
+                        !guard.turn_cancel.is_cancelled()
+                            && matches!(
+                                &guard.state.phase,
+                                SessionPhase::Running(r)
+                                    if !r.cancelling
+                                        && r.generation == expected_gen
+                                        && r.invocation.turn_id == expected_active_turn_id
+                            )
+                            && guard
+                                .warm
+                                .as_ref()
+                                .is_some_and(|w| !w.exited.load(Ordering::SeqCst))
+                    };
+                    if !still_owned {
+                        return Ok(());
+                    }
+                    let slot_for_fence = Arc::clone(&slot);
+                    let turn_id_for_fence = expected_active_turn_id.clone();
+                    let (rejected, fenced_out) =
+                        crate::turn_robustness::apply_turn_config_options_with_warnings_fenced(
+                            &port,
+                            turn,
+                            move || {
+                                let guard = slot_for_fence.lock();
+                                !guard.turn_cancel.is_cancelled()
+                                    && matches!(
+                                        &guard.state.phase,
+                                        SessionPhase::Running(r)
+                                            if !r.cancelling
+                                                && r.generation == expected_gen
+                                                && r.invocation.turn_id == turn_id_for_fence
+                                    )
+                            },
+                        )
+                        .await;
+                    if fenced_out {
+                        return Ok(());
+                    }
                     let live_options = port.current_config_options();
                     if !live_options.is_empty() {
                         if let Some(mismatch) = find_active_steer_config_mismatch(
