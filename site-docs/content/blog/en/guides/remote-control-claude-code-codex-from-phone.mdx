@@ -1,0 +1,199 @@
+---
+title: Remote control Claude Code and Codex from your phone (iOS & Android)
+date: 2026-12-28
+description: Compare Claude Code Remote Control, ChatGPT desktop pairing, SSH + tmux, Happy, and Lody for checking agent runs, reading diffs, and approving tool calls on iOS or Android.
+image: /_docs-assets/mobile-remote/cover.jpg
+imageAlt: Laptop connected to a smartphone showing a code diff and a tool-approval checkmark.
+tag: Guide
+---
+
+Pick the shortest path that fits your setup:
+
+- **Paid Claude Code on one machine:** run `claude --rc` (or `/rc` inside an active session) and open the Claude iOS/Android app.
+- **Codex on macOS or Windows:** pair the ChatGPT or Codex desktop app under **Settings → Connections → Control this Mac or PC** and scan the QR code from the ChatGPT mobile app.
+- **Strict zero-relay privacy or already living in `tmux`:** run `claude` or `codex` inside `tmux` over Tailscale and attach with Blink/Termius (iOS) or Termux + Mosh (Android).
+- **Both Claude Code and Codex, headless Linux, or API keys in one mobile app:** use a dedicated client — **[Happy](https://happy.engineering)** (MIT, end-to-end encrypted relay) if you want zero-knowledge sync, or **Lody** (our client; Apache 2.0 apps + hosted sync) if you want live Dynamic Island / Home Screen widgets, agent quota tracking, and inline diff comments across multiple machines.
+
+We build Lody, so take the comparison with that bias in mind. Nobody wants to write code on a phone; the real job is seeing which local runs finished, answering a clarifying question when an agent pauses on a design choice, skimming the diff with line comments, and nudging the next turn until you are back at your desk.
+
+## How the four approaches compare
+
+| | Vendor remote | SSH + tmux + Tailscale | Happy (MIT) | Lody (iOS & Android) |
+| --- | --- | --- | --- | --- |
+| **Agents** | Claude app → Claude Code; ChatGPT app → Codex | Anything in your shell | Claude Code, Codex, Gemini, etc. | Claude Code, Codex, Antigravity, 40+ [ACP agents](/docs/ai-providers/) |
+| **Host** | `claude --rc` / `claude remote-control`, or ChatGPT/Codex desktop (Mac/Win) | `sshd`, `tmux`, Tailscale (or VPN) | CLI harness + Desktop / web (Mac/Linux/Win) | Lody Desktop or `lody daemon` (Mac/Linux/Win) |
+| **Attach TTY** | Yes for Claude (`/rc`); no for standalone Codex CLI | Only if started in `tmux` | Start via `happy` wrapper | No (start in Lody or import CLI history) |
+| **Start on phone** | Yes (`claude remote-control` server mode / ChatGPT desktop) | Yes, inside SSH shell | Yes | Yes (pick repo, machine, and agent) |
+| **Multi-machine** | Per-host cards in Claude; per-paired desktop in ChatGPT | Separate SSH hosts | Multiple paired hosts | Unified machine list across Mac, Linux, Windows |
+| **Auth** | Paid Claude.ai login (no API keys) / ChatGPT plan | Whatever is on the host | Your own host subscriptions or API keys | Lody account + your own host subscriptions or API keys |
+| **Relay / privacy** | Anthropic / OpenAI servers | Direct WireGuard / DERP + SSH encryption | End-to-end encrypted (blind relay) | TLS to Lody hosted servers (server-readable) |
+| **Push alerts** | Per-vendor mobile notifications | None unless you wire hooks | Mobile push notifications | Native iOS/Android push, Dynamic Island, Android 16 Live Updates |
+| **Diff review** | Inline tool blocks (Claude); file diffs (Codex) | Raw terminal text wrapped to ~48 cols | Colored mobile diff view | File diff viewer with inline line comments |
+| **Pricing** | Included with vendor plan | Free (+ SSH app if paid) | Free (MIT open source) | Free (up to 200 sessions/workspace) + [Plus](/price/) ($8/mo yearly or $10/mo) |
+
+**Local remote control vs. cloud sandboxes:** every option above runs on your own hardware, which keeps uncommitted files, local databases, and local MCP servers intact—but requires the host to stay awake and online (closing a MacBook lid without external power and an external display puts macOS to sleep). If you specifically need tasks to keep running with your laptop closed in a backpack and have no desktop or Linux box, use a cloud sandbox like **Claude Code on the web** or **Codex Cloud** instead (they run in hosted containers synced via GitHub, without your local environment).
+
+## 1. Built-in vendor remote control
+
+### Claude Code Remote Control
+
+Anthropic ships remote control inside the Claude Code CLI:
+
+- **Mirror an interactive session:** launch with `claude --rc`, or type `/rc` inside a running terminal session.
+- **Run headless server mode (and spawn new tasks from your phone):**
+
+```bash
+claude remote-control --spawn worktree --capacity 4 --name "dev-box"
+```
+
+Press the spacebar in the terminal to display a QR code, or open the **Code** tab in the Claude iOS/Android app (or `claude.ai/code`). Pressing `w` toggles between `same-dir` and `worktree` isolation. Traffic uses outbound HTTPS, so you do not need port forwarding or a VPN, and files and MCP servers stay local. (If you prefer lightweight check-ins inside a messenger, Anthropic also supports **Claude Code Channels** to bridge sessions into Telegram or Discord via MCP.)
+
+There are three catches to know before relying on it:
+
+1. **No direct API keys or third-party gateways:** Remote Control requires a paid `claude.ai` subscription authenticated via `/login`. Direct `ANTHROPIC_API_KEY` usage, Bedrock, and Vertex are not supported (if `ANTHROPIC_API_KEY` is exported in your shell, unset it first), and Team/Enterprise workspaces may require an org admin to enable Remote Control.
+2. **No built-in daemon on Linux:** on a headless server you need to supervise `claude remote-control` in `tmux` or a user `systemd` service (`ExecStart=/path/to/claude remote-control --spawn worktree` with `Restart=always` and `loginctl enable-linger "$USER"`). The `/config` toggle only saves you from typing `--rc` on new launches.
+3. **Session freshness:** developers regularly run into idle disconnects or stale mobile status when a prompt blocks on desktop; refreshing the thread or restarting the server usually clears it.
+
+### Codex via ChatGPT / Codex desktop
+
+OpenAI does not ship a standalone mobile Codex app. Mobile Codex lives in the **Codex** section of the ChatGPT iOS and Android apps. Alongside Codex Cloud, you can pair the ChatGPT or Codex desktop app on macOS or Windows under **Settings → Connections → Control this Mac or PC**, scan the QR code on your phone (signed into the same eligible ChatGPT Plus, Pro, Business, or Enterprise account and workspace), and steer local runs or approve commands remotely.
+
+This uses your ChatGPT plan rather than standalone OpenAI API keys, cannot attach to a standalone `codex` CLI terminal session you already opened, and leaves headless Linux servers out because pairing depends on the macOS or Windows desktop app.
+
+If you only use Claude Code on one machine with a paid plan, `/rc` or `claude remote-control --spawn worktree` is usually all you need.
+
+## 2. SSH + tmux + Tailscale
+
+If you want zero third-party app servers between your phone and your code, plain SSH inside `tmux` over Tailscale is still the baseline (on Windows hosts, run `tmux` inside WSL2).
+
+- **Clients:** **Blink** or **Termius** on iOS; **Termux** (with `mosh` and `openssh`) on Android.
+- **Skip mobile SSH key management:** enable `tailscale ssh` on your host so Tailscale handles device identity without copying private keys onto your phone.
+- **Survive Wi-Fi to 5G handoffs:** run `mosh` over Tailscale into a `tmux new -A -s agents` session (note: if you want `mosh`, run standard `sshd` on the Tailscale IP and allow UDP `60000–61000`, since `mosh`'s SSH bootstrap often stalls against userspace `tailscale ssh`). Traffic remains encrypted inside SSH/Mosh over WireGuard even if Tailscale relays via DERP.
+- **Add minimal push alerts:** `tmux` will not wake your phone when an agent pauses for input, so wire CLI hooks into `ntfy.sh` or Pushover. Note that `ntfy.sh` topic names are public by default—use a long random topic name or an access token.
+  - **Claude Code (`~/.claude/settings.json`):**
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s -d 'Claude needs input' https://ntfy.sh/<random-topic>"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+  - **Codex CLI (`~/.codex/config.toml`):** wrap the `notify` command in `sh -c` so the JSON event payload Codex appends as a positional argument does not get passed to `curl` as a second URL (or enable `[features] hooks = true` with `PermissionRequest` in `~/.codex/hooks.json`):
+
+```toml
+notify = ["sh", "-c", "curl -s -d 'Codex turn finished' https://ntfy.sh/<topic>"]
+```
+
+The downside is pure ergonomics on glass: diffs wrapped to ~48 columns are slow to scan, phone autocorrect mangles file paths, and once a TUI enables mouse capture or alternate-screen mode, touch scrollback breaks (and `Ctrl-b [` will not scroll alt-screen history). You still want SSH installed for fixing wedged containers or server configs, just not as your primary diff reviewer.
+
+## 3. Dedicated mobile clients: Happy, Omnara, VibeTunnel, and Lody
+
+Once you mix Claude Code and Codex, use API keys, or run on headless Linux, dedicated mobile clients replace raw TTY streaming with structured chat and diff views.
+
+- **[Happy](https://happy.engineering)** (originally Happy Coder, MIT open source) supports Claude Code, Codex, and other CLIs via its CLI harness (`npm install -g happy`, then `happy claude` or `happy codex`) or desktop app, pairs via QR code, and uses **end-to-end encryption** over a blind relay so the sync server only sees ciphertext. If you want an open-source mobile UI *and* zero-knowledge relay privacy today, Happy is the strongest option alongside Tailscale + SSH.
+- **[VibeTunnel](https://github.com/amantus-ai/vibetunnel)** (open source) proxies your local terminals straight to any mobile browser over LAN or Tailscale with zero cloud relay, and **[Omnara](https://github.com/omnara-ai/omnara)** (open source) provides a web and mobile agent command center if you prefer browser-first orchestration.
+
+### Where Lody fits
+
+Lody skips PTY streaming completely. Its host daemon runs on macOS, Linux, or Windows, launches the local `claude` or `codex` binary directly on your machine (so OAuth tokens and API keys stay local), reads structured event streams from Claude Code, Codex, and [ACP agents](/docs/ai-providers/), and syncs turns to native [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) (Swift) and [Android](https://play.google.com/store/apps/details?id=ai.lody.android) (Kotlin/Compose) apps.
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/mobile-remote/dynamic-island-compact.webp"
+      width="1600"
+      height="950"
+      alt="UI layout preview of Lody compact Dynamic Island pill showing 3 active threads alongside the iOS Conversation progress Home Screen widget."
+    />
+    <figcaption>UI layout preview: compact Dynamic Island pill (3 threads) and iOS Conversation progress widget.</figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/mobile-remote/dynamic-island-parallel.webp"
+      width="1600"
+      height="950"
+      alt="UI layout preview of expanded iPhone Dynamic Island showing three Lody threads across Claude Code, Codex, and Antigravity."
+    />
+    <figcaption>UI layout preview: expanded Dynamic Island tracking Question, Running, and Completed threads across agents.</figcaption>
+  </figure>
+</div>
+
+On iOS, active sessions stay pinned in Dynamic Island (compact pill when using other apps, expanded list on long-press) and Lock Screen Live Activities, plus Home Screen widgets for **Conversation progress** and **Agent limits** (remaining 5h and 7d subscription allowances across Codex, Claude, and other providers). On Android 16 they use Live Updates; Android 14 and 15 fall back to standard notifications. Most developers run allowlists or sandboxed worktrees to avoid constant command approvals—so mobile alerts focus on when a run **completes**, hits an error, or asks a clarifying **question** (and if a thread still requests tool approval, tapping opens the full command and diff before you confirm).
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/mobile-remote/ios-android-live-updates.webp"
+    width="2400"
+    height="688"
+    alt="UI layout preview of Lody Lock Screen and Android 16 Live Updates on the left showing Question, Running, and Completed threads, and the iOS Agent limits widget on the right showing remaining 5h and 7d quotas for Codex, Claude, and Kimi."
+  />
+  <figcaption>UI layout preview: Lock Screen &amp; Android 16 Live Updates (left) and the iOS Agent limits widget showing remaining 5h/7d quotas (right).</figcaption>
+</figure>
+
+Inside the mobile app, you can switch across parallel worktrees, start a brand-new session on any online Mac, Windows, or Linux host, open the [diff viewer](/docs/diff-viewer/) to attach a comment to a specific line instead of typing line numbers in chat, and hand a thread over from Claude Code to Codex if you hit [Claude's 5-hour cap](/blog/guides/switch-claude-code-codex-antigravity/). If your phone loses signal on a train, runs continue uninterrupted on the host daemon, the app reconnects automatically when service returns, and queued follow-ups flush in order.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/mobile-remote/ios-session-and-diff-en.webp"
+    width="2560"
+    height="1840"
+    alt="Two iPhone screens: left shows a real Lody iOS session on branch fix/windows-startup with Codex; right shows the mobile diff viewer layout with an inline comment on line 15 and PR status."
+  />
+  <figcaption>Left: Lody iOS session on an active branch (iOS capture). Right: mobile diff viewer layout with inline line comments and PR status.</figcaption>
+</figure>
+
+Lody's trade-offs are clear: it is not a raw shell (keep SSH around for server ops), it cannot attach live to a `claude` or `codex` process already running in a terminal (start in Lody or import existing CLI history first), and its sync relay is server-readable rather than end-to-end encrypted.
+
+## Setting up Lody for mobile access
+
+### On macOS or Windows
+
+1. Install [Lody Desktop](/download/) and sign in. Desktop bundles and runs the local daemon automatically — no separate CLI setup required.
+2. Open **Settings → AI Providers**, configure **Claude Code** or **Codex** using your existing local subscription or API key, and click **Test**.
+3. Add a repository under **Settings → Projects** (or run `lody app .` in the folder). To bring in previous CLI threads, open the project's **Conversations** tab, click **Sync**, select the threads, and click **Import** ([docs](/docs/local-project/#sync-existing-agent-history)).
+4. Keep the machine awake while away. On macOS, `caffeinate -i` stops idle sleep while letting the display turn off (closing the lid still sleeps unless connected to power and an external monitor, or overridden with a utility like Amphetamine). On Windows, set **System → Power & battery → Screen, sleep, & hibernate timeouts** to **Never** while plugged in. Optional: enable **Pause phone notifications while Lody is open on this computer** under **Settings → Preferences → Conversations**.
+
+### On a headless Linux server
+
+For an always-on host that works while your laptop lid is closed:
+
+1. In Lody, open **Settings → Machines → Add machine → Command line** to generate a one-time `--auth` pairing token (expires in 30 minutes).
+2. SSH into the server once and run the pairing command (see [CLI Installation](/docs/cli/#installation) to inspect `install.sh` first or install via `npm`):
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' \
+  | sh -s -- --channel 'stable' --auth '<pairing-token>'
+```
+
+3. On `systemd` servers, enable user lingering before logging out so `lody daemon` stays alive after SSH disconnects (prepend `sudo` if polkit requires it):
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+Verify with `lody daemon status`. Register repos over SSH with `lody project add /path/to/repo`, or configure providers and folders remotely from Desktop or mobile ([Machines & Connections](/docs/machines/)).
+
+### On iPhone or Android
+
+1. Install Lody from the [App Store](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528), [Google Play](https://play.google.com/store/apps/details?id=ai.lody.android), or download the signed Android APK from the [download page](/download/), then sign in to the same workspace ([Mobile Access docs](/docs/mobile/)).
+2. Enable push notifications under **Settings → Preferences** ([Notifications](/docs/notification/)).
+3. Save 1–2 [Agent Roles](/docs/agent-roles/) (for example `Codex Linux` or `Claude Review`) so starting a new session from your phone takes one tap.
+
+## Security model, data retention, and pricing
+
+- **What stays on your machine:** your source checkout, provider API keys, and OAuth tokens remain on the host running `claude` or `codex`. Lody executes the local agent CLI rather than proxying your provider credentials through a cloud shell.
+- **What touches Lody's servers:** conversation state syncs over TLS and is stored **server-readable** on Lody's hosted servers, and file diffs are fetched through those servers when you open them on mobile. Lody **does not use your conversations, code, attachments, or agent outputs to train models** (see [Privacy Policy](/privacy/)). You can delete workspaces or account data at any time.
+- **Open source vs. hosted sync:** Lody's Desktop, CLI, iOS, and Android clients are open source under Apache 2.0, while the sync backend is hosted (not self-hostable). If your threat model requires zero third-party visibility into prompts or diffs today, use **Tailscale + SSH** or **Happy** (E2EE).
+- **Pricing:** the Free tier includes **up to 200 existing sessions per workspace** (unlimited turns per session, up to 2 free workspaces, and full mobile access). **Plus** ($8/seat/month billed yearly or $10/seat/month monthly) removes session and workspace caps; see [Pricing](/price/) for full details.
