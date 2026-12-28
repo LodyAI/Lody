@@ -72,6 +72,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/app-server-bridge.test.mjs',
       'src/main/app-server-cutover-switch.test.mjs',
       'src/main/services/app-server-bridge-manager.test.mjs',
+      'src/main/services/app-server-host-handlers.test.mjs',
       'src/main/services/app-server-runtime.test.mjs',
       'src/main/services/sync-logs-export.test.mjs',
       'src/renderer/src/native-tab-behavior.test.mjs',
