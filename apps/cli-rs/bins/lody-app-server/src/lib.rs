@@ -10,8 +10,6 @@ pub mod cas;
 pub mod cli;
 #[cfg(feature = "connected")]
 mod connected_rpc;
-#[cfg(feature = "connected")]
-mod desktop_rpc_http;
 pub mod diagnostics;
 pub mod ports;
 pub mod queue;

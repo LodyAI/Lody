@@ -43,7 +43,7 @@ pub use types::{
     MobilePendingPairing, MobileProductionConfig, MobileSessionEvent, MobileWorkspaceSecurityMode,
 };
 
-use callbacks::{MobileHostBridgeAdapter, MobileRpcHttp};
+use callbacks::MobileHostBridgeAdapter;
 use command_json::{encode_reply_envelope, parse_command_envelope};
 use lody_client::runtime::DEFAULT_REMOTE_ID;
 use lody_client::{
@@ -1014,21 +1014,22 @@ impl MobileLodyClient {
                     Arc::clone(&self.clock),
                 );
                 if !self.read_only_offline {
-                    let rpc_http = match MobileRpcHttp::new(&plan.profile.network) {
-                        Ok(http) => Arc::new(http),
-                        Err(err) => {
-                            if created_repo_client
-                                && let Ok(mut guard) = plan.repo_client.write()
-                                && guard
-                                    .as_ref()
-                                    .is_some_and(|cur| Arc::ptr_eq(cur, &repo_client))
-                            {
-                                *guard = None;
-                                drop(self.tokio_runtime.block_on(repo_client.close()));
+                    let rpc_http =
+                        match lody_backend::ReqwestRpcStreamsHttp::new(&plan.profile.network) {
+                            Ok(http) => Arc::new(http),
+                            Err(err) => {
+                                if created_repo_client
+                                    && let Ok(mut guard) = plan.repo_client.write()
+                                    && guard
+                                        .as_ref()
+                                        .is_some_and(|cur| Arc::ptr_eq(cur, &repo_client))
+                                {
+                                    *guard = None;
+                                    drop(self.tokio_runtime.block_on(repo_client.close()));
+                                }
+                                return Err(err.into());
                             }
-                            return Err(err.into());
-                        }
-                    };
+                        };
                     if let Err(err) = host_bridge.attach_remote_rpc(Arc::new(
                         StreamsRemoteMachineRpc::new(&lody_e2ee_engine, rpc_http.clone()),
                     )) {

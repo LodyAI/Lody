@@ -24,6 +24,7 @@ pub mod operations;
 pub mod private_rooms;
 pub mod project_group;
 pub mod project_history;
+pub mod rpc_streams_http;
 pub mod session_fork;
 pub mod session_history;
 pub mod session_title_goal;
@@ -234,6 +235,7 @@ pub use project_group::{
 pub use project_history::{
     ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,
 };
+pub use rpc_streams_http::{RpcStreamHttpError, RpcStreamsHttp, RpcStreamsHttpFuture};
 pub use session_fork::{
     SessionForkDisposition, SessionForkError, SessionForkErrorCode, SessionForkPort,
     SessionForkResponse, SessionForkSpec, SessionForkTargetContext, SessionForkWarning,

@@ -23,6 +23,7 @@ pub mod identity_restore;
 pub mod loro_streams;
 mod notifications;
 pub mod roost_watchers;
+pub mod rpc_streams_http;
 pub mod server_clock;
 pub mod sync_fsm;
 
@@ -98,6 +99,7 @@ pub use lody_core::profile::{
     clear_server_profile, load_server_bearer_token, load_server_bearer_token_for_flat_layout,
     load_server_profile, save_server_profile,
 };
+pub use rpc_streams_http::ReqwestRpcStreamsHttp;
 pub use sync_fsm::{CloudSyncEffect, CloudSyncMachine, CloudSyncPhase};
 
 use lody_ports::{BackendNetworkPolicy, PortError, PortErrorKind, PortResult};

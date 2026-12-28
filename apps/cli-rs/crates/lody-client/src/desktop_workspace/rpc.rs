@@ -6,11 +6,12 @@ use super::{DesktopChannel, DesktopWindow, params, unsupported, validate_id, val
 use crate::port::{CatalogEvent, ClientEventKind, ClientReply, E2eeState};
 use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use crate::runtime::{CachedPlaintextRpcToken, LodyClientRuntime};
-use crate::streams_remote_rpc::{ResponseBatchItem, RpcStreamsHttp, response_batch};
+use crate::streams_remote_rpc::{ResponseBatchItem, response_batch};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
+    PortError, PortErrorKind, PortResult, RpcStreamHttpError, RpcStreamsHttp, WorkspaceId,
+    WorkspaceSecurityMode, encode_uri_component,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -73,6 +74,8 @@ struct SendEncryptedDispatchParams {
     input: Value,
     #[serde(default)]
     request_id: Option<String>,
+    #[serde(default)]
+    prepared: Option<Value>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
@@ -208,36 +211,27 @@ fn stream_url(base_url: &str, bucket_id: &str, stream_id: &str) -> String {
     )
 }
 
-fn http_status_from_err(err: &PortError) -> Option<u16> {
-    match err.message.as_str() {
-        "rpc_stream_http_401" => Some(401),
-        "rpc_stream_http_403" => Some(403),
-        "rpc_stream_http_404" => Some(404),
-        "rpc_stream_http_408" => Some(408),
-        "rpc_stream_http_409" => Some(409),
-        "rpc_stream_http_410" => Some(410),
-        "rpc_stream_http_429" => Some(429),
-        "rpc_stream_http_500" => Some(500),
-        "rpc_stream_http_502" => Some(502),
-        "rpc_stream_http_503" => Some(503),
-        "rpc_stream_http_504" => Some(504),
-        _ => None,
-    }
-}
-
 fn rpc_err_status(err: &PortError) -> Option<u16> {
-    http_status_from_err(err).or_else(|| is_not_found_err(err).then_some(404))
+    RpcStreamHttpError::status_from_port_error(err).or_else(|| is_not_found_err(err).then_some(404))
 }
 
 fn is_auth_err(err: &PortError) -> bool {
     matches!(
         err.kind,
         PortErrorKind::Unauthorized | PortErrorKind::Forbidden
-    ) || matches!(http_status_from_err(err), Some(401 | 403))
+    ) || matches!(
+        RpcStreamHttpError::status_from_port_error(err),
+        Some(401 | 403)
+    )
 }
 
 fn is_not_found_err(err: &PortError) -> bool {
-    err.kind == PortErrorKind::NotFound || http_status_from_err(err) == Some(404)
+    err.kind == PortErrorKind::NotFound
+        || RpcStreamHttpError::status_from_port_error(err) == Some(404)
+}
+
+fn is_gone_err(err: &PortError) -> bool {
+    RpcStreamHttpError::status_from_port_error(err) == Some(410)
 }
 
 fn is_transient_err(err: &PortError) -> bool {
@@ -440,7 +434,176 @@ impl EncryptedRpcChannel {
             self.workspace_id.0, self.requester_device_id
         )
     }
+}
 
+struct StreamGrant {
+    token: Zeroizing<String>,
+    gateway_base_url: String,
+    bucket_id: String,
+}
+
+impl From<CachedToken> for StreamGrant {
+    fn from(value: CachedToken) -> Self {
+        Self {
+            token: value.token,
+            gateway_base_url: value.gateway_base_url,
+            bucket_id: value.bucket_id,
+        }
+    }
+}
+
+impl From<CachedPlaintextRpcToken> for StreamGrant {
+    fn from(value: CachedPlaintextRpcToken) -> Self {
+        Self {
+            token: value.token,
+            gateway_base_url: value.gateway_base_url,
+            bucket_id: value.bucket_id,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+trait StreamGrantSource: Send + Sync {
+    async fn before_attempt(&self) -> PortResult<()> {
+        Ok(())
+    }
+    async fn get_grant(&self, rejected_token: Option<&str>) -> PortResult<StreamGrant>;
+    async fn invalidate_grant(&self, rejected_token: &str);
+}
+
+struct EncryptedGrantSource<'a> {
+    channel: &'a EncryptedRpcChannel,
+    runtime_for_halt: Option<&'a Arc<LodyClientRuntime>>,
+}
+
+#[async_trait::async_trait]
+impl StreamGrantSource for EncryptedGrantSource<'_> {
+    async fn before_attempt(&self) -> PortResult<()> {
+        if let Some(err) = self.channel.dead_error() {
+            return Err(err);
+        }
+        if let Some(runtime) = self.runtime_for_halt {
+            check_upgrade_halt(runtime, &self.channel.workspace_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn get_grant(&self, rejected_token: Option<&str>) -> PortResult<StreamGrant> {
+        self.channel
+            .get_token(rejected_token)
+            .await
+            .map(StreamGrant::from)
+    }
+
+    async fn invalidate_grant(&self, rejected_token: &str) {
+        self.channel.invalidate_token(rejected_token).await;
+    }
+}
+
+struct PlaintextGrantSource<'a> {
+    runtime: &'a Arc<LodyClientRuntime>,
+    ws: &'a WorkspaceId,
+}
+
+#[async_trait::async_trait]
+impl StreamGrantSource for PlaintextGrantSource<'_> {
+    async fn get_grant(&self, rejected_token: Option<&str>) -> PortResult<StreamGrant> {
+        get_plaintext_token(self.runtime, self.ws, rejected_token)
+            .await
+            .map(StreamGrant::from)
+    }
+
+    async fn invalidate_grant(&self, rejected_token: &str) {
+        invalidate_plaintext_token(self.runtime, self.ws, rejected_token);
+    }
+}
+
+async fn ensure_stream_with_auth(
+    http: &dyn RpcStreamsHttp,
+    source: &dyn StreamGrantSource,
+    stream_id: &str,
+    tail_after_ensure: bool,
+) -> PortResult<Option<String>> {
+    let mut rejected: Option<Zeroizing<String>> = None;
+    let mut retried_auth = false;
+    loop {
+        source.before_attempt().await?;
+        let grant = source
+            .get_grant(rejected.take().as_deref().map(String::as_str))
+            .await?;
+        let url = stream_url(&grant.gateway_base_url, &grant.bucket_id, stream_id);
+        match http.ensure(&url, &grant.token).await {
+            Ok(()) if !tail_after_ensure => return Ok(None),
+            Ok(()) => match http.tail(&url, &grant.token).await {
+                Ok(tail) => return Ok(Some(tail)),
+                Err(err) if !retried_auth && is_auth_err(&err) => {
+                    retried_auth = true;
+                    source.invalidate_grant(&grant.token).await;
+                    rejected = Some(grant.token);
+                }
+                Err(err) => return Err(err),
+            },
+            Err(err) if !retried_auth && is_auth_err(&err) => {
+                retried_auth = true;
+                source.invalidate_grant(&grant.token).await;
+                rejected = Some(grant.token);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn append_stream_with_auth(
+    http: &dyn RpcStreamsHttp,
+    source: &dyn StreamGrantSource,
+    stream_id: &str,
+    body: Vec<u8>,
+    max_transient_attempts: usize,
+) -> PortResult<()> {
+    let mut rejected: Option<Zeroizing<String>> = None;
+    let mut retried_auth = false;
+    let mut ensured = false;
+    let mut attempt = 0usize;
+    loop {
+        source.before_attempt().await?;
+        let grant = source
+            .get_grant(rejected.take().as_deref().map(String::as_str))
+            .await?;
+        let url = stream_url(&grant.gateway_base_url, &grant.bucket_id, stream_id);
+        match http.append(&url, &grant.token, body.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(err) if !retried_auth && is_auth_err(&err) => {
+                retried_auth = true;
+                source.invalidate_grant(&grant.token).await;
+                rejected = Some(grant.token);
+            }
+            Err(err) if !ensured && is_not_found_err(&err) => {
+                ensured = true;
+                http.ensure(&url, &grant.token).await?;
+            }
+            Err(err) if is_transient_err(&err) && attempt + 1 < max_transient_attempts => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(150 * (attempt as u64))).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn push_rpc_error_event(window: &DesktopWindow, obs_id: &str, err: &PortError) {
+    let mut event = Map::new();
+    event.insert(
+        "event".to_owned(),
+        json!({
+            "kind": "error",
+            "status": rpc_err_status(err),
+            "message": err.message,
+        }),
+    );
+    window.push(DesktopChannel::Rpc, obs_id, event);
+}
+
+impl EncryptedRpcChannel {
     async fn ensure_ready(self: &Arc<Self>) -> PortResult<()> {
         if let Some(err) = self.dead_error() {
             return Err(err);
@@ -450,31 +613,13 @@ impl EncryptedRpcChannel {
             return self.dead_error().map_or(Ok(()), Err);
         }
         let res_stream_id = self.response_stream_id();
-        let mut rejected: Option<Zeroizing<String>> = None;
-        let mut retried_auth = false;
-        let offset = loop {
-            let grant = self
-                .get_token(rejected.take().as_deref().map(String::as_str))
-                .await?;
-            let url = stream_url(&grant.gateway_base_url, &grant.bucket_id, &res_stream_id);
-            match self.http.ensure(&url, &grant.token).await {
-                Ok(()) => match self.http.tail(&url, &grant.token).await {
-                    Ok(tail) => break tail,
-                    Err(err) if !retried_auth && is_auth_err(&err) => {
-                        retried_auth = true;
-                        self.invalidate_token(&grant.token).await;
-                        rejected = Some(grant.token);
-                    }
-                    Err(err) => return Err(err),
-                },
-                Err(err) if !retried_auth && is_auth_err(&err) => {
-                    retried_auth = true;
-                    self.invalidate_token(&grant.token).await;
-                    rejected = Some(grant.token);
-                }
-                Err(err) => return Err(err),
-            }
+        let source = EncryptedGrantSource {
+            channel: self,
+            runtime_for_halt: None,
         };
+        let offset = ensure_stream_with_auth(&*self.http, &source, &res_stream_id, true)
+            .await?
+            .unwrap_or_else(default_offset);
         *init_guard = Some(offset.clone());
         self.spawn_lifecycle_watcher();
         self.spawn_reader(offset);
@@ -620,7 +765,7 @@ impl EncryptedRpcChannel {
                             backoff_ms = (backoff_ms.saturating_mul(2)).min(READER_BACKOFF_MAX_MS);
                         }
                     }
-                    Err(err) if http_status_from_err(&err) == Some(410) => {
+                    Err(err) if is_gone_err(&err) => {
                         let tail_res = tokio::select! {
                             () = channel.cancel.cancelled() => return,
                             res = channel.http.tail(&url, &grant.token) => res,
@@ -666,39 +811,18 @@ impl EncryptedRpcChannel {
         req_stream_id: &str,
         body: Vec<u8>,
     ) -> PortResult<()> {
-        let mut rejected: Option<Zeroizing<String>> = None;
-        let mut retried_auth = false;
-        let mut ensured = false;
-        let mut attempt = 0usize;
-        loop {
-            if let Some(err) = self.dead_error() {
-                return Err(err);
-            }
-            check_upgrade_halt(runtime, &self.workspace_id).await?;
-            let grant = self
-                .get_token(rejected.take().as_deref().map(String::as_str))
-                .await?;
-            let url = stream_url(&grant.gateway_base_url, &grant.bucket_id, req_stream_id);
-            match self.http.append(&url, &grant.token, body.clone()).await {
-                Ok(()) => return Ok(()),
-                Err(err) if is_auth_err(&err) && !retried_auth => {
-                    retried_auth = true;
-                    self.invalidate_token(&grant.token).await;
-                    rejected = Some(grant.token);
-                }
-                Err(err) if is_not_found_err(&err) && !ensured => {
-                    ensured = true;
-                    self.http.ensure(&url, &grant.token).await?;
-                }
-                Err(err)
-                    if is_transient_err(&err) && attempt + 1 < MAX_TRANSIENT_APPEND_ATTEMPTS =>
-                {
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(150 * (attempt as u64))).await;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let source = EncryptedGrantSource {
+            channel: self,
+            runtime_for_halt: Some(runtime),
+        };
+        append_stream_with_auth(
+            &*self.http,
+            &source,
+            req_stream_id,
+            body,
+            MAX_TRANSIENT_APPEND_ATTEMPTS,
+        )
+        .await
     }
 
     fn register_pending(
@@ -806,6 +930,37 @@ async fn warm_encrypted_rpc(window: &Arc<DesktopWindow>, payload: Value) -> Port
     Ok(json!(true))
 }
 
+fn extract_reusable_prepared_dispatch(
+    prepared: Option<&Value>,
+    expected_request_id: Option<&str>,
+    expected_machine_id: &str,
+) -> Option<(String, String, String)> {
+    let obj = prepared?.as_object()?;
+    let request_id = obj
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if expected_request_id.is_some_and(|expected| expected != request_id) {
+        return None;
+    }
+    if obj.get("targetMachineId").and_then(Value::as_str) != Some(expected_machine_id) {
+        return None;
+    }
+    let frame_hex = obj.get("frameHex").and_then(Value::as_str).filter(|s| {
+        !s.is_empty() && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    })?;
+    let requester_device_id = obj
+        .get("requesterDeviceId")
+        .and_then(Value::as_str)
+        .filter(|s| is_hex64(s))?;
+    Some((
+        request_id.to_owned(),
+        frame_hex.to_owned(),
+        requester_device_id.to_owned(),
+    ))
+}
+
 async fn send_encrypted_dispatch(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
     let input: SendEncryptedDispatchParams = params(payload)?;
     validate_id(&input.workspace_id, "workspaceId")?;
@@ -815,44 +970,56 @@ async fn send_encrypted_dispatch(window: &Arc<DesktopWindow>, payload: Value) ->
     let runtime = window.runtime();
     check_upgrade_halt(runtime, &ws).await?;
 
-    let prepared = e2ee_json(
-        runtime,
-        &ws,
-        "desktop_prepare_dispatch",
-        json!({
-            "targetMachineId": input.target_machine_id,
-            "input": input.input,
-        }),
-    )
-    .await?;
-    let request_id = prepared
-        .get("requestId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_rpc_prepare"))?
-        .to_owned();
-    if let Some(expected_id) = input.request_id.as_deref()
-        && expected_id != request_id
-    {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "e2ee_rpc_request_binding",
-        ));
-    }
-    let frame_hex = prepared
-        .get("frameHex")
-        .and_then(Value::as_str)
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_rpc_prepare"))?;
-    let requester_device_id = prepared
-        .get("requesterDeviceId")
-        .and_then(Value::as_str)
-        .filter(|s| is_hex64(s))
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_rpc_prepare"))?;
+    let (request_id, frame_hex, requester_device_id) = if let Some(reused) =
+        extract_reusable_prepared_dispatch(
+            input.prepared.as_ref(),
+            input.request_id.as_deref(),
+            &input.target_machine_id,
+        ) {
+        reused
+    } else {
+        let prepared = e2ee_json(
+            runtime,
+            &ws,
+            "desktop_prepare_dispatch",
+            json!({
+                "targetMachineId": input.target_machine_id,
+                "input": input.input,
+            }),
+        )
+        .await?;
+        let request_id = prepared
+            .get("requestId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_rpc_prepare"))?
+            .to_owned();
+        if let Some(expected_id) = input.request_id.as_deref()
+            && expected_id != request_id
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_rpc_request_binding",
+            ));
+        }
+        let frame_hex = prepared
+            .get("frameHex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_rpc_prepare"))?
+            .to_owned();
+        let requester_device_id = prepared
+            .get("requesterDeviceId")
+            .and_then(Value::as_str)
+            .filter(|s| is_hex64(s))
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_rpc_prepare"))?
+            .to_owned();
+        (request_id, frame_hex, requester_device_id)
+    };
 
     let timeout_ms = input
         .timeout_ms
         .unwrap_or(DEFAULT_DISPATCH_TIMEOUT_MS)
         .clamp(1, MAX_RPC_TIMEOUT_MS);
-    let channel = acquire_encrypted_channel(runtime, &ws, requester_device_id)?;
+    let channel = acquire_encrypted_channel(runtime, &ws, &requester_device_id)?;
     let req_stream = format!(
         "{}:e2ee-rpc:req:{}",
         ws.0,
@@ -1149,14 +1316,20 @@ async fn get_plaintext_token(
     rejected_token: Option<&str>,
 ) -> PortResult<CachedPlaintextRpcToken> {
     let now_ms = runtime.clock_ref().now_epoch_ms().as_u64();
-    {
+    let (cached_hit, gen_before) = {
         let map = runtime.plaintext_rpc_tokens.lock();
-        if let Some(cached) = map.get(ws)
-            && rejected_token.is_none_or(|rej| rej != cached.token.as_str())
-            && cached.expires_at_ms > now_ms.saturating_add(TOKEN_REFRESH_SKEW_MS)
-        {
-            return Ok(cached.clone());
-        }
+        let hit = map
+            .get(ws)
+            .filter(|cached| {
+                rejected_token.is_none_or(|rej| rej != cached.token.as_str())
+                    && cached.expires_at_ms > now_ms.saturating_add(TOKEN_REFRESH_SKEW_MS)
+            })
+            .cloned();
+        let generation = runtime.plaintext_rpc_token_gen.load(Ordering::Acquire);
+        (hit, generation)
+    };
+    if let Some(cached) = cached_hit {
+        return Ok(cached);
     }
     let server_id = runtime.control_backend().profile().server_id.clone();
     let host_token = runtime
@@ -1203,11 +1376,13 @@ async fn get_plaintext_token(
         bucket_id: LODY_STREAMS_BUCKET_ID.to_owned(),
         expires_at_ms: grant.expires_at_epoch_ms,
     };
-    if runtime.is_workspace_attached(ws) {
-        runtime
-            .plaintext_rpc_tokens
-            .lock()
-            .insert(ws.clone(), cached.clone());
+    {
+        let mut map = runtime.plaintext_rpc_tokens.lock();
+        if runtime.plaintext_rpc_token_gen.load(Ordering::Acquire) == gen_before
+            && runtime.is_workspace_attached(ws)
+        {
+            map.insert(ws.clone(), cached.clone());
+        }
     }
     Ok(cached)
 }
@@ -1233,26 +1408,12 @@ async fn ensure_plaintext_rpc_stream(
     ensure_plaintext_mode(window.runtime(), &ws)?;
     validate_plaintext_stream_any(&ws, &input.stream_id)?;
     let http = require_rpc_http(window.runtime())?;
-    let mut rejected: Option<Zeroizing<String>> = None;
-    let mut retried_auth = false;
-    loop {
-        let grant = get_plaintext_token(
-            window.runtime(),
-            &ws,
-            rejected.take().as_deref().map(String::as_str),
-        )
-        .await?;
-        let url = stream_url(&grant.gateway_base_url, &grant.bucket_id, &input.stream_id);
-        match http.ensure(&url, &grant.token).await {
-            Ok(()) => return Ok(Value::Null),
-            Err(err) if !retried_auth && is_auth_err(&err) => {
-                retried_auth = true;
-                invalidate_plaintext_token(window.runtime(), &ws, &grant.token);
-                rejected = Some(grant.token);
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    let source = PlaintextGrantSource {
+        runtime: window.runtime(),
+        ws: &ws,
+    };
+    drop(ensure_stream_with_auth(&*http, &source, &input.stream_id, false).await?);
+    Ok(Value::Null)
 }
 
 async fn append_plaintext_rpc_request(
@@ -1281,31 +1442,12 @@ async fn append_plaintext_rpc_request(
         PortError::new(PortErrorKind::InvalidInput, "plaintext_rpc_payload_invalid")
     })?;
     let http = require_rpc_http(window.runtime())?;
-    let mut rejected: Option<Zeroizing<String>> = None;
-    let mut retried_auth = false;
-    let mut ensured = false;
-    loop {
-        let grant = get_plaintext_token(
-            window.runtime(),
-            &ws,
-            rejected.take().as_deref().map(String::as_str),
-        )
-        .await?;
-        let url = stream_url(&grant.gateway_base_url, &grant.bucket_id, &input.stream_id);
-        match http.append(&url, &grant.token, body.clone()).await {
-            Ok(()) => return Ok(Value::Null),
-            Err(err) if !retried_auth && is_auth_err(&err) => {
-                retried_auth = true;
-                invalidate_plaintext_token(window.runtime(), &ws, &grant.token);
-                rejected = Some(grant.token);
-            }
-            Err(err) if !ensured && is_not_found_err(&err) => {
-                ensured = true;
-                http.ensure(&url, &grant.token).await?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    let source = PlaintextGrantSource {
+        runtime: window.runtime(),
+        ws: &ws,
+    };
+    append_stream_with_auth(&*http, &source, &input.stream_id, body, 1).await?;
+    Ok(Value::Null)
 }
 
 async fn authorize_plaintext_rpc(window: &Arc<DesktopWindow>, ws: &WorkspaceId) -> PortResult<()> {
@@ -1355,58 +1497,15 @@ async fn observe_plaintext_rpc_response(
             let mut rejected: Option<Zeroizing<String>> = None;
             let mut retried_auth = false;
             let mut backoff_ms = READER_BACKOFF_MIN_MS;
-            if offset == "-1" {
-                let mut ensure_rejected: Option<Zeroizing<String>> = None;
-                let mut ensured = false;
-                while !ensured {
-                    let grant = match get_plaintext_token(
-                        &runtime,
-                        &ws_for_task,
-                        ensure_rejected.take().as_deref().map(String::as_str),
-                    )
-                    .await
-                    {
-                        Ok(g) => g,
-                        Err(err) => {
-                            let mut event = Map::new();
-                            event.insert(
-                                "event".to_owned(),
-                                json!({
-                                    "kind": "error",
-                                    "status": rpc_err_status(&err),
-                                    "message": err.message,
-                                }),
-                            );
-                            window_for_task.push(DesktopChannel::Rpc, &obs_id, event);
-                            return;
-                        }
-                    };
-                    let url = stream_url(&grant.gateway_base_url, &grant.bucket_id, &stream_id);
-                    match http.ensure(&url, &grant.token).await {
-                        Ok(()) => {
-                            ensured = true;
-                            retried_auth = false;
-                        }
-                        Err(err) if is_auth_err(&err) && !retried_auth => {
-                            retried_auth = true;
-                            invalidate_plaintext_token(&runtime, &ws_for_task, &grant.token);
-                            ensure_rejected = Some(grant.token);
-                        }
-                        Err(err) => {
-                            let mut event = Map::new();
-                            event.insert(
-                                "event".to_owned(),
-                                json!({
-                                    "kind": "error",
-                                    "status": rpc_err_status(&err),
-                                    "message": err.message,
-                                }),
-                            );
-                            window_for_task.push(DesktopChannel::Rpc, &obs_id, event);
-                            return;
-                        }
-                    }
-                }
+            let source = PlaintextGrantSource {
+                runtime: &runtime,
+                ws: &ws_for_task,
+            };
+            if offset == "-1"
+                && let Err(err) = ensure_stream_with_auth(&*http, &source, &stream_id, false).await
+            {
+                push_rpc_error_event(&window_for_task, &obs_id, &err);
+                return;
             }
             loop {
                 let grant = match get_plaintext_token(
@@ -1418,16 +1517,7 @@ async fn observe_plaintext_rpc_response(
                 {
                     Ok(g) => g,
                     Err(err) => {
-                        let mut event = Map::new();
-                        event.insert(
-                            "event".to_owned(),
-                            json!({
-                                "kind": "error",
-                                "status": rpc_err_status(&err),
-                                "message": err.message,
-                            }),
-                        );
-                        window_for_task.push(DesktopChannel::Rpc, &obs_id, event);
+                        push_rpc_error_event(&window_for_task, &obs_id, &err);
                         return;
                     }
                 };
@@ -1458,20 +1548,9 @@ async fn observe_plaintext_rpc_response(
                         rejected = Some(grant.token);
                     }
                     Err(err)
-                        if is_auth_err(&err)
-                            || is_not_found_err(&err)
-                            || http_status_from_err(&err) == Some(410) =>
+                        if is_auth_err(&err) || is_not_found_err(&err) || is_gone_err(&err) =>
                     {
-                        let mut event = Map::new();
-                        event.insert(
-                            "event".to_owned(),
-                            json!({
-                                "kind": "error",
-                                "status": rpc_err_status(&err),
-                                "message": err.message,
-                            }),
-                        );
-                        window_for_task.push(DesktopChannel::Rpc, &obs_id, event);
+                        push_rpc_error_event(&window_for_task, &obs_id, &err);
                         return;
                     }
                     Err(_) => {
@@ -1561,81 +1640,109 @@ mod tests {
         drop(rx.wait_for(|&count| count >= target).await);
     }
 
-    #[async_trait]
     impl RpcStreamsHttp for FakeHttp {
-        async fn ensure(&self, url: &str, token: &str) -> PortResult<()> {
-            if self.stall_ensure.load(Ordering::Relaxed) {
-                self.stall_wait.notified().await;
-                return Err(PortError::new(PortErrorKind::Timeout, "stalled"));
-            }
-            let mut st = self.state.lock();
-            st.calls.push(format!("ensure:{token}:{url}"));
-            st.ensure_results
-                .pop_front()
-                .unwrap_or_else(|| st.default_ensure_err.clone().map_or(Ok(()), Err))
-        }
-        async fn tail(&self, url: &str, token: &str) -> PortResult<String> {
-            let mut st = self.state.lock();
-            st.calls.push(format!("tail:{token}:{url}"));
-            st.tail_results
-                .pop_front()
-                .unwrap_or_else(|| Ok("0".to_owned()))
-        }
-        async fn append(&self, url: &str, token: &str, body: Vec<u8>) -> PortResult<()> {
-            if self.stall_append.load(Ordering::Relaxed) {
-                self.stall_wait.notified().await;
-                return Err(PortError::new(PortErrorKind::Timeout, "stalled"));
-            }
-            let res = {
-                let mut st = self.state.lock();
-                st.calls.push(format!("append:{token}:{url}"));
-                st.append_results
-                    .pop_front()
-                    .unwrap_or_else(|| st.default_append_err.clone().map_or(Ok(()), Err))
-            };
-            if res.is_ok()
-                && let Ok(val) = serde_json::from_slice::<Value>(&body)
-            {
-                self.appended
-                    .lock()
-                    .push((url.to_owned(), token.to_owned(), val));
-            }
-            self.append_calls_tx.send_modify(|n| *n += 1);
-            res
-        }
-        async fn read(
-            &self,
-            url: &str,
-            token: &str,
-            offset: &str,
-        ) -> PortResult<(String, Vec<u8>)> {
-            let queued = {
-                let mut st = self.state.lock();
-                st.calls.push(format!("read:{token}:{offset}:{url}"));
-                st.read_results
-                    .pop_front()
-                    .or_else(|| st.default_read_err.clone().map(Err))
-            };
-            self.read_calls_tx.send_modify(|n| *n += 1);
-            match queued {
-                Some(res) => res,
-                None => {
-                    self.read_wait.notified().await;
-                    Err(PortError::new(PortErrorKind::Unavailable, "parked"))
+        fn ensure<'a>(
+            &'a self,
+            url: &'a str,
+            token: &'a str,
+        ) -> lody_ports::RpcStreamsHttpFuture<'a, ()> {
+            Box::pin(async move {
+                if self.stall_ensure.load(Ordering::Relaxed) {
+                    self.stall_wait.notified().await;
+                    return Err(PortError::new(PortErrorKind::Timeout, "stalled"));
                 }
-            }
+                let mut st = self.state.lock();
+                st.calls.push(format!("ensure:{token}:{url}"));
+                st.ensure_results
+                    .pop_front()
+                    .unwrap_or_else(|| st.default_ensure_err.clone().map_or(Ok(()), Err))
+            })
+        }
+        fn tail<'a>(
+            &'a self,
+            url: &'a str,
+            token: &'a str,
+        ) -> lody_ports::RpcStreamsHttpFuture<'a, String> {
+            Box::pin(async move {
+                let mut st = self.state.lock();
+                st.calls.push(format!("tail:{token}:{url}"));
+                st.tail_results
+                    .pop_front()
+                    .unwrap_or_else(|| Ok("0".to_owned()))
+            })
+        }
+        fn append<'a>(
+            &'a self,
+            url: &'a str,
+            token: &'a str,
+            body: Vec<u8>,
+        ) -> lody_ports::RpcStreamsHttpFuture<'a, ()> {
+            Box::pin(async move {
+                if self.stall_append.load(Ordering::Relaxed) {
+                    self.stall_wait.notified().await;
+                    return Err(PortError::new(PortErrorKind::Timeout, "stalled"));
+                }
+                let res = {
+                    let mut st = self.state.lock();
+                    st.calls.push(format!("append:{token}:{url}"));
+                    st.append_results
+                        .pop_front()
+                        .unwrap_or_else(|| st.default_append_err.clone().map_or(Ok(()), Err))
+                };
+                if res.is_ok()
+                    && let Ok(val) = serde_json::from_slice::<Value>(&body)
+                {
+                    self.appended
+                        .lock()
+                        .push((url.to_owned(), token.to_owned(), val));
+                }
+                self.append_calls_tx.send_modify(|n| *n += 1);
+                res
+            })
+        }
+        fn read<'a>(
+            &'a self,
+            url: &'a str,
+            token: &'a str,
+            offset: &'a str,
+        ) -> lody_ports::RpcStreamsHttpFuture<'a, (String, Vec<u8>)> {
+            Box::pin(async move {
+                let queued = {
+                    let mut st = self.state.lock();
+                    st.calls.push(format!("read:{token}:{offset}:{url}"));
+                    st.read_results
+                        .pop_front()
+                        .or_else(|| st.default_read_err.clone().map(Err))
+                };
+                self.read_calls_tx.send_modify(|n| *n += 1);
+                match queued {
+                    Some(res) => res,
+                    None => {
+                        self.read_wait.notified().await;
+                        Err(PortError::new(PortErrorKind::Unavailable, "parked"))
+                    }
+                }
+            })
         }
     }
 
     struct FakeBridge {
         http: Arc<FakeHttp>,
         host_token: Mutex<Option<String>>,
+        auth_token_gate_once: AtomicBool,
+        auth_token_entered: Arc<Notify>,
+        auth_token_release: Arc<Notify>,
     }
 
     #[async_trait]
     impl ClientHostBridge for FakeBridge {
         async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-            Ok(self.host_token.lock().clone())
+            let token = self.host_token.lock().clone();
+            if self.auth_token_gate_once.swap(false, Ordering::AcqRel) {
+                self.auth_token_entered.notify_one();
+                self.auth_token_release.notified().await;
+            }
+            Ok(token)
         }
         fn rpc_streams_http(&self) -> Option<Arc<dyn RpcStreamsHttp>> {
             Some(Arc::clone(&self.http) as Arc<dyn RpcStreamsHttp>)
@@ -1693,8 +1800,13 @@ mod tests {
             self.plain_host_calls
                 .lock()
                 .push(host_auth_token.to_owned());
+            let token = if host_auth_token == "acct-1-bearer" {
+                "acct-1-stale-token".to_owned()
+            } else {
+                self.plain_token.lock().clone()
+            };
             Ok(StreamsSyncToken {
-                token: self.plain_token.lock().clone(),
+                token,
                 sync_url: String::new(),
                 expires_at_epoch_ms: 1_760_000_600_000,
             })
@@ -1725,6 +1837,7 @@ mod tests {
         access_lost: AtomicBool,
         content_token_err: Mutex<Option<PortError>>,
         content_token_override: Mutex<Option<Value>>,
+        prepare_dispatch_calls: AtomicU64,
     }
 
     impl FakeE2ee {
@@ -1741,6 +1854,7 @@ mod tests {
                 access_lost: AtomicBool::new(false),
                 content_token_err: Mutex::new(None),
                 content_token_override: Mutex::new(None),
+                prepare_dispatch_calls: AtomicU64::new(0),
             }
         }
     }
@@ -1805,11 +1919,14 @@ mod tests {
                         })
                     }
                 }
-                "desktop_prepare_dispatch" => json!({
-                    "requestId": "req-disp-1",
-                    "frameHex": "deadbeef",
-                    "requesterDeviceId": dev_id(),
-                }),
+                "desktop_prepare_dispatch" => {
+                    self.prepare_dispatch_calls.fetch_add(1, Ordering::Relaxed);
+                    json!({
+                        "requestId": "req-disp-1",
+                        "frameHex": "deadbeef",
+                        "requesterDeviceId": dev_id(),
+                    })
+                }
                 "desktop_accept_dispatch_response" => {
                     let frame = payload["frameHex"].as_str().unwrap_or("");
                     if frame == "ack-frame" {
@@ -1857,6 +1974,8 @@ mod tests {
         backend: Arc<FakeBackend>,
         e2ee: Arc<FakeE2ee>,
         runtime: Arc<LodyClientRuntime>,
+        profile: ServerProfile,
+        dir: std::path::PathBuf,
         ws: WorkspaceId,
         _server: JoinHandle<()>,
     }
@@ -1910,6 +2029,9 @@ mod tests {
             let bridge = Arc::new(FakeBridge {
                 http: Arc::clone(&http),
                 host_token: Mutex::new(Some("host-bearer".to_owned())),
+                auth_token_gate_once: AtomicBool::new(false),
+                auth_token_entered: Arc::new(Notify::new()),
+                auth_token_release: Arc::new(Notify::new()),
             });
             let profile = ServerProfile {
                 server_id: ServerId::official_cloud(),
@@ -1950,8 +2072,8 @@ mod tests {
             ));
             runtime
                 .start(ClientStartConfig {
-                    server_profile: profile,
-                    base_data_dir: dir,
+                    server_profile: profile.clone(),
+                    base_data_dir: dir.clone(),
                     initial_workspace_id: None,
                     read_only_offline: false,
                 })
@@ -1967,6 +2089,8 @@ mod tests {
                 backend,
                 e2ee,
                 runtime,
+                profile,
+                dir,
                 ws,
                 _server: server,
             }
@@ -1998,15 +2122,11 @@ mod tests {
             let mut st = h.http.state.lock();
             st.ensure_results.push_back(Ok(()));
             st.tail_results.push_back(Ok("7".to_owned()));
-            st.append_results.push_back(Err(PortError::new(
-                PortErrorKind::NotFound,
-                "rpc_stream_http_404",
-            )));
+            st.append_results
+                .push_back(Err(RpcStreamHttpError::new(404).into_port_error()));
             st.ensure_results.push_back(Ok(()));
-            st.append_results.push_back(Err(PortError::new(
-                PortErrorKind::Unauthorized,
-                "rpc_stream_http_401",
-            )));
+            st.append_results
+                .push_back(Err(RpcStreamHttpError::new(401).into_port_error()));
             st.append_results.push_back(Ok(()));
             let batch = serde_json::to_vec(&json!([
                 { "id": "other", "frame": "ack-frame" },
@@ -2240,17 +2360,13 @@ mod tests {
         // and emits terminal error on 410.
         {
             let mut st = h.http.state.lock();
-            st.ensure_results.push_back(Err(PortError::new(
-                PortErrorKind::Unauthorized,
-                "rpc_stream_http_401",
-            )));
+            st.ensure_results
+                .push_back(Err(RpcStreamHttpError::new(401).into_port_error()));
             st.ensure_results.push_back(Ok(()));
             let batch = serde_json::to_vec(&json!([{ "id": "r1", "ok": true }])).expect("batch");
             st.read_results.push_back(Ok(("42".to_owned(), batch)));
-            st.read_results.push_back(Err(PortError::new(
-                PortErrorKind::Conflict,
-                "rpc_stream_http_410",
-            )));
+            st.read_results
+                .push_back(Err(RpcStreamHttpError::new(410).into_port_error()));
         }
         *h.bridge.host_token.lock() = Some("host-bearer".to_owned());
         win.execute(
@@ -2285,10 +2401,8 @@ mod tests {
     #[tokio::test]
     async fn encrypted_append_persistent_403_fails_after_single_auth_retry() {
         let h = RpcHarness::start("ws-rpc-403", encrypted_mode()).await;
-        h.http.state.lock().default_append_err = Some(PortError::new(
-            PortErrorKind::Forbidden,
-            "rpc_stream_http_403",
-        ));
+        h.http.state.lock().default_append_err =
+            Some(RpcStreamHttpError::new(403).into_port_error());
         let (win, _rx) = h.window();
         let err = win
             .execute(
@@ -2374,19 +2488,10 @@ mod tests {
                 let mut st = h.http.state.lock();
                 if is_404 {
                     st.ensure_results.push_back(Ok(()));
-                    st.default_read_err = Some(PortError::new(
-                        PortErrorKind::NotFound,
-                        "rpc_stream_http_404",
-                    ));
-                    st.default_ensure_err = Some(PortError::new(
-                        PortErrorKind::Unavailable,
-                        "rpc_stream_http_503",
-                    ));
+                    st.default_read_err = Some(RpcStreamHttpError::new(404).into_port_error());
+                    st.default_ensure_err = Some(RpcStreamHttpError::new(503).into_port_error());
                 } else {
-                    st.default_read_err = Some(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "rpc_stream_http_403",
-                    ));
+                    st.default_read_err = Some(RpcStreamHttpError::new(403).into_port_error());
                 }
             }
             let (win, _rx) = h.window();
@@ -2705,10 +2810,8 @@ mod tests {
             }
             {
                 let mut st = h.http.state.lock();
-                st.read_results.push_back(Err(PortError::new(
-                    PortErrorKind::Unauthorized,
-                    "rpc_stream_http_401",
-                )));
+                st.read_results
+                    .push_back(Err(RpcStreamHttpError::new(401).into_port_error()));
             }
             let (win, _rx) = h.window();
             win.execute("warmEncryptedRpc", json!({ "workspaceId": h.ws.0 }))
@@ -2734,5 +2837,138 @@ mod tests {
                 Some(err_msg.to_owned())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn send_encrypted_dispatch_reuses_valid_prepared_and_falls_back_when_absent_or_mismatched()
+     {
+        let h = RpcHarness::start("ws-rpc-prep-reuse", encrypted_mode()).await;
+        let (win, _rx) = h.window();
+
+        // 1. Valid prepared matching requestId + targetMachineId avoids calling desktop_prepare_dispatch.
+        {
+            let mut st = h.http.state.lock();
+            let batch = serde_json::to_vec(&json!([
+                { "id": "req-reused-1", "frame": "ack-frame" }
+            ]))
+            .expect("batch");
+            st.read_results.push_back(Ok(("1".to_owned(), batch)));
+        }
+        let ack = win
+            .execute(
+                "sendEncryptedDispatch",
+                json!({
+                    "workspaceId": h.ws.0,
+                    "targetMachineId": "m-1",
+                    "input": { "sessionId": "s1", "userTurnId": "t1" },
+                    "requestId": "req-reused-1",
+                    "prepared": {
+                        "requestId": "req-reused-1",
+                        "targetMachineId": "m-1",
+                        "frameHex": "cafebabe",
+                        "requesterDevice": "c".repeat(64),
+                        "requesterDeviceId": dev_id(),
+                        "expiresAt": 0,
+                    },
+                    "timeoutMs": 5000
+                }),
+            )
+            .await
+            .expect("reused prepared dispatch must succeed");
+        assert_eq!(ack["accepted"], json!(true));
+        assert_eq!(
+            h.e2ee.prepare_dispatch_calls.load(Ordering::Relaxed),
+            0,
+            "desktop_prepare_dispatch must not run when matching prepared envelope is provided"
+        );
+        assert_eq!(h.http.appended.lock()[0].2["frame"], json!("cafebabe"));
+
+        // 2. Missing or mismatched prepared falls back cleanly to desktop_prepare_dispatch.
+        wait_for_count(&h.http.read_calls_tx, 2).await;
+        {
+            let mut st = h.http.state.lock();
+            let batch = serde_json::to_vec(&json!([
+                { "id": "req-disp-1", "frame": "ack-frame" }
+            ]))
+            .expect("batch");
+            st.read_results.push_back(Ok(("2".to_owned(), batch)));
+        }
+        let win_fallback = Arc::clone(&win);
+        let fallback_payload = json!({
+            "workspaceId": h.ws.0,
+            "targetMachineId": "m-1",
+            "input": { "sessionId": "s1", "userTurnId": "t2" },
+            "requestId": "req-disp-1",
+            "prepared": {
+                "requestId": "req-other",
+                "targetMachineId": "m-1",
+                "frameHex": "bad0",
+                "requesterDeviceId": dev_id(),
+            },
+            "timeoutMs": 5000
+        });
+        let fallback_fut = tokio::spawn(async move {
+            win_fallback
+                .execute("sendEncryptedDispatch", fallback_payload)
+                .await
+        });
+        wait_for_count(&h.http.append_calls_tx, 2).await;
+        h.http.read_wait.notify_one();
+        let ack_fallback = fallback_fut
+            .await
+            .expect("join")
+            .expect("mismatched prepared must fall back to desktop_prepare_dispatch");
+        assert_eq!(ack_fallback["accepted"], json!(true));
+        assert_eq!(h.e2ee.prepare_dispatch_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn plaintext_rpc_token_inflight_generation_fence_drops_stale_writeback() {
+        let h = RpcHarness::start("ws-plain-gen-fence", WorkspaceSecurityMode::Plaintext).await;
+        *h.bridge.host_token.lock() = Some("acct-1-bearer".to_owned());
+        *h.backend.plain_token.lock() = "acct-1-stale-token".to_owned();
+        h.bridge.auth_token_gate_once.store(true, Ordering::Release);
+
+        // Start an in-flight get_plaintext_token() for account 1 and pause inside host_bridge.
+        let rt_inflight = Arc::clone(&h.runtime);
+        let ws_inflight = h.ws.clone();
+        let inflight =
+            tokio::spawn(
+                async move { get_plaintext_token(&rt_inflight, &ws_inflight, None).await },
+            );
+        h.bridge.auth_token_entered.notified().await;
+
+        // Account switches rapidly via stop() + start() + attach_workspace() while inflight is pending.
+        h.runtime.stop().await.expect("stop");
+        *h.bridge.host_token.lock() = Some("acct-2-bearer".to_owned());
+        *h.backend.plain_token.lock() = "acct-2-fresh-token".to_owned();
+        h.runtime
+            .start(ClientStartConfig {
+                server_profile: h.profile.clone(),
+                base_data_dir: h.dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("restart");
+        h.runtime
+            .attach_workspace(&h.ws, Some(WorkspaceSecurityMode::Plaintext))
+            .await
+            .expect("reattach");
+
+        // Unblock the stale account-1 request. Its returned token MUST NOT populate the cache.
+        h.bridge.auth_token_release.notify_one();
+        let stale_res = inflight.await.expect("join").expect("stale request ok");
+        assert_eq!(stale_res.token.as_str(), "acct-1-stale-token");
+        assert!(
+            h.runtime.plaintext_rpc_tokens.lock().is_empty(),
+            "stale in-flight plaintext token must not be written back after stop/start generation bump"
+        );
+
+        // Next call fetches and caches account 2's fresh token.
+        let fresh = get_plaintext_token(&h.runtime, &h.ws, None)
+            .await
+            .expect("fresh token");
+        assert_eq!(fresh.token.as_str(), "acct-2-fresh-token");
     }
 }

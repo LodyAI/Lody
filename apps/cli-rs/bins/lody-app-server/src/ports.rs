@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 pub struct RemoteDesktopHostBridge {
     coordinator: Arc<DesktopHostCoordinator>,
     default_target_origin: RwLock<Option<String>>,
-    rpc_streams_http: RwLock<Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>>>,
+    rpc_streams_http: RwLock<Option<Arc<dyn lody_ports::RpcStreamsHttp>>>,
     remote_machine_rpc: std::sync::OnceLock<Arc<dyn lody_client::RemoteMachineRpcPort>>,
 }
 
@@ -55,10 +55,7 @@ impl RemoteDesktopHostBridge {
     }
 
     /// Attaches, replaces, or clears the profile-configured HTTP client for Durable Streams JSON RPCs.
-    pub fn set_rpc_streams_http(
-        &self,
-        http: Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>>,
-    ) {
+    pub fn set_rpc_streams_http(&self, http: Option<Arc<dyn lody_ports::RpcStreamsHttp>>) {
         *self.rpc_streams_http.write() = http;
     }
 
@@ -586,7 +583,7 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
         Some(self)
     }
 
-    fn rpc_streams_http(&self) -> Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>> {
+    fn rpc_streams_http(&self) -> Option<Arc<dyn lody_ports::RpcStreamsHttp>> {
         self.rpc_streams_http.read().clone()
     }
 
