@@ -97,7 +97,13 @@ export type ManagedRuntimeStatus =
       current: string;
       required: string;
     }
-  | { kind: 'not-installed'; platformArch: string; version: string; warning?: string }
+  | {
+      kind: 'not-installed';
+      platformArch: string;
+      version: string;
+      warning?: string;
+      installError?: string;
+    }
   | {
       kind: 'installed';
       platformArch: string;
@@ -214,6 +220,15 @@ export class ManagedRuntimeError extends Error {
 }
 
 class CorruptRuntimeCacheError extends ManagedRuntimeError {}
+
+class ManagedRuntimeHttpError extends ManagedRuntimeError {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(`${message} (HTTP ${status})`);
+  }
+}
 
 export class ManagedRuntimeUnsupportedPlatformError extends ManagedRuntimeError {
   readonly platformArch: string;
@@ -645,7 +660,7 @@ export class ManagedAgentRuntimeManager {
   private readonly arch: string;
   private readonly nodeVersion: string;
   private readonly inFlight = new Map<string, ManagedRuntimeInstallEntry>();
-  private readonly failedInstalls = new Set<ManagedRuntimeName>();
+  private readonly failedInstalls = new Map<ManagedRuntimeName, string>();
   private readonly progressListeners = new Map<string, Set<ManagedRuntimeProgressCallback>>();
 
   constructor(options: ManagedAgentRuntimeManagerOptions = {}) {
@@ -978,7 +993,13 @@ export class ManagedAgentRuntimeManager {
         required: definition.minNodeVersion,
       };
     }
-    return { kind: 'not-installed', platformArch, version: definition.version };
+    const installError = this.failedInstalls.get(name);
+    return {
+      kind: 'not-installed',
+      platformArch,
+      version: definition.version,
+      ...(installError && { installError }),
+    };
   }
 
   async resolveRuntimeForLaunch(
@@ -1141,7 +1162,18 @@ export class ManagedAgentRuntimeManager {
         controller.signal
       )
         .catch((error: unknown) => {
-          if (!controller.signal.aborted) this.failedInstalls.add(name);
+          if (!controller.signal.aborted) {
+            // Status is readable by other clients. Keep only bounded diagnostics,
+            // never mirror URLs, proxy credentials, local paths or response text.
+            const reason =
+              error instanceof ManagedRuntimeHttpError
+                ? `HTTP ${error.status}`
+                : classifyManagedRuntimeFailureReason(error);
+            this.failedInstalls.set(
+              name,
+              `Last managed runtime installation failed (${reason}). Retry the download or set a custom executable path.`
+            );
+          }
           if (error instanceof ManagedRuntimeError) {
             throw error;
           }
@@ -1673,13 +1705,12 @@ export class ManagedAgentRuntimeManager {
       return 'retry-from-start';
     }
     if (offset > 0 && response.status !== 206) {
-      throw new ManagedRuntimeError(
-        `Failed to resume managed runtime ${url} (HTTP ${response.status})`
-      );
+      throw new ManagedRuntimeHttpError(`Failed to resume managed runtime ${url}`, response.status);
     }
     if (!response.ok || !response.body) {
-      throw new ManagedRuntimeError(
-        `Failed to download managed runtime ${url} (HTTP ${response.status})`
+      throw new ManagedRuntimeHttpError(
+        `Failed to download managed runtime ${url}`,
+        response.status
       );
     }
 

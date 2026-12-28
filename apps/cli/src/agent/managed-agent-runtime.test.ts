@@ -66,13 +66,14 @@ async function sha256(bytes: Uint8Array): Promise<string> {
 
 async function createTinyRuntimeArchive(
   rootDir: string,
-  commandText = 'tiny-codex'
+  commandText = 'tiny-codex',
+  command = 'bin/codex'
 ): Promise<Uint8Array> {
   const srcDir = await mkdtemp(join(rootDir, 'runtime-src-'));
   await mkdir(join(srcDir, 'bin'), { recursive: true });
-  await writeFile(join(srcDir, 'bin', 'codex'), commandText);
+  await writeFile(join(srcDir, command), commandText);
   const tarPath = join(srcDir, 'runtime.tar');
-  await tar.c({ file: tarPath, cwd: srcDir }, ['bin']);
+  await tar.c({ file: tarPath, cwd: srcDir }, [command]);
   const compressed = await compressStream(
     Readable.toWeb(createReadStream(tarPath)) as ReadableStream<Uint8Array>,
     { level: 10 }
@@ -860,6 +861,57 @@ describe('ManagedAgentRuntimeManager', () => {
       expect(existsSync(join(rootDir, 'bin', 'kimi'))).toBe(false);
     } finally {
       definition.platforms.node = originalArchive;
+    }
+  });
+
+  it('distinguishes a failed Antigravity download from a fresh cache and reuses a verified retry', async () => {
+    resetMuslLibcCacheForTests(false);
+    const bytes = await createTinyRuntimeArchive(rootDir, 'tiny-agy', 'agy');
+    const base = 'https://runtime.example.test/private-mirror';
+    const requests: string[] = [];
+    const manager = new ManagedAgentRuntimeManager({
+      rootDir: join(rootDir, 'managed'),
+      platform: 'linux',
+      arch: 'x64',
+      runtimeBaseUrl: base,
+      fetchImpl: async (url) => {
+        requests.push(url);
+        return requests.length === 1 ? new Response(null, { status: 404 }) : new Response(bytes);
+      },
+    });
+    const definition = manager.getDefinition('antigravity');
+    const platform = 'linux-x64';
+    const pin = definition.platforms[platform];
+    if (!pin) throw new Error('Missing Antigravity Linux x64 pin');
+    definition.platforms[platform] = { ...pin, sha256: await sha256(bytes), size: bytes.length };
+    try {
+      const status = () => manager.getRuntimeStatus('antigravity');
+      const fresh = await status();
+      expect(fresh).toEqual({
+        kind: 'not-installed',
+        platformArch: platform,
+        version: definition.version,
+      });
+      await expect(manager.resolveRuntimeForLaunch('antigravity')).rejects.toThrow('HTTP 404');
+      const failed = await status();
+      expect(failed).toMatchObject({
+        kind: 'not-installed',
+        installError: expect.stringContaining('HTTP 404'),
+      });
+      expect(JSON.stringify(failed)).not.toContain('private-mirror');
+      expect(manager.getRuntimeUpdate('antigravity', failed)?.phase).toBe('failed');
+      const installed = await manager.ensureCurrentRuntime('antigravity');
+      expect(await readFile(installed.command, 'utf8')).toBe('tiny-agy');
+      const ready = await status();
+      expect(ready).toMatchObject({ kind: 'installed', command: installed.command });
+      expect(ready).not.toHaveProperty('installError');
+      expect((await manager.resolveRuntimeForLaunch('antigravity')).command).toBe(
+        installed.command
+      );
+      const url = `${base}/api/runtimes/antigravity/${definition.version}/${platform}/${pin.fileName}`;
+      expect(requests).toEqual([url, url]);
+    } finally {
+      definition.platforms[platform] = pin;
     }
   });
 

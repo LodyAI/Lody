@@ -33,9 +33,9 @@ import {
   resolveDefaultMachineName,
 } from '@/lib/auth';
 import { LodyFleet, syncCliServerTime } from '@/lib/lody-fleet';
-import { CliType, MachineId } from '@lody/shared';
+import { CliType, MachineId, SUPPORTED_CLI_TYPES } from '@lody/shared';
 import { checkClaude, checkCodex } from '@/utils';
-import { CliAvailability, resolveCliTypesSelection } from './start-options';
+import { CliAvailability, detectAntigravity, resolveCliTypesSelection } from './start-options';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { formatErrorMessage } from '@/utils/format-error';
 import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
@@ -104,7 +104,10 @@ import {
 import { consumeElectronBootstrapCredentials } from '../electron-bootstrap-env';
 import { createLocalCloudPort, type CloudPort, type PlatformKind } from '@lody/platform';
 import { createCloudCliPort } from '@/lib/cloud-cli-port';
-import { configureManagedAgentRuntimeManager } from '@/agent/managed-agent-runtime';
+import {
+  configureManagedAgentRuntimeManager,
+  ManagedAgentRuntimeManager,
+} from '@/agent/managed-agent-runtime';
 import { configureManagedRuntimeUpdateCoordinator } from '@/agent/managed-runtime-update-coordinator';
 import { hasBuiltinAgentCredentials } from './builtin-agent-credentials';
 
@@ -134,7 +137,8 @@ interface StartOptions {
 const EXIT_CODE_ALREADY_RUNNING = 3;
 
 function logCliDetectionResults(logger: Logger, availability: CliAvailability): void {
-  logger.debug('Local agent auth detection results:');
+  logger.debug('Local agent detection results:');
+  logger.debug(`antigravity: ${availability.antigravity || 'not found'}`);
   logger.debug(`kimi: ${availability.kimi || 'not found'}`);
   logger.debug(`grok: ${availability.grok || 'not found'}`);
   logger.debug(`claude: ${availability.claude || 'not found'}`);
@@ -149,7 +153,7 @@ export const startCommand = new Command('start')
   .option('--machine-name <name>', 'Machine name to register (defaults to hostname)')
   .option(
     '--cli-types <types...>',
-    'Specify CLI types to register: `kimi`, `grok`, `claude`, or `codex`',
+    `Specify CLI types to register: ${SUPPORTED_CLI_TYPES.join(', ')}`,
     (value, previous: string[]) => {
       if (!previous) {
         return [value as CliType];
@@ -312,7 +316,8 @@ export const startCommand = new Command('start')
     const cliDetectionStartedAt = Date.now();
     const cliAvailability = {
       kimi: hasBuiltinAgentCredentials('kimi') && 'configured',
-      antigravity: 'managed-runtime',
+      // Only read local state here. The download channel is configured after login.
+      antigravity: await detectAntigravity(new ManagedAgentRuntimeManager()),
       pi: 'managed-runtime',
       grok: hasBuiltinAgentCredentials('grok') && 'configured',
       devin: 'managed-runtime',
@@ -352,14 +357,14 @@ export const startCommand = new Command('start')
 
     if (cliSelection.invalid.length > 0) {
       logger.error(
-        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex.`
+        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: ${SUPPORTED_CLI_TYPES.join(', ')}.`
       );
       process.exit(1);
     }
 
     if (cliSelection.missing.length > 0) {
       logger.warn(
-        `Builtin agent configs remain available, but local auth files are missing for: ${cliSelection.missing.join(
+        `Builtin agent configs remain available, but no local installation or credentials were detected for: ${cliSelection.missing.join(
           ', '
         )}.`
       );

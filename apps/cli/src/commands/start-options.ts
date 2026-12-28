@@ -1,4 +1,48 @@
+import { constants } from 'node:fs';
+import { access, stat } from 'node:fs/promises';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { CliType, SUPPORTED_CLI_TYPES } from '@lody/shared';
+import type { ManagedAgentRuntimeManager } from '@/agent/managed-agent-runtime';
+import { withTimeout } from '@/lib/loro/timeout-utils';
+
+// Discovery is read-only. A PATH match signals interest in the provider, never
+// permission to run an arbitrary executable with the daemon's credentials.
+export async function detectAntigravity(
+  manager: Pick<ManagedAgentRuntimeManager, 'getRuntimeStatus'>,
+  searchPath = process.env.PATH ?? ''
+): Promise<'managed-runtime' | 'agy on PATH' | false> {
+  // A stale network mount in PATH must not hold up unrelated providers.
+  try {
+    return await withTimeout(
+      probeAntigravity(manager, searchPath),
+      1000,
+      'Antigravity discovery timed out'
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function probeAntigravity(
+  manager: Pick<ManagedAgentRuntimeManager, 'getRuntimeStatus'>,
+  searchPath: string
+): Promise<'managed-runtime' | 'agy on PATH' | false> {
+  const status = await manager.getRuntimeStatus('antigravity');
+  if (status.kind === 'installed') return 'managed-runtime';
+  if (status.kind !== 'not-installed' || status.warning) return false;
+  for (const dir of searchPath.split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const candidate = join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy');
+    try {
+      if (!(await stat(candidate)).isFile()) continue;
+      await access(candidate, constants.X_OK);
+      return 'agy on PATH';
+    } catch {
+      // Missing or inaccessible entry. Keep looking in later directories.
+    }
+  }
+  return false;
+}
 
 export type CliAvailability = Record<CliType, string | false>;
 
