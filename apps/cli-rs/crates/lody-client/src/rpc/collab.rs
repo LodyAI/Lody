@@ -1667,7 +1667,7 @@ where
             .map(crate::streams_remote_rpc::plain_reads::ReadTarget::context_mismatch_flag);
         match run(target).await {
             Ok(value) => return Ok(value),
-            Err(err)
+            Err(_)
                 if attempt + 1 < attempts
                     && mismatch.as_ref().is_some_and(|flag| {
                         flag.swap(false, std::sync::atomic::Ordering::SeqCst)
