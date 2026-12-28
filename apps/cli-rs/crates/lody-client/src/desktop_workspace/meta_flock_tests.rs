@@ -90,6 +90,8 @@ struct EngineState {
     force_precondition_fail: usize,
     sync_blocked_rooms: usize,
     remote_health: RemoteHealthState,
+    engine_info_calls: usize,
+    engine_info_err: Option<RepoError>,
     on_next_scan: Option<OnScanHook>,
     on_next_export: Option<OnScanHook>,
 }
@@ -111,6 +113,8 @@ impl EngineState {
             force_precondition_fail: 0,
             sync_blocked_rooms: 0,
             remote_health: RemoteHealthState::Current,
+            engine_info_calls: 0,
+            engine_info_err: None,
             on_next_scan: None,
             on_next_export: None,
         }
@@ -376,7 +380,11 @@ fn handle_request(
     let mut extras = Vec::new();
     let data = match env.request {
         ClientRequest::EngineInfo => {
-            let st = eng.lock();
+            let mut st = eng.lock();
+            st.engine_info_calls += 1;
+            if let Some(err) = st.engine_info_err.take() {
+                return (ServerMessage::Err { req_id, error: err }, Vec::new());
+            }
             RpcResult::EngineInfo {
                 identity: EngineIdentity {
                     protocol_version: 1,
@@ -697,13 +705,22 @@ async fn meta_available_owns_today_pages_and_roost_supported() {
         json!(true)
     );
 
+    // Repeated calls across windows reuse the cached EngineIdentity (single EngineInfo RPC).
+    let (win2, _rx2) = h.window();
     h.engine.lock().capabilities = vec!["route_tail".to_owned()];
     assert_eq!(
-        win.execute("roostSupported", json!({ "workspaceId": "ws-meta-caps" }))
+        win2.execute("roostSupported", json!({ "workspaceId": "ws-meta-caps" }))
             .await
             .unwrap(),
-        json!(false)
+        json!(true)
     );
+    assert_eq!(
+        win2.execute("ownsTodayPages", json!({ "workspaceId": "ws-meta-caps" }))
+            .await
+            .unwrap(),
+        json!(true)
+    );
+    assert_eq!(h.engine.lock().engine_info_calls, 1);
 
     // Unattached workspace fails ownsTodayPages and roostSupported.
     let err = win
@@ -711,6 +728,151 @@ async fn meta_available_owns_today_pages_and_roost_supported() {
         .await
         .unwrap_err();
     assert_eq!(err.kind, PortErrorKind::Unavailable);
+
+    // Fresh runtime: errors (transient or Unsupported) are never cached.
+    let h2 = TestHarness::start("ws-meta-caps-retry").await;
+    let (win_r, _rx_r) = h2.window();
+    h2.engine.lock().capabilities = vec!["route_tail".to_owned()];
+    h2.engine.lock().engine_info_err = Some(RepoError::Storage("transient".to_owned()));
+    assert!(
+        win_r
+            .execute(
+                "ownsTodayPages",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .is_err()
+    );
+    h2.engine.lock().engine_info_err = Some(RepoError::Unsupported("old engine".to_owned()));
+    assert_eq!(
+        win_r
+            .execute(
+                "roostSupported",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .unwrap(),
+        json!(false)
+    );
+    h2.engine.lock().engine_info_err = Some(RepoError::Unsupported("old engine".to_owned()));
+    assert!(
+        win_r
+            .execute(
+                "ownsTodayPages",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        win_r
+            .execute(
+                "roostSupported",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .unwrap(),
+        json!(false)
+    );
+    assert_eq!(h2.engine.lock().engine_info_calls, 4);
+    // Subsequent call hits the now-cached successful EngineIdentity.
+    assert_eq!(
+        win_r
+            .execute(
+                "ownsTodayPages",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .unwrap(),
+        json!(true)
+    );
+    assert_eq!(h2.engine.lock().engine_info_calls, 4);
+}
+
+#[tokio::test]
+async fn meta_zero_subscriber_delta_advances_revision_and_deletes_session_doc() {
+    let h = TestHarness::start("ws-meta-nosub").await;
+    let (win, _rx) = h.window();
+
+    // Open and immediately release so SharedWorkspaceMeta can be tested with 0 subscribers.
+    let obs_snap = win
+        .execute(
+            "open",
+            json!({ "workspaceId": "ws-meta-nosub", "observationId": OBS_1 }),
+        )
+        .await
+        .unwrap();
+    let rev0 = obs_snap["revision"].as_u64().unwrap();
+
+    // Commit a session doc while window is open.
+    win.execute(
+        "commit",
+        json!({
+            "workspaceId": "ws-meta-nosub",
+            "command": {
+                "kind": "upsert-doc",
+                "docId": "session-s-nosub",
+                "patch": { "title": "Hello" },
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Hold an Arc to SharedWorkspaceMeta across releasing the only subscriber.
+    let shared = meta::existing_shared_meta_for_test(&h.runtime, &h.ws).expect("shared meta");
+    win.execute("release", json!({ "observationId": OBS_1 }))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(meta::subscriber_count_for_test(&shared), 0);
+
+    // Apply a remote delete delta while there are 0 subscribers.
+    let rev_before = meta::revision_for_test(&shared);
+    let pushes = {
+        let mut st = h.engine.lock();
+        let (_, _, pushes) = st.apply_ops(
+            "ws-meta-nosub",
+            &RoomKey::meta(),
+            &[FlockOp::Put {
+                key: vec![
+                    wire_value_from_json(&json!("e")).unwrap(),
+                    wire_value_from_json(&json!("session-s-nosub")).unwrap(),
+                ],
+                value: wire_value_from_json(&json!(false)).unwrap(),
+            }],
+            UpdateOrigin::Remote,
+        );
+        pushes
+    };
+    for msg in pushes {
+        drop(h.push_tx.send(msg));
+    }
+
+    // Revision advances and projection reflects deletion even with zero subscribers.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        meta::wait_revision_gt_for_test(&shared, rev_before),
+    )
+    .await
+    .expect("timed out waiting for zero-sub delta");
+    assert!(rev_before >= rev0);
+
+    // Re-subscribing sees the updated deleted state from projection.
+    let snap2 = win
+        .execute(
+            "open",
+            json!({ "workspaceId": "ws-meta-nosub", "observationId": OBS_2 }),
+        )
+        .await
+        .unwrap();
+    let docs = snap2["docs"].as_array().unwrap();
+    let row = docs
+        .iter()
+        .find(|d| d["docId"] == "session-s-nosub")
+        .expect("session row present");
+    assert_eq!(row["deleted"], json!(true));
+    assert_eq!(meta::subscriber_count_for_test(&shared), 1);
 }
 
 #[tokio::test]
