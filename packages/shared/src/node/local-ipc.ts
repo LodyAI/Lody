@@ -412,6 +412,19 @@ export function readLocalDaemonRunFile(
   return parsed.data;
 }
 
+export function tryReadLocalDaemonRunFile(
+  runFilePath: string | undefined
+): LocalDaemonRunFile | null {
+  if (!runFilePath) {
+    return null;
+  }
+  try {
+    return readLocalDaemonRunFile(runFilePath);
+  } catch {
+    return null;
+  }
+}
+
 export function writeLocalDaemonRunFile(
   runFile: LocalDaemonRunFile,
   runFilePath: string = getLocalDaemonRunFilePath()

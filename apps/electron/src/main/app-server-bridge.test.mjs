@@ -31,6 +31,7 @@ import {
   encodeWireText,
   splitIntoWireChunks
 } from '@lody/shared/app-server-wire'
+import { LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION } from '@lody/shared/local-loro-data-plane'
 import {
   authorizeUiClientRpc,
   isWorkspaceAuthorizedForScope,
@@ -1614,7 +1615,8 @@ void test('terminal and read-only project files bypass Main over per-window Mess
               `${JSON.stringify({
                 type: 'terminals',
                 requestId: msg.requestId,
-                terminals: [{ terminalId: 'term-existing', sessionId: msg.sessionId, title: 'zsh' }]
+                sessionId: msg.sessionId,
+                terminals: [{ terminalId: 'term-existing', title: 'zsh' }]
               })}\n`
             )
           } else if (msg.type === 'open') {
@@ -1730,6 +1732,9 @@ void test('terminal and read-only project files bypass Main over per-window Mess
   writeFileSync(
     daemonRunFilePath,
     JSON.stringify({
+      pid: process.pid,
+      version: '1.0.0',
+      startedAt: '2026-12-28T00:00:00.000Z',
       socketPath: probeSockPath,
       controlSocketPath: controlSockPath,
       terminalSocketPath: terminalSockPath,
@@ -1917,6 +1922,13 @@ void test('terminal and read-only project files bypass Main over per-window Mess
     terminalId: 'term-2',
     data: 'echo:still-alive\n'
   })
+
+  // Fail-closed Zod validation rejects malformed terminal server events and tears down the socket.
+  const sock2 = receivedTerminalMessages.find((m) => m.msg.sessionId === 'sess-2').sock
+  sock2.write(`${JSON.stringify({ type: 'opened', terminalId: 123 })}\n`)
+  await waitUntil(() => terminalClosedSockets.length === 2)
+  assert.equal(terminalSockets.size, 0)
+  assert.equal(events2.length, 2)
 })
 
 void test('per-window Loro data plane authenticates over MessagePort, isolates windows, closes on reload, honors enable/wake, redials after daemon restart, and falls back when Rust mode is off', async (t) => {
@@ -1952,13 +1964,15 @@ void test('per-window Loro data plane authenticates over MessagePort, isolates w
               }
             } else {
               received.push({ sock, msg })
-              if (msg.type === 'presence_update') {
+              if (msg.type === 'machine-monitor') {
                 sock.write(
                   `${JSON.stringify({
-                    type: 'presence_event',
+                    type: 'update',
+                    protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
                     workspaceId: msg.workspaceId,
                     peerId: msg.peerId,
-                    payload: msg.payload
+                    room: { scope: 'meta' },
+                    payload: { kind: 'doc-update', dataBase64: msg.dataBase64 }
                   })}\n`
                 )
               }
@@ -1991,7 +2005,18 @@ void test('per-window Loro data plane authenticates over MessagePort, isolates w
   t.after(() => dpServer1.close())
 
   const daemonRunFilePath = join(dir, 'daemon.json')
-  writeFileSync(daemonRunFilePath, JSON.stringify({ dataPlaneSocketPath: dpSock1, token: token1 }))
+  writeFileSync(
+    daemonRunFilePath,
+    JSON.stringify({
+      pid: process.pid,
+      version: '1.0.0',
+      startedAt: '2026-12-28T00:00:00.000Z',
+      socketPath: join(dir, 'probe.sock'),
+      controlSocketPath: join(dir, 'control.sock'),
+      dataPlaneSocketPath: dpSock1,
+      token: token1
+    })
+  )
 
   const parentPort = new MockParentPort()
   const runtime = startAppServerBridgeRuntime({ parentPort })
@@ -2078,21 +2103,70 @@ void test('per-window Loro data plane authenticates over MessagePort, isolates w
   assert.equal(await bridge2.handleInvoke('loro.isConnected', []), true)
 
   // Window 1 and Window 2 send and receive events only on their own sockets.
+  const payload1 = Buffer.from('from-w1').toString('base64')
+  const payload2 = Buffer.from('from-w2').toString('base64')
   bridge1.handleSend('loro.send', {
-    type: 'presence_update',
+    type: 'machine-monitor',
+    protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
     workspaceId: 'ws-1',
     peerId: 'p1',
-    payload: 'from-w1'
+    dataBase64: payload1
   })
   bridge2.handleSend('loro.send', {
-    type: 'presence_update',
+    type: 'machine-monitor',
+    protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
     workspaceId: 'ws-1',
     peerId: 'p2',
-    payload: 'from-w2'
+    dataBase64: payload2
   })
   await waitUntil(() => events1.length === 1 && events2.length === 1)
-  assert.equal(events1[0].payload, 'from-w1')
-  assert.equal(events2[0].payload, 'from-w2')
+  assert.equal(events1[0].payload.dataBase64, payload1)
+  assert.equal(events2[0].payload.dataBase64, payload2)
+
+  // Fail-closed Zod validation drops invalid inbound data-plane frames and rejects invalid outbound payloads.
+  const w2Errors = []
+  const stopW2Error = client2.onError((err) => w2Errors.push(err))
+  t.after(() => stopW2Error())
+  const w2Socket = [...dpServer1.sockets].find((s) =>
+    dpServer1.received.some((r) => r.sock === s && r.msg.peerId === 'p2')
+  )
+  assert.ok(w2Socket)
+  w2Socket.write(
+    `${JSON.stringify({
+      type: 'update',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION - 1,
+      workspaceId: 'ws-1',
+      peerId: 'p2',
+      room: { scope: 'meta' },
+      payload: { kind: 'doc-update', dataBase64: payload1 }
+    })}\n`
+  )
+  w2Socket.write(`${JSON.stringify({ type: 'unknown_legacy_event', workspaceId: 'ws-1' })}\n`)
+  w2Socket.write(
+    `${JSON.stringify({
+      type: 'update',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'p2',
+      room: { scope: 'meta' },
+      payload: { kind: 'doc-update', dataBase64: payload2 }
+    })}\n`
+  )
+  await waitUntil(() => events2.length === 2)
+  assert.equal(events2[1].type, 'update')
+  assert.equal(events2[1].payload.dataBase64, payload2)
+
+  const receivedBeforeInvalid = dpServer1.received.length
+  bridge2.handleSend('loro.send', {
+    type: 'machine-monitor',
+    protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION - 1,
+    workspaceId: 'ws-1',
+    peerId: 'p2',
+    dataBase64: payload2
+  })
+  await waitUntil(() => w2Errors.length === 1)
+  assert.equal(w2Errors[0].code, 'invalid_message')
+  assert.equal(dpServer1.received.length, receivedBeforeInvalid)
 
   // Reloading window 1 closes ONLY window 1's data-plane socket (detaching its peers).
   parentPort.deliver({
@@ -2118,7 +2192,18 @@ void test('per-window Loro data plane authenticates over MessagePort, isolates w
   const token2 = 'c'.repeat(64)
   const dpServer2 = await makeDataPlaneServer(dpSock2, token2)
   t.after(() => dpServer2.close())
-  writeFileSync(daemonRunFilePath, JSON.stringify({ dataPlaneSocketPath: dpSock2, token: token2 }))
+  writeFileSync(
+    daemonRunFilePath,
+    JSON.stringify({
+      pid: process.pid,
+      version: '1.0.0',
+      startedAt: '2026-12-28T00:00:01.000Z',
+      socketPath: join(dir, 'probe.sock'),
+      controlSocketPath: join(dir, 'control.sock'),
+      dataPlaneSocketPath: dpSock2,
+      token: token2
+    })
+  )
   await dpServer1.close()
   await waitUntil(() => status2.at(-1) === false)
 

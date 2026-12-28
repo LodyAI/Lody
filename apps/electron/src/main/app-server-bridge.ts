@@ -1,9 +1,21 @@
-import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
-import { StringDecoder } from 'node:string_decoder'
+import { tryReadLocalDaemonRunFile, type LocalDaemonRunFile } from '@lody/shared/node/local-ipc'
 import { nodeProcessLive } from '@lody/shared/node/process'
+import {
+  TerminalClientMessageSchema,
+  type TerminalServerEvent
+} from '@lody/shared/terminal-protocol'
+import {
+  formatTerminalErrorMessage,
+  getTerminalEventId,
+  isTerminalResponseEvent,
+  LOCAL_TERMINAL_REQUEST_TIMEOUT_MS,
+  LocalDataPlaneChannel,
+  LocalTerminalChannel,
+  parseDataPlaneClientMessage
+} from './services/local-socket-channels'
 import {
   APP_PROTOCOL_VERSION,
   APP_SERVER_PORT_MAX_QUEUE_BYTES,
@@ -180,18 +192,9 @@ export const ALLOWED_READ_ONLY_PROJECT_CONTROL_TYPES = new Set<string>([
   'worktree/read-file'
 ])
 
-const TERMINAL_REQUEST_TIMEOUT_MS = 10_000
 const LOCAL_PROJECT_READ_TIMEOUT_MS = 30_000
 const LOCAL_PROJECT_LIST_TIMEOUT_MS = 60_000
 const LOCAL_IPC_MAX_BODY_BYTES = 16 * 1024 * 1024
-const DATA_PLANE_PROTOCOL_VERSION = 7
-const DATA_PLANE_MAX_FRAME_BYTES = 32 * 1024 * 1024
-const DATA_PLANE_AUTH_TIMEOUT_MS = 5_000
-const DATA_PLANE_PING_INTERVAL_MS = 15_000
-const DATA_PLANE_IDLE_TIMEOUT_MS = 45_000
-const DATA_PLANE_REDIAL_MIN_DELAY_MS = 1_000
-const DATA_PLANE_REDIAL_MAX_DELAY_MS = 30_000
-const DATA_PLANE_PENDING_WRITES_MAX_BYTES = 64 * 1024 * 1024
 
 const ALLOWED_UI_METHODS = new Set<string>([
   METHOD_CLIENT_EXECUTE,
@@ -469,72 +472,6 @@ interface BridgeConfig {
   fallbackTerminalSocketPath?: string
 }
 
-interface DaemonRunInfo {
-  socketPath?: string
-  controlSocketPath?: string
-  terminalSocketPath?: string
-  dataPlaneSocketPath?: string
-  token?: string
-}
-
-function readDaemonRunInfo(runFilePath: string | undefined): DaemonRunInfo | null {
-  if (!runFilePath) return null
-  try {
-    const raw = JSON.parse(fs.readFileSync(runFilePath, 'utf8'))
-    if (!isPlainObject(raw)) return null
-    return {
-      ...(typeof raw.socketPath === 'string' ? { socketPath: raw.socketPath } : {}),
-      ...(typeof raw.controlSocketPath === 'string'
-        ? { controlSocketPath: raw.controlSocketPath }
-        : {}),
-      ...(typeof raw.terminalSocketPath === 'string'
-        ? { terminalSocketPath: raw.terminalSocketPath }
-        : {}),
-      ...(typeof raw.dataPlaneSocketPath === 'string'
-        ? { dataPlaneSocketPath: raw.dataPlaneSocketPath }
-        : {}),
-      ...(typeof raw.token === 'string' ? { token: raw.token } : {})
-    }
-  } catch {
-    return null
-  }
-}
-
-function createNdjsonLineReader(options: {
-  onLine: (line: string) => void
-  maxBufferBytes?: number
-  onOverflow?: () => void
-}): (chunk: Uint8Array) => void {
-  const decoder = new StringDecoder('utf8')
-  let buffer = ''
-  let skippingOversized = false
-
-  return (chunk: Uint8Array) => {
-    const text = decoder.write(Buffer.from(chunk))
-    buffer += text
-    let newlineIndex = buffer.indexOf('\n')
-    while (newlineIndex >= 0) {
-      const line = buffer.slice(0, newlineIndex).trim()
-      buffer = buffer.slice(newlineIndex + 1)
-      if (skippingOversized) {
-        skippingOversized = false
-      } else if (line) {
-        options.onLine(line)
-      }
-      newlineIndex = buffer.indexOf('\n')
-    }
-    if (
-      options.maxBufferBytes !== undefined &&
-      !skippingOversized &&
-      Buffer.byteLength(buffer, 'utf8') > options.maxBufferBytes
-    ) {
-      buffer = ''
-      skippingOversized = true
-      options.onOverflow?.()
-    }
-  }
-}
-
 function httpJsonOverUds(options: {
   socketPath: string
   method: 'GET' | 'POST'
@@ -641,25 +578,12 @@ class WindowBridgeConnection {
   }>()
   private readonly accessedWorkspaceIds = new Set<string>()
   private readonly attachedTerminalIds = new Set<string>()
-  private readonly pendingTerminalWrites: string[] = []
+  private readonly terminalChannel: LocalTerminalChannel<Uint8Array>
+  private readonly dataPlaneChannel: LocalDataPlaneChannel<Uint8Array>
 
   private socket: BridgeSocket | null = null
-  private terminalSocket: BridgeSocket | null = null
-  private terminalConnected = false
-  private terminalConnecting = false
   private terminalReqSeq = 0
-  private dataPlaneSocket: BridgeSocket | null = null
-  private dataPlaneConnected = false
-  private dataPlaneConnecting = false
   private dataPlaneSubscribed = false
-  private dataPlaneRedialTimer: ReturnType<typeof setTimeout> | null = null
-  private dataPlaneRedialAttempt = 0
-  private dataPlanePingTimer: ReturnType<typeof setInterval> | null = null
-  private dataPlaneLastInboundAt = 0
-  private dataPlaneWriteBlocked = false
-  private dataPlaneDrainArmed = false
-  private readonly pendingDataPlaneWrites: string[] = []
-  private pendingDataPlaneBytes = 0
   private decoder = new WireFrameStreamDecoder()
   private reassembler = new WireFrameReassembler()
   private seqAck = new WireSeqAckWindow()
@@ -698,6 +622,67 @@ class WindowBridgeConnection {
       maxQueueBytes: ctx.maxWindowQueueBytes,
       maxQueueMessages: ctx.maxWindowQueueMessages
     })
+    this.terminalChannel = new LocalTerminalChannel({
+      resolveSocketPath: () => this.ctx.resolveTerminalSocketPath(),
+      createSocket: (ipcPath) => this.ctx.createTerminalSocket(ipcPath),
+      encodeWrite: encodeWireText,
+      canConnect: () => !this.closed && !this.ctx.isShuttingDown(),
+      onEvent: (event) => this.handleTerminalEvent(event),
+      onProtocolError: () => {
+        this.attachedTerminalIds.clear()
+        this.rejectPendingTerminalRpcs('invalid_terminal_server_event')
+      },
+      onSocketError: (err, reason) => {
+        this.rejectPendingTerminalRpcs(reason)
+        if (!this.closed) {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-notification',
+            method: METHOD_TERMINAL_EVENT,
+            params: { type: 'error', code: 'daemon_unavailable', message: err.message }
+          })
+        }
+      },
+      onSocketClose: (reason) => {
+        this.rejectPendingTerminalRpcs(reason)
+      }
+    })
+    this.dataPlaneChannel = new LocalDataPlaneChannel({
+      resolveEndpoint: () => this.ctx.resolveDataPlaneEndpoint(),
+      createSocket: (ipcPath) => this.ctx.createDataPlaneSocket(ipcPath),
+      encodeWrite: encodeWireText,
+      hasActiveConsumers: () => this.dataPlaneSubscribed,
+      canConnect: () => !this.closed && !this.ctx.isShuttingDown(),
+      onConnectionChange: (connected) => {
+        if (!this.closed && this.dataPlaneSubscribed) {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-notification',
+            method: METHOD_LORO_STATUS,
+            params: connected
+          })
+        }
+      },
+      onMessage: (message) => {
+        const currentAccountEpoch = this.ctx.getAccountEpoch()
+        const currentWorkspaceEpoch = this.ctx.getWorkspaceEpoch()
+        if (
+          this.scope.accountEpoch !== currentAccountEpoch ||
+          this.scope.workspaceEpoch !== currentWorkspaceEpoch
+        ) {
+          return
+        }
+        const wsId = 'workspaceId' in message ? message.workspaceId : undefined
+        if (!isWorkspaceAuthorizedForScope(this.scope, wsId)) return
+        this.postToWindowWithBackpressure({
+          type: 'rpc-notification',
+          method: METHOD_LORO_EVENT,
+          params: message
+        })
+        if (this.outboundCredit.available <= 0) {
+          this.dataPlaneChannel.pause()
+        }
+      }
+    })
+    this.dataPlaneChannel.setEnabled(ctx.isLocalAgentEnabled())
   }
 
   get isDisconnected(): boolean {
@@ -1096,11 +1081,9 @@ class WindowBridgeConnection {
           creditEpoch: item.connectionEpoch
         })
       }
-      if (this.terminalSocket && this.outboundCredit.available > 0) {
-        this.terminalSocket.resume()
-      }
-      if (this.dataPlaneSocket && this.outboundCredit.available > 0) {
-        this.dataPlaneSocket.resume()
+      if (this.outboundCredit.available > 0) {
+        this.terminalChannel.resume()
+        this.dataPlaneChannel.resume()
       }
       return
     }
@@ -1148,7 +1131,7 @@ class WindowBridgeConnection {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: msg.id,
-            result: this.dataPlaneConnected
+            result: this.dataPlaneChannel.isConnected
           })
           return
         }
@@ -1375,17 +1358,8 @@ class WindowBridgeConnection {
   }
 
   private teardownTerminal(reason: string): void {
-    const sock = this.terminalSocket
-    this.terminalSocket = null
-    this.terminalConnected = false
-    this.terminalConnecting = false
-    this.pendingTerminalWrites.length = 0
     this.attachedTerminalIds.clear()
-    if (sock) {
-      try {
-        sock.destroy()
-      } catch {}
-    }
+    this.terminalChannel.teardown(reason)
     this.rejectPendingTerminalRpcs(reason)
   }
 
@@ -1403,93 +1377,12 @@ class WindowBridgeConnection {
     }
   }
 
-  private ensureTerminalSocket(): boolean {
-    if (this.closed || this.ctx.isShuttingDown()) return false
-    if (this.terminalSocket) return true
-    const sockPath = this.ctx.resolveTerminalSocketPath()
-    if (!sockPath) return false
-
-    const conn = this.ctx.createTerminalSocket(sockPath)
-    this.terminalSocket = conn
-    this.terminalConnected = false
-    this.terminalConnecting = true
-    const feedTerminalLines = createNdjsonLineReader({
-      onLine: (line) => {
-        if (this.terminalSocket !== conn || this.closed) return
-        let event: unknown
-        try {
-          event = JSON.parse(line)
-        } catch {
-          this.teardownTerminal('invalid_terminal_server_event')
-          return
-        }
-        if (!isPlainObject(event) || typeof event.type !== 'string') {
-          this.teardownTerminal('invalid_terminal_server_event')
-          return
-        }
-        this.handleTerminalEvent(event)
-      }
-    })
-
-    conn.once('connect', () => {
-      if (this.terminalSocket !== conn || this.closed) return
-      this.terminalConnected = true
-      this.terminalConnecting = false
-      while (this.pendingTerminalWrites.length > 0 && this.terminalSocket === conn) {
-        const line = this.pendingTerminalWrites.shift()!
-        conn.write(encodeWireText(line))
-      }
-    })
-
-    conn.on('data', (chunk) => {
-      if (this.terminalSocket !== conn || this.closed) return
-      feedTerminalLines(chunk)
-    })
-
-    conn.on('error', (err) => {
-      if (this.terminalSocket !== conn) return
-      const msg = err instanceof Error ? err.message : String(err)
-      const reason = msg.startsWith('daemon_unavailable:') ? msg : `daemon_unavailable:${msg}`
-      this.terminalSocket = null
-      this.terminalConnected = false
-      this.terminalConnecting = false
-      this.pendingTerminalWrites.length = 0
-      this.rejectPendingTerminalRpcs(reason)
-      if (!this.closed) {
-        this.postToWindowWithBackpressure({
-          type: 'rpc-notification',
-          method: METHOD_TERMINAL_EVENT,
-          params: { type: 'error', code: 'daemon_unavailable', message: msg }
-        })
-      }
-    })
-
-    conn.on('close', () => {
-      if (this.terminalSocket !== conn) return
-      this.terminalSocket = null
-      this.terminalConnected = false
-      this.terminalConnecting = false
-      this.pendingTerminalWrites.length = 0
-      this.rejectPendingTerminalRpcs('terminal_socket_closed')
-    })
-
-    return true
-  }
-
-  private writeTerminalMessage(message: Record<string, unknown>): 'ok' | 'unavailable' | 'invalid' {
-    let line: string
-    try {
-      line = `${JSON.stringify(message)}\n`
-    } catch {
-      return 'invalid'
-    }
-    if (!this.ensureTerminalSocket()) return 'unavailable'
-    if (this.terminalConnected && this.terminalSocket && !this.terminalConnecting) {
-      this.terminalSocket.write(encodeWireText(line))
-    } else {
-      this.pendingTerminalWrites.push(line)
-    }
-    return 'ok'
+  private writeTerminalMessage(
+    message: Record<string, unknown>
+  ): 'ok' | 'unavailable' | 'invalid' | 'overflow' {
+    const parsed = TerminalClientMessageSchema.safeParse(message)
+    if (!parsed.success) return 'invalid'
+    return this.terminalChannel.sendBuffered(parsed.data)
   }
 
   private handleTerminalRequest(
@@ -1522,7 +1415,7 @@ class WindowBridgeConnection {
           error: { code: -32003, message: 'terminal_request_timeout' }
         })
       }
-    }, TERMINAL_REQUEST_TIMEOUT_MS)
+    }, LOCAL_TERMINAL_REQUEST_TIMEOUT_MS)
 
     this.pendingTerminalRpcs.set(requestId, {
       originalId,
@@ -1542,7 +1435,13 @@ class WindowBridgeConnection {
         error:
           writeResult === 'invalid'
             ? { code: -32602, message: 'Invalid terminal request payload' }
-            : { code: -32005, message: 'daemon_unavailable:terminal_socket_unavailable' }
+            : {
+                code: -32005,
+                message:
+                  writeResult === 'overflow'
+                    ? 'daemon_unavailable:terminal_socket_backpressure'
+                    : 'daemon_unavailable:terminal_socket_unavailable'
+              }
       })
     }
   }
@@ -1558,7 +1457,6 @@ class WindowBridgeConnection {
   ): void {
     let wireMsg: Record<string, unknown>
     if (method === METHOD_TERMINAL_ATTACH) {
-      this.attachedTerminalIds.add(params.terminalId as string)
       wireMsg = {
         type: 'attach',
         terminalId: params.terminalId,
@@ -1581,6 +1479,9 @@ class WindowBridgeConnection {
     }
 
     const writeResult = this.writeTerminalMessage(wireMsg)
+    if (writeResult === 'ok' && method === METHOD_TERMINAL_ATTACH) {
+      this.attachedTerminalIds.add(params.terminalId as string)
+    }
     if (writeResult === 'invalid') {
       this.postToWindowWithBackpressure({
         type: 'error',
@@ -1595,21 +1496,21 @@ class WindowBridgeConnection {
           type: 'error',
           ...(typeof params.terminalId === 'string' ? { terminalId: params.terminalId } : {}),
           code: 'daemon_unavailable',
-          message: 'terminal_socket_unavailable'
+          message:
+            writeResult === 'overflow'
+              ? 'terminal_socket_backpressure'
+              : 'terminal_socket_unavailable'
         }
       })
     }
   }
 
-  private handleTerminalEvent(event: Record<string, unknown>): void {
+  private handleTerminalEvent(event: TerminalServerEvent): void {
     const currentAccountEpoch = this.ctx.getAccountEpoch()
     const currentWorkspaceEpoch = this.ctx.getWorkspaceEpoch()
-    const reqId = typeof event.requestId === 'string' ? event.requestId : null
+    const reqId = event.requestId ?? null
 
-    if (
-      reqId &&
-      (event.type === 'terminals' || event.type === 'opened' || event.type === 'error')
-    ) {
+    if (reqId && isTerminalResponseEvent(event)) {
       const pending = this.pendingTerminalRpcs.get(reqId)
       if (pending) {
         this.pendingTerminalRpcs.delete(reqId)
@@ -1623,15 +1524,12 @@ class WindowBridgeConnection {
           return
         }
         if (event.type === 'error') {
-          const code = typeof event.code === 'string' ? event.code : 'terminal_error'
-          const message = typeof event.message === 'string' ? event.message : 'Terminal error'
-          const prefix = `${code}:`
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: pending.originalId,
             error: {
               code: -32005,
-              message: message.startsWith(prefix) ? message : `${prefix}${message}`
+              message: formatTerminalErrorMessage(event.code, event.message)
             }
           })
           return
@@ -1645,14 +1543,13 @@ class WindowBridgeConnection {
           return
         }
         if (pending.method === METHOD_TERMINAL_OPEN && event.type === 'opened') {
-          const terminalId = event.terminalId as string
-          this.attachedTerminalIds.add(terminalId)
+          this.attachedTerminalIds.add(event.terminalId)
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: pending.originalId,
             result: {
-              terminalId,
-              ...(typeof event.cwd === 'string' && event.cwd ? { cwd: event.cwd } : {})
+              terminalId: event.terminalId,
+              ...(event.cwd ? { cwd: event.cwd } : {})
             }
           })
           return
@@ -1672,7 +1569,7 @@ class WindowBridgeConnection {
     ) {
       return
     }
-    const terminalId = typeof event.terminalId === 'string' ? event.terminalId : null
+    const terminalId = getTerminalEventId(event)
     if (terminalId && !this.attachedTerminalIds.has(terminalId)) {
       return
     }
@@ -1681,8 +1578,8 @@ class WindowBridgeConnection {
       method: METHOD_TERMINAL_EVENT,
       params: event
     })
-    if (this.terminalSocket && this.outboundCredit.available <= 0) {
-      this.terminalSocket.pause()
+    if (this.outboundCredit.available <= 0) {
+      this.terminalChannel.pause()
     }
     if (event.type === 'exit' && terminalId) {
       this.attachedTerminalIds.delete(terminalId)
@@ -1691,28 +1588,13 @@ class WindowBridgeConnection {
 
   setLocalAgentEnabled(enabled: boolean): void {
     if (this.closed) return
-    if (enabled) {
-      if (this.dataPlaneSubscribed) {
-        this.ensureDataPlaneConnected()
-      }
-      return
-    }
-    this.clearDataPlaneRedialTimer()
-    this.dropDataPlaneSocket(new Error('loro_data_plane_relay_disabled'))
+    this.dataPlaneChannel.setEnabled(enabled)
   }
 
   wakeDataPlane(): void {
-    if (
-      this.closed ||
-      !this.dataPlaneSubscribed ||
-      !this.ctx.isLocalAgentEnabled() ||
-      this.dataPlaneConnected
-    ) {
-      return
-    }
-    this.clearDataPlaneRedialTimer()
-    this.dataPlaneRedialAttempt = 0
-    this.ensureDataPlaneConnected()
+    if (this.closed || !this.dataPlaneSubscribed) return
+    this.dataPlaneChannel.setEnabled(this.ctx.isLocalAgentEnabled())
+    this.dataPlaneChannel.wake()
   }
 
   private subscribeDataPlane(): void {
@@ -1722,11 +1604,15 @@ class WindowBridgeConnection {
       this.postToWindowWithBackpressure({
         type: 'rpc-notification',
         method: METHOD_LORO_STATUS,
-        params: this.dataPlaneConnected
+        params: this.dataPlaneChannel.isConnected
       })
     }
-    if (this.ctx.isLocalAgentEnabled()) {
-      this.ensureDataPlaneConnected()
+    const enabled = this.ctx.isLocalAgentEnabled()
+    this.dataPlaneChannel.setEnabled(enabled)
+    if (enabled) {
+      void this.dataPlaneChannel
+        .ensureConnected()
+        .catch(() => this.dataPlaneChannel.scheduleRedial())
     }
   }
 
@@ -1734,15 +1620,11 @@ class WindowBridgeConnection {
     if (!this.dataPlaneSubscribed) {
       this.subscribeDataPlane()
     }
-    if (!this.ctx.isLocalAgentEnabled()) return
-    if (!this.dataPlaneConnected || !this.dataPlaneSocket) {
-      this.ensureDataPlaneConnected()
-      return
-    }
-    let line: string
-    try {
-      line = `${JSON.stringify(message)}\n`
-    } catch {
+    const enabled = this.ctx.isLocalAgentEnabled()
+    this.dataPlaneChannel.setEnabled(enabled)
+    if (!enabled) return
+    const parsed = parseDataPlaneClientMessage(message)
+    if (!parsed) {
       this.postToWindowWithBackpressure({
         type: 'error',
         code: 'invalid_message',
@@ -1750,240 +1632,25 @@ class WindowBridgeConnection {
       })
       return
     }
-    if (this.dataPlaneWriteBlocked || this.pendingDataPlaneWrites.length > 0) {
-      if (this.pendingDataPlaneBytes + line.length > DATA_PLANE_PENDING_WRITES_MAX_BYTES) {
-        this.dropDataPlaneSocket(new Error('loro_data_plane_socket_backpressure'))
-        this.scheduleDataPlaneRedial()
-        return
-      }
-      this.pendingDataPlaneWrites.push(line)
-      this.pendingDataPlaneBytes += line.length
+    if (!this.dataPlaneChannel.isConnected) {
+      void this.dataPlaneChannel
+        .ensureConnected()
+        .catch(() => this.dataPlaneChannel.scheduleRedial())
       return
     }
-    if (!this.dataPlaneSocket.write(encodeWireText(line))) {
-      this.dataPlaneWriteBlocked = true
-      this.armDataPlaneDrain(this.dataPlaneSocket)
-    }
-  }
-
-  private armDataPlaneDrain(sock: BridgeSocket): void {
-    if (this.dataPlaneDrainArmed || this.dataPlaneSocket !== sock) return
-    this.dataPlaneDrainArmed = true
-    sock.once('drain', () => {
-      if (this.dataPlaneSocket !== sock) return
-      this.dataPlaneDrainArmed = false
-      this.dataPlaneWriteBlocked = false
-      while (this.pendingDataPlaneWrites.length > 0 && this.dataPlaneSocket === sock) {
-        const nextLine = this.pendingDataPlaneWrites.shift()!
-        this.pendingDataPlaneBytes -= nextLine.length
-        if (!sock.write(encodeWireText(nextLine))) {
-          this.dataPlaneWriteBlocked = true
-          this.armDataPlaneDrain(sock)
-          return
-        }
-      }
-    })
-  }
-
-  private ensureDataPlaneConnected(): void {
-    if (this.closed || this.ctx.isShuttingDown() || !this.ctx.isLocalAgentEnabled()) return
-    if (this.dataPlaneConnected && this.dataPlaneSocket) return
-    if (this.dataPlaneConnecting) return
-
-    const endpoint = this.ctx.resolveDataPlaneEndpoint()
-    if (!endpoint) {
-      this.scheduleDataPlaneRedial()
-      return
-    }
-
-    const conn = this.ctx.createDataPlaneSocket(endpoint.socketPath)
-    this.dataPlaneSocket = conn
-    this.dataPlaneConnecting = true
-    let authenticated = false
-
-    const authTimeout = setTimeout(() => {
-      if (this.dataPlaneSocket === conn && !authenticated) {
-        conn.destroy(new Error('local_ipc_auth_timeout'))
-      }
-    }, DATA_PLANE_AUTH_TIMEOUT_MS)
-    authTimeout.unref?.()
-
-    const feedDataPlaneLines = createNdjsonLineReader({
-      maxBufferBytes: DATA_PLANE_MAX_FRAME_BYTES,
-      onLine: (line) => {
-        if (this.dataPlaneSocket !== conn || this.closed) return
-        if (!authenticated) {
-          let hello: unknown
-          try {
-            hello = JSON.parse(line)
-          } catch {
-            conn.destroy()
-            return
-          }
-          if (!isPlainObject(hello) || hello.type !== 'authenticated') {
-            conn.destroy()
-            return
-          }
-          authenticated = true
-          clearTimeout(authTimeout)
-          this.dataPlaneConnecting = false
-          this.dataPlaneRedialAttempt = 0
-          this.dataPlaneLastInboundAt = Date.now()
-          this.startDataPlanePingLoop(conn)
-          this.setDataPlaneConnected(true)
-          return
-        }
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(line)
-        } catch {
-          conn.destroy()
-          return
-        }
-        if (!isPlainObject(parsed) || typeof parsed.type !== 'string') return
-        if (parsed.type === 'pong') return
-        const currentAccountEpoch = this.ctx.getAccountEpoch()
-        const currentWorkspaceEpoch = this.ctx.getWorkspaceEpoch()
-        if (
-          this.scope.accountEpoch !== currentAccountEpoch ||
-          this.scope.workspaceEpoch !== currentWorkspaceEpoch
-        ) {
-          return
-        }
-        const wsId = typeof parsed.workspaceId === 'string' ? parsed.workspaceId : undefined
-        if (!isWorkspaceAuthorizedForScope(this.scope, wsId)) return
-        this.postToWindowWithBackpressure({
-          type: 'rpc-notification',
-          method: METHOD_LORO_EVENT,
-          params: parsed
-        })
-        if (this.dataPlaneSocket === conn && this.outboundCredit.available <= 0) {
-          conn.pause()
-        }
-      }
-    })
-
-    conn.once('connect', () => {
-      if (this.dataPlaneSocket !== conn || this.closed) return
-      conn.write(
-        encodeWireText(`${JSON.stringify({ type: 'authenticate', token: endpoint.token })}\n`)
-      )
-    })
-
-    conn.on('data', (chunk) => {
-      if (this.dataPlaneSocket !== conn || this.closed) return
-      this.dataPlaneLastInboundAt = Date.now()
-      feedDataPlaneLines(chunk)
-    })
-
-    conn.on('error', () => {
-      clearTimeout(authTimeout)
-      if (this.dataPlaneSocket !== conn) return
-      this.dataPlaneConnecting = false
-    })
-
-    conn.on('close', () => {
-      clearTimeout(authTimeout)
-      if (this.dataPlaneSocket !== conn) return
-      this.dropDataPlaneSocket()
-      this.scheduleDataPlaneRedial()
-    })
-  }
-
-  private setDataPlaneConnected(next: boolean): void {
-    if (this.dataPlaneConnected === next) return
-    this.dataPlaneConnected = next
-    if (!this.closed && this.dataPlaneSubscribed) {
+    const result = this.dataPlaneChannel.write(parsed)
+    if (result === 'invalid') {
       this.postToWindowWithBackpressure({
-        type: 'rpc-notification',
-        method: METHOD_LORO_STATUS,
-        params: next
+        type: 'error',
+        code: 'invalid_message',
+        message: 'Invalid Loro data-plane message payload'
       })
     }
   }
 
-  private dropDataPlaneSocket(error?: Error): void {
-    const sock = this.dataPlaneSocket
-    this.dataPlaneSocket = null
-    this.dataPlaneConnecting = false
-    this.dataPlaneWriteBlocked = false
-    this.dataPlaneDrainArmed = false
-    this.pendingDataPlaneWrites.length = 0
-    this.pendingDataPlaneBytes = 0
-    this.stopDataPlanePingLoop()
-    this.setDataPlaneConnected(false)
-    if (sock) {
-      try {
-        sock.destroy(error)
-      } catch {}
-    }
-  }
-
-  private scheduleDataPlaneRedial(): void {
-    if (
-      this.closed ||
-      this.ctx.isShuttingDown() ||
-      !this.ctx.isLocalAgentEnabled() ||
-      !this.dataPlaneSubscribed ||
-      this.dataPlaneRedialTimer !== null ||
-      this.dataPlaneSocket !== null
-    ) {
-      return
-    }
-    const delay = Math.min(
-      DATA_PLANE_REDIAL_MAX_DELAY_MS,
-      DATA_PLANE_REDIAL_MIN_DELAY_MS * 2 ** Math.min(this.dataPlaneRedialAttempt, 30)
-    )
-    this.dataPlaneRedialAttempt += 1
-    this.dataPlaneRedialTimer = setTimeout(() => {
-      this.dataPlaneRedialTimer = null
-      this.ensureDataPlaneConnected()
-    }, delay)
-    this.dataPlaneRedialTimer.unref?.()
-  }
-
-  private clearDataPlaneRedialTimer(): void {
-    if (this.dataPlaneRedialTimer !== null) {
-      clearTimeout(this.dataPlaneRedialTimer)
-      this.dataPlaneRedialTimer = null
-    }
-  }
-
-  private startDataPlanePingLoop(sock: BridgeSocket): void {
-    this.stopDataPlanePingLoop()
-    this.dataPlanePingTimer = setInterval(() => {
-      if (this.dataPlaneSocket !== sock || this.closed) {
-        this.stopDataPlanePingLoop()
-        return
-      }
-      if (Date.now() - this.dataPlaneLastInboundAt > DATA_PLANE_IDLE_TIMEOUT_MS) {
-        sock.destroy()
-        return
-      }
-      try {
-        sock.write(
-          encodeWireText(
-            `${JSON.stringify({ type: 'ping', protocolVersion: DATA_PLANE_PROTOCOL_VERSION })}\n`
-          )
-        )
-      } catch {
-        sock.destroy()
-      }
-    }, DATA_PLANE_PING_INTERVAL_MS)
-    this.dataPlanePingTimer.unref?.()
-  }
-
-  private stopDataPlanePingLoop(): void {
-    if (this.dataPlanePingTimer !== null) {
-      clearInterval(this.dataPlanePingTimer)
-      this.dataPlanePingTimer = null
-    }
-  }
-
   private teardownDataPlane(): void {
-    this.clearDataPlaneRedialTimer()
     this.dataPlaneSubscribed = false
-    this.dropDataPlaneSocket()
+    this.dataPlaneChannel.teardown()
   }
 
   advanceWorkspaceEpoch(
@@ -2137,7 +1804,7 @@ export function startAppServerBridgeRuntime(
   let watchdogTimer: ReturnType<typeof setInterval> | null = null
 
   const resolveTerminalSocketPath = (): string | null => {
-    const runInfo = readDaemonRunInfo(bridgeConfig?.daemonRunFilePath)
+    const runInfo = tryReadLocalDaemonRunFile(bridgeConfig?.daemonRunFilePath)
     const published = runInfo?.terminalSocketPath?.trim()
     if (published) return published
     const fallback = bridgeConfig?.fallbackTerminalSocketPath?.trim()
@@ -2145,12 +1812,12 @@ export function startAppServerBridgeRuntime(
   }
 
   const resolveDataPlaneEndpoint = (): { socketPath: string; token: string } | null => {
-    const runInfo = readDaemonRunInfo(bridgeConfig?.daemonRunFilePath)
+    const runInfo = tryReadLocalDaemonRunFile(bridgeConfig?.daemonRunFilePath)
     if (!runInfo?.dataPlaneSocketPath || !runInfo.token) return null
     return { socketPath: runInfo.dataPlaneSocketPath, token: runInfo.token }
   }
 
-  const probeMachineId = async (runInfo: DaemonRunInfo): Promise<string | null> => {
+  const probeMachineId = async (runInfo: LocalDaemonRunFile): Promise<string | null> => {
     if (!runInfo.socketPath || !runInfo.token) return null
     if (cachedMachineId && cachedMachineId.token === runInfo.token) {
       return cachedMachineId.machineId
@@ -2182,7 +1849,7 @@ export function startAppServerBridgeRuntime(
     request: Record<string, unknown>
   ): Promise<unknown> => {
     const reqType = String(request.type ?? '')
-    const runInfo = readDaemonRunInfo(bridgeConfig?.daemonRunFilePath)
+    const runInfo = tryReadLocalDaemonRunFile(bridgeConfig?.daemonRunFilePath)
     if (!runInfo?.controlSocketPath || !runInfo.token) {
       return {
         ok: false,
