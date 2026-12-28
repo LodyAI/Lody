@@ -33,7 +33,11 @@ import {
   resolveDefaultMachineName,
 } from '@/lib/auth';
 import { LodyFleet, syncCliServerTime } from '@/lib/lody-fleet';
-import { CliType, MachineId } from '@lody/shared';
+import {
+  type AutoRegisteredBuiltinAgentType,
+  type DefaultBuiltinAgentType,
+  MachineId,
+} from '@lody/shared';
 import { checkClaude, checkCodex } from '@/utils';
 import { CliAvailability, resolveCliTypesSelection } from './start-options';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
@@ -123,7 +127,7 @@ type StartAuthMethod =
   | 'local_platform';
 
 interface StartOptions {
-  cliTypes: CliType[];
+  cliTypes: DefaultBuiltinAgentType[];
   debug?: boolean;
   machineName?: string;
   heartbeatLog?: boolean;
@@ -139,6 +143,7 @@ function logCliDetectionResults(logger: Logger, availability: CliAvailability): 
   logger.debug(`grok: ${availability.grok || 'not found'}`);
   logger.debug(`claude: ${availability.claude || 'not found'}`);
   logger.debug(`codex: ${availability.codex || 'not found'}`);
+  logger.debug(`deepseek: ${availability.deepseek || 'not found'}`);
 }
 
 /**
@@ -149,12 +154,12 @@ export const startCommand = new Command('start')
   .option('--machine-name <name>', 'Machine name to register (defaults to hostname)')
   .option(
     '--cli-types <types...>',
-    'Specify CLI types to register: `kimi`, `grok`, `claude`, or `codex`',
+    'Specify CLI types to register: `kimi`, `grok`, `claude`, `codex`, or `deepseek`',
     (value, previous: string[]) => {
       if (!previous) {
-        return [value as CliType];
+        return [value as DefaultBuiltinAgentType];
       }
-      return previous.concat(value as CliType);
+      return previous.concat(value as DefaultBuiltinAgentType);
     }
   )
   .option('--debug', 'enable debug output')
@@ -310,14 +315,12 @@ export const startCommand = new Command('start')
     const providedAuth = options.auth?.trim();
 
     const cliDetectionStartedAt = Date.now();
-    const cliAvailability = {
+    const cliAvailability: CliAvailability = {
       kimi: hasBuiltinAgentCredentials('kimi') && 'configured',
-      antigravity: 'managed-runtime',
-      pi: 'managed-runtime',
       grok: hasBuiltinAgentCredentials('grok') && 'configured',
-      devin: 'managed-runtime',
       claude: checkClaude(),
       codex: checkCodex(),
+      deepseek: hasBuiltinAgentCredentials('deepseek') && 'configured',
     };
     logger.debug(
       `[startup] CLI credential detection durationMs=${Date.now() - cliDetectionStartedAt}`
@@ -328,6 +331,7 @@ export const startCommand = new Command('start')
       grok_available: Boolean(cliAvailability.grok),
       claude_available: Boolean(cliAvailability.claude),
       codex_available: Boolean(cliAvailability.codex),
+      deepseek_available: Boolean(cliAvailability.deepseek),
     });
 
     // Electron can persist the browser session token before the host-managed
@@ -352,7 +356,7 @@ export const startCommand = new Command('start')
 
     if (cliSelection.invalid.length > 0) {
       logger.error(
-        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex.`
+        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex, deepseek.`
       );
       process.exit(1);
     }
@@ -627,7 +631,7 @@ async function startAgentService(
   userId: string,
   machineName: string,
   machineId: string,
-  builtinAgentConfigCliTypes: CliType[],
+  builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[],
   logger: Logger,
   runtimeStateReporter: CliRuntimeStateReporter,
   authMethod: StartAuthMethod,

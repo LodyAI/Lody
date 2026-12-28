@@ -66,6 +66,11 @@ export const BUILTIN_AGENTS = [
 
 export type BuiltinAgent = (typeof BUILTIN_AGENTS)[number];
 export type BuiltinAgentType = BuiltinAgent['agentType'];
+/** Builtin agent types eligible for host credential auto-detection and `lody start --cli-types`. */
+export const DEFAULT_BUILTIN_AGENT_TYPES = ['kimi', 'grok', 'claude', 'codex', 'deepseek'] as const;
+export type DefaultBuiltinAgentType = (typeof DEFAULT_BUILTIN_AGENT_TYPES)[number];
+/** Builtin agent types that may be auto-registered at startup and opted out on deletion. */
+export type AutoRegisteredBuiltinAgentType = ManagedBuiltinAgentType | 'deepseek';
 export type AgentConfigCliType = 'builtin' | 'registry' | 'custom';
 export type AgentType = string;
 
@@ -1035,6 +1040,11 @@ export const isManagedBuiltinAgentType = (
   agentType: string
 ): agentType is ManagedBuiltinAgentType =>
   MANAGED_BUILTIN_RUNTIMES.some((runtime) => runtime.agentType === agentType);
+
+export const isAutoRegisteredBuiltinAgentType = (
+  agentType: string
+): agentType is AutoRegisteredBuiltinAgentType =>
+  isManagedBuiltinAgentType(agentType) || agentType === 'deepseek';
 
 /**
  * Builtins that may be created through the durable provider-setup queue.
