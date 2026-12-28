@@ -10951,5 +10951,17 @@
   "home.week.otherWindowResetsShort": "{{name}} in {{time}}",
   "home.week.forecastChance": "chance",
   "home.week.forecastScheduled": "Codex reset scheduled",
-  "home.week.forecastSource": "Third-party forecast from codex-resets.com, loaded when this page opens. No account data is sent. For reference only."
+  "home.week.forecastSource": "Third-party forecast from codex-resets.com, loaded when this page opens. No account data is sent. For reference only.",
+  "sidebar.rail.label": "Main navigation",
+  "sidebar.rail.sessions": "Sessions",
+  "bot.navigation.backToBot": "Back to {{name}}",
+  "bot.navigation.personal": "Personal Bots",
+  "bot.navigation.team": "Team Bots",
+  "bot.navigation.conversations": "Conversations of {{name}}",
+  "bot.navigation.needsYou": "{{count}} waiting for you",
+  "bot.navigation.working": "{{count}} in progress",
+  "bot.navigation.idle": "Nothing in progress",
+  "bot.navigation.emptyTitle": "Create your main Bot",
+  "bot.navigation.emptyBody": "Hand it work and it keeps every conversation moving.",
+  "bot.navigation.emptyAction": "Create Bot"
 }

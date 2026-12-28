@@ -226,6 +226,8 @@ const topBarStyles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
+  sidebarAvatarRail: { width: 18, height: 18 },
+  sidebarAvatarLarge: { width: 28, height: 28 },
   sidebarAvatarIdle: {
     filter: {
       default: 'grayscale(0.6) saturate(0.75)',
@@ -313,21 +315,25 @@ const topBarStyles = stylex.create({
 export function BotSidebarAvatar({
   avatarUrl,
   active,
+  size = 16,
 }: {
   avatarUrl?: string | null;
   active: boolean;
+  size?: 16 | 18 | 28;
 }) {
   const src = avatarUrl?.trim() || coordinatorIdleAvatarUrl;
   return (
     <img
       src={src}
       alt=""
-      width={16}
-      height={16}
+      width={size}
+      height={size}
       draggable={false}
       data-bot-sidebar-avatar=""
       {...stylex.props(
         topBarStyles.sidebarAvatar,
+        size === 18 && topBarStyles.sidebarAvatarRail,
+        size === 28 && topBarStyles.sidebarAvatarLarge,
         active ? topBarStyles.sidebarAvatarActive : topBarStyles.sidebarAvatarIdle
       )}
     />

@@ -402,7 +402,21 @@ import { openAnnualReviewAtom } from '@/atoms/annual-review';
 import { isAnnualReviewSeason } from '@/lib/annual-review';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
+import { BotNavigationList } from '@/components/bot/bot-navigation-list';
+import {
+  botSidePanelKey,
+  openBotPanelSession,
+  updateBotSidePanelAtom,
+} from '@/components/bot/bot-side-panel-state';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
+import { useBotHostedSessions } from '@/hooks/use-bot-hosted-sessions';
+import {
+  navigationPlacesAtom,
+  navigationSectionAtom,
+  resolveNavigationSection,
+  type NavigationSection,
+} from '@/atoms/navigation-section';
+import { navigationSidebarVisibleAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
@@ -671,6 +685,8 @@ export type LoroAppSidebarProps = {
    * shortcuts, context menus) is unchanged — this is NOT the mobile drawer.
    */
   overlay?: boolean;
+  /** Where the first navigation level mounts; without it every entry stays in this column. */
+  railContainer?: HTMLElement | null;
 };
 
 type LocalProjectRemovalRequest = {
@@ -2167,11 +2183,14 @@ function sameSessionList(prev: readonly SessionMeta[], next: readonly SessionMet
   );
 }
 
+const NO_NAVIGATION_ITEMS: ReturnType<typeof buildSidebarNavigationItems> = [];
+
 export function LoroAppSidebar({
   className,
   xstyle,
   overlay = false,
   pauseSidebarSourcesWhenHidden = false,
+  railContainer = null,
 }: LoroAppSidebarProps) {
   const { t } = useTranslation();
   const router = useRouter();
@@ -2264,11 +2283,26 @@ export function LoroAppSidebar({
   );
   const workspaceDataReady = workspaceDataScope?.status === 'ready';
   const scopedWorkspaceId = workspaceDataReady ? workspaceDataScope.workspaceId : null;
-  const { sessions, allActiveSessions, workspaceHistoryReadable, historyOnlySessionIds } =
-    useVisibleSessionMetas({
-      workspaceId: scopedWorkspaceId,
-      enabled: workspaceDataReady,
-    });
+  const {
+    sessions: visibleSessions,
+    allActiveSessions,
+    workspaceHistoryReadable,
+    historyOnlySessionIds,
+  } = useVisibleSessionMetas({
+    workspaceId: scopedWorkspaceId,
+    enabled: workspaceDataReady,
+  });
+  // A Bot's conversations live on its page. Only the rail layout has the list that
+  // leads there, so every other layout keeps them among the Sessions.
+  const showsRail = railContainer !== null && !isMobile;
+  const botHostedSessions = useBotHostedSessions();
+  const sessions = useMemo(
+    () =>
+      showsRail && botHostedSessions.size > 0
+        ? visibleSessions.filter((session) => !botHostedSessions.has(session.id))
+        : visibleSessions,
+    [botHostedSessions, showsRail, visibleSessions]
+  );
   const {
     members: sharingMembers,
     isLoading: sharingMembersLoading,
@@ -4547,6 +4581,7 @@ export function LoroAppSidebar({
     specialistBots,
     specialistBotItems,
     sharedBotItems,
+    navigation: botNavigation,
   } = useWorkspaceBots({
     enabled: botModeEnabled,
     allActiveSessions,
@@ -4554,9 +4589,13 @@ export function LoroAppSidebar({
     currentUserId: myAccountId,
     liveSessionStatuses,
     sendStates,
+    hostedSessions: showsRail ? botHostedSessions : null,
+    untitledSession: defaultSessionTitle,
   });
   const [specialistBotDialog, setSpecialistBotDialog] = useState<
-    { open: false } | { open: true; mode: 'create' } | { open: true; mode: 'edit'; botId: string }
+    | { open: false }
+    | { open: true; mode: 'create'; visibility?: 'private' | 'workspace' }
+    | { open: true; mode: 'edit'; botId: string }
   >({ open: false });
   const editingSpecialistBot = useMemo(
     () =>
@@ -4580,6 +4619,90 @@ export function LoroAppSidebar({
       params: { workspaceName: workspaceSlug },
     });
   }, [closeMobileDrawer, primaryBot, router, workspaceSlug]);
+
+  const navigateToBot = useCallback(
+    (botId: string) => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      void router.navigate({
+        to: '/$workspaceName/bots/$botId',
+        params: { workspaceName: workspaceSlug, botId },
+      });
+    },
+    [closeMobileDrawer, router, workspaceSlug]
+  );
+  const updateBotSidePanel = useSetAtom(updateBotSidePanelAtom);
+  const openBotConversation = (botId: string, sessionId: string) => {
+    if (!workspaceId) return;
+    updateBotSidePanel({
+      key: botSidePanelKey(workspaceId, botId),
+      // The Bot page fills in its conversation when it opens.
+      conversationId: '',
+      update: (state) => openBotPanelSession(state, sessionId as SessionId),
+    });
+    navigateToBot(botId);
+  };
+
+  const [navigationSection, setNavigationSection] = useAtom(navigationSectionAtom);
+  const setNavigationPlaces = useSetAtom(navigationPlacesAtom);
+  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  const pageSection = resolveNavigationSection({
+    pathname: location.pathname,
+    workspaceSlug,
+    selectedSessionId,
+    botHostedSessions,
+  });
+  const shownSection = pageSection ?? navigationSection;
+  const currentPlace = isNewBotRoute
+    ? null
+    : pageSection === 'bot' && selectedSessionId
+      ? `${location.pathname}?full=true`
+      : location.pathname;
+  useEffect(() => {
+    if (!showsRail || !pageSection || !workspaceSlug) return;
+    setNavigationSection(pageSection);
+    if (!currentPlace) return;
+    setNavigationPlaces((places) =>
+      places[workspaceSlug]?.[pageSection] === currentPlace
+        ? places
+        : {
+            ...places,
+            [workspaceSlug]: { ...places[workspaceSlug], [pageSection]: currentPlace },
+          }
+    );
+  }, [
+    currentPlace,
+    pageSection,
+    setNavigationPlaces,
+    setNavigationSection,
+    showsRail,
+    workspaceSlug,
+  ]);
+  const handleSectionClicked = (section: NavigationSection) => {
+    if (!workspaceSlug) return;
+    if (!store.get(navigationSidebarVisibleAtom)) showNavigationSidebar();
+    // Today, pull requests and schedules stay open: only the list beside them changes.
+    if (!pageSection) {
+      setNavigationSection(section);
+      return;
+    }
+    if (section === pageSection) return;
+    const place = store.get(navigationPlacesAtom)[workspaceSlug]?.[section];
+    if (place) {
+      router.history.push(place);
+      return;
+    }
+    const firstBot = botNavigation?.primary ?? botNavigation?.personal[0] ?? botNavigation?.team[0];
+    if (section === 'bot' && firstBot) navigateToBot(firstBot.id);
+    else if (section === 'bot') handleBotClicked();
+    else handleHomeClicked();
+  };
+  const allBotsBadge = botNavigation
+    ? [botNavigation.primary, ...botNavigation.personal, ...botNavigation.team].reduce(
+        (total, item) => total + (item?.badgeCount ?? 0),
+        0
+      )
+    : 0;
 
   // Filter after pinned trees and opened-by placement have assigned each row
   // its final group. Keep the catalog above for Updated/Pinned and saved order.
@@ -5801,7 +5924,7 @@ export function LoroAppSidebar({
       >
         <VisibleSidebarEagerSync sessions={sessions} allActiveSessions={allActiveSessions} />
         <SidebarKeyboardNavReporter
-          items={sidebarNavigationItems}
+          items={showsRail && shownSection === 'bot' ? NO_NAVIGATION_ITEMS : sidebarNavigationItems}
           callbacks={keyboardNavCallbacks}
         />
       </SidebarVisibilityGate>
@@ -5977,6 +6100,38 @@ export function LoroAppSidebar({
         onInviteClicked={handleInviteClicked}
         onLinkRepoClicked={handleLinkRepoClicked}
         overlay={overlay}
+        rail={
+          showsRail && botNavigation
+            ? {
+                container: railContainer,
+                section: shownSection,
+                sectionIsCurrent: pageSection !== null,
+                onSectionClicked: handleSectionClicked,
+                botBadge: allBotsBadge,
+                botList: (
+                  <BotNavigationList
+                    {...botNavigation}
+                    selectedBotId={
+                      selectedBotId ??
+                      (selectedSessionId
+                        ? (botHostedSessions.get(selectedSessionId) ?? null)
+                        : null)
+                    }
+                    expandable={pageSection === null}
+                    onSelectBot={navigateToBot}
+                    onEditBot={(botId) =>
+                      setSpecialistBotDialog({ open: true, mode: 'edit', botId })
+                    }
+                    onOpenConversation={openBotConversation}
+                    onCreatePrimary={handleBotClicked}
+                    onCreateBot={(visibility) =>
+                      setSpecialistBotDialog({ open: true, mode: 'create', visibility })
+                    }
+                  />
+                ),
+              }
+            : undefined
+        }
       />
       {localWorkspaceMenu.dialog}
 
@@ -6015,6 +6170,9 @@ export function LoroAppSidebar({
             mode={specialistBotDialog.mode}
             editBot={editingSpecialistBot}
             preferredMachineId={primaryBot?.machineId ?? null}
+            initialVisibility={
+              specialistBotDialog.mode === 'create' ? specialistBotDialog.visibility : undefined
+            }
             onCreated={(newBotId) => {
               if (!workspaceSlug) return;
               closeMobileDrawer();

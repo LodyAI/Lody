@@ -1,3 +1,4 @@
+import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import {
   memo,
   useCallback,
@@ -78,6 +79,8 @@ export type SessionSidePanelTabItem = {
    * and split, and shows only its icon once other tabs need the room.
    */
   pinned?: boolean;
+  /** The conversation this tab shows, dragged out of the bar as a mention. */
+  mentionSessionId?: string;
   dirty?: boolean;
   saving?: boolean;
   conflict?: boolean;
@@ -803,6 +806,18 @@ function SidePanelTab({
       aria-label={tab.label}
       title={tab.label}
       {...listeners}
+      draggable={tab.mentionSessionId ? true : undefined}
+      // `onDragStart` on a motion element is its own pan gesture, not the native event.
+      onDragStartCapture={
+        tab.mentionSessionId
+          ? (event) =>
+              startSessionMentionDrag(event, {
+                sessionId: tab.mentionSessionId!,
+                title: tab.label,
+                placeable: false,
+              })
+          : undefined
+      }
       className={cn(
         stylex.props(
           stylex.defaultMarker(),

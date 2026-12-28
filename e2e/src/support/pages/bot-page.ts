@@ -32,9 +32,17 @@ export async function enableBotMode(desktop: DesktopApp): Promise<void> {
     await expect(botSwitch).toHaveAttribute('aria-checked', 'true');
   }
   await desktop.closeSettings();
-  await expect(desktop.page.locator('[data-sidebar-specialist-bots]')).toBeVisible({
-    timeout: 10_000,
-  });
+  await expect(navigationSection(desktop.page, 'bot')).toBeVisible({ timeout: 10_000 });
+}
+
+/** The rail button that shows the user's Bots or their Sessions beside it. */
+export function navigationSection(page: Page, section: 'bot' | 'session'): Locator {
+  return page.locator(`[data-navigation-rail-item="${section}"]`);
+}
+
+/** A Bot's row in the Bot list. */
+export function botNavigationRow(page: Page, botId: string): Locator {
+  return page.locator(`[data-bot-navigation-open="${botId}"]`);
 }
 
 export async function openBotRoute(desktop: DesktopApp, botId: string): Promise<void> {

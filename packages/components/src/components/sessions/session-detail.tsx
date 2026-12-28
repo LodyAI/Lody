@@ -209,6 +209,7 @@ import {
 } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
+import { BotHostCrumb, useHostBotId } from '@/components/bot/bot-hosted-session';
 import { SessionTabBar, type ViewerTabItem } from './session-tab-bar';
 import {
   getSideChatLauncherState,
@@ -7413,6 +7414,7 @@ const SessionDetail = ({
     }`
   );
 
+  const hostBotId = useHostBotId();
   const sidebarToggleButton = useMemo(
     () => (
       <Button
@@ -9198,7 +9200,16 @@ const SessionDetail = ({
       onTabRestore={handleTabRestore}
       onTabReorder={handleSessionTabReorder}
       onMentionSession={handleInsertDroppedSessionMention}
-      leftSlot={leftSidebarExpandButton}
+      leftSlot={
+        hostBotId ? (
+          <>
+            {leftSidebarExpandButton}
+            <BotHostCrumb botId={hostBotId} />
+          </>
+        ) : (
+          leftSidebarExpandButton
+        )
+      }
       rightSlot={desktopHeaderToolbar}
       xstyle={[
         detailStyles.topBarHeight,

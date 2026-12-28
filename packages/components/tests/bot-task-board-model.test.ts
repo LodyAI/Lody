@@ -107,6 +107,30 @@ describe('project board', () => {
     expect(ids(result.accepted)).toEqual(['accepted']);
   });
 
+  it('lists what a task opened when the Bot hosts it, and never the Bot chat', () => {
+    const sessions = [
+      coordinator,
+      session('child', openedByCoord()),
+      session('grandchild', { openedBySessionId: 'child' as SessionId, awaitingUserSince: 5 }),
+    ];
+    const hostedSessionIds = new Set(['child', 'grandchild', 'coordinator']);
+    expect(ids(board(sessions).needsYou)).toEqual([]);
+    const result = board(sessions, { hostedSessionIds });
+    expect(ids(result.needsYou)).toEqual(['grandchild']);
+    expect(ids(Object.values(result).flat()).sort()).toEqual(['child', 'grandchild']);
+    expect(
+      countBotNeedsYouTasks({
+        sessions,
+        hostedSessionIds,
+        childSessionsByParent: buildChildSessionsByParent(sessions),
+        botSessionId: coordinator.id,
+        currentUserId: 'user-1',
+        liveSessionStatuses: new Map(),
+        sendStates: {},
+      })
+    ).toBe(1);
+  });
+
   it('keeps accepted archived tasks out of active buckets and attaches PR state', () => {
     const result = board([
       coordinator,

@@ -1956,7 +1956,7 @@
       "state": "active",
       "priority": "P1",
       "runtime": "simulator",
-      "title": "Enable Bot mode beta flags, filter unsupported custom ACP agents in onboarding, and collapse the sidebar Bots section",
+      "title": "Enable Bot mode beta flags, filter unsupported custom ACP agents in onboarding, and switch between the Bot and Session lists",
       "owner": "bot-mode",
       "feature": "src/specs/bot-lifecycle.spec.ts",
       "fixture": "scripted-acp-system-prompt",
@@ -1966,7 +1966,7 @@
         "packages/components/src/components/settings/beta-features-setting.tsx",
         "packages/components/src/components/settings/bot-setting.tsx",
         "packages/components/src/components/bot/bot-onboarding.tsx",
-        "packages/components/src/components/bot/sidebar-specialist-bots-section.tsx",
+        "packages/components/src/components/bot/bot-navigation-list.tsx",
         "packages/components/src/components/bot/specialist-bot-dialog.tsx"
       ],
       "actions": [
@@ -1986,10 +1986,7 @@
           "id": "bot.verifyCustomAgentFilteredAndBackPreservesDraft"
         },
         {
-          "id": "sidebar.toggleSpecialistBotsCollapse"
-        },
-        {
-          "id": "bot.verifySpecialistDialogFiltersCustomAgent"
+          "id": "rail.switchBetweenBotAndSessionLists"
         },
         {
           "id": "settings.disableBotModeFlags"
@@ -2000,19 +1997,18 @@
         "Bot switch unlocks and defaults enabled when Lody Agent is enabled",
         "Bot onboarding step 2 lists the local machine, filters out a custom scripted ACP agent advertising systemPrompt, and disables Start chatting",
         "Returning to onboarding step 1 preserves edited name and SOUL.md",
-        "Sidebar Bots collapse toggle updates aria-expanded and persists lody-sidebar-specialist-bots-collapsed in localStorage",
-        "Specialist Bot creation dialog filters out the custom scripted ACP agent on step 3 and disables submit",
-        "Disabling Lody Agent and Developer mode hides the Bot nav entry and sidebar Bots section again"
+        "Without a Bot the rail's Bot entry leads to creating one, and the Session entry brings the Session list back",
+        "Disabling Lody Agent and Developer mode hides the navigation rail again"
       ],
       "cleanup": [
         "Lody Agent and Developer mode switches turned off",
         "Seeded custom ACP agent config deleted"
       ],
       "coverage": {
-        "renderer": "About developer-mode reveal, Beta features switches, Bot settings empty state, 2-step BotOnboarding, sidebar Bots collapse, SpecialistBotDialog gating",
+        "renderer": "About developer-mode reveal, Beta features switches, Bot settings empty state, 2-step BotOnboarding, navigation rail list switch",
         "electronIpc": "Real window, Settings navigation, and E2E bridge agent seeding",
         "bundledCli": "Real owned runtime and local machine agent-config catalog",
-        "durableState": "Beta flags and sidebar collapse key in localStorage; custom agent config create/delete",
+        "durableState": "Beta flags in localStorage; custom agent config create/delete",
         "externalWire": "Scripted ACP with opt-in systemPrompt capability (not started because onboarding filters custom agents)"
       },
       "signals": {
@@ -2025,7 +2021,7 @@
       "scoutJourneys": [],
       "blockedReason": null,
       "estimatedMinutes": 2,
-      "fingerprint": "6679c2504985d6636dfda65a9cf49fdd75487dd9d7342e672f79e59a58eb6213"
+      "fingerprint": "515bc44ac46b8bb9ac75b49f2efae39a8c4382ea94dfe24558bf8cc0bc1ab0f5"
     },
     {
       "id": "LODY-BOT-002",
@@ -2215,7 +2211,7 @@
         "packages/components/src/components/bot/bot-detail.tsx",
         "packages/components/src/components/bot/bot-session-lifecycle.ts",
         "packages/components/src/components/settings/bot-setting.tsx",
-        "packages/components/src/components/bot/sidebar-specialist-bots-section.tsx"
+        "packages/components/src/components/bot/bot-navigation-list.tsx"
       ],
       "actions": [
         {
@@ -2233,7 +2229,8 @@
       ],
       "checkpoints": [
         "Primary Bot renders at /local/bots/ and edits in BotSetting persist name and SOUL.md",
-        "Sidebar switches between Primary Bot and Specialist Bot routes",
+        "The Bot list switches between Primary Bot and Specialist Bot routes",
+        "Specialist Bot creation dialog filters out the custom scripted ACP agent on step 3 and disables submit",
         "Starting a new conversation rotates activeSessionId while keeping Bot id, profile, and BotWorkItemDoc intact"
       ],
       "cleanup": [
@@ -2241,7 +2238,7 @@
         "Seeded Bot rows, WorkItem row, and custom ACP agent config removed"
       ],
       "coverage": {
-        "renderer": "BotDetail, BotSetting, SidebarSpecialistBotsSection, and BotTaskBoard",
+        "renderer": "BotDetail, BotSetting, BotNavigationList, SpecialistBotDialog gating, and BotTaskBoard",
         "electronIpc": "Real window, Session RPC, and Workspace Flock writer IPC",
         "bundledCli": "Real owned runtime and session creation/archive",
         "durableState": "WorkspaceBot, BotWorkItemDoc, and activeSessionId rotation across reset",
@@ -2257,7 +2254,7 @@
       "scoutJourneys": [],
       "blockedReason": null,
       "estimatedMinutes": 3,
-      "fingerprint": "89e1684c6590e1e97b08232069f6b3d2cfcd31260e0422faf023f7078d301262"
+      "fingerprint": "6cff92129a4b9b501b2736418453f8ffed55b6ed925124bada89efcd00b5dd9f"
     },
     {
       "id": "LODY-BOT-006",
@@ -2327,6 +2324,68 @@
       "blockedReason": null,
       "estimatedMinutes": 3,
       "fingerprint": "5701d87a404a514fe45c7bb151ce8c1f1497f49762d56ce8e4924e4be7f386b6"
+    },
+    {
+      "id": "LODY-BOT-007",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Keep a Bot child conversation with its Bot across lists, links and its full page, and drag it into Today",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-session-placement.spec.ts",
+      "fixture": "scripted-acp-bot-mcp",
+      "ownerPaths": [
+        "packages/components/src/lib/bot-hosted-sessions.ts",
+        "packages/components/src/components/bot/bot-hosted-session.tsx",
+        "packages/components/src/components/bot/bot-navigation-list.tsx",
+        "packages/components/src/components/navigation-rail.tsx",
+        "packages/components/src/lib/session-mention-drag.ts"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithScriptedAcp"
+        },
+        {
+          "id": "acp.createChildSession"
+        },
+        {
+          "id": "rail.openSessionList"
+        },
+        {
+          "id": "bot.openChildByLinkAndFullPage"
+        },
+        {
+          "id": "today.dragChildFromBotList"
+        }
+      ],
+      "checkpoints": [
+        "A Bot child conversation is absent from the Session list",
+        "A link to it opens the Bot page with its side panel tab selected",
+        "Its full page keeps the Bot entry current and leads back to the Bot",
+        "Beside Today the Bot unfolds and its child conversation drops into the notes"
+      ],
+      "cleanup": [
+        "Bot and child sessions archived and deleted",
+        "Seeded Bot row and custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "NavigationRail, BotNavigationList, BotHostedSessionGate, and Today mention drop",
+        "electronIpc": "Real window and Session RPC",
+        "bundledCli": "Bot session bootstrap and lody_session_create MCP execution",
+        "durableState": "Child session creation and Today mention",
+        "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 2,
+      "fingerprint": "39f6298b71dc43f62f5d8dbcb6c991e1b00f8d40ea3ff394dcc0d529da764ef9"
     }
   ]
 }

@@ -602,6 +602,7 @@ export function BotDetail({ botId }: BotDetailProps) {
       void router.navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId: targetId },
+        search: { full: true },
       });
     },
     [router, workspaceSlug]
@@ -947,6 +948,7 @@ export function BotDetail({ botId }: BotDetailProps) {
         label: panelSession.title?.trim() || t('sessions.untitled', 'Untitled session'),
         kind: 'session',
         closeable: true,
+        mentionSessionId: panelSession.id,
       })),
       ...viewerTabs.map((tab): SessionSidePanelTabItem => ({
         id: tab.id,

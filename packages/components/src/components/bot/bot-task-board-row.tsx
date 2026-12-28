@@ -5,6 +5,7 @@ import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/sca
 import { ChevronDown, ChevronRight, TextSearch } from 'lucide-react';
 import { useId, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { Tooltip } from '@/ui/armed-overlays';
 import { botSurface } from './bot-surface';
 
@@ -187,6 +188,7 @@ export function BotTaskBoardListRow({
   title,
   titleTooltip,
   quiet = false,
+  mention,
   onOpen,
   onLocate,
   locateTurnId,
@@ -204,6 +206,8 @@ export function BotTaskBoardListRow({
   title: ReactNode;
   titleTooltip?: string;
   quiet?: boolean;
+  /** The conversation a drag of this row mentions elsewhere. */
+  mention?: { sessionId: string; title: string };
   onOpen?: () => void;
   onLocate?: () => void;
   locateTurnId?: string;
@@ -262,6 +266,12 @@ export function BotTaskBoardListRow({
                 type="button"
                 title={titleTooltip}
                 onClick={onOpen}
+                draggable={mention ? true : undefined}
+                onDragStart={
+                  mention
+                    ? (event) => startSessionMentionDrag(event, { ...mention, placeable: false })
+                    : undefined
+                }
                 {...stylex.props(styles.title, styles.titleButton, quiet && styles.titleQuiet)}
               >
                 {title}

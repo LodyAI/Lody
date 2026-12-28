@@ -162,6 +162,7 @@ export function DesktopSessionDetailLayout({
   const lastSidebarSizeRef = useRef(defaultSizes.sidebar);
   const previousSidebarOpenRef = useRef(sidebarOpen);
   const lastConsumedSidebarRequestSeqRef = useRef(0);
+  const restoredRef = useRef(false);
   const [isResizing, setIsResizing] = useState(false);
   const shouldReduceMotion = useReducedMotion();
   const [appliedRestoreSeq, setAppliedRestoreSeq] = useState(sidebarRestoreSeq);
@@ -187,9 +188,13 @@ export function DesktopSessionDetailLayout({
 
     const wasOpen = previousSidebarOpenRef.current;
     previousSidebarOpenRef.current = splitSidebarOpen;
+    // Every page shares one remembered width, so the page before this one may
+    // have left it at zero while this page's own panel is open.
+    const restoredCollapsed = !restoredRef.current && panel.getSize() === 0;
+    restoredRef.current = true;
 
     if (splitSidebarOpen) {
-      if (!wasOpen) {
+      if (!wasOpen || restoredCollapsed) {
         let target = lastSidebarSizeRef.current;
         // A pending min-width request raises the restored size — never lowers.
         if (
@@ -316,7 +321,7 @@ export function DesktopSessionDetailLayout({
             // Only a user drag below the fold counts as a collapse request —
             // the compact overlay collapses this panel imperatively and must
             // not rewrite `sidebarOpen`.
-            if (splitSidebarOpen) onSidebarCollapse();
+            if (splitSidebarOpen && restoredRef.current) onSidebarCollapse();
           }}
           {...stylex.props(styles.panel, !isResizing && styles.panelTransition)}
           style={{

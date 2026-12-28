@@ -2,6 +2,7 @@ import {
   deriveBotWorkItemState,
   extractLinkedSessionIdsFromText,
   hasFailedLatestTurn,
+  isBotSession,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
   resolveEffectiveWorkItemId,
@@ -82,6 +83,7 @@ export function countBotNeedsYouTasks(options: {
   childSessionsByParent: Map<string, SessionMeta[]>;
   botSessionId: string | null;
   botId?: BotId | null;
+  hostedSessionIds?: ReadonlySet<string>;
   workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
@@ -94,7 +96,12 @@ export function countBotNeedsYouTasks(options: {
   for (const session of options.sessions) {
     if (session.isArchived) continue;
     if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByBotWorkItems(session, botSessionId, normalizedWorkItems, botId)) continue;
+    if (
+      !(options.hostedSessionIds?.has(session.id) && !isBotSession(session)) &&
+      !isSessionOwnedByBotWorkItems(session, botSessionId, normalizedWorkItems, botId)
+    ) {
+      continue;
+    }
     const activity = getEffectiveSessionActivitySummary(
       session,
       options.childSessionsByParent,
@@ -622,6 +629,8 @@ export function buildBotTaskBoard(options: {
   childSessionsByParent: Map<string, SessionMeta[]>;
   coordinatorSessionId: string | null;
   botId?: BotId | null;
+  /** Conversations placed with `botId` by `resolveBotHostedSessions`: also lists what its tasks opened. */
+  hostedSessionIds?: ReadonlySet<string>;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
@@ -640,7 +649,10 @@ export function buildBotTaskBoard(options: {
 
   for (const session of options.sessions) {
     if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByBotWorkItems(session, coordinatorSessionId, normalizedWorkItems, botId)) {
+    if (
+      !(options.hostedSessionIds?.has(session.id) && !isBotSession(session)) &&
+      !isSessionOwnedByBotWorkItems(session, coordinatorSessionId, normalizedWorkItems, botId)
+    ) {
       continue;
     }
     const workItemId = resolveEffectiveWorkItemId(session);
