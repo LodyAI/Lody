@@ -343,3 +343,201 @@ async fn dropping_one_ui_client_releases_only_its_e2ee_reader_lease() -> PortRes
     assert_eq!(e2ee.cancelled_workspaces.lock().as_slice(), &[ws]);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn daemon_stop_propagates_drain_timeout_ms_and_dispatch_preserves_p0_and_error_contracts() {
+    use crate::assembly::METHOD_AGENT_SUBSYSTEM_ENABLE;
+    use crate::queue::QueuedOutboundAction;
+    use crate::router::{ConnectionDirective, ConnectionSession};
+    use lody_app_protocol::{
+        APP_PROTOCOL_VERSION, InitializeParams, InitializedNotification, JsonRpcNotification,
+        JsonRpcRequest, METHOD_DAEMON_STOP, METHOD_INITIALIZE, METHOD_INITIALIZED, WirePriority,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: Arc<dyn lody_ports::ClockPort> =
+        Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000));
+    let ids: Arc<dyn lody_ports::IdGeneratorPort> =
+        Arc::new(lody_ports::SequentialIdGenerator::new(1));
+    let client_port: Arc<dyn lody_client::LodyClientPort> =
+        Arc::new(crate::ports::StubLodyClientPort::new(Arc::clone(&clock)));
+    let ports = Arc::new(crate::ports::AppServerPorts {
+        host_control: Arc::new(crate::ports::DefaultHostControlPort::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&client_port),
+        )),
+        agent_port: Arc::new(crate::ports::StubAgentRunnerPort::new(
+            dir.path().to_path_buf(),
+        )),
+        client_port,
+        clock: Arc::clone(&clock),
+        ids: Arc::clone(&ids),
+    });
+    let server = crate::build_server_state_with_data_dir_and_ports(
+        dir.path().to_path_buf(),
+        "test-secret".to_owned(),
+        None,
+        ports,
+        Duration::from_secs(5),
+    )
+    .expect("server state");
+
+    let outbound = Arc::new(OutboundQueue::new(
+        crate::queue::OutboundQueueConfig::default(),
+    ));
+    let mut session = ConnectionSession::new(
+        Arc::clone(&server),
+        "conn-host-dispatch".to_owned(),
+        false,
+        Arc::clone(&outbound),
+    );
+    let init_req = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_INITIALIZE,
+        Some(
+            serde_json::to_value(InitializeParams {
+                protocol_version: APP_PROTOCOL_VERSION,
+                role: ClientRole::DesktopHost,
+                token: "test-secret".to_owned(),
+                client_instance_id: "inst-host".to_owned(),
+                invocation_token: None,
+                capabilities: Vec::new(),
+                client_name: None,
+                client_version: None,
+                resume_connection_id: None,
+                last_ack_id: None,
+            })
+            .expect("init params"),
+        ),
+    ))
+    .expect("init json");
+    assert_eq!(
+        session.handle_text(&init_req).await,
+        ConnectionDirective::Continue
+    );
+    while outbound.pop_next_action().is_some() {}
+
+    let initialized = serde_json::to_string(&JsonRpcNotification::new(
+        METHOD_INITIALIZED,
+        Some(
+            serde_json::to_value(InitializedNotification::new(
+                APP_PROTOCOL_VERSION,
+                ClientRole::DesktopHost,
+            ))
+            .expect("initialized"),
+        ),
+    ))
+    .expect("initialized json");
+    assert_eq!(
+        session.handle_text(&initialized).await,
+        ConnectionDirective::Continue
+    );
+
+    // Enable subsystem, then set active turns and call daemon/stop with drainTimeoutMs=90.
+    let enable_req = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_AGENT_SUBSYSTEM_ENABLE,
+        Some(json!({})),
+    ))
+    .expect("enable json");
+    assert_eq!(
+        session.handle_text(&enable_req).await,
+        ConnectionDirective::Continue
+    );
+    while outbound.pop_next_action().is_some() {}
+
+    // Enqueue a P1 response first so P0 preemption by daemon/stop is directly observable.
+    outbound.enqueue_json_response(
+        WirePriority::P1,
+        &JsonRpcResponse::ok(RequestId::Number(999), json!({ "marker": "p1" })),
+    );
+    server.agent_subsystem.set_test_active_agent_turns(1);
+    let stop_req = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(3),
+        METHOD_DAEMON_STOP,
+        Some(json!({ "drainTimeoutMs": 90 })),
+    ))
+    .expect("stop json");
+    tokio::time::timeout(Duration::from_millis(150), session.handle_text(&stop_req))
+        .await
+        .expect("daemon/stop must propagate drainTimeoutMs=90 instead of waiting 3000ms");
+    server.agent_subsystem.set_test_active_agent_turns(0);
+    assert!(!server.agent_subsystem.is_enabled());
+
+    let (QueuedOutboundAction::Wire(first_frame), _, _) =
+        outbound.pop_next_action().expect("first frame")
+    else {
+        panic!("expected wire frame");
+    };
+    let first_resp: JsonRpcResponse =
+        serde_json::from_slice(&first_frame.payload).expect("first json response");
+    assert_eq!(
+        first_resp.id,
+        RequestId::Number(3),
+        "daemon/stop P0 reply must preempt queued P1 reply"
+    );
+    while outbound.pop_next_action().is_some() {}
+
+    // Invalid params preserves INVALID_PARAMS (-32602) with P1 priority (after a queued P0 frame).
+    let invalid_req = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(4),
+        METHOD_DAEMON_STOP,
+        Some(json!({ "drainTimeoutMs": "not-a-number" })),
+    ))
+    .expect("invalid json");
+    assert_eq!(
+        session.handle_text(&invalid_req).await,
+        ConnectionDirective::Continue
+    );
+    outbound.enqueue_json_response(
+        WirePriority::P0,
+        &JsonRpcResponse::ok(RequestId::Number(998), json!({ "marker": "p0" })),
+    );
+    let (QueuedOutboundAction::Wire(p0_first), _, _) =
+        outbound.pop_next_action().expect("p0 frame")
+    else {
+        panic!("expected p0 wire frame");
+    };
+    let p0_resp: JsonRpcResponse = serde_json::from_slice(&p0_first.payload).expect("p0 response");
+    assert_eq!(p0_resp.id, RequestId::Number(998));
+
+    let (QueuedOutboundAction::Wire(invalid_frame), _, _) =
+        outbound.pop_next_action().expect("invalid params frame")
+    else {
+        panic!("expected invalid params wire frame");
+    };
+    let resp: JsonRpcResponse =
+        serde_json::from_slice(&invalid_frame.payload).expect("json response");
+    assert_eq!(resp.id, RequestId::Number(4));
+    assert_eq!(resp.error.expect("error").code, error_codes::INVALID_PARAMS);
+
+    // Direct ReadySessionContext dispatch of unknown method preserves METHOD_NOT_FOUND (-32601).
+    let ui_ctx = make_ui_session(&server, "conn-ui-unknown");
+    ui_ctx
+        .dispatch_ui_client(
+            RequestId::Number(5),
+            "5",
+            "unknown/ui-method",
+            json!({}),
+            None,
+            0,
+        )
+        .await;
+    let (QueuedOutboundAction::Wire(unknown_frame), _, _) =
+        ui_ctx.outbound.pop_next_action().expect("unknown frame")
+    else {
+        panic!("expected unknown method wire frame");
+    };
+    let unknown_resp: JsonRpcResponse =
+        serde_json::from_slice(&unknown_frame.payload).expect("unknown response");
+    assert_eq!(unknown_resp.id, RequestId::Number(5));
+    assert_eq!(
+        unknown_resp.error.expect("unknown error").code,
+        error_codes::METHOD_NOT_FOUND
+    );
+
+    // Idempotent disconnect/teardown leaves server diagnostics clean.
+    session.shutdown_in_flight().await;
+    session.on_disconnect();
+    session.on_disconnect();
+}

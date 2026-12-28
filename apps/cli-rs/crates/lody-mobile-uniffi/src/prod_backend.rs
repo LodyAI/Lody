@@ -708,41 +708,37 @@ impl E2eeCloudRpcPort for MobileConvexControlBackend {
     }
 }
 
-struct RuntimeDeviceCredentialResolver {
+fn runtime_device_credential_resolver(
     engine: Weak<LoroE2eeRuntimeEngine>,
-}
-
-#[async_trait]
-impl DeviceCredentialResolver for RuntimeDeviceCredentialResolver {
-    async fn resolve_device_credential(
-        &self,
-        workspace_id: &str,
-        genesis_hash: Option<&str>,
-    ) -> Result<SecretString, BackendError> {
-        let Some(engine) = self.engine.upgrade() else {
-            return Err(BackendError::Unauthorized(
-                "e2ee runtime engine is dropped".to_string(),
-            ));
-        };
-        let ws = WorkspaceId(workspace_id.to_string());
-        match engine
-            .resolve_active_device_credential_hex(&ws, genesis_hash)
-            .await
-        {
-            Ok(hex_cred) => Ok(SecretString::new(hex_cred.as_str())),
-            Err(err) => match err.kind {
-                PortErrorKind::NotFound | PortErrorKind::Unavailable => Err(BackendError::NotFound),
-                PortErrorKind::Unauthorized | PortErrorKind::Forbidden => {
-                    Err(BackendError::Unauthorized(err.message))
+) -> Arc<dyn DeviceCredentialResolver> {
+    Arc::new(lody_backend::e2ee_backend::FnDeviceCredentialResolver::new(
+        move |workspace_id: String, genesis_hash: Option<String>| {
+            let engine = Weak::clone(&engine);
+            async move {
+                let Some(engine) = engine.upgrade() else {
+                    return Err(BackendError::Unauthorized(
+                        "e2ee runtime engine is dropped".to_string(),
+                    ));
+                };
+                let ws = WorkspaceId(workspace_id);
+                match engine
+                    .resolve_active_device_credential_hex(&ws, genesis_hash.as_deref())
+                    .await
+                {
+                    Ok(hex_cred) => Ok(SecretString::new(hex_cred.as_str())),
+                    Err(err) => Err(
+                        lody_backend::e2ee_backend::device_credential_port_error_to_backend_error(
+                            err,
+                        ),
+                    ),
                 }
-                _ => Err(BackendError::Protocol(err.message)),
-            },
-        }
-    }
+            }
+        },
+    ))
 }
 
 /// Builds the production [`LoroE2eeRuntimeEngine`] wired to [`ConvexE2eeBackend`] with a
-/// dynamic host-session [`ConvexAuthProvider`] and [`RuntimeDeviceCredentialResolver`] injection.
+/// dynamic host-session [`ConvexAuthProvider`] and [`FnDeviceCredentialResolver`] injection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_production_e2ee_engine(
     repo_client: Arc<loro_repo_client::RepoClient>,
@@ -765,10 +761,7 @@ pub(crate) fn build_production_e2ee_engine(
         jwt_broker,
     ));
     Arc::new_cyclic(|weak_engine| {
-        let resolver: Arc<dyn DeviceCredentialResolver> =
-            Arc::new(RuntimeDeviceCredentialResolver {
-                engine: Weak::clone(weak_engine),
-            });
+        let resolver = runtime_device_credential_resolver(Weak::clone(weak_engine));
         let factory_clock = Arc::clone(&clock);
         let factory: BlindE2eeBackendFactory =
             Arc::new(move |ws_id: &WorkspaceId| {

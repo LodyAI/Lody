@@ -661,11 +661,8 @@ async fn connected_runtime_derives_per_workspace_credentials_syncs_envelopes_and
         "each workspace must derive distinct credential"
     );
 
-    // Multi-workspace pairing_publish via connected RuntimeDeviceCredentialResolver sends per-workspace credentials.
-    let resolver: Arc<dyn lody_backend::DeviceCredentialResolver> =
-        Arc::new(RuntimeDeviceCredentialResolver {
-            engine: Arc::downgrade(&engine),
-        });
+    // Multi-workspace pairing_publish via connected runtime_device_credential_resolver sends per-workspace credentials.
+    let resolver = runtime_device_credential_resolver(Arc::downgrade(&engine));
     let publish_backend = lody_backend::ConvexE2eeBackend::from_profile_with_resolver(
         profile,
         "ws-alpha",
@@ -3193,4 +3190,226 @@ async fn failed_initial_agent_subsystem_enable_closes_storage_handles_and_releas
             .expect("LoroEngineHub must reopen cleanly after failed assembly");
     drop(reopened);
     drop(reacquired);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn disable_honors_drain_timeout_ms_for_active_turns_and_hanging_ipc() {
+    // 1. Active turns: disable waits in "draining" state and unblocks immediately when turns drop to 0.
+    let controller = Arc::new(AgentSubsystemController::stub(false));
+    let enabled = controller
+        .enable(AgentSubsystemEnableParams::default(), 1)
+        .await
+        .expect("enable stub");
+    assert!(enabled.enabled);
+    assert_eq!(enabled.state, "running");
+
+    controller.set_test_active_agent_turns(2);
+    let c_disable = Arc::clone(&controller);
+    let disable_task = tokio::spawn(async move {
+        c_disable
+            .disable(
+                AgentSubsystemDisableParams {
+                    drain_timeout_ms: Some(400),
+                },
+                1,
+            )
+            .await
+    });
+
+    tokio::task::yield_now().await;
+    let draining_status = controller.status(1).await.expect("draining status");
+    assert!(!draining_status.enabled);
+    assert_eq!(draining_status.state, "draining");
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !disable_task.is_finished(),
+        "disable must still wait for active turns before drain_timeout_ms elapses"
+    );
+
+    controller.set_test_active_agent_turns(0);
+    let disabled = tokio::time::timeout(Duration::from_millis(50), disable_task)
+        .await
+        .expect("disable must finish promptly once active turns drop to 0")
+        .expect("disable join")
+        .expect("disable result");
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.state, "stopped");
+
+    // 2. Active turns never finish: disable completes at caller's drain_timeout_ms (not 3000ms).
+    controller
+        .enable(AgentSubsystemEnableParams::default(), 2)
+        .await
+        .expect("re-enable");
+    controller.set_test_active_agent_turns(1);
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(200),
+        controller.disable(
+            AgentSubsystemDisableParams {
+                drain_timeout_ms: Some(120),
+            },
+            2,
+        ),
+    )
+    .await
+    .expect("disable must honor 120ms drainTimeoutMs instead of default 3000ms")
+    .expect("disable ok");
+    assert!(!timed_out.enabled);
+    assert_eq!(timed_out.state, "stopped");
+    controller.set_test_active_agent_turns(0);
+
+    // 3. Hanging IPC task: disable aborts IPC at caller's drain_timeout_ms.
+    struct HangingIpcFactory {
+        data_dir: PathBuf,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdGeneratorPort>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    struct AbortFlagOnDrop(Arc<AtomicBool>);
+    impl Drop for AbortFlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl DaemonSubsystemFactory for HangingIpcFactory {
+        async fn start_daemon(&self) -> PortResult<StartedDaemonSubsystem> {
+            let mut cfg = DaemonSubsystemConfig::new(
+                self.data_dir.clone(),
+                Arc::clone(&self.clock),
+                Arc::clone(&self.ids),
+            );
+            cfg.enable_local_ipc = false;
+            cfg.use_storage_lease = false;
+            let mut started = LocalDaemonSubsystemFactory::new(cfg).start_daemon().await?;
+            let flag = Arc::clone(&self.aborted);
+            let ipc_shutdown = tokio_util::sync::CancellationToken::new();
+            let hanging_task = tokio::spawn(async move {
+                let _guard = AbortFlagOnDrop(flag);
+                std::future::pending::<PortResult<()>>().await
+            });
+            started.ipc_handle = Some(EmbeddedDaemonIpcHandle::for_test(
+                ipc_shutdown,
+                hanging_task,
+                None,
+            ));
+            Ok(started)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let aborted = Arc::new(AtomicBool::new(false));
+    let factory = Arc::new(HangingIpcFactory {
+        data_dir: dir.path().to_path_buf(),
+        clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ids: Arc::new(SequentialIdGenerator::new(1)),
+        aborted: Arc::clone(&aborted),
+    });
+    let ipc_ctrl = AgentSubsystemController::with_factory(factory);
+    ipc_ctrl
+        .enable(AgentSubsystemEnableParams::default(), 3)
+        .await
+        .expect("enable hanging ipc factory");
+    let weak_rt = Arc::downgrade(&ipc_ctrl.active_runtime().expect("active runtime"));
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(200),
+        ipc_ctrl.disable(
+            AgentSubsystemDisableParams {
+                drain_timeout_ms: Some(100),
+            },
+            3,
+        ),
+    )
+    .await
+    .expect("disable must abort hanging IPC within 100ms drainTimeoutMs")
+    .expect("disable result");
+    assert!(!res.enabled);
+    assert_eq!(res.state, "stopped");
+    tokio::task::yield_now().await;
+    assert!(
+        aborted.load(Ordering::SeqCst),
+        "hanging IPC task must be aborted when drainTimeoutMs expires"
+    );
+    assert_eq!(
+        weak_rt.strong_count(),
+        0,
+        "DaemonRuntime must be dropped after disable"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cancelled_enable_and_shutdown_interrupting_disable_never_leak_state_or_runtime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let factory = Arc::new(BarrierDaemonFactory {
+        data_dir: dir.path().to_path_buf(),
+        clock,
+        ids,
+        start_calls: AtomicUsize::new(0),
+        entered_tx,
+        release_rx,
+    });
+    let controller = Arc::new(AgentSubsystemController::with_factory(
+        Arc::clone(&factory) as Arc<dyn DaemonSubsystemFactory>
+    ));
+
+    // 1. Cancelling an in-flight enable() reverts Enabling -> Disabled without leaving stuck state.
+    {
+        let fut = controller.enable(AgentSubsystemEnableParams::default(), 1);
+        tokio::pin!(fut);
+        let cancel_res = tokio::select! {
+            _ = &mut fut => panic!("barrier should block enable"),
+            _ = entered_rx.wait_for(|v| *v) => {
+                let starting = controller.status(1).await.expect("starting status");
+                assert_eq!(starting.state, "starting");
+                "cancelled"
+            }
+        };
+        assert_eq!(cancel_res, "cancelled");
+    }
+    let after_cancel = controller.status(1).await.expect("status after cancel");
+    assert!(!after_cancel.enabled);
+    assert_eq!(after_cancel.state, "stopped");
+
+    // 2. Subsequent enable() succeeds once barrier releases, then shutdown() preempts a long disable().
+    release_tx.send_replace(true);
+    let enabled = controller
+        .enable(AgentSubsystemEnableParams::default(), 2)
+        .await
+        .expect("subsequent enable succeeds");
+    assert!(enabled.enabled);
+    let weak_rt = Arc::downgrade(&controller.active_runtime().expect("runtime"));
+
+    controller.set_test_active_agent_turns(1);
+    let c_disable = Arc::clone(&controller);
+    let disable_task = tokio::spawn(async move {
+        c_disable
+            .disable(
+                AgentSubsystemDisableParams {
+                    drain_timeout_ms: Some(10_000),
+                },
+                2,
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    tokio::time::timeout(Duration::from_millis(200), controller.shutdown())
+        .await
+        .expect("shutdown must preempt long disable turn-drain wait immediately");
+    let disable_res = disable_task
+        .await
+        .expect("disable join")
+        .expect("disable result");
+    assert!(!disable_res.enabled);
+    assert!(controller.is_closed());
+    assert_eq!(weak_rt.strong_count(), 0);
+    controller.set_test_active_agent_turns(0);
 }
