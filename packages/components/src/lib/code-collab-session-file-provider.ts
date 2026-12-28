@@ -993,9 +993,36 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   }
 
   async downloadFile(path: string, signal?: AbortSignal): Promise<Uint8Array | null> {
+    const resolvedPath = this.resolvePath(path);
+    if (this.canUseV3FileRead(resolvedPath) && this.v3Runtime && this.runtime) {
+      const startV3 = this.v3Runtime;
+      const startEpoch = startV3.client.getContextEpoch();
+      const result = await openV3File({
+        client: startV3.client,
+        sessionId: this.runtime.sessionId,
+        filePath: resolvedPath,
+        mounts: startV3.mounts,
+        requireDigest: false,
+        maxBytes: FILE_DOWNLOAD_MAX_BYTES,
+        signal,
+      });
+      signal?.throwIfAborted();
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('files')
+      ) {
+        return null;
+      }
+      if (result?.status === 'ok') return result.bytes;
+      if (result?.status === 'error' && result.code === 'permission_denied') {
+        this.resetV3Caches({ clearOpenContent: true });
+      }
+      return null;
+    }
     const read = this.runtime?.readFileChunk;
     if (!read) return null;
-    const result = await collectFileDownload((range) => read(path, range), { signal });
+    const result = await collectFileDownload((range) => read(resolvedPath, range), { signal });
     return result.status === 'ok' ? result.bytes : null;
   }
 
@@ -1950,11 +1977,72 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       if (!preview) {
         return unavailable(indexed, 'transient-io', 'Code Collab v3 file request timed out.');
       }
+      const evictAliases = () => {
+        for (const alias of this.openCache.get(path)?.cacheKeys ?? [path]) {
+          this.openCache.delete(alias);
+        }
+      };
+
       if (preview.status === 'error') {
         if (preview.code === 'permission_denied') {
           this.resetV3Caches({ clearOpenContent: true });
         }
-        return unavailable(indexed, this.v3ErrorCodeToContentReason(preview.code), preview.code);
+        const budget = binaryPreviewBudget(path);
+        if (preview.code === 'too_large' && signal && budget !== undefined) {
+          const fullBinary = await openV3File({
+            client: startV3.client,
+            sessionId: runtime.sessionId,
+            filePath: path,
+            mounts: startV3.mounts,
+            requireDigest: false,
+            maxBytes: budget,
+            signal,
+          });
+          signal.throwIfAborted();
+          if (
+            this.v3Runtime !== startV3 ||
+            startV3.client.getContextEpoch() !== startEpoch ||
+            !startV3.client.hasFeature('files')
+          ) {
+            return unavailable(indexed, 'transient-io', 'Code Collab context changed.');
+          }
+          if (fullBinary?.status === 'ok' && fullBinary.file.kind === 'binary') {
+            evictAliases();
+            return {
+              status: 'ready',
+              entry: {
+                ...indexed,
+                path,
+                fileId: path,
+                kind: 'binary',
+                sizeBytes: fullBinary.file.rawBytes,
+                readonly: true,
+              },
+              snapshot: { kind: 'binary', bytes: fullBinary.bytes },
+            };
+          }
+          if (fullBinary?.status === 'error') {
+            if (fullBinary.code === 'permission_denied') {
+              this.resetV3Caches({ clearOpenContent: true });
+            }
+            if (fullBinary.code === 'too_large') {
+              return unavailable(indexed, 'blob-too-large', 'Binary preview exceeds budget.');
+            }
+            return unavailable(
+              indexed,
+              this.v3ErrorCodeToContentReason(fullBinary.code),
+              fullBinary.code
+            );
+          }
+          return unavailable(indexed, 'transient-io', 'Code Collab v3 file request timed out.');
+        }
+        return unavailable(
+          indexed,
+          preview.code === 'too_large' && budget !== undefined
+            ? 'blob-too-large'
+            : this.v3ErrorCodeToContentReason(preview.code),
+          preview.code
+        );
       }
       if (preview.status === 'unchanged') {
         // Never adopt a new baseline for a dirty/conflicted or unknown-save draft.
@@ -1979,7 +2067,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       }
       if (preview.status === 'paged') {
         // A truncated/paged preview must never be saved as full text.
-        this.openCache.delete(path);
+        evictAliases();
         if (preview.file.kind === 'binary') {
           const budget = binaryPreviewBudget(path);
           if (budget !== undefined && preview.file.rawBytes <= budget) {
@@ -1989,6 +2077,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               filePath: path,
               mounts: startV3.mounts,
               requireDigest: false,
+              maxBytes: budget,
               signal,
             });
             signal?.throwIfAborted();
@@ -2012,6 +2101,10 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 },
                 snapshot: { kind: 'binary', bytes: fullBinary.bytes },
               };
+            }
+            if (fullBinary?.status === 'error' && fullBinary.code === 'permission_denied') {
+              this.resetV3Caches({ clearOpenContent: true });
+              return unavailable(indexed, 'permission-denied', fullBinary.code);
             }
           }
           return unavailable(indexed, 'blob-too-large', 'Binary preview exceeds budget.');

@@ -9,6 +9,7 @@ import {
   CODE_COLLAB_V3_MAX_DIFF_BATCH_PATHS,
   CODE_COLLAB_V3_MAX_DIFF_BLOB_BYTES,
   CODE_COLLAB_V3_MAX_DIFF_READS,
+  CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
   CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
   CODE_COLLAB_V3_MAX_READ_LENGTH,
   CODE_COLLAB_V3_MAX_READ_WINDOWS,
@@ -299,7 +300,7 @@ export async function readV3FileRange(input: {
   const { client, sessionId, rootId, handle, expectedVersion, expectedTotalBytes, signal } = input;
   if (
     expectedTotalBytes < 0 ||
-    expectedTotalBytes > CODE_COLLAB_V3_MAX_TEXT_BYTES ||
+    expectedTotalBytes > CODE_COLLAB_V3_MAX_FILE_READ_BYTES ||
     input.length <= 0 ||
     input.length > CODE_COLLAB_V3_MAX_READ_LENGTH
   ) {
@@ -637,6 +638,7 @@ export async function openV3File(input: {
   readonly mounts: SessionFileRootMounts;
   readonly knownDigest?: CodeCollabV3Sha256Digest;
   readonly requireDigest?: boolean;
+  readonly maxBytes?: number;
   readonly inlineBudgetBytes?: number;
   readonly inlineRange?: CodeCollabV3InlineRange;
   readonly acceptEncodings?: CodeCollabV3AcceptEncodings;
@@ -679,10 +681,14 @@ export async function openV3File(input: {
 
   const queryEpoch = input.client.getContextEpoch();
   const file = queryRes.file;
-  const maxAllowedBytes =
+  const defaultMaxBytes =
     file.kind === 'binary'
-      ? CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES
+      ? input.requireDigest === false
+        ? CODE_COLLAB_V3_MAX_FILE_READ_BYTES
+        : CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES
       : CODE_COLLAB_V3_MAX_TEXT_BYTES;
+  const maxAllowedBytes =
+    input.maxBytes === undefined ? defaultMaxBytes : Math.min(defaultMaxBytes, input.maxBytes);
   if (file.rawBytes > maxAllowedBytes) {
     return { status: 'error', code: 'too_large' };
   }
@@ -718,10 +724,14 @@ export async function openV3File(input: {
       CODE_COLLAB_V3_MAX_READ_LENGTH,
       Math.max(file.blockBytes, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES)
     );
+    const maxWindows = Math.max(
+      CODE_COLLAB_V3_MAX_READ_WINDOWS,
+      Math.ceil(maxAllowedBytes / windowSize)
+    );
     const windows: Array<{ readonly offset: number; readonly length: number }> = [];
     for (let off = loadedOffset; off < totalBytes; off += windowSize) {
       windows.push({ offset: off, length: Math.min(windowSize, totalBytes - off) });
-      if (windows.length > CODE_COLLAB_V3_MAX_READ_WINDOWS) {
+      if (windows.length > maxWindows) {
         return { status: 'error', code: 'too_large' };
       }
     }
@@ -770,6 +780,16 @@ export async function openV3File(input: {
     }
   }
 
+  if (file.kind === 'binary' && file.digest === undefined && input.requireDigest === false) {
+    return {
+      status: 'ok',
+      rootId: target.rootId,
+      relativePath: target.path,
+      file,
+      bytes: fullBuffer,
+    };
+  }
+
   const computedDigest = await sha256V3Digest(fullBuffer);
   if (file.digest !== undefined && computedDigest !== file.digest) {
     return { status: 'error', code: 'digest_mismatch' };
@@ -798,6 +818,16 @@ export async function openV3File(input: {
       text,
     };
   } catch {
+    if (input.requireDigest === false) {
+      return {
+        status: 'ok',
+        rootId: target.rootId,
+        relativePath: target.path,
+        file: { ...file, kind: 'binary', format: undefined },
+        bytes: fullBuffer,
+        digest: file.digest ?? computedDigest,
+      };
+    }
     return { status: 'error', code: 'invalid_utf8' };
   }
 }
