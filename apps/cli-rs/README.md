@@ -62,9 +62,12 @@ stream readers can observe read parameters.
 No revocation subscription is required. Known local revocation and archival
 still stop delivery immediately.
 
-Ordinary remote saves require `LODY_CODE_COLLAB_V3_STREAMS_SAVE=1`, enabled
-reads, a working receipt ledger and successful registration of the Save
-capability. Hosts retry read-only registration when a backend rejects Save.
+Ordinary remote saves default on for connected Rust hosts with reads enabled.
+Set `LODY_CODE_COLLAB_V3_STREAMS_SAVE=0` on the host to disable saves alone.
+Only an unset value or exactly `1` enables saves. Disabling reads also disables
+saves. Restart the daemon after changing either setting. Saves require a working
+receipt ledger and successful registration of the Save capability. Hosts retry
+read-only registration when a backend rejects Save.
 Only a non-guest machine owner with a separate write grant can save. The
 client encrypts each save payload with a machine key derived for this request
 and signs the ciphertext. The Host caches read and write grants separately,
