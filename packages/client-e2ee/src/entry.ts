@@ -245,6 +245,7 @@ const statusLoss = (value: unknown): AccessLoss | null => {
 /** Reports the installation behind each ledger control: the one whose credential is sent. */
 const observeIdentity = (
   ports: Layer.Layer<PersonalHostPorts, unknown>,
+  pins: PersonalEntryPins,
   observe: (binding: ClientCustodyBinding) => void
 ): Layer.Layer<PersonalHostPorts, unknown> =>
   Layer.effectContext(
@@ -252,6 +253,8 @@ const observeIdentity = (
       const platform = Context.get(services, PersonalHostPlatform);
       return Context.add(services, PersonalHostPlatform, {
         ...platform,
+        confirmsMemberRemoval: (binding, next) =>
+          pins.confirmsMemberRemoval(binding.accountId, next, binding.installationId),
         control: (binding, credential, approval) => {
           observe(binding);
           return platform.control(binding, credential, approval);
@@ -683,6 +686,7 @@ export function personalEntry(options: PersonalEntryOptions) {
                 localAccount: () => recordAccount(true),
                 mode: saved?.phase === 'ready' ? 'open-existing' : 'create-or-open',
               }),
+              options.pins,
               (binding) => {
                 record.identity = binding;
               }
@@ -1013,6 +1017,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       refresh: (id, input) => call(id, 'refresh', [id, input], statusLoss),
       readIdentity: (input) => call(input.workspaceId, 'readIdentity', [input]),
       contentStreamsToken: (id, ...args) => call(id, 'contentStreamsToken', [id, ...args]),
+      contentStreamGcToken: (id, ...args) => call(id, 'contentStreamGcToken', [id, ...args]),
       seal: async (id, input) => {
         // Snapshot before lazy account/pin lookup. Copy plaintext last, then
         // synchronously establish cleanup even if no lower runtime starts.

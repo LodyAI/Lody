@@ -18,34 +18,20 @@ import type {
 import {
   applyWorkspaceFlockRowEvents,
   deleteMemoryRepoFromFlock,
-  deleteWorkspaceBotConnectionFromFlock,
-  deleteWorkspaceBotRequestFromFlock,
-  deleteWorkspaceBotTriggerFromFlock,
-  deleteWorkspaceBotWorkItemFromFlock,
   deleteWorkspaceMemberGitIdentityFromFlock,
-  getAllWorkspaceBotConnections,
-  getAllWorkspaceBotRequests,
-  getAllWorkspaceBotTriggers,
-  getAllWorkspaceBotWorkItems,
   getProjectMcpDefaults,
   getWorkspaceMemberGitIdentity,
   listWorkspaceAgentRoles,
   listWorkspaceBots,
   listWorkspaceMemoryRepos,
   listWorkspacePinSections,
-  readWorkspaceBotConnectionsFromFlock,
+  readWorkspaceAgentRolesFromFlock,
   readWorkspaceBotFromFlock,
-  readWorkspaceBotRequestFromFlock,
-  readWorkspaceBotRequestsFromFlock,
-  readWorkspaceBotTriggersFromFlock,
-  readWorkspaceBotWorkItemsFromFlock,
+  readWorkspaceBotsFromFlock,
+  readWorkspaceMcpCatalogFromFlock,
   readWorkspaceMemberGitIdentityFromFlock,
   writeWorkspaceAgentRoleToFlock,
-  writeWorkspaceBotConnectionToFlock,
-  writeWorkspaceBotRequestToFlock,
   writeWorkspaceBotToFlock,
-  writeWorkspaceBotTriggerToFlock,
-  writeWorkspaceBotWorkItemToFlock,
   writeWorkspaceMemberGitIdentityToFlock,
   listWorkspaceMcpServers,
   readMemoryRepoFromFlock,
@@ -58,13 +44,42 @@ import {
   type WorkspaceFlockWritableFlock,
 } from '../src/workspace-flock';
 import {
+  BOT_AVATAR_ROW_VERSION,
+  applyBotAvatarsFlockEvents,
+  applyBotRequestsFlockEvents,
+  applyBotWorkItemFlockEvents,
+  botAvatarsFlockKeys,
+  botRequestsFlockKeys,
+  botStateFlockKeys,
+  decodeBotFlockKey,
+  deleteBotAvatarFromFlock,
+  deleteBotRequestFromFlock,
+  deleteBotWorkItemFromBotFlock,
+  encodeBotFlockKey,
+  getBotAvatarsFlockDocId,
+  getBotRequestsFlockDocId,
+  getBotStateFlockDocId,
+  isBotWorkspaceFlockDocId,
+  parseBotStateFlockDocId,
+  readAllBotRequestsByBotFromFlock,
+  readBotAvatarsFromFlock,
+  readBotRequestFromFlock,
+  readBotRequestsForBotFromFlock,
+  readBotWorkItemsFromBotFlock,
+  writeBotAvatarToFlock,
+  writeBotRequestToFlock,
+  writeBotWorkItemToBotFlock,
+  type BotFlockWritable,
+} from '../src/bot-flock';
+import {
   buildBotPrSignature,
   isSessionOwnedByBotWorkItems,
   normalizeCardSnapshotTurnBySession,
+  selectPrunableGeneralWorkItemIds,
   type BotWorkItemDoc,
 } from '../src/bot-work-items';
-import { formatBotChannelMessagePrompt, type BotConnectionDoc } from '../src/bot-connectors';
-import { ConnectorTriggerConfigSchema, type BotTriggerDoc } from '../src/bot-triggers';
+import { formatBotChannelMessagePrompt } from '../src/bot-connectors';
+import { ConnectorTriggerConfigSchema } from '../src/bot-triggers';
 import {
   normalizeBotCollabRequestDoc,
   selectPrunableCollabRequestIds,
@@ -72,6 +87,7 @@ import {
   type BotCollabRequestDoc,
 } from '../src/bot-requests';
 import {
+  BOT_AVATAR_REV_MAX_CHARS,
   BOT_AVATAR_URL_MAX_CHARS,
   BOT_DESCRIPTION_MAX_CHARS,
   WORKSPACE_BOT_VERSION,
@@ -197,8 +213,10 @@ it('keeps manual secrets outside shared writes and strips old credentials on rea
   ).toThrow('URLs must not contain credentials');
 });
 
-class FakeWorkspaceFlock implements WorkspaceFlockWritableFlock {
-  readonly rows = new Map<string, { key: WorkspaceFlockKey; value: unknown }>();
+class FakeGenericFlock<TKey extends readonly string[] = readonly string[]>
+  implements BotFlockWritable<TKey>
+{
+  readonly rows = new Map<string, { key: TKey; value: unknown }>();
   readonly scanOptions: Array<{ prefix?: readonly unknown[] } | undefined> = [];
   commits = 0;
 
@@ -209,11 +227,11 @@ class FakeWorkspaceFlock implements WorkspaceFlockWritableFlock {
     );
   }
 
-  set(key: WorkspaceFlockKey, value: unknown): void {
-    this.rows.set(JSON.stringify(key), { key: [...key] as WorkspaceFlockKey, value });
+  set(key: TKey, value: unknown): void {
+    this.rows.set(JSON.stringify(key), { key: [...key] as unknown as TKey, value });
   }
 
-  delete(key: WorkspaceFlockKey): void {
+  delete(key: TKey): void {
     this.rows.delete(JSON.stringify(key));
   }
 
@@ -221,6 +239,10 @@ class FakeWorkspaceFlock implements WorkspaceFlockWritableFlock {
     this.commits += 1;
   }
 }
+
+class FakeWorkspaceFlock
+  extends FakeGenericFlock<WorkspaceFlockKey>
+  implements WorkspaceFlockWritableFlock {}
 
 describe('workspace Flock helpers', () => {
   it('reads pin sections in order and drops malformed rows without disturbing other families', () => {
@@ -504,7 +526,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
       visibility: 'private',
       name: 'Release Bot',
       description: 'x'.repeat(BOT_DESCRIPTION_MAX_CHARS + 40),
-      avatarUrl: `data:image/png;base64,${'A'.repeat(BOT_AVATAR_URL_MAX_CHARS + 20)}`,
+      avatarRev: 'r'.repeat(BOT_AVATAR_REV_MAX_CHARS + 10),
       agentConfigId: 'config-1' as AgentConfigId,
       activeSessionId: 'sess-release-1' as SessionId,
       createdAt: 200,
@@ -531,7 +553,20 @@ describe('WorkspaceBot first-class catalog rows', () => {
 
     const storedRelease = listed.find((b) => b.id === releaseId)!;
     expect(storedRelease.description?.length).toBe(BOT_DESCRIPTION_MAX_CHARS);
-    expect(storedRelease.avatarUrl).toBeUndefined();
+    expect(storedRelease.avatarRev?.length).toBe(BOT_AVATAR_REV_MAX_CHARS);
+    expect(normalizeWorkspaceBot({ ...storedRelease, isArchived: true })?.avatarRev).toBeUndefined();
+    expect(toBotProfile(primaryBot, 'data:image/jpeg;base64,abc').avatarUrl).toBe(
+      'data:image/jpeg;base64,abc'
+    );
+    expect(readWorkspaceBotsFromFlock(flock).map((b) => b.id)).toEqual([
+      primaryId,
+      teammateId,
+      releaseId,
+    ]);
+    flock.scanOptions.length = 0;
+    expect(readWorkspaceAgentRolesFromFlock(flock)).toEqual([]);
+    expect(readWorkspaceMcpCatalogFromFlock(flock)).toEqual({});
+    expect(flock.scanOptions).toEqual([{ prefix: ['agentRole'] }, { prefix: ['mcpServer'] }]);
     expect(readWorkspaceBotFromFlock(flock, primaryId)).toEqual(primaryBot);
     flock.set(workspaceFlockKeys.bot(primaryId), {
       ...primaryBot,
@@ -573,11 +608,22 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(listWorkspaceBots(afterRemoteDelete).find((b) => b.id === teammateId)).toBeUndefined();
   });
 
-  it('stores Bot-owned WorkItems and Trigger projections in 3-tuple Flock rows and matches openedByBotId across resets', () => {
-    const flock = new FakeWorkspaceFlock();
+  it('stores Bot WorkItems and Avatars in dedicated lazy Bot Flocks and rejects evicted families in wf:workspace', () => {
+    const wsId = 'ws-1' as WorkspaceId;
     const botA = 'bot:primary:ws-1:user-1' as BotId;
-    const botB = 'bot:spec:user-1:release' as BotId;
+    const botB = 'bot:specialist:user-1:release' as BotId;
 
+    const encodedA = encodeBotFlockKey(botA);
+    expect(encodedA).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(decodeBotFlockKey(encodedA)).toBe(botA);
+    const botADocId = getBotStateFlockDocId(wsId, botA);
+    expect(parseBotStateFlockDocId(botADocId)).toEqual({ workspaceId: wsId, botId: botA });
+    expect(isBotWorkspaceFlockDocId(wsId, botADocId)).toBe(true);
+    expect(isBotWorkspaceFlockDocId(wsId, getBotRequestsFlockDocId(wsId))).toBe(true);
+    expect(isBotWorkspaceFlockDocId(wsId, getBotAvatarsFlockDocId(wsId))).toBe(true);
+    expect(isBotWorkspaceFlockDocId('ws-other', botADocId)).toBe(false);
+
+    const botFlock = new FakeGenericFlock();
     const wiA: BotWorkItemDoc = {
       id: 'wi-auth',
       title: 'Ship OAuth callback fix',
@@ -586,49 +632,63 @@ describe('WorkspaceBot first-class catalog rows', () => {
       createdAt: 100,
       updatedAt: 120,
     };
-    const wiB: BotWorkItemDoc = {
-      id: 'wi-release',
-      title: 'Cut v1.4.0',
-      stage: 'proposed',
-      pendingAction: 'Confirm release tag',
+    const wiDoneOld: BotWorkItemDoc = {
+      id: 'wi-old-chat',
+      title: 'Old finished chat task',
+      stage: 'done',
+      origin: 'chat',
+      createdAt: 10,
+      updatedAt: 10,
+    };
+    const wiDoneNew: BotWorkItemDoc = {
+      id: 'wi-new-chat',
+      title: 'New finished chat task',
+      stage: 'done',
+      origin: 'chat',
       createdAt: 200,
       updatedAt: 200,
     };
-    const trigA: BotTriggerDoc = {
-      id: 'trg_gh_1',
-      pluginId: 'github',
-      title: 'PR Review Monitor',
-      enabled: true,
-      config: {
-        pluginId: 'github',
-        repoFullNames: ['LodyAI/Lody'],
-        events: ['pr.opened'],
-        excludeBots: true,
-        pollIntervalSec: 60,
-      },
-      instruction: 'Review open PRs',
-      policyMode: 'summarize_and_notify',
-      createdAt: 300,
-      updatedAt: 300,
+
+    expect(writeBotWorkItemToBotFlock(botFlock, wiA)).toBe(true);
+    expect(writeBotWorkItemToBotFlock(botFlock, wiA)).toBe(false);
+    expect(writeBotWorkItemToBotFlock(botFlock, wiDoneOld)).toBe(true);
+    expect(writeBotWorkItemToBotFlock(botFlock, wiDoneNew)).toBe(true);
+
+    const storedItems = readBotWorkItemsFromBotFlock(botFlock);
+    expect(storedItems['wi-auth']).toEqual(wiA);
+    expect(selectPrunableGeneralWorkItemIds(storedItems, 1)).toEqual(['wi-old-chat']);
+
+    const afterDeleteEvent = applyBotWorkItemFlockEvents(storedItems, [
+      { key: botStateFlockKeys.workItem('wi-old-chat') },
+    ]);
+    expect(afterDeleteEvent['wi-old-chat']).toBeUndefined();
+    expect(deleteBotWorkItemFromBotFlock(botFlock, 'wi-auth')).toBe(true);
+    expect(deleteBotWorkItemFromBotFlock(botFlock, 'wi-auth')).toBe(false);
+    expect(readBotWorkItemsFromBotFlock(botFlock)['wi-auth']).toBeUndefined();
+
+    // Avatars live in lazy `{workspaceId}:ba` and reject oversized or non-image data URLs.
+    const avatarFlock = new FakeGenericFlock();
+    const validAvatar = {
+      v: BOT_AVATAR_ROW_VERSION,
+      rev: 'rev-1',
+      dataUrl: 'data:image/jpeg;base64,AAAA',
+      updatedAt: 100,
     };
-
-    expect(writeWorkspaceBotWorkItemToFlock(flock, botA, wiA)).toBe(true);
-    expect(writeWorkspaceBotWorkItemToFlock(flock, botA, wiA)).toBe(false);
-    expect(writeWorkspaceBotWorkItemToFlock(flock, botB, wiB)).toBe(true);
-    expect(writeWorkspaceBotTriggerToFlock(flock, botA, trigA)).toBe(true);
-    expect(writeWorkspaceBotTriggerToFlock(flock, botA, trigA)).toBe(false);
-
-    expect(readWorkspaceBotWorkItemsFromFlock(flock, botA)).toEqual({ 'wi-auth': wiA });
-    expect(readWorkspaceBotWorkItemsFromFlock(flock, botB)).toEqual({ 'wi-release': wiB });
-    expect(readWorkspaceBotTriggersFromFlock(flock, botA)).toEqual({ trg_gh_1: trigA });
-    expect(readWorkspaceBotTriggersFromFlock(flock, botB)).toEqual({});
-
-    const rows = readWorkspaceFlockRowsFromFlock(flock);
-    expect(getAllWorkspaceBotWorkItems(rows)).toEqual({
-      [botA]: { 'wi-auth': wiA },
-      [botB]: { 'wi-release': wiB },
-    });
-    expect(getAllWorkspaceBotTriggers(rows)).toEqual({ [botA]: { trg_gh_1: trigA } });
+    expect(writeBotAvatarToFlock(avatarFlock, botA, validAvatar)).toBe(true);
+    expect(writeBotAvatarToFlock(avatarFlock, botA, validAvatar)).toBe(false);
+    expect(
+      writeBotAvatarToFlock(avatarFlock, botB, {
+        ...validAvatar,
+        dataUrl: `data:image/png;base64,${'A'.repeat(BOT_AVATAR_URL_MAX_CHARS + 20)}`,
+      })
+    ).toBe(false);
+    expect(readBotAvatarsFromFlock(avatarFlock)).toEqual({ [botA]: validAvatar });
+    const afterAvatarDelete = applyBotAvatarsFlockEvents(readBotAvatarsFromFlock(avatarFlock), [
+      { key: botAvatarsFlockKeys.avatar(botA) },
+    ]);
+    expect(afterAvatarDelete[botA]).toBeUndefined();
+    expect(deleteBotAvatarFromFlock(avatarFlock, botA)).toBe(true);
+    expect(readBotAvatarsFromFlock(avatarFlock)).toEqual({});
 
     const childFromOldSession = {
       id: 'worker-1',
@@ -674,19 +734,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
         '': 'turn-3',
       })
     ).toEqual({ '550e8400-e29b-41d4-a716-446655440000': 'turn-1' });
-
-    expect(deleteWorkspaceBotWorkItemFromFlock(flock, botA, 'wi-auth')).toBe(true);
-    expect(deleteWorkspaceBotWorkItemFromFlock(flock, botA, 'wi-auth')).toBe(false);
-    expect(deleteWorkspaceBotTriggerFromFlock(flock, botA, 'trg_gh_1')).toBe(true);
-    expect(readWorkspaceBotWorkItemsFromFlock(flock, botA)).toEqual({});
-    expect(readWorkspaceBotTriggersFromFlock(flock, botA)).toEqual({});
-
-    const afterRemoteEvents = applyWorkspaceFlockRowEvents(rows, [
-      { key: workspaceFlockKeys.botWorkItem(botB, 'wi-release') },
-      { key: workspaceFlockKeys.botTrigger(botA, 'trg_gh_1') },
-    ]);
-    expect(getAllWorkspaceBotWorkItems(afterRemoteEvents)[botB]).toBeUndefined();
-    expect(getAllWorkspaceBotTriggers(afterRemoteEvents)[botA]).toBeUndefined();
   });
 
   it('lists team-shared specialist Bots, resolves per-member chat sessions, and enforces live visibility revocation', () => {
@@ -966,30 +1013,34 @@ describe('WorkspaceBot first-class catalog rows', () => {
       completedAt: 3000,
     };
 
-    expect(writeWorkspaceBotRequestToFlock(flock, alicePrimary.id, reqPending)).toBe(true);
-    expect(writeWorkspaceBotRequestToFlock(flock, alicePrimary.id, reqPending)).toBe(false);
-    expect(writeWorkspaceBotRequestToFlock(flock, alicePrimary.id, reqDoneOld)).toBe(true);
-    expect(writeWorkspaceBotRequestToFlock(flock, alicePrimary.id, reqRejectedNew)).toBe(true);
+    const reqFlock = new FakeGenericFlock();
+    expect(writeBotRequestToFlock(reqFlock, reqPending)).toBe(true);
+    expect(writeBotRequestToFlock(reqFlock, reqPending)).toBe(false);
+    expect(writeBotRequestToFlock(reqFlock, reqDoneOld)).toBe(true);
+    expect(writeBotRequestToFlock(reqFlock, reqRejectedNew)).toBe(true);
 
-    const scanned = readWorkspaceBotRequestsFromFlock(flock, alicePrimary.id);
+    const scanned = readBotRequestsForBotFromFlock(reqFlock, alicePrimary.id);
     expect(Object.keys(scanned).sort()).toEqual(['req-1', 'req-2', 'req-3']);
-    flock.scanOptions.length = 0;
-    expect(readWorkspaceBotRequestFromFlock(flock, alicePrimary.id, 'req-2')).toEqual(reqDoneOld);
-    expect(readWorkspaceBotRequestFromFlock(flock, alicePrimary.id, 'missing')).toBeUndefined();
-    expect(flock.scanOptions).toEqual([
-      { prefix: ['botRequest', alicePrimary.id, 'req-2'] },
-      { prefix: ['botRequest', alicePrimary.id, 'missing'] },
+    reqFlock.scanOptions.length = 0;
+    expect(readBotRequestFromFlock(reqFlock, alicePrimary.id, 'req-2')).toEqual(reqDoneOld);
+    expect(readBotRequestFromFlock(reqFlock, alicePrimary.id, 'missing')).toBeUndefined();
+    expect(reqFlock.scanOptions).toEqual([
+      { prefix: ['request', alicePrimary.id, 'req-2'] },
+      { prefix: ['request', alicePrimary.id, 'missing'] },
     ]);
     expect(toRequesterVisibleCollabStatus('draft_ready')).toBe('running');
     expect(toRequesterVisibleCollabStatus('completed')).toBe('completed');
 
-    const rows = readWorkspaceFlockRowsFromFlock(flock);
-    const allRequests = getAllWorkspaceBotRequests(rows);
+    const allRequests = readAllBotRequestsByBotFromFlock(reqFlock);
     expect(allRequests[alicePrimary.id]?.['req-2']).toMatchObject({
       status: 'completed',
       replyText: 'Next Tuesday.',
     });
     expect(Object.keys(allRequests)).toEqual([alicePrimary.id]);
+    const afterRemoteDelete = applyBotRequestsFlockEvents(allRequests, [
+      { key: botRequestsFlockKeys.request(alicePrimary.id, 'req-3') },
+    ]);
+    expect(afterRemoteDelete[alicePrimary.id]?.['req-3']).toBeUndefined();
 
     expect(
       normalizeBotCollabRequestDoc({ ...reqPending, status: 'completed', completedAt: 2000 })
@@ -1005,8 +1056,9 @@ describe('WorkspaceBot first-class catalog rows', () => {
     ).toBeUndefined();
 
     expect(selectPrunableCollabRequestIds(scanned, 1)).toEqual(['req-2']);
-    expect(deleteWorkspaceBotRequestFromFlock(flock, alicePrimary.id, 'req-2')).toBe(true);
-    expect(Object.keys(readWorkspaceBotRequestsFromFlock(flock, alicePrimary.id)).sort()).toEqual([
+    expect(selectPrunableCollabRequestIds(scanned, 20, 10_000, 7_500)).toEqual(['req-2']);
+    expect(deleteBotRequestFromFlock(reqFlock, alicePrimary.id, 'req-2')).toBe(true);
+    expect(Object.keys(readBotRequestsForBotFromFlock(reqFlock, alicePrimary.id)).sort()).toEqual([
       'req-1',
       'req-3',
     ]);
@@ -1032,79 +1084,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     ).toBe(false);
   });
 
-  it('stores non-sensitive botConnection rows in Workspace Flock and formats channel message prompts', () => {
-    const flock = new FakeWorkspaceFlock();
-    const botId = derivePrimaryBotId('ws-1' as WorkspaceId, 'user-alice');
-    const conn: BotConnectionDoc = {
-      id: 'conn_feishu_1',
-      pluginId: 'feishu',
-      title: 'Feishu · Chief',
-      enabled: true,
-      machineId: 'machine-1' as MachineId,
-      config: {
-        pluginId: 'feishu',
-        settings: {
-          domain: 'feishu',
-          appId: 'cli_a1b2c3d4e5f60001',
-        },
-        channel: {
-          enableDm: true,
-          enableGroupAt: false,
-          replyToMessage: true,
-          accessPolicy: 'owner_only',
-          allowedGroupIds: ['oc_eng'],
-        },
-      },
-      accountLabel: 'cli_a1b2c3d4e5f60001',
-      remoteBotName: 'Chief',
-      remoteBotId: 'ou_bot_1',
-      boundIdentities: [
-        {
-          externalUserId: 'ou_owner_1',
-          tenantKey: 'tenant_1',
-          lodyUserId: 'user-alice',
-          boundAt: 1_700_000_000_000,
-        },
-      ],
-      createdAt: 1_700_000_000_000,
-      updatedAt: 1_700_000_000_000,
-    };
-
-    const expectedFlockConn: BotConnectionDoc = {
-      ...conn,
-      boundIdentities: [],
-      boundIdentityCount: 1,
-    };
-
-    expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(true);
-    expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(false);
-    expect(readWorkspaceBotConnectionsFromFlock(flock, botId)['conn_feishu_1']).toEqual(
-      expectedFlockConn
-    );
-
-    const rows = readWorkspaceFlockRowsFromFlock(flock);
-    const allConnections = getAllWorkspaceBotConnections(rows);
-    expect(allConnections[botId]?.['conn_feishu_1']?.remoteBotName).toBe('Chief');
-    expect(JSON.stringify(allConnections)).not.toContain('ou_owner_1');
-    expect(JSON.stringify(allConnections)).not.toContain('tenant_1');
-    expect(Object.keys(allConnections)).toEqual([botId]);
-
-    // Legacy raw Flock rows carrying `boundIdentities` are stripped on read and scrubbed on write.
-    const rawKey = workspaceFlockKeys.botConnection(botId, 'conn_feishu_1');
-    flock.set(rawKey, conn);
-    flock.commit();
-    expect(readWorkspaceBotConnectionsFromFlock(flock, botId)['conn_feishu_1']).toEqual(
-      expectedFlockConn
-    );
-    expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(true);
-    expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(false);
-    const storedRaw = [...flock.scan({ prefix: rawKey })][0]?.value as BotConnectionDoc | undefined;
-    expect(storedRaw?.boundIdentities).toEqual([]);
-    expect(storedRaw?.boundIdentityCount).toBe(1);
-
-    expect(deleteWorkspaceBotConnectionFromFlock(flock, botId, 'conn_feishu_1')).toBe(true);
-    expect(readWorkspaceBotConnectionsFromFlock(flock, botId)).toEqual({});
-
+  it('formats channel message prompts cleanly', () => {
     const formatted = formatBotChannelMessagePrompt({
       verifiedOwner: true,
       message: {

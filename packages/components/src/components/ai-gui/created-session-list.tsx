@@ -85,7 +85,8 @@ const styles = stylex.create({
     paddingInline: button.paddingXSmall,
     fontFamily: 'inherit',
     fontSize: button.text,
-    lineHeight: 1,
+    lineHeight: 1.35,
+    fontVariantNumeric: 'tabular-nums',
     textAlign: 'start',
     userSelect: 'none',
     color: colors.secondaryLabel,
@@ -97,7 +98,7 @@ const styles = stylex.create({
     flexShrink: 0,
     transform: 'translateY(-0.5px)',
   },
-  headerLabel: { flexGrow: 1, textAlign: 'start' },
+  headerLabel: { flexGrow: 1, textAlign: 'start', fontVariantNumeric: 'tabular-nums' },
   list: { minWidth: 0 },
   // Only a list that can scroll reserves the gutter; otherwise its rows would end
   // short of the settled-session card rows stacked beside it.

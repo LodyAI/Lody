@@ -31,6 +31,8 @@ interface ImportMetaEnv {
    * `src/lib/app-platform.ts`.
    */
   readonly VITE_LODY_PLATFORM?: string;
+  /** Optional comma-separated workspace ID allowlist for client session stream GC. */
+  readonly VITE_LODY_SESSION_STREAM_GC_WORKSPACES?: string;
 }
 
 interface ImportMeta {

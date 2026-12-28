@@ -24,6 +24,11 @@ import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { openScheduleRepository } from '@/lib/schedule-repository-client';
 import { toast } from '@/lib/toast';
+import {
+  deleteWorkspaceBotAvatar,
+  writeWorkspaceBotAvatar,
+  type WorkspaceCatalogWriteDeps,
+} from '@/lib/workspace-catalog-write';
 import { resolveBotAgentConfig } from './bot-run-config';
 
 export interface BotSessionCreateInput {
@@ -74,6 +79,30 @@ export type BotProfileUpdatePatch = Partial<
 > & {
   readonly name: string;
 };
+
+/**
+ * Persists a Bot custom avatar change into lazy `{workspaceId}:ba` and returns
+ * the updated `avatarRev` token for `WorkspaceBot` (leaving `currentAvatarRev`
+ * untouched when the image did not change).
+ */
+export async function syncBotAvatarMutation(args: {
+  readonly runtime: WorkspaceCatalogWriteDeps;
+  readonly botId: BotId;
+  readonly currentAvatarRev: string | undefined;
+  readonly currentAvatarUrl: string | null;
+  readonly nextAvatarUrl: string | null | undefined;
+}): Promise<string | undefined> {
+  const normalizedNext = args.nextAvatarUrl?.trim() || null;
+  const normalizedCurrent = args.currentAvatarUrl?.trim() || null;
+  if (normalizedNext === normalizedCurrent) {
+    return args.currentAvatarRev;
+  }
+  if (!normalizedNext) {
+    await deleteWorkspaceBotAvatar(args.runtime, args.botId);
+    return undefined;
+  }
+  return await writeWorkspaceBotAvatar(args.runtime, args.botId, normalizedNext);
+}
 
 export async function saveBotProfileAndTitle({
   bot,

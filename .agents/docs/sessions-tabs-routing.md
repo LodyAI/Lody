@@ -114,6 +114,21 @@ this page is the full text of the rules summarised there.
     resting active item so `shadow.raised` is never clipped while inactive and
     entering items stay clipped. A `solo` tab spans the row and therefore drops
     the fill; a full-width pill would paint the whole bar.
+    Tab selection and solo transitions are instantaneous: `tabPillStyles.{active,inactive,solo}`
+    pins `transitionProperty: 'none'` and tab surface styles (`SessionTabBar`,
+    `SessionSidePanelTabBar`, `TabPillStrip`, and split-group pills) must never
+    declare CSS transitions on `background-color`, `box-shadow`, or `color`
+    (closing a second tab or switching from a multi-tab session to a solo session
+    otherwise stretches the raised pill across the full bar while it fades out).
+    Both `AdaptiveTabStrip` and `SessionSidePanelTabBar` require a `scopeKey`
+    prop that internally remounts their stateful strip (`key={scopeKey}`), while
+    keeping outer toolbar slots (`leftSlot`, `rightSlot`, `moreSlot`, `endSlot`)
+    stable: `SessionTabBar` passes `scopeKey={parentSession.id}`, keys the parent
+    `AdaptiveTabStripItem` by `parentSession.id`, and scopes inline rename state
+    to `parentSession.id`; `session-detail.tsx` passes `scopeKey={activeSession.id}`
+    to `SessionSidePanelTabBar` so Framer Motion's `LayoutGroup` never springs
+    tabs across sessions. `scripts/check-session-tab-transitions.mjs` enforces
+    these transition and scope-key boundaries in `pnpm check:quick`.
     **Keep the surface ladder ordered — canvas → inactive → active — and MEASURE
     it (`getComputedStyle`), don't eyeball the token names.** Do NOT reach for
     `--tab-active` / `--tab-inactive`: `--tab-active` is `--background`, so the

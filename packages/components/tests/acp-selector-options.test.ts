@@ -17,6 +17,7 @@ import {
   resolveConfigOptionValue,
   resolvePlanModeSelectorEnabled,
   togglePlanModeSelectorValue,
+  withPreservedUnlistedModelOptions,
   type AcpConfigOptionSelector,
 } from '../src/components/shared/acp-selector-options';
 
@@ -1394,5 +1395,65 @@ describe('localized selector labels', () => {
       label: 'chat.runConfig.grok.permission.label',
       options: [{ label: 'chat.runConfig.grok.permission.alwaysApprove.label' }],
     });
+  });
+});
+
+describe('withPreservedUnlistedModelOptions', () => {
+  it('keeps buildAcpSelectorOptions catalog-only under authoritative capabilities while preserving unlisted Role models on demand', () => {
+    const machine = machineWithCapabilities({
+      [agentConfigId]: {
+        agentType: 'codex',
+        cliType: 'builtin',
+        provenance: 'runtime',
+        modes: [],
+        models: [{ modelId: 'listed-model', name: 'Listed' }],
+        fetchedAt: 1,
+      },
+    });
+    const strict = buildAcpSelectorOptions({
+      configId: agentConfigId,
+      cliType: 'builtin',
+      agentType: 'codex',
+      selectedModelId: 'unlisted-role-model',
+      machine,
+    });
+    expect(strict.capabilityAuthority).toBe('authoritative');
+    expect(strict.modelOptions.map((option) => option.value)).toEqual(['listed-model']);
+
+    const preserved = withPreservedUnlistedModelOptions(strict, {
+      selectedModelId: 'unlisted-role-model',
+    });
+    expect(preserved.modelOptions.map((option) => option.value)).toEqual([
+      'listed-model',
+      'unlisted-role-model',
+    ]);
+    expect(withPreservedUnlistedModelOptions(strict, { selectedModelId: 'listed-model' })).toBe(
+      strict
+    );
+
+    const synthesized = withPreservedUnlistedModelOptions(
+      { modelOptions: [], configOptionSelectors: [] },
+      { selectedModelId: 'gemini-4-carbon', synthesizeDedicatedModel: true }
+    );
+    expect(synthesized.modelOptions.map((option) => option.value)).toEqual(['gemini-4-carbon']);
+
+    const genericSelectors: AcpConfigOptionSelector[] = [
+      {
+        configId: 'agent_model',
+        category: 'model',
+        label: 'Model',
+        type: 'select',
+        currentValue: 'listed',
+        options: [{ value: 'listed', label: 'Listed' }],
+      },
+    ];
+    const genericPreserved = withPreservedUnlistedModelOptions(
+      { modelOptions: [], configOptionSelectors: genericSelectors },
+      { configOptionValues: { agent_model: 'unlisted' } }
+    );
+    expect(genericPreserved.configOptionSelectors[0]?.options.map((opt) => opt.value)).toEqual([
+      'listed',
+      'unlisted',
+    ]);
   });
 });

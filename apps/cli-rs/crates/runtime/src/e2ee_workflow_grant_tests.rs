@@ -354,27 +354,11 @@ impl EnginePort for UnknownModeEngine {
         Ok(())
     }
 
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &lody_ports::SessionId,
-    ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-        Ok(None)
-    }
-
     fn set_message_queue_paused(
         &self,
         _: &WorkspaceId,
         _: &lody_ports::SessionId,
         _: bool,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[lody_ports::EpochKeyMaterial],
     ) -> PortResult<()> {
         Ok(())
     }

@@ -11,8 +11,8 @@ use lody_app_protocol::{
     error_codes, split_into_wire_chunks,
 };
 use lody_app_server::APP_SERVER_VERSION;
-use lody_app_server::lock::{DataDirLock, ERROR_CODE_LOCKED_SAME_OR_NEWER, data_dir_lock_path};
 use lody_app_server::transport::AppServerEndpointMetadata;
+use lody_runtime::lock::{DataDirLock, ERROR_CODE_LOCKED_SAME_OR_NEWER, data_dir_lock_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;

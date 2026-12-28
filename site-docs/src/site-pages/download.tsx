@@ -1,6 +1,8 @@
 import { DownloadPage } from '@site/components/download-page';
+import { articleBreadcrumbs } from '@site/lib/json-ld';
 import { pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
+import { absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
 import { buildLocaleAlternates, localeCode, localizeSitePath, type SiteLocale } from './shared';
 
 const downloadCopy: Record<
@@ -80,14 +82,79 @@ const downloadCopy: Record<
 
 const downloadAlternates = buildLocaleAlternates('/download');
 
+const downloadBreadcrumbLabels: Record<SiteLocale, string> = {
+  en: 'Download',
+  zh: '下载',
+  'zh-hant': '下載',
+  ja: 'ダウンロード',
+  ko: '다운로드',
+  es: 'Descargar',
+  fr: 'Télécharger',
+  ru: 'Скачать',
+};
+
 export function downloadHead(locale: SiteLocale): SiteHead {
   const copy = downloadCopy[locale];
+  const downloadPath = localizeSitePath('/download', locale);
+  const homeUrl = absolutePageUrl('/');
+  const downloadUrl = absolutePageUrl(downloadPath);
+  const priceUrl = absolutePageUrl(localizeSitePath('/price', locale));
   return pageHead({
     title: copy.title,
     description: copy.description,
-    path: localizeSitePath('/download', locale),
+    path: downloadPath,
     locale: localeCode(locale),
     alternates: downloadAlternates,
+    jsonLd: [
+      articleBreadcrumbs(
+        'Lody',
+        localizeSitePath('/', locale),
+        downloadBreadcrumbLabels[locale],
+        downloadPath
+      ),
+      {
+        '@context': 'https://schema.org',
+        '@type': 'SoftwareApplication',
+        '@id': `${homeUrl}#software`,
+        name: 'Lody',
+        applicationCategory: 'DeveloperApplication',
+        operatingSystem: 'macOS, Windows, Linux, iOS, Android, Web',
+        inLanguage: localeCode(locale),
+        url: downloadUrl,
+        downloadUrl,
+        installUrl: downloadUrl,
+        image: absoluteSiteUrl('/_docs-assets/logo-180.png'),
+        description: copy.description,
+        offers: {
+          '@type': 'Offer',
+          url: priceUrl,
+          price: '0',
+          priceCurrency: 'USD',
+        },
+      },
+      {
+        '@context': 'https://schema.org',
+        '@type': 'MobileApplication',
+        '@id': `${homeUrl}#mobile-app`,
+        name: 'Lody Mobile',
+        applicationCategory: 'DeveloperApplication',
+        operatingSystem: 'iOS, Android',
+        inLanguage: localeCode(locale),
+        url: downloadUrl,
+        downloadUrl:
+          locale === 'zh'
+            ? 'https://apps.apple.com/cn/app/lody-%E9%9A%8F%E6%97%B6%E9%9A%8F%E5%9C%B0%E8%BF%90%E8%A1%8C-code-agent/id6761373528'
+            : 'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528',
+        image: absoluteSiteUrl('/_docs-assets/logo-180.png'),
+        description: copy.description,
+        offers: {
+          '@type': 'Offer',
+          url: priceUrl,
+          price: '0',
+          priceCurrency: 'USD',
+        },
+      },
+    ],
   });
 }
 

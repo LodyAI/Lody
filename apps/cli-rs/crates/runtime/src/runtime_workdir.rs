@@ -383,7 +383,10 @@ impl DaemonRuntime {
                 "Session tool requires an established daemon account",
             ));
         };
-        let verified_account_id = match self.resolve_session_tool_account_binding_async().await? {
+        let verified_account_id = match self
+            .resolve_session_tool_account_binding_async(workspace_id)
+            .await?
+        {
             SessionToolAccountBinding::Authenticated(login_uid) => {
                 if caller_uid == "local-host" || caller_uid.starts_with("local:") {
                     return Err(PortError::new(
@@ -429,7 +432,11 @@ impl DaemonRuntime {
 
     pub(crate) async fn resolve_session_tool_account_binding_async(
         &self,
+        workspace_id: &WorkspaceId,
     ) -> PortResult<SessionToolAccountBinding> {
+        if lody_ports::is_local_workspace_id(&workspace_id.0) {
+            return Ok(SessionToolAccountBinding::LocalOnly);
+        }
         let Some(backend) = &self.deps.backend else {
             return Ok(SessionToolAccountBinding::LocalOnly);
         };
@@ -459,10 +466,11 @@ impl DaemonRuntime {
 
     pub(crate) fn resolve_session_tool_account_binding_sync(
         &self,
+        workspace_id: &WorkspaceId,
     ) -> PortResult<SessionToolAccountBinding> {
         crate::invocation_context::block_on_runtime(
             self,
-            self.resolve_session_tool_account_binding_async(),
+            self.resolve_session_tool_account_binding_async(workspace_id),
         )
     }
 

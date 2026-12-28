@@ -10,6 +10,7 @@
 //! device only). Unsigned, tampered, or foreign-machine claims fail closed.
 
 use crate::e2ee_gateway::E2eeWorkspaceTrustPort;
+use crate::text::non_empty_trimmed;
 use lody_core::IntentKind;
 use lody_ports::{DataPlaneSyncPort, EnginePort, MachineId, SessionId, WorkspaceId};
 use parking_lot::Mutex;
@@ -107,10 +108,6 @@ fn truncate_utf16(value: &str, max_units: usize) -> &str {
         units = next;
     }
     value
-}
-
-fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Formats TS `formatAgentSenderHeader(author, sourceTitle, { crossMachine })`.
@@ -450,25 +447,11 @@ mod tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[lody_ports::EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }

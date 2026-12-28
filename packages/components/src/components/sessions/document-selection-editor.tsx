@@ -6,7 +6,9 @@ import { DocumentSelectionTooltip as Tooltip } from './document-selection-toolti
 import { Button } from '@lody/ui/button';
 import { Textarea } from '@lody/ui/textarea';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
+import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { WINDOW_CAPTION_CLEAR_TOP } from '@/ui/window-drag-region';
 import {
   drawImageMarkup,
   encodeSelectionImage,
@@ -14,6 +16,13 @@ import {
   type ImageMarkup,
   type SelectionPoint,
 } from '@/lib/document-selection';
+
+const SAFE_AREA_LEFT = 'max(16px, var(--safe-area-left, env(safe-area-inset-left, 0px)))';
+const SAFE_AREA_RIGHT = 'max(16px, var(--safe-area-right, env(safe-area-inset-right, 0px)))';
+const SAFE_AREA_BOTTOM = 'max(20px, var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))';
+// Matches the 80px macOS traffic-light clearance used by ZoomableImageViewer.
+const MAC_TRAFFIC_LIGHT_CLEAR_LEFT =
+  'max(80px, var(--safe-area-left, env(safe-area-inset-left, 0px)))';
 
 const styles = stylex.create({
   root: { display: 'flex', flexDirection: 'column', minHeight: 0, color: colors.label },
@@ -36,16 +45,49 @@ const styles = stylex.create({
   },
   name: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
   location: { flexShrink: 0 },
+  markupHeader: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    paddingBottom: space[2],
+    minWidth: 0,
+  },
+  markupSource: {
+    display: 'flex',
+    flex: '1 1 auto',
+    minWidth: 0,
+    alignItems: 'center',
+    fontSize: '0.8125rem',
+    fontWeight: 500,
+    color: colors.secondaryLabel,
+  },
+  markupPill: {
+    alignItems: 'center',
+    gap: space[1],
+    padding: space[1],
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: `${shadow.popover}, inset 0 0 0 1px ${colors.separator}`,
+  },
+  markupActions: {
+    display: 'inline-flex',
+    flexShrink: 0,
+  },
   preview: { paddingInline: space[3], maxHeight: 'min(32dvh, 280px)', overflow: 'auto' },
   markupPreview: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    flex: '1 1 auto',
+    flex: '1 1 0%',
     minHeight: 0,
     width: '100%',
+    boxSizing: 'border-box',
     overflow: 'hidden',
-    padding: '64px 32px 112px',
+    paddingInline: space[4],
+    paddingBlock: space[2],
   },
   markupRoot: { position: 'relative', width: '100%', height: '100%', minHeight: 0 },
   canvasWrap: {
@@ -53,6 +95,12 @@ const styles = stylex.create({
     width: 'fit-content',
     maxWidth: '100%',
     marginInline: 'auto',
+  },
+  markupCanvasWrap: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    maxHeight: '100%',
   },
   noteEditor: {
     position: 'absolute',
@@ -73,7 +121,14 @@ const styles = stylex.create({
     borderRadius: radius.mini,
   },
   canvasPreview: { cursor: 'default' },
-  markupCanvas: { maxHeight: 'calc(100dvh - 176px)', width: 'auto', objectFit: 'contain' },
+  markupCanvas: {
+    maxHeight: 'calc(100dvh - 196px)',
+    maxWidth: '100%',
+    width: 'auto',
+    height: 'auto',
+    objectFit: 'contain',
+    boxShadow: '0 0 0 1px rgba(255, 255, 255, 0.14)',
+  },
   excerpt: {
     margin: 0,
     paddingLeft: space[2],
@@ -97,57 +152,65 @@ const styles = stylex.create({
     paddingInline: space[3],
     paddingBottom: space[3],
   },
+  markupDock: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    flexShrink: 0,
+    gap: space[2],
+    paddingTop: space[2],
+    paddingLeft: SAFE_AREA_LEFT,
+    paddingRight: SAFE_AREA_RIGHT,
+    paddingBottom: SAFE_AREA_BOTTOM,
+    width: '100%',
+    boxSizing: 'border-box',
+  },
   tools: {
     display: 'flex',
     flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: space[1],
-    position: 'absolute',
-    bottom: 'max(24px, env(safe-area-inset-bottom))',
-    left: '50%',
-    transform: 'translateX(-50%)',
-    width: 'max-content',
-    maxWidth: 'calc(100% - 32px)',
-    padding: space[1],
-    borderRadius: radius.medium,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
+    width: 'fit-content',
+    maxWidth: '100%',
     justifyContent: 'center',
+  },
+  toolDivider: {
+    width: '1px',
+    height: '18px',
+    marginInline: '2px',
+    backgroundColor: colors.separator,
+    flexShrink: 0,
   },
   markList: {
     display: 'flex',
     flexWrap: 'wrap',
     gap: space[1],
     justifyContent: 'center',
-    position: 'absolute',
-    bottom: 'max(72px, calc(env(safe-area-inset-bottom) + 48px))',
-    left: '50%',
-    transform: 'translateX(-50%)',
-    maxWidth: '90%',
-    maxHeight: 80,
-    overflow: 'auto',
+    maxWidth: '100%',
+    maxHeight: 68,
+    overflowY: 'auto',
   },
-  markupFooter: {
-    position: 'absolute',
-    right: 'max(24px, env(safe-area-inset-right))',
-    bottom: {
-      default: 'max(24px, env(safe-area-inset-bottom))',
-      '@media (max-width: 850px)': 'max(76px, calc(env(safe-area-inset-bottom) + 52px))',
-    },
-    paddingInline: space[1],
-    paddingTop: space[1],
-    paddingBottom: space[1],
-    borderRadius: radius.medium,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
+  swatch: {
+    width: 14,
+    height: 14,
+    borderRadius: '50%',
+    display: 'block',
+    boxSizing: 'border-box',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'rgba(255, 255, 255, 0.28)',
   },
-  swatch: { width: 14, height: 14, borderRadius: '50%', display: 'block' },
+  swatchSelected: {
+    boxShadow: `0 0 0 2px ${colors.elevatedBackground}, 0 0 0 3.5px ${colors.label}`,
+  },
   spacer: { flex: '1 1 auto' },
   error: {
     paddingInline: space[3],
     paddingBottom: space[3],
     fontSize: '0.75rem',
     color: colors.destructive,
+  },
+  markupError: {
+    paddingBottom: 0,
+    textAlign: 'center',
   },
 });
 
@@ -169,6 +232,8 @@ export function DocumentSelectionEditor({
   readonly onAdd: (selection: DocumentSelection) => boolean;
 }) {
   const { t } = useTranslation();
+  const fullscreen = useElectronFullscreen();
+  const clearMacTrafficLights = isMacOSElectronRenderer() && !fullscreen;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const [comment, setComment] = useState('');
@@ -276,6 +341,10 @@ export function DocumentSelectionEditor({
       if (alive.current) setBusy(false);
     }
   };
+  const fileName = selection.path.split(/[\\/]/).pop() || selection.path;
+  const editableMarkIndices = marks.flatMap((mark, index) =>
+    mark.tool === 'rectangle' || mark.tool === 'text' ? [index] : []
+  );
   return (
     <section
       onKeyDown={(event) => {
@@ -297,11 +366,45 @@ export function DocumentSelectionEditor({
       {...stylex.props(styles.root, allowMarkup && styles.markupRoot)}
       aria-label={t('sessions.fileViewer.selection.editor', 'Selection annotation')}
     >
-      {!allowMarkup && (
+      {allowMarkup ? (
+        <div
+          {...stylex.props(styles.markupHeader)}
+          style={{
+            paddingTop: clearMacTrafficLights ? '5px' : WINDOW_CAPTION_CLEAR_TOP,
+            paddingLeft: clearMacTrafficLights ? MAC_TRAFFIC_LIGHT_CLEAR_LEFT : SAFE_AREA_LEFT,
+            paddingRight: SAFE_AREA_RIGHT,
+          }}
+        >
+          <div {...stylex.props(styles.markupSource)} title={selection.path}>
+            <span {...stylex.props(styles.name)}>{fileName}</span>
+          </div>
+          <div {...stylex.props(styles.markupPill, styles.markupActions)}>
+            <Button size="mini" variant="ghost" onClick={onCancel} disabled={busy}>
+              {t('common.cancel', 'Cancel')}
+            </Button>
+            <Button size="mini" onClick={() => void add()} disabled={busy}>
+              {t('common.done', 'Done')}
+            </Button>
+            <span aria-hidden="true" {...stylex.props(styles.toolDivider)} />
+            <Tooltip content={t('common.close', 'Close')}>
+              <Button
+                size="mini"
+                variant="ghost"
+                icon
+                aria-label={t('common.close', 'Close')}
+                onClick={onCancel}
+                disabled={busy}
+              >
+                <X size={14} aria-hidden />
+              </Button>
+            </Tooltip>
+          </div>
+        </div>
+      ) : (
         <div {...stylex.props(styles.header)}>
           <div {...stylex.props(styles.source)} title={selection.path}>
             <FileText size={14} aria-hidden />
-            <span {...stylex.props(styles.name)}>{selection.path.split(/[\\/]/).pop()}</span>
+            <span {...stylex.props(styles.name)}>{fileName}</span>
             <span {...stylex.props(styles.location)}>· {selection.location}</span>
           </div>
           <Tooltip content={t('common.cancel', 'Cancel')}>
@@ -320,7 +423,7 @@ export function DocumentSelectionEditor({
       )}
       <div {...stylex.props(allowMarkup ? styles.markupPreview : styles.preview)}>
         {image ? (
-          <div {...stylex.props(styles.canvasWrap)}>
+          <div {...stylex.props(styles.canvasWrap, allowMarkup && styles.markupCanvasWrap)}>
             <canvas
               ref={canvasRef}
               style={allowMarkup ? undefined : { width: image.style.width || image.width }}
@@ -413,132 +516,146 @@ export function DocumentSelectionEditor({
           <pre {...stylex.props(styles.excerpt)}>{selection.text}</pre>
         ) : null}
       </div>
-      {image && allowMarkup ? (
-        <div {...stylex.props(styles.markList)}>
-          {marks.map((mark, index) =>
-            mark.tool === 'rectangle' || mark.tool === 'text' ? (
-              <Button key={index} size="mini" variant="ghost" onClick={() => setEditingMark(index)}>
-                {t('sessions.fileViewer.selection.editMark', 'Annotation {{number}}', {
-                  number: index + 1,
+      {allowMarkup && (image || error) ? (
+        <div {...stylex.props(styles.markupDock)}>
+          {error ? (
+            <div role="alert" {...stylex.props(styles.error, styles.markupError)}>
+              {error}
+            </div>
+          ) : null}
+          {image ? (
+            <>
+              {editableMarkIndices.length > 0 ? (
+                <div {...stylex.props(styles.markList)}>
+                  {editableMarkIndices.map((index) => (
+                    <Button
+                      key={index}
+                      size="mini"
+                      variant="ghost"
+                      onClick={() => setEditingMark(index)}
+                    >
+                      {t('sessions.fileViewer.selection.editMark', 'Annotation {{number}}', {
+                        number: index + 1,
+                      })}
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
+              <div
+                {...stylex.props(styles.markupPill, styles.tools)}
+                role="group"
+                aria-label={t('sessions.fileViewer.selection.tools', 'Markup tools')}
+              >
+                {(['text', 'pen', 'rectangle', 'arrow'] as const).map((value) => {
+                  const label =
+                    value === 'text'
+                      ? t('sessions.fileViewer.selection.textTool', 'Text')
+                      : value === 'pen'
+                        ? t('sessions.fileViewer.selection.pen', 'Pen')
+                        : value === 'rectangle'
+                          ? t('sessions.fileViewer.selection.rectangle', 'Rectangle')
+                          : t('sessions.fileViewer.selection.arrow', 'Arrow');
+                  const Icon =
+                    value === 'text'
+                      ? Type
+                      : value === 'pen'
+                        ? Pencil
+                        : value === 'rectangle'
+                          ? Square
+                          : ArrowUpRight;
+                  return (
+                    <Tooltip key={value} content={label}>
+                      <Button
+                        size="mini"
+                        variant={tool === value ? 'secondary' : 'ghost'}
+                        aria-label={label}
+                        aria-pressed={tool === value}
+                        disabled={busy}
+                        onClick={() => setTool(value)}
+                      >
+                        <Icon size={15} aria-hidden />
+                      </Button>
+                    </Tooltip>
+                  );
                 })}
-              </Button>
-            ) : null
-          )}
-        </div>
-      ) : null}
-      {image && allowMarkup ? (
-        <div
-          {...stylex.props(styles.tools)}
-          role="group"
-          aria-label={t('sessions.fileViewer.selection.tools', 'Markup tools')}
-        >
-          {(['text', 'pen', 'rectangle', 'arrow'] as const).map((value) => {
-            const label =
-              value === 'text'
-                ? t('sessions.fileViewer.selection.textTool', 'Text')
-                : value === 'pen'
-                  ? t('sessions.fileViewer.selection.pen', 'Pen')
-                  : value === 'rectangle'
-                    ? t('sessions.fileViewer.selection.rectangle', 'Rectangle')
-                    : t('sessions.fileViewer.selection.arrow', 'Arrow');
-            const Icon =
-              value === 'text'
-                ? Type
-                : value === 'pen'
-                  ? Pencil
-                  : value === 'rectangle'
-                    ? Square
-                    : ArrowUpRight;
-            return (
-              <Tooltip key={value} content={label}>
-                <Button
-                  size="mini"
-                  variant={tool === value ? 'secondary' : 'ghost'}
-                  aria-label={label}
-                  aria-pressed={tool === value}
-                  disabled={busy}
-                  onClick={() => setTool(value)}
-                >
-                  <Icon size={15} aria-hidden />
-                </Button>
-              </Tooltip>
-            );
-          })}
-          {[
-            [t('sessions.fileViewer.selection.colorCoral', 'Coral'), '#e77958'],
-            [t('sessions.fileViewer.selection.colorRed', 'Red'), '#e25b5b'],
-            [t('sessions.fileViewer.selection.colorYellow', 'Yellow'), '#e9bf62'],
-            [t('sessions.fileViewer.selection.colorWhite', 'White'), '#ffffff'],
-            [t('sessions.fileViewer.selection.colorBlue', 'Blue'), '#6a9eeb'],
-            [t('sessions.fileViewer.selection.colorGreen', 'Green'), '#5ecb91'],
-          ].map(([name, value]) => (
-            <Button
-              key={value}
-              size="mini"
-              variant={color === value ? 'secondary' : 'ghost'}
-              icon
-              aria-label={name}
-              aria-pressed={color === value}
-              disabled={busy}
-              onClick={() => setColor(value)}
-            >
-              <span {...stylex.props(styles.swatch)} style={{ backgroundColor: value }} />
-            </Button>
-          ))}
-          <Tooltip content={t('common.undo', 'Undo')}>
-            <Button
-              size="mini"
-              variant="ghost"
-              icon
-              aria-label={t('common.undo', 'Undo')}
-              disabled={busy || !marks.length}
-              onClick={() => {
-                setEditingMark(null);
-                setMarks((items) => items.slice(0, -1));
-              }}
-            >
-              <Undo2 size={15} aria-hidden />
-            </Button>
-          </Tooltip>
+                <span aria-hidden="true" {...stylex.props(styles.toolDivider)} />
+                {[
+                  [t('sessions.fileViewer.selection.colorCoral', 'Coral'), '#e77958'],
+                  [t('sessions.fileViewer.selection.colorRed', 'Red'), '#e25b5b'],
+                  [t('sessions.fileViewer.selection.colorYellow', 'Yellow'), '#e9bf62'],
+                  [t('sessions.fileViewer.selection.colorWhite', 'White'), '#ffffff'],
+                  [t('sessions.fileViewer.selection.colorBlue', 'Blue'), '#6a9eeb'],
+                  [t('sessions.fileViewer.selection.colorGreen', 'Green'), '#5ecb91'],
+                ].map(([name, value]) => (
+                  <Button
+                    key={value}
+                    size="mini"
+                    variant="ghost"
+                    icon
+                    aria-label={name}
+                    aria-pressed={color === value}
+                    disabled={busy}
+                    onClick={() => setColor(value)}
+                  >
+                    <span
+                      {...stylex.props(styles.swatch, color === value && styles.swatchSelected)}
+                      style={{ backgroundColor: value }}
+                    />
+                  </Button>
+                ))}
+                <span aria-hidden="true" {...stylex.props(styles.toolDivider)} />
+                <Tooltip content={t('common.undo', 'Undo')}>
+                  <Button
+                    size="mini"
+                    variant="ghost"
+                    icon
+                    aria-label={t('common.undo', 'Undo')}
+                    disabled={busy || !marks.length}
+                    onClick={() => {
+                      setEditingMark(null);
+                      setMarks((items) => items.slice(0, -1));
+                    }}
+                  >
+                    <Undo2 size={15} aria-hidden />
+                  </Button>
+                </Tooltip>
+              </div>
+            </>
+          ) : null}
         </div>
       ) : null}
       {!allowMarkup && (
-        <div {...stylex.props(styles.comment)}>
-          <Textarea
-            appearance="bare"
-            resize="none"
-            rows={2}
-            ref={commentRef}
-            aria-label={t('sessions.fileViewer.selection.comment', 'Selection comment')}
-            placeholder={t(
-              'sessions.fileViewer.selection.commentPlaceholder',
-              'Add an optional comment…'
-            )}
-            value={comment}
-            onChange={(event) => setComment(event.target.value)}
-            maxLength={10_000}
-            disabled={busy}
-          />
-        </div>
+        <>
+          <div {...stylex.props(styles.comment)}>
+            <Textarea
+              appearance="bare"
+              resize="none"
+              rows={2}
+              ref={commentRef}
+              aria-label={t('sessions.fileViewer.selection.comment', 'Selection comment')}
+              placeholder={t(
+                'sessions.fileViewer.selection.commentPlaceholder',
+                'Add an optional comment…'
+              )}
+              value={comment}
+              onChange={(event) => setComment(event.target.value)}
+              maxLength={10_000}
+              disabled={busy}
+            />
+          </div>
+          <div {...stylex.props(styles.footer)}>
+            <span {...stylex.props(styles.spacer)} />
+            <Button size="mini" onClick={() => void add()} disabled={busy}>
+              {t('sessions.fileViewer.selection.add', 'Add to chat')}
+            </Button>
+          </div>
+          {error ? (
+            <div role="alert" {...stylex.props(styles.error)}>
+              {error}
+            </div>
+          ) : null}
+        </>
       )}
-      <div {...stylex.props(styles.footer, allowMarkup && styles.markupFooter)}>
-        <span {...stylex.props(styles.spacer)} />
-        {allowMarkup && (
-          <Button size="mini" variant="ghost" onClick={onCancel} disabled={busy}>
-            {t('common.cancel', 'Cancel')}
-          </Button>
-        )}
-        <Button size="mini" onClick={() => void add()} disabled={busy}>
-          {allowMarkup
-            ? t('common.done', 'Done')
-            : t('sessions.fileViewer.selection.add', 'Add to chat')}
-        </Button>
-      </div>
-      {error ? (
-        <div role="alert" {...stylex.props(styles.error)}>
-          {error}
-        </div>
-      ) : null}
     </section>
   );
 }

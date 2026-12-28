@@ -2115,9 +2115,18 @@ impl E2eeRemoteRpcGateway {
                 device: device.clone(),
             })
         });
-        let requester_transport_key_hex = trust
+        let requester_transport_key_hex = match trust
             .resolve_device_transport_key_hex(&request.workspace_id, &requester_device_id)?
-            .unwrap_or_else(|| request.requester_device_id_hex.clone());
+        {
+            Some(key) => key,
+            None if request.method == "machine/agent-config" => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_agent_config_invalid_context",
+                ));
+            }
+            None => request.requester_device_id_hex.clone(),
+        };
         let principal = VerifiedPrincipal::EncryptedMember {
             profile_id: ProfileId::local_default(),
             account_id: device.user_id.clone(),

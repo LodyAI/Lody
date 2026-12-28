@@ -21,6 +21,7 @@ describe('renderBootFailure', () => {
 
   afterEach(() => {
     root.remove();
+    document.documentElement.lang = '';
     window.localStorage.clear();
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -89,8 +90,20 @@ describe('renderBootFailure', () => {
     const page = root.querySelector<HTMLElement>('.lody-boot-failure')!;
     expect(page.dataset.theme).toBe('dark');
     expect(page.getAttribute('lang')).toBe('zh-CN');
+    expect(document.documentElement.lang).toBe('zh-CN');
     expect(root.querySelector('h1')?.textContent).toBe('Lody 窗口停下来了');
     expect(buttons()[0]?.textContent).toBe('重新加载');
+  });
+
+  it('scopes role="alert" to the failure header and omits the Error prefix when name is empty', () => {
+    const localized = new Error('Lody 无法加载主窗口。');
+    localized.name = '';
+    renderBootFailure(root, localized, { surface: 'recovery' });
+
+    const alert = root.querySelector('[role="alert"]');
+    expect(alert?.className).toBe('bf-header');
+    expect(alert?.querySelector('button')).toBeNull();
+    expect(root.querySelector('pre.bf-message')?.textContent).toBe('Lody 无法加载主窗口。');
   });
 
   it.each([

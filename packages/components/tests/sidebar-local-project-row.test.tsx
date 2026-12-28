@@ -98,6 +98,7 @@ describe('sidebar local project row', () => {
     sessionSharingById?: Map<string, SessionSharingState>;
     onRenameSession?: (id: string, title: string) => void;
     pinSectionMenu?: SidebarPinSectionMenu;
+    followingSessionIds?: ReadonlySet<string>;
   }) {
     act(() => {
       root?.render(
@@ -131,6 +132,7 @@ describe('sidebar local project row', () => {
             onArchive={() => undefined}
             onRenameSession={options.onRenameSession}
             pinSectionMenu={options.pinSectionMenu}
+            followingSessionIds={options.followingSessionIds}
             sessionSharingById={options.sessionSharingById}
             collapsedOpenedBySessionIds={{}}
             onToggleOpenedBySessions={() => undefined}
@@ -182,6 +184,29 @@ describe('sidebar local project row', () => {
         /Rename|Archive|Delete/.test(item.textContent ?? '')
       )
     ).toBe(false);
+  });
+
+  it('offers a row its parent places no section of its own', async () => {
+    render({
+      onNavigateProject: () => {},
+      onNewChatInProject: () => {},
+      sessions: [localSession('following-local')],
+      followingSessionIds: new Set(['following-local']),
+      pinSectionMenu: {
+        sections: [{ id: null, name: 'Pinned' }],
+        currentSectionId: undefined,
+        onMove: vi.fn(),
+        labels: { moveToSection: 'Move to Section', newSection: 'New Section…' },
+      },
+    });
+    await act(async () => {
+      container!
+        .querySelector('[data-sidebar-session-id="following-local"]')!
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const menu = document.querySelector('[role="menu"]');
+    expect(menu).not.toBeNull();
+    expect(menu!.textContent).not.toContain('Move to Section');
   });
 
   it('exposes Move to Section on local project rows via right-click and More, and hides it for read-only snoozed rows', async () => {
@@ -523,6 +548,212 @@ describe('sidebar project group row', () => {
     expect(old?.querySelector('button[aria-label="Reorder project"]')).toBeNull();
     act(() => old?.click());
     expect(handlers.onNewInProjectGroup).not.toHaveBeenCalled();
+  });
+});
+
+describe('sidebar repo row menu', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  const repoSession = (overrides: Partial<SessionListRow> = {}): SessionListRow => ({
+    sessionId: 'gh-1',
+    title: 'GitHub session',
+    repoFullName: 'LodyAI/Lody',
+    repoProvider: 'github',
+    branchName: '',
+    latestMessageAt: '2026-10-18T00:00:00.000Z',
+    addedLines: 0,
+    deletedLines: 0,
+    isWorking: false,
+    hasUnreadMessages: false,
+    isOffline: false,
+    isWaitingPermission: false,
+    ...overrides,
+  });
+
+  beforeEach(async () => {
+    await initI18n('en');
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    if (root) act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it('starts a new chat for GitHub and GitLab repos from the repo row menu', async () => {
+    const onNavigateToNewSession = vi.fn();
+    const onViewRepoPullRequests = vi.fn();
+
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[
+            repoSession(),
+            repoSession({
+              sessionId: 'gl-1',
+              title: 'GitLab session',
+              repoFullName: 'group/sub/app',
+              repoProvider: 'gitlab',
+              repoBaseUrl: 'https://gitlab.example.com',
+              machineId: 'machine-1',
+            }),
+          ]}
+          repos={[
+            { repoFullName: 'LodyAI/Lody', collapsed: false },
+            { repoFullName: 'group/sub/app', collapsed: false },
+          ]}
+          onNavigateToNewSession={onNavigateToNewSession}
+          onViewRepoPullRequests={onViewRepoPullRequests}
+        />
+      );
+    });
+
+    const ghMore = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:LodyAI/Lody"] button[aria-label="More actions"]'
+    );
+    expect(ghMore).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => ghMore?.click());
+
+    const ghItems = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(ghItems.map((item) => item.textContent)).toEqual(['New chat', 'View Pull Requests']);
+    expect(document.querySelector('[role="separator"]')).not.toBeNull();
+
+    await act(async () => ghItems[0]?.click());
+    expect(onNavigateToNewSession).toHaveBeenCalledTimes(1);
+    expect(onNavigateToNewSession).toHaveBeenCalledWith({
+      provider: 'github',
+      repoFullName: 'LodyAI/Lody',
+    });
+
+    const glMore = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:group/sub/app"] button[aria-label="More actions"]'
+    );
+    expect(glMore).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => glMore?.click());
+
+    const glNewChat = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === 'New chat'
+    );
+    expect(glNewChat).toBeDefined();
+    await act(async () => glNewChat?.click());
+    expect(onNavigateToNewSession).toHaveBeenCalledTimes(2);
+    expect(onNavigateToNewSession).toHaveBeenLastCalledWith({
+      provider: 'gitlab',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://gitlab.example.com',
+        repoPath: 'group/sub/app',
+      },
+      machineId: 'machine-1',
+    });
+  });
+
+  it('keeps the repo menu reachable without a trailing separator when New chat is the only action', async () => {
+    const onNavigateToNewSession = vi.fn();
+
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[repoSession()]}
+          repos={[{ repoFullName: 'LodyAI/Lody', collapsed: false }]}
+          onNavigateToNewSession={onNavigateToNewSession}
+        />
+      );
+    });
+
+    const more = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:LodyAI/Lody"] button[aria-label="More actions"]'
+    );
+    expect(more).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => more?.click());
+
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(items.map((item) => item.textContent)).toEqual(['New chat']);
+    expect(document.querySelector('[role="separator"]')).toBeNull();
+  });
+
+  it('offers an inline hover New chat button beside More actions without double-activating the row', () => {
+    const onNavigateToNewSession = vi.fn();
+
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[repoSession()]}
+          repos={[{ repoFullName: 'LodyAI/Lody', collapsed: false }]}
+          onNavigateToNewSession={onNavigateToNewSession}
+          onViewRepoPullRequests={vi.fn()}
+        />
+      );
+    });
+
+    const newChatButton = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:LodyAI/Lody"] button[aria-label="New chat"]'
+    );
+    expect(newChatButton).toBeInstanceOf(HTMLButtonElement);
+
+    act(() => newChatButton?.click());
+    expect(onNavigateToNewSession).toHaveBeenCalledTimes(1);
+    expect(onNavigateToNewSession).toHaveBeenCalledWith({
+      provider: 'github',
+      repoFullName: 'LodyAI/Lody',
+    });
+  });
+
+  it('does not let headerRow keydown hijack Enter or Space on nested repo header buttons', () => {
+    const onNew = vi.fn();
+    const onToggleRepoCollapsed = vi.fn();
+
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[repoSession()]}
+          repos={[{ repoFullName: 'LodyAI/Lody', collapsed: false }]}
+          onNew={onNew}
+          onToggleRepoCollapsed={onToggleRepoCollapsed}
+        />
+      );
+    });
+
+    const newChatButton = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:LodyAI/Lody"] button[aria-label="New chat"]'
+    )!;
+    const enterEvent = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    const spaceEvent = new KeyboardEvent('keydown', {
+      key: ' ',
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      newChatButton.dispatchEvent(enterEvent);
+      newChatButton.dispatchEvent(spaceEvent);
+    });
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(spaceEvent.defaultPrevented).toBe(false);
+    expect(onToggleRepoCollapsed).not.toHaveBeenCalled();
   });
 });
 

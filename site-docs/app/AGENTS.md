@@ -9,8 +9,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   use marketing-shell.css for their header light, surfaces and reading
   widths. Keep touch backdrop blur limited to the closed navigation bar.
 - reading-theme.css maps the shared palette onto Fumadocs. Keep the desktop
-  sidebar and table of contents below the site navigation. On mobile, search,
-  the drawer and the section picker share a row. Test anchor offsets in both.
+  sidebar and table of contents below the site navigation. On mobile, search and
+  the drawer share a row with the Docs link. Test anchor offsets in both.
 - `landing-first-paint.css` owns the homepage theme, navigation overrides, hero,
   responsive picture and download links. `landing-home.css` covers the story,
   promo strip, closing section and landing footer. Pricing uses `pricing.css`.

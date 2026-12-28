@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { Spinner } from '@lody/ui/spinner';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import type { AvatarKind } from '@lody/shared';
 import type { AvatarCropArea } from '@/lib/avatar-crop';
@@ -26,7 +25,8 @@ interface AvatarCropDialogProps {
   kind: AvatarKind;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onConfirm: (file: File, crop: AvatarCropArea) => Promise<boolean>;
+  /** Crops and uploads in the background; the dialog has already closed. */
+  onConfirm: (file: File, crop: AvatarCropArea) => void;
 }
 
 /** The square crop surface shared by user and workspace avatar uploads. */
@@ -40,7 +40,6 @@ export function AvatarCropDialog({
   const { t } = useTranslation();
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [cropAreaPixels, setCropAreaPixels] = useState<AvatarCropArea | null>(null);
-  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     if (!file) {
@@ -60,21 +59,15 @@ export function AvatarCropDialog({
     setCropAreaPixels(null);
   }, [file, open]);
 
-  const handleConfirm = async () => {
-    if (!file || !cropAreaPixels || isSaving) return;
-    setIsSaving(true);
-    try {
-      const saved = await onConfirm(file, cropAreaPixels);
-      if (saved) onOpenChange(false);
-    } finally {
-      setIsSaving(false);
-    }
+  const handleConfirm = () => {
+    if (!file || !cropAreaPixels) return;
+    onOpenChange(false);
+    onConfirm(file, cropAreaPixels);
   };
 
   return (
-    <Dialog.Root open={open} onOpenChange={isSaving ? undefined : onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content
-        closeButton={!isSaving}
         closeLabel={t('settings.avatar.crop.close')}
         {...stylex.props(styles.content)}
       >
@@ -93,11 +86,10 @@ export function AvatarCropDialog({
           ) : null}
         </div>
         <Dialog.Footer>
-          <Dialog.Close render={<Button variant="secondary" disabled={isSaving} />}>
+          <Dialog.Close render={<Button variant="secondary" />}>
             {t('settings.avatar.crop.cancel')}
           </Dialog.Close>
-          <Button disabled={!cropAreaPixels || isSaving} onClick={() => void handleConfirm()}>
-            {isSaving ? <Spinner size="small" label={null} /> : null}
+          <Button disabled={!cropAreaPixels} onClick={handleConfirm}>
             {t('settings.avatar.crop.confirm')}
           </Button>
         </Dialog.Footer>

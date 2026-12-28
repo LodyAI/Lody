@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useEffect, useRef, useState } from 'react';
+import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
 import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
@@ -32,8 +33,6 @@ export interface E2eeLostAccessProps {
   onBackToWorkspaces: () => void;
   /** The workspace is no longer on this account: go somewhere usable. */
   onRemoved: () => void;
-  /** A removal is waiting for the server: the caller keeps the surface open. */
-  onBusyChange?: (busy: boolean) => void;
 }
 
 type Step = 'restore' | 'lost' | 'confirm';
@@ -120,7 +119,6 @@ export function E2eeLostAccess(props: E2eeLostAccessProps) {
         onCancel={() => setStep('lost')}
         onLeaveInstead={() => setKind('leave')}
         onRemoved={props.onRemoved}
-        {...(props.onBusyChange ? { onBusyChange: props.onBusyChange } : {})}
       />
     );
 
@@ -209,7 +207,6 @@ function RemovalConfirm({
   onCancel,
   onLeaveInstead,
   onRemoved,
-  onBusyChange,
 }: {
   kind: 'delete' | 'leave';
   workspaceId: string;
@@ -218,18 +215,11 @@ function RemovalConfirm({
   onCancel: () => void;
   onLeaveInstead: () => void;
   onRemoved: () => void;
-  onBusyChange?: (busy: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [typed, setTyped] = useState('');
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
-  const busyRef = useRef(onBusyChange);
-  busyRef.current = onBusyChange;
   const submitting = phase.kind === 'submitting';
-  useEffect(() => {
-    busyRef.current?.(submitting);
-  }, [submitting]);
-  useEffect(() => () => busyRef.current?.(false), []);
   const live = useRef(true);
   const attempt = useRef(0);
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
@@ -244,19 +234,44 @@ function RemovalConfirm({
       clearTimers();
     };
   }, []);
-  const removed = () => {
-    clearTimers();
-    setPhase({ kind: 'removed' });
-    // A confirmed removal stands even if refreshing the list fails afterwards.
+  // A confirmed removal stands even if refreshing the list fails afterwards.
+  const refreshList = () => {
     try {
       removal.refresh();
     } catch (error) {
       console.warn('Workspace list refresh failed', error);
     }
   };
+  const removed = () => {
+    clearTimers();
+    setPhase({ kind: 'removed' });
+    refreshList();
+  };
+  /** The dialog is gone, so nothing but a toast can say it worked. */
+  const removedAfterClose = () => {
+    toast.success(
+      t(kind === 'delete' ? 'e2ee.lostAccess.deleted' : 'e2ee.lostAccess.left', {
+        workspace: workspaceName,
+      })
+    );
+    refreshList();
+  };
   /** The workspace list settles an unanswered or failed request. */
   const reconcile = async (own: number, refusal: ReturnType<typeof workspaceRemovalRefusal>) => {
     const listed = await removal.listed(workspaceId);
+    if (!live.current && attempt.current === own) {
+      if (listed === false) removedAfterClose();
+      else
+        toast.error(
+          t(
+            refusal
+              ? refusal.reason === 'billing'
+                ? 'e2ee.lostAccess.refused.billing'
+                : 'e2ee.lostAccess.refused.other'
+              : 'e2ee.lostAccess.unknown'
+          )
+        );
+    }
     if (!live.current || attempt.current !== own) return;
     if (listed === false) return removed();
     clearTimers();
@@ -278,9 +293,10 @@ function RemovalConfirm({
       () => {
         // A late success is still the truth, even after the page reported unknown.
         if (live.current) removed();
+        else removedAfterClose();
       },
       (error: unknown) => {
-        if (!live.current || attempt.current !== own) return;
+        if (attempt.current !== own) return;
         void reconcile(own, workspaceRemovalRefusal(error));
       }
     );
@@ -394,7 +410,7 @@ function RemovalConfirm({
             </Button>
           )}
         <div {...stylex.props(styles.end)}>
-          <Button variant="secondary" disabled={submitting} onClick={onCancel}>
+          <Button variant="secondary" onClick={onCancel}>
             {t('common.cancel')}
           </Button>
           <Button
@@ -433,7 +449,7 @@ export function E2eeLostAccessEntry({
   entryLabel,
   entryVariant = 'secondary',
   ...props
-}: Omit<E2eeLostAccessProps, 'onBusyChange'> & {
+}: E2eeLostAccessProps & {
   disabled?: boolean;
   onOpenChange?: (open: boolean) => void;
   entryLabel?: string;
@@ -441,10 +457,7 @@ export function E2eeLostAccessEntry({
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const busy = useRef(false);
   const change = (next: boolean) => {
-    // An unanswered removal keeps the dialog: its result must reach the person.
-    if (!next && busy.current) return;
     setOpen(next);
     onOpenChange?.(next);
   };
@@ -476,9 +489,6 @@ export function E2eeLostAccessEntry({
                   },
                 }
               : {})}
-            onBusyChange={(value) => {
-              busy.current = value;
-            }}
           />
         </Dialog.Content>
       </Dialog.Root>

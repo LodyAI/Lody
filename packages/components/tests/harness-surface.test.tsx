@@ -16,12 +16,15 @@ import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/
 
 import { __agentConfigs } from '../src/atoms/agents';
 import { LodyAgentSpotlightDialog } from '../src/components/feature-spotlight';
+import { Harness } from '../src/components/harness';
+import { firstGrapheme } from '../src/components/harness/catalog';
+import { machineToDevice } from '../src/components/harness/machines';
 import {
+  formatLocalizedMirrorAge,
   ModelsPanel,
   PermissionsPanel,
   PluginsPanel,
   ProvidersPanel,
-  ToolsPanel,
 } from '../src/components/harness/panels';
 import { Settings } from '../src/components/harness/settings';
 import {
@@ -51,6 +54,9 @@ const agentStore = vi.hoisted(() => ({
 }));
 const machine = vi.hoisted(() => ({
   supportsEdit: true,
+  supportsAuthMode: true,
+  supportsEndpoints: true,
+  supportsLocalProviders: true,
   discovered: [] as Array<{
     selector: string;
     providerId: string;
@@ -58,6 +64,15 @@ const machine = vi.hoisted(() => ({
     displayName: string;
   }>,
   hostPatches: [] as Array<Record<string, unknown>>,
+  createdEndpoints: [] as Array<Record<string, unknown>>,
+  endpointOverrides: [] as Array<{
+    providerId: string;
+    apiType?: string;
+    baseUrl?: string;
+    action: 'set' | 'reset';
+  }>,
+  localScans: 0,
+  disconnectGate: null as null | (() => Promise<void>),
 }));
 const mockSorbet = vi.hoisted(() => {
   const listeners = new Set<() => void>();
@@ -69,6 +84,11 @@ const mockSorbet = vi.hoisted(() => {
     models: [],
     authenticationMethods: [],
     authenticationStatus: 'ready',
+    configurableEndpoints: [],
+    localProbeResults: [],
+    localProbeScanning: false,
+    credentialsFetching: false,
+    modelsFetching: false,
   });
   const initialHost = (): Omit<SorbetHostSettingsState, 'update' | 'retry'> => ({
     settings: null,
@@ -77,7 +97,6 @@ const mockSorbet = vi.hoisted(() => {
     feedbackSupported: false,
     clearSupported: false,
     localeSupported: false,
-    toolsSupported: false,
     saving: false,
   });
   let sorbetState: SorbetState = initialSorbet();
@@ -114,7 +133,6 @@ const mockSorbet = vi.hoisted(() => {
         feedbackSupported?: boolean;
         clearSupported?: boolean;
         localeSupported?: boolean;
-        toolsSupported?: boolean;
       }
     ) => {
       hostState = {
@@ -125,7 +143,6 @@ const mockSorbet = vi.hoisted(() => {
           options?.feedbackSupported ?? (supported && settings?.harnessFeedback !== undefined),
         clearSupported: options?.clearSupported ?? false,
         localeSupported: options?.localeSupported ?? false,
-        toolsSupported: options?.toolsSupported ?? false,
         saving: false,
       };
       notify();
@@ -135,11 +152,25 @@ const mockSorbet = vi.hoisted(() => {
 
 vi.mock('../src/components/harness/sorbet', () => {
   const actions = {
-    disconnect: async () => {},
-    createEndpoint: async () => '',
+    disconnect: async () => {
+      if (machine.disconnectGate) await machine.disconnectGate();
+    },
+    createEndpoint: async (endpoint: Record<string, unknown>) => {
+      machine.createdEndpoints.push(endpoint);
+      return 'created-endpoint-1';
+    },
     checkEndpoint: async () => undefined,
     reloadMethods: async () => {},
     deleteEndpoint: async () => {},
+    setProviderEndpoint: async (providerId: string, apiType: string, baseUrl: string) => {
+      machine.endpointOverrides.push({ providerId, apiType, baseUrl, action: 'set' });
+    },
+    resetProviderEndpoint: async (providerId: string) => {
+      machine.endpointOverrides.push({ providerId, action: 'reset' });
+    },
+    scanLocalProviders: async () => {
+      machine.localScans += 1;
+    },
     refresh: async (providerId?: string) => {
       const state = mockSorbet.getState();
       mockSorbet.applyRemote({
@@ -171,10 +202,18 @@ vi.mock('../src/components/harness/sorbet', () => {
     },
   };
   return {
+    SorbetBridge: ({ children }: { children: React.ReactNode }) => children,
     useSorbetTarget: () => null,
-    useSorbetManagementTarget: () => null,
+    useSorbetManagementTarget: () => ({
+      machineId: 'machine-a',
+      configId: 'cfg-sorbet',
+      config: { id: 'cfg-sorbet', cliType: 'builtin', agentType: 'sorbet' },
+    }),
     useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
     supportsSorbetEndpointEdit: () => machine.supportsEdit,
+    supportsSorbetProviderAuthMode: () => machine.supportsAuthMode,
+    supportsSorbetProviderEndpoints: () => machine.supportsEndpoints,
+    supportsSorbetLocalProviders: () => machine.supportsLocalProviders,
     useSorbetState: () =>
       useSyncExternalStore(mockSorbet.subscribe, mockSorbet.getState, mockSorbet.getState),
     useSorbetHostSettings: () => {
@@ -1078,11 +1117,162 @@ describe('harness providers page: custom endpoints', () => {
     expect(container.textContent).toContain('Anthropic (Claude Pro/Max)');
   });
 
+  it('shows a small row spinner while credentials or signed-in models are syncing, without duplicating the disconnect button spinner', async () => {
+    await initI18n('en');
+    const disconnectDeferred = Promise.withResolvers<void>();
+    machine.disconnectGate = () => disconnectDeferred.promise;
+    try {
+      act(() =>
+        mockSorbet.applyRemote({
+          status: 'ready',
+          authenticationStatus: 'ready',
+          credentialsFetching: false,
+          modelsFetching: false,
+          authenticationMethods: [
+            {
+              id: 'sorbet:openai-codex:oauth',
+              providerId: 'openai-codex',
+              providerName: 'OpenAI Codex',
+              type: 'oauth',
+              name: 'OpenAI (ChatGPT Plus/Pro)',
+              isCustom: false,
+            },
+            {
+              id: 'sorbet:anthropic:oauth',
+              providerId: 'anthropic',
+              providerName: 'Anthropic',
+              type: 'oauth',
+              name: 'Anthropic (Claude Pro/Max)',
+              isCustom: false,
+            },
+          ],
+          credentials: {
+            'openai-codex': {
+              provider: 'openai-codex',
+              method: 'oauth',
+              account: 'Signed in',
+              addedAt: 1,
+            },
+          },
+          models: [],
+        })
+      );
+      await render();
+
+      const rowFor = (name: string) =>
+        [...container.querySelectorAll<HTMLElement>('[aria-busy], div')].find(
+          (el) =>
+            el.querySelector(':scope > div > div > div')?.textContent?.includes(name) &&
+            el.querySelectorAll('button').length > 0 &&
+            !el.parentElement
+              ?.querySelector(':scope > div > div > div')
+              ?.textContent?.includes(name)
+        );
+      const codexRow = () =>
+        [...container.querySelectorAll<HTMLElement>('div')].find(
+          (el) => el.hasAttribute('aria-busy') && el.textContent?.includes('OpenAI Codex')
+        ) ?? rowFor('OpenAI Codex');
+      const anthropicRow = () =>
+        [...container.querySelectorAll<HTMLElement>('div')].find(
+          (el) => el.hasAttribute('aria-busy') && el.textContent?.includes('Anthropic')
+        ) ?? rowFor('Anthropic');
+
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(0);
+
+      // Credentials syncing: every provider row shows a spinner and marks itself busy.
+      act(() => mockSorbet.applyRemote({ credentialsFetching: true }));
+      expect(container.querySelectorAll('[aria-busy="true"]').length).toBeGreaterThanOrEqual(2);
+      expect(container.querySelectorAll('[data-slot="spinner"]').length).toBeGreaterThanOrEqual(2);
+
+      // Only models syncing: signed-in OpenAI Codex shows a spinner; unconnected Anthropic does not.
+      act(() => mockSorbet.applyRemote({ credentialsFetching: false, modelsFetching: true }));
+      expect(codexRow()?.getAttribute('aria-busy')).toBe('true');
+      expect(codexRow()?.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+      expect(anthropicRow()?.getAttribute('aria-busy')).toBeNull();
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+
+      // During disconnect confirmation, keep only the Disconnect button spinner rather than doubling up.
+      await act(async () => {
+        button('Disconnect OpenAI Codex')?.click();
+      });
+      await act(async () => {
+        button('Disconnect')?.click();
+      });
+      expect(codexRow()?.getAttribute('aria-busy')).toBe('true');
+      expect(codexRow()?.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+      expect(button('Disconnect')?.querySelector('[data-slot="spinner"]')).not.toBeNull();
+
+      await act(async () => {
+        disconnectDeferred.resolve();
+        await disconnectDeferred.promise;
+      });
+      act(() => mockSorbet.applyRemote({ credentialsFetching: false, modelsFetching: false }));
+      expect(container.querySelectorAll('[aria-busy="true"]')).toHaveLength(0);
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(0);
+    } finally {
+      machine.disconnectGate = null;
+      disconnectDeferred.resolve();
+    }
+  });
+
   it('offers no edit on a daemon without endpoint updates', async () => {
     machine.supportsEdit = false;
     await render();
     expect(button('Edit Magpie Gateway')).toBeNull();
     expect(button('Refresh models for Magpie Gateway')).not.toBeNull();
+  });
+
+  it('extracts full emoji grapheme marks, handles empty endpoint/model names, localizes protocol badges, and guards NaN mirror timestamps', async () => {
+    expect(firstGrapheme('🚀', 'E')).toBe('🚀');
+    expect(firstGrapheme('🤖 Local vLLM', 'E')).toBe('🤖');
+    expect(firstGrapheme('👨‍👩‍👧‍👦 Family Cluster', 'E')).toBe('👨‍👩‍👧‍👦');
+    expect(firstGrapheme('   ', 'E')).toBe('E');
+
+    await initI18n('zh_CN');
+    expect(formatLocalizedMirrorAge(Number.NaN, (key, fallback) => String(fallback ?? key))).toBe(
+      ''
+    );
+
+    mockSorbet.applyRemote({
+      status: 'mirrored',
+      mirroredAt: Number.NaN,
+      credentials: {},
+      customs: [
+        {
+          id: 'emoji-gw',
+          name: '🚀 生产网关',
+          protocol: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:8000/v1',
+          models: [
+            { id: 'qwen-coder', name: '' },
+            { id: '', name: '   ' },
+          ],
+        },
+        {
+          id: 'unnamed-gw',
+          name: '   ',
+          protocol: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:9000/v1',
+          models: [],
+        },
+      ],
+      models: [],
+    });
+    await render();
+
+    const text = container.textContent ?? '';
+    expect(text).not.toContain('NaN');
+    expect(text).not.toContain('\uFFFD');
+    expect(text).toContain('🚀');
+    expect(text).toContain('未命名端点');
+    expect(text).toContain('OpenAI Chat');
+    expect(text).not.toContain('OpenAI · Completions');
+    expect(text).toContain('qwen-coder');
+    // The completely empty model ({ id: '', name: '   ' }) is skipped rather than rendering a blank chip.
+    const chips = [...container.querySelectorAll('span[title]')].filter(
+      (el) => el.getAttribute('title') === 'qwen-coder'
+    );
+    expect(chips).toHaveLength(1);
   });
 });
 
@@ -1101,7 +1291,17 @@ describe('harness permissions and plugins pages', () => {
     agentStore.refused.clear();
     mcp.machineDefaults.clear();
     mcp.lastMachineId = null;
-    deviceRows.rows.length = 1;
+    deviceRows.rows = [
+      {
+        id: 'machine-a',
+        name: 'MyMac',
+        kind: 'laptop',
+        status: 'online',
+        os: 'macOS',
+        host: 'MyMac.local',
+        version: '0.76.0',
+      },
+    ];
     capabilities.current = {
       status: 'ready',
       models: [],
@@ -1367,6 +1567,7 @@ describe('harness permissions and plugins pages', () => {
     for (const tab of ['提供方', '模型', '插件', '权限', '设备', '支持']) {
       expect(text).toContain(tab);
     }
+    expect(text).not.toContain('工具');
     expect(text).toContain('订阅账号');
     expect(text).toContain('自定义网关');
     expect(text).toContain('凭据仅保存在所选设备的 Lody Agent 本地存储中');
@@ -1421,7 +1622,7 @@ describe('harness permissions and plugins pages', () => {
     expect(opened).toBe(false);
   });
 
-  it('defaults PermissionsPanel sandbox to workspace-write + open and edits allowedDomains and approvalReviewer', async () => {
+  it('hides File access, keeps Network on ask/smart, hides Network on Full access, and edits allowedDomains and approvalReviewer', async () => {
     await initI18n('en');
     machine.hostPatches.length = 0;
     capabilities.current = {
@@ -1448,7 +1649,8 @@ describe('harness permissions and plugins pages', () => {
     });
 
     const text = container.textContent ?? '';
-    expect(text).toContain('Read & write');
+    expect(text).not.toContain('File access');
+    expect(text).not.toContain('Read & write');
     expect(text).toContain('Open');
     expect(text).toContain('Reviewer model');
     expect(text).toContain('Claude Haiku 4.5');
@@ -1477,6 +1679,22 @@ describe('harness permissions and plugins pages', () => {
         true
       );
     });
+    expect(container.textContent).toContain('Allowed domains');
+    expect(container.textContent).toContain('api.github.com');
+
+    // Full access disables sandboxing, so Network and Allowed domains are hidden
+    // without clearing the machine's saved network settings.
+    await act(async () => {
+      card('Full access').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).toBeNull();
+    expect(container.textContent).not.toContain('Allowed domains');
+    expect(container.textContent).not.toContain('api.github.com');
+
+    await act(async () => {
+      card('Automatic review').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).not.toBeNull();
     expect(container.textContent).toContain('Allowed domains');
     expect(container.textContent).toContain('api.github.com');
 
@@ -1514,71 +1732,392 @@ describe('harness permissions and plugins pages', () => {
     });
   });
 
-  it('shows the tool execution policy and patches it without dropping other policy fields', async () => {
+  it('does not render an empty settings card in Full access when no reviewer model is saved', async () => {
     await initI18n('en');
-    machine.hostPatches.length = 0;
+    capabilities.current = { status: 'ready', models: [] };
     harness.select('machine-a');
-    mockSorbet.applyHostSettings(
-      {
-        tools: {
-          read: { maxLines: 123 },
-          edit: { mode: 'anchored', tagWidthBits: 24 },
-        },
-      },
-      true,
-      { toolsSupported: true }
-    );
+    mockSorbet.applyHostSettings({ network: { mode: 'open' } }, true);
 
     await act(async () => {
-      root.render(<ToolsPanel />);
+      root.render(<PermissionsPanel />);
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).not.toBeNull();
+
+    await act(async () => {
+      card('Full access').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).toBeNull();
+    expect(container.querySelector('[role="radiogroup"][aria-label="File access"]')).toBeNull();
+    // Only the autonomy radiogroup remains — no empty rows card underneath.
+    expect(container.querySelectorAll('[role="radiogroup"]')).toHaveLength(1);
+    const panelChildren = container.firstElementChild?.children ?? [];
+    expect(panelChildren).toHaveLength(2);
+  });
+
+  it('renders local runtimes & gateways separately from custom endpoints and connects detected loopback gateways', async () => {
+    await initI18n('en');
+    machine.createdEndpoints.length = 0;
+    machine.localScans = 0;
+    harness.select('machine-a');
+    mockSorbet.applyRemote({
+      customs: [
+        {
+          id: 'local-ollama-1',
+          name: 'Ollama',
+          protocol: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          authMode: 'none',
+          kind: 'local',
+          presetId: 'ollama',
+          models: [{ id: 'qwen2.5:14b' }],
+        },
+        {
+          id: 'remote-gw-1',
+          name: 'Remote Relay',
+          protocol: 'anthropic-messages',
+          baseUrl: 'https://relay.example.com',
+          authMode: 'api_key',
+          kind: 'custom',
+          models: [],
+        },
+      ],
+      localProbeResults: [
+        {
+          presetId: 'magpie',
+          name: 'Magpie',
+          category: 'gateway',
+          defaultProtocol: 'openai-responses',
+          defaultBaseUrl: 'http://127.0.0.1:3425/v1',
+          protocolOptions: [
+            { protocol: 'openai-responses', baseUrl: 'http://127.0.0.1:3425/v1' },
+            { protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1:3425' },
+          ],
+          defaultAuthMode: 'optional',
+          status: 'online',
+          discoveredModelCount: 3,
+        },
+        {
+          presetId: 'litellm',
+          name: 'LiteLLM Proxy',
+          category: 'gateway',
+          defaultProtocol: 'openai-completions',
+          defaultBaseUrl: 'http://127.0.0.1:4000/v1',
+          protocolOptions: [
+            { protocol: 'openai-completions', baseUrl: 'http://127.0.0.1:4000/v1' },
+          ],
+          defaultAuthMode: 'optional',
+          status: 'requires_auth',
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<ProvidersPanel />);
     });
 
     const text = container.textContent ?? '';
-    expect(text).toContain('Reading');
-    expect(text).toContain('Edit mode');
-    expect(text).toContain('Anchored');
+    expect(text).toContain('Local runtimes & gateways');
+    expect(text).toContain('No key needed');
+    expect(text).toContain('Running · 3 models');
+    expect(text).toContain('Running · API key required');
+    // Ollama must appear once (only under Local, never duplicated under Custom).
+    expect(text.match(/http:\/\/127\.0\.0\.1:11434\/v1/g)).toHaveLength(1);
 
-    const exact = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'Exact text'
+    const connectButtons = Array.from(container.querySelectorAll('button')).filter(
+      (button) => button.textContent?.trim() === 'Connect'
     );
-    expect(exact).toBeDefined();
+    expect(connectButtons.length).toBeGreaterThanOrEqual(2);
     await act(async () => {
-      exact?.click();
+      connectButtons[0]?.click();
     });
-    expect(machine.hostPatches.at(-1)).toEqual({
-      tools: {
-        read: { maxLines: 123 },
-        edit: { mode: 'exact', tagWidthBits: 24 },
-      },
+    expect(machine.createdEndpoints[0]).toMatchObject({
+      name: 'Magpie',
+      protocol: 'openai-responses',
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      authMode: 'optional',
+      kind: 'local',
+      presetId: 'magpie',
     });
 
-    const seenLines = container.querySelector<HTMLButtonElement>(
-      '[role="switch"][aria-label="Seen-lines guard"]'
-    );
-    expect(seenLines).not.toBeNull();
+    // LiteLLM detected with requires_auth should connect with authMode: 'api_key'.
     await act(async () => {
-      seenLines?.click();
+      connectButtons[1]?.click();
     });
-    expect(machine.hostPatches.at(-1)).toEqual({
-      tools: {
-        read: { maxLines: 123 },
-        edit: { mode: 'anchored', tagWidthBits: 24, seenLines: { enabled: false } },
-      },
+    expect(machine.createdEndpoints[1]).toMatchObject({
+      name: 'LiteLLM Proxy',
+      authMode: 'api_key',
+      kind: 'local',
+      presetId: 'litellm',
+    });
+
+    // After connecting Magpie under openai-responses, Magpie stays detected for its
+    // remaining anthropic-messages protocol option so the user can add a second row.
+    mockSorbet.applyRemote({
+      customs: [
+        ...mockSorbet.getState().customs,
+        {
+          id: 'local-magpie-openai',
+          name: 'Magpie',
+          protocol: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:3425/v1',
+          authMode: 'optional',
+          kind: 'local',
+          presetId: 'magpie',
+          models: [],
+        },
+      ],
+    });
+    await act(async () => {
+      root.render(<ProvidersPanel />);
+    });
+    expect(container.textContent).toContain('http://127.0.0.1:3425');
+  });
+
+  it('keeps overridden OAuth-only official providers visible and allows restoring even when overridden flag is omitted', async () => {
+    await initI18n('en');
+    machine.endpointOverrides.length = 0;
+    harness.select('machine-a');
+    mockSorbet.applyRemote({
+      authenticationMethods: [],
+      configurableEndpoints: [
+        {
+          providerId: 'openai-codex',
+          supported: ['openai'],
+          required: false,
+          current: { apiType: 'openai', baseUrl: 'http://127.0.0.1:8317/v1' },
+          overridden: true,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<ProvidersPanel />);
+    });
+
+    expect(container.textContent).toContain('openai-codex');
+    expect(container.textContent).toContain('http://127.0.0.1:8317/v1');
+    const overrideBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Custom gateway URL for openai-codex"]'
+    );
+    expect(overrideBtn).not.toBeNull();
+  });
+
+  it('supports inline official provider endpoint override and restore', async () => {
+    await initI18n('en');
+    machine.endpointOverrides.length = 0;
+    harness.select('machine-a');
+    mockSorbet.applyRemote({
+      authenticationMethods: [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Claude Pro/Max',
+          isCustom: false,
+        },
+      ],
+      configurableEndpoints: [
+        {
+          providerId: 'anthropic',
+          supported: ['anthropic'],
+          required: false,
+          current: { apiType: 'anthropic', baseUrl: 'http://127.0.0.1:3425' },
+          defaultConfiguration: { apiType: 'anthropic', baseUrl: 'https://api.anthropic.com' },
+          overridden: true,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<ProvidersPanel />);
+    });
+
+    expect(container.textContent).toContain('Custom gateway');
+    expect(container.textContent).toContain('http://127.0.0.1:3425');
+
+    const overrideBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Custom gateway URL for Anthropic"]'
+    );
+    expect(overrideBtn).not.toBeNull();
+    await act(async () => {
+      overrideBtn?.click();
+    });
+
+    const resetBtn = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Restore official URL'
+    );
+    expect(resetBtn).toBeDefined();
+    await act(async () => {
+      resetBtn?.click();
+    });
+    expect(machine.endpointOverrides.at(-1)).toEqual({
+      providerId: 'anthropic',
+      action: 'reset',
     });
   });
 
-  it('marks the tool policy unsupported on machines without Host settings v5', async () => {
+  it('supports ARIA APG roving tabIndex and arrow-key navigation on Autonomy and Segmented radiogroups', async () => {
     await initI18n('en');
-    machine.hostPatches.length = 0;
-    harness.select('machine-a');
-    mockSorbet.applyHostSettings({}, true, { toolsSupported: false });
-
+    mockSorbet.applyHostSettings({ sandboxMode: 'workspace-write' }, true);
     await act(async () => {
-      root.render(<ToolsPanel />);
+      root.render(<PermissionsPanel />);
     });
 
-    expect(container.textContent).toContain('Not supported by Lody Agent yet');
-    const editMode = container.querySelector('[role="radiogroup"][aria-label="Edit mode"]');
-    expect(editMode?.getAttribute('aria-disabled')).toBe('true');
+    const autonomyGroup = container.querySelector('[role="radiogroup"][aria-label="Autonomy"]')!;
+    const autonomyRadios = [...autonomyGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(autonomyRadios.map((r) => r.tabIndex)).toEqual([0, -1, -1]);
+
+    await act(async () => {
+      autonomyRadios[0]!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })
+      );
+    });
+    expect(autonomyRadios[1]!.getAttribute('aria-checked')).toBe('true');
+    expect(document.activeElement).toBe(autonomyRadios[1]);
+
+    const networkGroup = container.querySelector('[role="radiogroup"][aria-label="Network"]')!;
+    const networkRadios = [...networkGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    // 'open' (index 1) is active, so it owns tabIndex=0
+    expect(networkRadios.map((r) => r.tabIndex)).toEqual([-1, 0]);
+    await act(async () => {
+      networkRadios[1]!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true })
+      );
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      network: { mode: 'allowlist', allowLocalBinding: true },
+    });
+    expect(document.activeElement).toBe(networkRadios[0]);
+  });
+
+  it('exposes WCAG 2.2 Pause/Play control, tablist semantics, device aria-pressed, and keyboard OpenAI toggle in Spotlight', async () => {
+    await initI18n('en');
+    await act(async () => {
+      root.render(
+        <LodyAgentSpotlightDialog open={true} onOpenChange={() => {}} onConfigure={() => {}} />
+      );
+    });
+
+    const dialog = document.body.querySelector('[data-lody-dialog-content]')!;
+    const pauseBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Pause preview"], button[aria-label="Play preview"]'
+    );
+    expect(pauseBtn).not.toBeNull();
+    const initialPressed = pauseBtn!.getAttribute('aria-pressed');
+    await act(async () => {
+      pauseBtn!.click();
+    });
+    expect(pauseBtn!.getAttribute('aria-pressed')).not.toBe(initialPressed);
+
+    // Keyboard sign-in AND disconnect on OpenAI row
+    const signInBtn = [...dialog.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === 'Sign in'
+    )!;
+    await act(async () => {
+      signInBtn.click();
+    });
+    const disconnectBtn = [...dialog.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === 'Disconnect'
+    );
+    expect(disconnectBtn).toBeDefined();
+    await act(async () => {
+      disconnectBtn!.click();
+    });
+    expect(
+      [...dialog.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Sign in')
+    ).toBe(true);
+
+    // Tablist ARIA roles & arrow key navigation
+    const tablist = dialog.querySelector('[role="tablist"][aria-label="Lody Agent"]');
+    expect(tablist).not.toBeNull();
+    const tabs = [...tablist!.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(tabs[0]?.getAttribute('aria-selected')).toBe('true');
+    await act(async () => {
+      tabs[0]!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true })
+      );
+    });
+    // End selects Devices tab
+    expect(tabs.at(-1)?.getAttribute('aria-selected')).toBe('true');
+    const deviceButtons = [...dialog.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')];
+    // Pause button + 2 device buttons
+    expect(deviceButtons.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('marks Harness with data-native-tab-scope, formats unnamed devices, and supports DeviceSwitcher keyboard menu navigation', async () => {
+    await initI18n('en');
+    const unnamedProjected = machineToDevice(
+      {
+        id: 'raw-machine-uuid-123' as Parameters<typeof machineToDevice>[0]['id'],
+        name: '   ',
+        os: 'linux',
+        cliVersion: '0.80.0',
+      } as Parameters<typeof machineToDevice>[0],
+      'online'
+    );
+    expect(unnamedProjected.unnamed).toBe(true);
+
+    deviceRows.rows = [
+      unnamedProjected,
+      {
+        id: 'machine-b',
+        name: 'Studio Server',
+        kind: 'server',
+        status: 'online',
+        os: 'Linux',
+        host: 'studio.local',
+        version: '0.80.0',
+      },
+    ];
+    harness.finish(unnamedProjected.id);
+
+    await act(async () => {
+      root.render(
+        <MotionConfig reducedMotion="always">
+          <Harness />
+        </MotionConfig>
+      );
+    });
+
+    expect(container.querySelector('[data-native-tab-scope]')).not.toBeNull();
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+    expect(trigger.textContent).toContain('Unnamed device');
+    expect(trigger.textContent).not.toContain('raw-machine-uuid-123');
+
+    trigger.focus();
+    await act(async () => {
+      trigger.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+
+    const menu = container.querySelector<HTMLElement>('[role="menu"]')!;
+    expect(menu).not.toBeNull();
+    const menuItems = [...menu.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]')];
+    expect(menuItems).toHaveLength(3);
+    expect(document.activeElement).toBe(menuItems[0]);
+
+    await act(async () => {
+      menu.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(menuItems[1]);
+
+    await act(async () => {
+      menu.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(menuItems[2]);
+
+    await act(async () => {
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(trigger);
   });
 });

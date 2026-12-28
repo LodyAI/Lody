@@ -131,24 +131,15 @@ const styles = stylex.create({
     display: 'flex',
     width: '100%',
     minWidth: 0,
-    height: '32px',
+    height: '28px',
     alignItems: 'center',
     gap: space[1.5],
     overflow: 'hidden',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'transparent',
-    borderRadius: radius.medium,
+    borderWidth: 0,
+    borderRadius: radius.small,
     paddingInline: space[3],
     fontSize: '0.9em',
     cursor: 'default',
-    transitionProperty:
-      'color, background-color, border-color, box-shadow, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-  },
-  soloTab: {
-    color: themeColors.tabActiveForeground,
   },
   tabIconSlot: {
     display: 'inline-flex',
@@ -396,6 +387,7 @@ const styles = stylex.create({
   closedTime: {
     flexShrink: 0,
     color: 'hsl(var(--popover-foreground) / 0.65)',
+    fontVariantNumeric: 'tabular-nums',
   },
   closedActionIcon: {
     width: '14px',
@@ -524,7 +516,7 @@ function TabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -667,7 +659,7 @@ function DraftTabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -751,7 +743,7 @@ function ViewerTabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -879,8 +871,14 @@ export const SessionTabBar = memo(function SessionTabBar({
   // An archived workspace is review-only: no new conversation until Restore.
   const showNewTabButton = variant !== 'viewer' && !workspaceArchived && !readOnly && !!onNewTab;
   const showArchivedTabs = variant !== 'viewer';
+  const [editingScopeId, setEditingScopeId] = useState<SessionId>(parentSession.id);
   const [editingTabId, setEditingTabId] = useState<SessionId | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  if (editingScopeId !== parentSession.id) {
+    setEditingScopeId(parentSession.id);
+    if (editingTabId !== null) setEditingTabId(null);
+    if (editDraft !== '') setEditDraft('');
+  }
   const inputRef = useRef<HTMLInputElement>(null) as React.RefObject<HTMLInputElement>;
 
   // Build a unified sorted list of the tabs shown in this bar.
@@ -1089,21 +1087,23 @@ export const SessionTabBar = memo(function SessionTabBar({
         </div>
       ) : null}
       <AdaptiveTabStrip
+        scopeKey={parentSession.id}
         itemIds={visibleTabIds}
         activeItemId={activeTabId}
         role="tablist"
         aria-label={t('sessions.tabs.label', 'Session tabs')}
         // max-h-full keeps the strip inside a padded h-11 bar (macOS row pad).
         className={stylex.props(styles.adaptiveStrip).className}
-        // A filled first pill needs more than the 6px inter-tab gap from the
-        // workspace card's left edge, or it hugs the card's 14px corner. A solo tab
-        // has no fill, and a leading slot already supplies its own 8px gap, so
-        // those keep the tight 3px inset that leaves the label where it was.
-        paddingLeft={soloTab || leftSlot ? 3 : 8}
+        // Match the 6px inter-tab gap on a filled first pill: paired with the
+        // 28px tab centered in the 38px row (5px top inset), the top-left inset
+        // reads nearly symmetric and the 8px radius stays concentric with the
+        // card's 14px corner (14 - 6 = 8). A solo tab has no fill, and a leading
+        // slot already supplies its own 8px gap, so those keep 3px.
+        paddingLeft={soloTab || leftSlot ? 3 : 6}
         paddingRight={3}
       >
         {showParentTab && (
-          <AdaptiveTabStripItem itemId={parentSession.id}>
+          <AdaptiveTabStripItem key={parentSession.id} itemId={parentSession.id}>
             <TabContent
               session={parentSession}
               isActive={!hasActiveViewerTab && parentSession.id === activeTabSessionId}

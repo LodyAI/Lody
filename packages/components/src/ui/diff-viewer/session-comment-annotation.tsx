@@ -19,8 +19,7 @@ const styles = stylex.create({
   annotation: {
     paddingBlock: themeSpace[2],
     paddingInline: themeSpace[1],
-    fontFamily:
-      'PingFang SC, -apple-system, BlinkMacSystemFont, "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, "Apple Color Emoji", "Segoe UI Emoji", sans-serif',
+    fontFamily: 'var(--font-sans)',
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     color: themeColors.foreground,

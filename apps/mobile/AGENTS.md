@@ -19,6 +19,9 @@ both platform indexes link them.
   implementation, credentials, or captured user transcripts.
 - Nested iOS GitHub workflows are lody-ios's own CI and do not run here.
   Root checks do not replace native build and platform verification.
+- Confirmed actions follow the root [interaction rule](../../AGENTS.md#interaction): a
+  sheet or dialog closes on the tap, and its write continues in an owner that outlives
+  the sheet.
 - Only live session presence establishes ongoing work. Keep unfinished turns stoppable without presence, and queue follow-ups behind them.
 - Historical turn diff requests preserve unavailable results, matching Web. Never
   silently substitute the current workspace diff for a requested turn.

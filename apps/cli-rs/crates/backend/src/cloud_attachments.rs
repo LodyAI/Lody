@@ -779,64 +779,6 @@ fn read_regular_file_bytes(path: &Path, expected_len: u64) -> PortResult<Vec<u8>
     })
 }
 
-/// Normalizes and validates an allowed image MIME type (`image/png|jpeg|webp|gif`).
-pub fn resolve_allowed_image_mime(
-    path: &Path,
-    mime_type_hint: Option<&str>,
-) -> PortResult<&'static str> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let by_ext = match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    };
-    let normalized_hint = mime_type_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|raw| {
-            let base = raw
-                .split(';')
-                .next()
-                .unwrap_or(raw)
-                .trim()
-                .to_ascii_lowercase();
-            match base.as_str() {
-                "image/png" => Some("image/png"),
-                "image/jpeg" | "image/jpg" | "image/pjpeg" => Some("image/jpeg"),
-                "image/webp" => Some("image/webp"),
-                "image/gif" => Some("image/gif"),
-                _ => None,
-            }
-        });
-    if let Some(None) = normalized_hint {
-        return Err(PortError::with_code(
-            ErrorCode::InvalidInput,
-            format!(
-                "Unsupported image MIME type '{}' (expected PNG, JPG, JPEG, WEBP, or GIF)",
-                mime_type_hint.unwrap_or_default()
-            ),
-        ));
-    }
-    match (by_ext, normalized_hint.flatten()) {
-        (Some(m), _) => Ok(m),
-        (None, Some(m)) if ext.is_empty() => Ok(m),
-        _ => Err(PortError::with_code(
-            ErrorCode::InvalidInput,
-            format!(
-                "Unsupported image file extension '{}' (expected PNG, JPG, JPEG, WEBP, or GIF)",
-                path.display()
-            ),
-        )),
-    }
-}
-
 fn validate_and_inspect_image(
     path: &Path,
     mime_type_hint: Option<&str>,
@@ -858,10 +800,14 @@ fn validate_and_inspect_image(
             ),
         ));
     }
-    let mime_type = resolve_allowed_image_mime(path, mime_type_hint)?.to_string();
+    let bytes = read_regular_file_bytes(path, size)?;
+    let non_empty_hint = mime_type_hint.map(str::trim).filter(|s| !s.is_empty());
+    let mime_type =
+        lody_ports::SessionImageMime::validate_for_upload(&bytes, Some(path), non_empty_hint)?
+            .as_str()
+            .to_string();
     let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
     let file_name = sanitize_header_filename(raw_name, "image");
-    let bytes = read_regular_file_bytes(path, size)?;
     Ok(ValidatedUploadImage {
         file_name,
         mime_type,

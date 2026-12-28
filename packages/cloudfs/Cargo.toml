@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/cloudfs-core",
+  "crates/cloudfs-local",
+  "crates/cloudfs-tidbfs",
+  "crates/cloudfs-tidbfs-mount",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+large_futures = "warn"
+let_underscore_must_use = "deny"
+result_large_err = "warn"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+cloudfs-core = { path = "crates/cloudfs-core" }
+cloudfs-local = { path = "crates/cloudfs-local" }
+cloudfs-tidbfs = { path = "crates/cloudfs-tidbfs" }
+cloudfs-tidbfs-mount = { path = "crates/cloudfs-tidbfs-mount" }
+
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+futures-core = "0.3"
+futures-util = "0.3"
+hex = "0.4"
+http = "1"
+parking_lot = "0.12"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false }
+tracing = "0.1"
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["alloc", "derive"] }
+
+[profile.dev.package."*"]
+opt-level = 2

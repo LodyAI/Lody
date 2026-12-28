@@ -33,6 +33,7 @@ import type { LoroRepo } from 'loro-repo';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
+  deriveLodyMcpHttpSessionToken,
   MCP_HTTP_MACHINE_ID_HEADER,
   MCP_HTTP_SESSION_ID_HEADER,
   MCP_HTTP_WORKDIR_B64_HEADER,
@@ -1369,6 +1370,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       })
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
+    const hostToken = 'test-host-token';
     try {
       await withTestClient(
         sandboxedAgent,
@@ -1378,7 +1380,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
           machineId: 'mach-456' as MachineId,
           mcpHttpEndpointOverride: () => ({
             url: `http://127.0.0.1:${port}/mcp`,
-            token: 'secret-host-bearer-token',
+            token: hostToken,
           }),
         },
         async ({ client, clientStream }) => {
@@ -1391,9 +1393,18 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         }
       );
 
+      const expectedMcpAuthorization = [
+        'Bearer',
+        deriveLodyMcpHttpSessionToken(hostToken, {
+          sessionId: 'lody-mcp-bridge',
+          workspaceId: 'ws-123',
+          machineId: 'mach-456',
+          workdir: '/sandbox/project',
+        }),
+      ].join(' ');
       expect(observedHeaders).toHaveLength(1);
       expect(observedHeaders[0]).toMatchObject({
-        authorization: 'Bearer secret-host-bearer-token',
+        authorization: expectedMcpAuthorization,
         'mcp-protocol-version': '2026-07-28',
         'mcp-method': 'tools/call',
         'mcp-name': 'lody_catalog',
@@ -1768,8 +1779,10 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     const backend = await createSessionBackend(doc, { historyBackend: 'loro' });
     const store = createAcpEntityStore();
     setRootWireSession(store, asAgentWireSessionId(sessionId));
-    const send = async (update: v2.UpdateSessionNotification['update']) => {
-      const events = mapV2SessionNotification({ sessionId, update });
+    const send = async (update: v2.UpdateSessionNotification['update'], target = sessionId) => {
+      const events = mapV2SessionNotification({ sessionId: target, update }, (sid) =>
+        resolveEntitySessionScope(store, asAgentWireSessionId(sid))
+      );
       const transitions = events.map((event) => applyDomainEventToEntityStore(store, event));
       for (const notification of projectEntityTransitionsToLegacyNotifications(
         transitions,
@@ -1784,6 +1797,64 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     const items = () => doc.sessionData.history.readAll().flatMap((turn) => turn.items);
     return { send, items };
   };
+
+  it('summarizes the successful V2 command while retaining an interrupted child with the same IDs', async () => {
+    const { send, items } = await createTerminalHistory();
+    const command = 'export BUILD=1; npm test';
+    const terminalId = 'term';
+    const toolCallId = 'shell';
+    await send({
+      sessionUpdate: 'subagent_update',
+      sessionId: 'child',
+      title: 'Checks',
+      state: { state: 'running', background: [] },
+    });
+    for (const target of ['v2-commands', 'child']) {
+      await send({ sessionUpdate: 'terminal_update', terminalId, command }, target);
+      await send(
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          title: command,
+          kind: 'execute',
+          name: 'exec_command',
+          status: 'in_progress',
+          rawInput: { command },
+          content: [{ type: 'terminal', terminalId }],
+        },
+        target
+      );
+    }
+    for (const target of ['child', 'v2-commands']) {
+      await send(
+        {
+          sessionUpdate: 'terminal_update',
+          terminalId,
+          output: { data: Buffer.from(target).toString('base64') },
+          exitStatus: { exitCode: 0, signal: target === 'child' ? 'SIGTERM' : null },
+        },
+        target
+      );
+      await send({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed' }, target);
+    }
+    const root = items().find((item) => item.type === 'tool_call');
+    expect(root).toMatchObject({ title: '… npm test', status: 'completed' });
+    expect(root?.content).toBeUndefined();
+    const child = items().find((item) => item.type === 'subagent_task');
+    expect(child).toMatchObject({
+      run: {
+        items: [
+          {
+            toolCallId,
+            content: [
+              { type: 'terminal_command', command },
+              { type: 'terminal_output', output: 'child', exitStatus: { signal: 'SIGTERM' } },
+            ],
+          },
+        ],
+      },
+    });
+  });
 
   it('keeps one history row per command when V2 announces terminals before their tools', async () => {
     const { send, items } = await createTerminalHistory();

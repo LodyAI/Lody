@@ -365,4 +365,102 @@ describe('PermissionPrompt', () => {
     await render(structuredPrefixed);
     expect(subject()?.textContent).toBe('pnpm --filter @relay/web test -- --run');
   });
+
+  it('marks the card as a native Tab scope and avoids deadlocking when zero options are sent', async () => {
+    const onStop = vi.fn();
+    await render(makeRequest([]), { onStop, autoFocus: true });
+
+    expect(prompt().hasAttribute('data-native-tab-scope')).toBe(true);
+    expect(container.textContent).toContain('No approval options were provided for this request.');
+    await press('Escape');
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    const footerStop = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Stop the agent')
+    );
+    expect(footerStop).toBeDefined();
+    await act(async () => footerStop!.click());
+    expect(onStop).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows an explicit empty-command indicator and localized fallback labels when strings are empty', async () => {
+    await render(
+      makeRequest(
+        [
+          { optionId: 'a', name: '   ', kind: 'allow_once' },
+          { optionId: 'r', name: '', kind: 'reject_once' },
+        ],
+        {
+          toolCall: {
+            kind: 'execute',
+            title: '',
+            content: [{ type: 'terminal_command', command: '', args: [] }],
+          },
+        }
+      )
+    );
+
+    expect(container.textContent).toContain('(empty command)');
+    expect(optionButton('Allow once')).toBeDefined();
+    expect(optionButton('Decline')).toBeDefined();
+  });
+
+  it('announces file count overflow, lets keyboard users scroll the subject box, and preserves More answers arrow menu opening', async () => {
+    const locations = Array.from({ length: 40 }, (_, i) => ({ path: `src/module-${i + 1}.ts` }));
+    await render(
+      makeRequest([ALLOW_ONCE, ALLOW_ALWAYS, REJECT_ONCE], {
+        toolCall: {
+          kind: 'edit',
+          title: 'Edit 40 files',
+          content: [],
+          locations,
+        },
+      }),
+      { error: 'Delivery failed' }
+    );
+
+    expect(container.textContent).toContain('40 files — scroll to review all');
+    // Error alert pairs color with an icon
+    expect(container.querySelector('[role="alert"] svg[aria-hidden="true"]')).not.toBeNull();
+
+    const subjectRegion = container.querySelector<HTMLElement>('[role="region"]')!;
+    expect(subjectRegion.tabIndex).toBe(0);
+    subjectRegion.focus();
+    expect(document.activeElement).toBe(subjectRegion);
+    await press('ArrowDown', subjectRegion);
+    // ArrowDown inside the scrollable subject region must not hijack focus to answer buttons
+    expect(document.activeElement).toBe(subjectRegion);
+
+    const moreTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="More answers"]'
+    )!;
+    moreTrigger.focus();
+    await press('ArrowDown', moreTrigger);
+    // ArrowDown opens the split-button menu and moves focus to the standing allowAlways menuitem
+    expect(moreTrigger.getAttribute('aria-expanded')).toBe('true');
+    expect((document.activeElement as HTMLElement)?.getAttribute('data-testid')).toBe(
+      'permission-option-always'
+    );
+  });
+
+  it('isolates mixed RTL/LTR headings, paths, and option labels with dir="auto" and <bdi>', async () => {
+    await render(
+      makeRequest([{ optionId: 'allow', name: 'السماح لـ origin/main', kind: 'allow_once' }], {
+        meta: {
+          permission: {
+            title: 'تشغيل الأمر git push --force-with-lease على الفرع البعيد؟',
+            description: 'مطلوب لتحديث فرع الإنتاج',
+          },
+        },
+      })
+    );
+
+    const title = container.querySelector('p[dir="auto"]');
+    expect(title?.textContent).toContain('git push --force-with-lease');
+    const bdiLabels = [...container.querySelectorAll('bdi[dir="auto"]')].map(
+      (el) => el.textContent
+    );
+    expect(bdiLabels).toContain('السماح لـ origin/main');
+    expect(bdiLabels).toContain('pnpm test');
+  });
 });

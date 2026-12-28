@@ -22,8 +22,8 @@ The encryption contract is content frame v1 from [whitepaper 0.21](e2ee/whitepap
 - **Logical append framing**: Each Durable Streams append is one logical message carrying `N >= 1` non-empty Roost wire items encoded with `@loro-dev/streams-crdt` `encodeItems`: big-endian `u32` byte length followed by raw item bytes, concatenated (`u32be(len) || item`). Empty batches and zero-length items are rejected.
 - **Backward reads**: Readers restore complete logical message boundaries via `readBackwardMessages()` before calling `decodeItems` (and decryption when encrypted), avoiding cross-page raw-byte reassembly.
 - **Size limits** (owned by [`roost-stream-format.ts`](../packages/shared/src/roost-stream-format.ts)):
-  - **Protocol read ceiling**: `ROOST_STREAM_MAX_CONTENT_BYTES = 16 MiB` (`16,777,216` bytes), aligned with `@lody/e2ee-core` `MAX_CONTENT_BYTES` and `@loro-dev/streams-crdt` `DEFAULT_EXPLICIT_MAX_BATCH_PLAINTEXT_BYTES`.
-  - **Writer batch budget**: `ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES = 16 MiB - 4 KiB` (`16,773,120` bytes), reserving `ROOST_STREAM_MAX_SEAL_OVERHEAD_BYTES = 4096` bytes so every encrypted batch stays within the 16 MiB ceiling of `admitStreamsUpdateBatchEffect` (`+190 B` wire overhead).
+  - **Protocol read ceiling**: `ROOST_STREAM_MAX_CONTENT_BYTES = 16 MiB` (`16,777,216` bytes), aligned with `@loro-dev/streams-crdt` `DEFAULT_EXPLICIT_MAX_BATCH_PLAINTEXT_BYTES`.
+  - **Writer batch budget**: `ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES = 16 MiB - 4 KiB` (`16,773,120` bytes), reserving `ROOST_STREAM_MAX_SEAL_OVERHEAD_BYTES = 4096` bytes so every encrypted batch (`+190 B` wire overhead) stays within that 16 MiB ceiling.
 
 ## Encrypted wire format (`LSCE v2` + content-v1)
 

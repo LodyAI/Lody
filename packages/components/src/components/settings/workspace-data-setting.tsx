@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { usePageFailure } from '@/hooks/use-page-failure';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -110,6 +111,7 @@ const SKIP_REASON_KEYS: Record<string, string> = {
 const styles = stylex.create({
   result: { fontSize: text.footnoteSize, color: colors.secondaryLabel, overflowWrap: 'anywhere' },
   error: { fontSize: text.footnoteSize, color: colors.destructive, overflowWrap: 'anywhere' },
+  reviewTitle: { display: 'block', minWidth: 0, overflowWrap: 'anywhere' },
   review: {
     display: 'flex',
     flexDirection: 'column',
@@ -120,6 +122,12 @@ const styles = stylex.create({
     overflowY: 'auto',
   },
   group: { display: 'flex', flexDirection: 'column', gap: space[1] },
+  groupDivided: {
+    paddingTop: space[3],
+    borderTopWidth: '0.5px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
   heading: { fontWeight: 600, color: colors.label },
   row: {
     display: 'flex',
@@ -135,7 +143,12 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  value: { color: colors.secondaryLabel, flexShrink: 0, textAlign: 'end' },
+  value: {
+    color: colors.secondaryLabel,
+    flexShrink: 0,
+    textAlign: 'end',
+    fontVariantNumeric: 'tabular-nums',
+  },
   note: { color: colors.secondaryLabel },
 });
 
@@ -158,6 +171,7 @@ export function WorkspaceDataSettingContent({
   const { t } = useTranslation();
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
+  const reportFailure = usePageFailure();
   const [exported, setExported] = useState<{ file: string; rooms: number; gaps: number } | null>(
     null
   );
@@ -198,13 +212,24 @@ export function WorkspaceDataSettingContent({
           .map(([key, count]) => t(`settings.workspaceData.review.${key}`, { count }))
           .join(' · ');
 
+  const fail = (kind: Exclude<Busy, null>, message: string) =>
+    reportFailure(
+      () => setError(message),
+      t(
+        kind === 'export'
+          ? 'settings.workspaceData.export.label'
+          : 'settings.workspaceData.import.label'
+      ),
+      message
+    );
+
   const run = async (kind: Exclude<Busy, null>, work: () => Promise<void>) => {
     setBusy(kind);
     setError(null);
     try {
       await work();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      fail(kind, cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(null);
     }
@@ -214,7 +239,7 @@ export function WorkspaceDataSettingContent({
     if (encrypted) return;
     void run('export', async () => {
       const result = await api.exportWorkspace({ workspaceId, workspaceName });
-      if (result.status === 'error') setError(describeError(result.message));
+      if (result.status === 'error') fail('export', describeError(result.message));
       if (result.status !== 'done') return;
       setExported({
         file: result.summary.file,
@@ -246,11 +271,11 @@ export function WorkspaceDataSettingContent({
 
   const onConfirm = () => {
     if (encrypted || !review) return;
+    setReview(null);
     void run('import', async () => {
       const result = await api.importWorkspace({ workspaceId, token: review.token });
-      setReview(null);
       if (result.status === 'error') {
-        setError(describeError(result.message));
+        fail('import', describeError(result.message));
         return;
       }
       const { result: counts, uploadPending } = result.outcome;
@@ -334,14 +359,16 @@ export function WorkspaceDataSettingContent({
       <AlertDialog.Root
         open={review !== null}
         onOpenChange={(open) => {
-          if (!open && busy !== 'import') setReview(null);
+          if (!open) setReview(null);
         }}
       >
         {review ? (
           <AlertDialog.Content>
             <AlertDialog.Header>
               <AlertDialog.Title>
-                {t('settings.workspaceData.review.title', { file: review.fileName })}
+                <span {...stylex.props(styles.reviewTitle)}>
+                  {t('settings.workspaceData.review.title', { file: review.fileName })}
+                </span>
               </AlertDialog.Title>
               <AlertDialog.Description>
                 {t('settings.workspaceData.review.description')}
@@ -362,7 +389,7 @@ export function WorkspaceDataSettingContent({
                 ))}
               </div>
               {review.summary.skipped.length > 0 ? (
-                <div {...stylex.props(styles.group)}>
+                <div {...stylex.props(styles.group, styles.groupDivided)}>
                   <span {...stylex.props(styles.heading)}>
                     {t('settings.workspaceData.review.skipped', {
                       count: review.summary.skipped.length,
@@ -391,18 +418,10 @@ export function WorkspaceDataSettingContent({
               ) : null}
             </div>
             <AlertDialog.Footer>
-              <AlertDialog.Cancel
-                data-testid="workspace-bundle-cancel"
-                disabled={busy === 'import'}
-              >
+              <AlertDialog.Cancel data-testid="workspace-bundle-cancel">
                 {t('common.cancel')}
               </AlertDialog.Cancel>
-              <Button
-                data-testid="workspace-bundle-confirm"
-                disabled={busy === 'import'}
-                onClick={onConfirm}
-              >
-                {busy === 'import' ? <Spinner size="small" /> : null}
+              <Button data-testid="workspace-bundle-confirm" onClick={onConfirm}>
                 {t('settings.workspaceData.review.confirm')}
               </Button>
             </AlertDialog.Footer>

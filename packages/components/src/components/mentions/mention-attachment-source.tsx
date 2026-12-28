@@ -224,6 +224,54 @@ export function readComposerAttachmentDragData(
 }
 
 /**
+ * Compute descending `[start, end)` cut spans to remove every inline
+ * `attachment` range targeting `attachmentId` and collapse adjacent spacing.
+ */
+export function getAttachmentMentionRemovalSpans<
+  M extends { start: number; end: number; value: string; kind?: string },
+>({
+  text,
+  mentions,
+  attachmentId,
+}: {
+  text: string;
+  mentions: readonly M[];
+  attachmentId: string;
+}): Array<{ start: number; end: number }> {
+  const targets = mentions
+    .filter((mention) => mention.kind === 'attachment' && mention.value === attachmentId)
+    .sort((a, b) => a.start - b.start);
+  if (targets.length === 0) return [];
+
+  const remaining = mentions.filter(
+    (mention) => !(mention.kind === 'attachment' && mention.value === attachmentId)
+  );
+  const cuts: Array<{ start: number; end: number }> = [];
+  let nextText = text;
+
+  for (let i = targets.length - 1; i >= 0; i -= 1) {
+    const target = targets[i]!;
+    let cutStart = Math.max(0, Math.min(target.start, nextText.length));
+    let cutEnd = Math.max(cutStart, Math.min(target.end, nextText.length));
+    const charBefore = cutStart > 0 ? nextText[cutStart - 1] : '';
+    const charAfter = cutEnd < nextText.length ? nextText[cutEnd] : '';
+    if (charAfter === ' ' && (cutStart === 0 || charBefore === ' ' || charBefore === '\n')) {
+      cutEnd += 1;
+    } else if (
+      charBefore === ' ' &&
+      (cutEnd === nextText.length || charAfter === '\n') &&
+      !remaining.some((m) => m.end === cutStart)
+    ) {
+      cutStart -= 1;
+    }
+    cuts.push({ start: cutStart, end: cutEnd });
+    nextText = `${nextText.slice(0, cutStart)}${nextText.slice(cutEnd)}`;
+  }
+
+  return cuts;
+}
+
+/**
  * Remove every inline `attachment` range targeting `attachmentId` from a draft,
  * collapsing adjacent space left by the deleted chip and shifting remaining ranges.
  */
@@ -238,10 +286,8 @@ export function removeAttachmentMentionsFromDraft<
   mentions: readonly M[];
   attachmentId: string;
 }): { text: string; mentions: M[]; changed: boolean } {
-  const targets = mentions
-    .filter((mention) => mention.kind === 'attachment' && mention.value === attachmentId)
-    .sort((a, b) => a.start - b.start);
-  if (targets.length === 0) {
+  const cuts = getAttachmentMentionRemovalSpans({ text, mentions, attachmentId });
+  if (cuts.length === 0) {
     return { text, mentions: [...mentions], changed: false };
   }
 
@@ -250,21 +296,7 @@ export function removeAttachmentMentionsFromDraft<
     (mention) => !(mention.kind === 'attachment' && mention.value === attachmentId)
   );
 
-  for (let i = targets.length - 1; i >= 0; i -= 1) {
-    const target = targets[i]!;
-    let cutStart = Math.max(0, Math.min(target.start, nextText.length));
-    let cutEnd = Math.max(cutStart, Math.min(target.end, nextText.length));
-    const charBefore = cutStart > 0 ? nextText[cutStart - 1] : '';
-    const charAfter = cutEnd < nextText.length ? nextText[cutEnd] : '';
-    if (charAfter === ' ' && (cutStart === 0 || charBefore === ' ' || charBefore === '\n')) {
-      cutEnd += 1;
-    } else if (
-      charBefore === ' ' &&
-      (cutEnd === nextText.length || charAfter === '\n') &&
-      !nextMentions.some((m) => m.end === cutStart)
-    ) {
-      cutStart -= 1;
-    }
+  for (const { start: cutStart, end: cutEnd } of cuts) {
     const removedLength = cutEnd - cutStart;
     nextText = `${nextText.slice(0, cutStart)}${nextText.slice(cutEnd)}`;
     nextMentions = nextMentions.map((mention) => {

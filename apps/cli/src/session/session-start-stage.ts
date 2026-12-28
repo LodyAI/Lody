@@ -33,6 +33,9 @@ export const describeSessionStartFailure = (
 /** Delays before the second and third start attempts; their count bounds the retries. */
 export const SESSION_START_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 
+/** Base delay before retrying once after a degraded ACP startup. */
+export const DEGRADED_ACP_STARTUP_RETRY_DELAY_MS = 1_500;
+
 /**
  * The OS was momentarily out of processes, descriptors or memory. Only these are
  * retried: they were observed failing starts that succeeded when resent, and the

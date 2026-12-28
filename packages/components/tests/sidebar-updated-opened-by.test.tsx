@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import React from 'react';
+import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
@@ -152,6 +152,8 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
       selectedItemId?: string;
       showBranchNames?: boolean;
       showProjectContext?: boolean;
+      grouping?: 'status';
+      collapsedBuckets?: { settled?: boolean };
     } = {}
   ) {
     const store = createStore();
@@ -170,6 +172,8 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
           React.createElement(SidebarUpdatedSessionList, {
             items,
             isLoading: options.isLoading,
+            grouping: options.grouping,
+            collapsedBuckets: options.collapsedBuckets,
             now: new Date('2026-04-22T12:00:00.000Z'),
             selectedItemId: options.selectedItemId ?? null,
             showProjectContext: options.showProjectContext,
@@ -193,6 +197,50 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
     const row = container?.querySelector(`[data-sidebar-updated-id="${id}"]`);
     return row?.closest('[data-session-tree-depth]')?.getAttribute('data-session-tree-depth');
   }
+
+  it('stands an unsettled parent in for itself above its settled children', async () => {
+    const settled = (id: string, parent: string, at: string) =>
+      makeItem({ id, openedBySessionId: parent, settledAt: Date.parse(at) });
+    const { onSelectItem } = render(
+      [
+        makeItem({ id: 'parent', title: 'Parent', machineName: 'Synthetic machine' }),
+        settled('done-1', 'parent', '2026-04-22T11:59:00.000Z'),
+        settled('done-2', 'parent', '2026-04-22T11:58:00.000Z'),
+      ],
+      { grouping: 'status', collapsedBuckets: { settled: false }, showProjectContext: true }
+    );
+    const rows = Array.from(
+      container!.querySelectorAll('[data-sidebar-updated-id], [data-sidebar-placeholder-for]'),
+      (row) =>
+        row.getAttribute('data-sidebar-updated-id') ??
+        `(${row.getAttribute('data-sidebar-placeholder-for')})`
+    );
+    expect(rows).toEqual(['parent', '(parent)', 'done-1', 'done-2']);
+    expect([depthOf('done-1'), depthOf('done-2')]).toEqual(['1', '1']);
+    // The placeholder is one line tall, so its connector never climbs a meta line.
+    expect(trunkVariantOf('done-1')).toBe('row');
+    // The count and keyboard navigation know only the real conversations.
+    expect(container?.textContent).toContain('Settled2');
+
+    const placeholder = container!.querySelector('[data-sidebar-placeholder-for] a')!;
+    // Hovering it opens the same info card as any conversation, with one line on why it is here.
+    // `act` also commits a card that opens at once because another was just shown.
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.useFakeTimers();
+    await act(async () => {
+      placeholder.dispatchEvent(new MouseEvent('pointerover', { bubbles: true }));
+      vi.advanceTimersByTime(700);
+    });
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    expect(document.body.textContent).toContain('Synthetic machine');
+    expect(document.body.textContent).toContain('The real conversation is not settled yet');
+
+    flushSync(() => {
+      placeholder.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(onSelectItem).toHaveBeenCalledWith('parent');
+  });
 
   it('indents opened sessions under their opener', () => {
     render(makeOpenerItems());
@@ -224,13 +272,17 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
 
     const rowOf = (id: string) => container?.querySelector(`[data-sidebar-updated-id="${id}"]`);
 
-    for (const id of ['opened-1', 'opened-2', 'opened-3']) {
-      expect(
-        rowOf(id)
-          ?.querySelector('[data-session-row-leading-slot]')
-          ?.querySelectorAll('[data-session-tree-connector]')
-      ).toHaveLength(2);
-    }
+    // Every child carries the line; only the last one turns it into its title.
+    const connectorsOf = (id: string) =>
+      Array.from(
+        rowOf(id)?.querySelectorAll(
+          '[data-session-row-leading-slot] [data-session-tree-connector]'
+        ) ?? [],
+        (part) => part.getAttribute('data-session-tree-connector')
+      );
+    expect(connectorsOf('opened-1')).toEqual(['trunk']);
+    expect(connectorsOf('opened-2')).toEqual(['trunk']);
+    expect(connectorsOf('opened-3')).toEqual(['trunk', 'elbow']);
 
     expect(
       rowOf('opened-1')?.querySelector(

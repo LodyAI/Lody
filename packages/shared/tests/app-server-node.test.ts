@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -16,15 +17,20 @@ import {
 } from '../src/app-server-wire';
 import {
   AppServerDiscoveryError,
+  AppServerUpgradeRequiredError,
+  detectAppServerUpgradeWhenLegacyMissing,
   discoverAppServer,
   discoverAppServerForDesktop,
   getAppServerMetadataPath,
   parseAppServerEndpoint,
+  removeStaleAppServerMetadata,
   tryParseAppServerEndpoint,
 } from '../src/node/app-server-discovery';
 import {
   AppServerPipeConnection,
   AppServerTransportError,
+  probeAppServerEndpoint,
+  type PipeSocketLike,
 } from '../src/node/app-server-pipe';
 
 const tempDirs: string[] = [];
@@ -416,9 +422,9 @@ describe('app-server-discovery & app-server-pipe', () => {
       await expect(abortedPromise).rejects.toThrow();
 
       holdClientReads = true;
-      await expect(
-        conn.request('never/responds', {}, { timeoutMs: 25 })
-      ).rejects.toThrow(/timed out/);
+      await expect(conn.request('never/responds', {}, { timeoutMs: 25 })).rejects.toThrow(
+        /timed out/
+      );
 
       const closeStart = Date.now();
       await conn.close();
@@ -429,4 +435,262 @@ describe('app-server-discovery & app-server-pipe', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 2000);
+
+  it('returns metadataPath from discoverAppServerForDesktop and safely removes matching stale metadata only', () => {
+    const dataDir = makePrivateDataDir();
+    const staleEndpoint = 'unix:///tmp/does-not-exist-app-server.sock';
+    const metaPath = writeMetadata(dataDir, {
+      pid: 999_999,
+      endpoint: staleEndpoint,
+      protocolVersion: APP_PROTOCOL_VERSION,
+      version: '0.1.0',
+      transport: APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+    });
+
+    // Remains pure/sync even with a synthetic PID and missing socket.
+    const discovered = discoverAppServerForDesktop({ dataDir, env: {} });
+    expect(discovered.status).toBe('ready');
+    if (discovered.status === 'ready') {
+      expect(discovered.source).toBe('metadata');
+      expect(discovered.metadataPath).toBe(metaPath);
+    }
+
+    // Mismatched PID or endpoint leaves the file intact.
+    expect(
+      removeStaleAppServerMetadata({
+        dataDir,
+        expectedPid: 111_111,
+        expectedEndpoint: staleEndpoint,
+      })
+    ).toBe(false);
+    expect(
+      removeStaleAppServerMetadata({
+        dataDir,
+        expectedPid: 999_999,
+        expectedEndpoint: 'unix:///tmp/other.sock',
+      })
+    ).toBe(false);
+    expect(fs.existsSync(metaPath)).toBe(true);
+
+    // Matching private regular file is removed.
+    expect(
+      removeStaleAppServerMetadata({
+        dataDir,
+        metadataPath: metaPath,
+        expectedPid: 999_999,
+        expectedEndpoint: staleEndpoint,
+      })
+    ).toBe(true);
+    expect(fs.existsSync(metaPath)).toBe(false);
+
+    // Missing file returns false cleanly.
+    expect(
+      removeStaleAppServerMetadata({
+        dataDir,
+        expectedPid: 999_999,
+        expectedEndpoint: staleEndpoint,
+      })
+    ).toBe(false);
+
+    // Symlinks and insecure files are never unlinked.
+    if (process.platform !== 'win32') {
+      const target = path.join(dataDir, 'target.json');
+      fs.writeFileSync(
+        target,
+        JSON.stringify({
+          pid: 999_999,
+          endpoint: staleEndpoint,
+          protocolVersion: APP_PROTOCOL_VERSION,
+          version: '0.1.0',
+          transport: APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+        }),
+        { mode: 0o600 }
+      );
+      fs.symlinkSync(target, metaPath);
+      expect(
+        removeStaleAppServerMetadata({
+          dataDir,
+          expectedPid: 999_999,
+          expectedEndpoint: staleEndpoint,
+        })
+      ).toBe(false);
+      expect(fs.lstatSync(metaPath).isSymbolicLink()).toBe(true);
+
+      fs.unlinkSync(metaPath);
+      writeMetadata(
+        dataDir,
+        {
+          pid: 999_999,
+          endpoint: staleEndpoint,
+          protocolVersion: APP_PROTOCOL_VERSION,
+          version: '0.1.0',
+          transport: APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+        },
+        0o644
+      );
+      expect(
+        removeStaleAppServerMetadata({
+          dataDir,
+          expectedPid: 999_999,
+          expectedEndpoint: staleEndpoint,
+        })
+      ).toBe(false);
+      expect(fs.existsSync(metaPath)).toBe(true);
+    }
+  });
+
+  it('ignores dead-PID stale app-server.json in detectAppServerUpgradeWhenLegacyMissing', () => {
+    const dataDir = makePrivateDataDir();
+    writeMetadata(dataDir, {
+      pid: 999_999_999,
+      endpoint: 'unix:///tmp/stale-app-server.sock',
+      protocolVersion: APP_PROTOCOL_VERSION,
+      version: '0.125.0',
+      transport: APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+    });
+
+    expect(
+      detectAppServerUpgradeWhenLegacyMissing({
+        dataDir,
+        env: {},
+        isPidAlive: () => false,
+      })
+    ).toBeNull();
+
+    expect(
+      detectAppServerUpgradeWhenLegacyMissing({
+        dataDir,
+        env: {},
+        isPidAlive: () => true,
+      })
+    ).toBeInstanceOf(AppServerUpgradeRequiredError);
+  });
+
+  it('classifies endpoint probe results into reachable, not_listening, and inconclusive', async () => {
+    const dataDir = makePrivateDataDir();
+    const runDir = path.join(dataDir, 'run');
+    fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    const liveSockPath = path.join(runDir, 'live.sock');
+    const missingSockPath = path.join(runDir, 'missing.sock');
+    const staleSockPath = path.join(runDir, 'stale.sock');
+
+    expect(await probeAppServerEndpoint(missingSockPath, { timeoutMs: 250 })).toEqual({
+      status: 'not_listening',
+      code: 'ENOENT',
+    });
+    expect(await probeAppServerEndpoint('', { timeoutMs: 250 })).toEqual({
+      status: 'inconclusive',
+      reason: 'empty_ipc_path',
+    });
+
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(liveSockPath, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    let linkedStaleSocket = false;
+    try {
+      expect(await probeAppServerEndpoint(liveSockPath, { timeoutMs: 1_000 })).toEqual({
+        status: 'reachable',
+      });
+
+      // Retain a dead socket inode after closing the listener (POSIX ECONNREFUSED).
+      if (process.platform !== 'win32') {
+        try {
+          fs.linkSync(liveSockPath, staleSockPath);
+          linkedStaleSocket = true;
+        } catch {
+          linkedStaleSocket = false;
+        }
+      }
+    } finally {
+      for (const sock of sockets) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    if (linkedStaleSocket) {
+      expect(await probeAppServerEndpoint(staleSockPath, { timeoutMs: 250 })).toEqual({
+        status: 'not_listening',
+        code: 'ECONNREFUSED',
+      });
+    }
+    expect(await probeAppServerEndpoint(liveSockPath, { timeoutMs: 250 })).toEqual({
+      status: 'not_listening',
+      code: 'ENOENT',
+    });
+
+    const makeErrorSocket = (error: NodeJS.ErrnoException) => () => {
+      const sock = new EventEmitter() as unknown as PipeSocketLike & {
+        emit(event: 'error', err: Error): boolean;
+      };
+      sock.destroy = () => {};
+      queueMicrotask(() => sock.emit('error', error));
+      return sock;
+    };
+    const makeHangingSocket = () => {
+      const sock = new EventEmitter() as unknown as PipeSocketLike;
+      sock.destroy = () => {};
+      return sock;
+    };
+
+    const enotsockErr: NodeJS.ErrnoException = Object.assign(new Error('not a socket'), {
+      code: 'ENOTSOCK',
+    });
+    expect(
+      await probeAppServerEndpoint('/tmp/non-socket', {
+        timeoutMs: 250,
+        createSocket: makeErrorSocket(enotsockErr),
+      })
+    ).toEqual({
+      status: 'not_listening',
+      code: 'ENOTSOCK',
+    });
+
+    expect(
+      await probeAppServerEndpoint('/tmp/stalled.sock', {
+        timeoutMs: 30,
+        createSocket: makeHangingSocket,
+      })
+    ).toEqual({
+      status: 'inconclusive',
+      reason: 'timeout',
+    });
+
+    const busyErr: NodeJS.ErrnoException = Object.assign(new Error('ERROR_PIPE_BUSY'), {
+      code: 'EBUSY',
+    });
+    expect(
+      await probeAppServerEndpoint('\\\\.\\pipe\\lody-busy', {
+        kind: 'pipe',
+        pipeBusyMaxRetries: 1,
+        pipeBusyInitialDelayMs: 1,
+        createSocket: makeErrorSocket(busyErr),
+      })
+    ).toEqual({
+      status: 'inconclusive',
+      reason: 'pipe_busy',
+    });
+
+    const emfileErr: NodeJS.ErrnoException = Object.assign(new Error('too many open files'), {
+      code: 'EMFILE',
+    });
+    expect(
+      await probeAppServerEndpoint('/tmp/emfile.sock', {
+        timeoutMs: 250,
+        createSocket: makeErrorSocket(emfileErr),
+      })
+    ).toEqual({
+      status: 'inconclusive',
+      reason: 'EMFILE',
+    });
+  });
 });

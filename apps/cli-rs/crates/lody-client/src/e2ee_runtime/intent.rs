@@ -329,7 +329,7 @@ impl LoroE2eeRuntimeEngine {
     /// writer seed to delete if the host clears auth tokens before `e2ee.lock(logout)`.
     /// Strictly synchronous: never triggers network I/O or JWT exchange on offline-capable paths.
     pub(super) fn refresh_bound_account_id(&self) {
-        if let Some(uid) = self.control_backend.auth_and_access().cached_user_id() {
+        if let Some(uid) = self.control_backend().auth_and_access().cached_user_id() {
             let trimmed = uid.0.trim();
             if !trimmed.is_empty() {
                 *self.last_bound_account_id.write() = Some(trimmed.to_string());
@@ -338,34 +338,26 @@ impl LoroE2eeRuntimeEngine {
     }
 
     async fn is_authenticated_remote_context(&self) -> bool {
-        if self
-            .control_backend
-            .auth_and_access()
-            .has_local_auth_credential()
-            == Some(true)
-        {
+        let backend = self.control_backend();
+        if backend.auth_and_access().has_local_auth_credential() == Some(true) {
             return true;
         }
-        let server_id = &self.control_backend.profile().server_id;
+        let server_id = &backend.profile().server_id;
         match self.host_bridge.current_auth_token(server_id).await {
             Ok(Some(token)) if !token.trim().is_empty() => return true,
             Err(_) => return true,
             Ok(_) => {}
         }
-        let profile = self.control_backend.profile();
+        let profile = backend.profile();
         profile.discovery.streams_sync_url.is_some()
-            || self.cloud_rpc.is_some()
+            || self.cloud_rpc().is_some()
             || self.blind_backend.is_some()
-            || self.blind_backend_factory.is_some()
+            || self.blind_backend_factory().is_some()
     }
 
     async fn resolve_seed_account_scope(&self) -> PortResult<String> {
-        match self
-            .control_backend
-            .auth_and_access()
-            .current_user_id()
-            .await
-        {
+        let backend = self.control_backend();
+        match backend.auth_and_access().current_user_id().await {
             Ok(Some(uid)) => {
                 let trimmed = uid.0.trim();
                 if !trimmed.is_empty() {
@@ -424,7 +416,8 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
         *self.last_bound_account_id.write() = Some(account_id.clone());
-        let server_id = self.control_backend.profile().server_id.as_str();
+        let backend = self.control_backend();
+        let server_id = backend.profile().server_id.as_str();
         let filename = scoped_roost_writer_seed_filename(server_id, &account_id);
         load_or_create_seed(&dir.join(filename))
             .map(|seed| STANDARD.encode(crate::rpc::legacy_roost_owner(&seed)))
@@ -441,7 +434,8 @@ impl LoroE2eeRuntimeEngine {
         payload_account_id: Option<&str>,
     ) -> PortResult<()> {
         let mut candidate_accounts = BTreeSet::new();
-        if let Some(uid) = self.control_backend.auth_and_access().cached_user_id() {
+        let backend = self.control_backend();
+        if let Some(uid) = backend.auth_and_access().cached_user_id() {
             let trimmed = uid.0.trim();
             if !trimmed.is_empty() {
                 candidate_accounts.insert(trimmed.to_string());
@@ -467,7 +461,7 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let dirs = self.all_seed_data_dirs();
-        let server_id = self.control_backend.profile().server_id.as_str();
+        let server_id = backend.profile().server_id.as_str();
         let mut first_err: Option<PortError> = None;
         let mut failed_accounts: BTreeSet<String> = BTreeSet::new();
         for dir in &dirs {

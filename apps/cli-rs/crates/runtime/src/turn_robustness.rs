@@ -20,6 +20,10 @@ use tokio_util::sync::CancellationToken;
 /// `SESSION_START_RETRY_DELAYS_MS` (`apps/cli/src/session/session-start-stage.ts:34`).
 pub(crate) const SESSION_START_RETRY_DELAYS_MS: [u64; 2] = [1_000, 3_000];
 
+/// Base delay before retrying once after a degraded ACP startup, matching TS
+/// `DEGRADED_ACP_STARTUP_RETRY_DELAY_MS`.
+pub(crate) const DEGRADED_ACP_STARTUP_RETRY_DELAY_MS: u64 = 1_500;
+
 /// Applies turn config options in dependency order, collecting rejected option keys instead
 /// of aborting the turn. Matches TS `message-handler.ts:2338-2347`.
 pub(crate) async fn apply_turn_config_options_with_warnings(
@@ -155,11 +159,7 @@ pub(crate) async fn record_config_warning_notice(
     let is_roost = sink.is_roost;
     let msg_for_dedupe = message.clone();
     let already_exists = tokio::task::spawn_blocking(move || {
-        let entries = if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)
-        } else {
-            dp.read_loro_session_history_entries(&ws, &sid)
-        };
+        let entries = dp.read_history_entries(&ws, &sid, is_roost);
         entries.ok().is_some_and(|list| {
             list.iter().any(|entry| {
                 entry

@@ -2,10 +2,10 @@ use super::*;
 use lody_agent::StdioAcpLauncher;
 use lody_app::VerifiedPrincipal;
 use lody_engine::LoroEngineHub;
+use lody_env::keys;
 use lody_ports::{
     AcpFailure, AcpSessionPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     LoroPendingUserTurn, PortError, PortErrorKind, SessionId, SteerVerdict,
-    UnavailableGithubPollerClient, UnavailablePtyPort,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -240,6 +240,14 @@ rl.on("line", (line) => {
   record({ method: msg.method, params: msg.params ?? null });
 
   if (msg.method === "initialize") {
+    record({
+      method: "process_identity",
+      session: process.env.LODY_SESSION_ID,
+      workspaceSession: process.env.LODY_WORKSPACE_SESSION_ID,
+      parent: process.env.LODY_PARENT_SESSION_ID,
+      openedBy: process.env.LODY_OPENED_BY_SESSION_ID,
+      role: process.env.LODY_AGENT_ROLE_ID,
+    });
     const reqVer = msg.params?.protocolVersion ?? 1;
     if (mode.startsWith("v1_")) {
       if (reqVer === 2) {
@@ -388,6 +396,17 @@ fn read_rpc_log(log_file: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn assert_process_identity(log: &[Value], expected: Value) {
+    let mut records = log
+        .iter()
+        .filter(|row| row["method"] == "process_identity")
+        .peekable();
+    assert!(records.peek().is_some(), "missing ACP process identity");
+    for row in records {
+        assert_eq!(row, &expected);
+    }
+}
+
 fn register_config(
     hub: &LoroEngineHub,
     ws: &WorkspaceId,
@@ -410,6 +429,8 @@ fn register_config(
                 "cliType": "custom",
                 "agentType": agent_type,
                 "env": {
+                    "LODY_WORKSPACE_SESSION_ID": "stale-config-owner",
+                    "LODY_PARENT_SESSION_ID": "stale-config-parent",
                     "ACP_MODE": mode,
                     "ACP_NEW_SID": new_sid,
                     "ACP_REPLY_PREFIX": reply_prefix,
@@ -540,37 +561,46 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         register_config(&hub, &ws, &mid.0, spec);
     }
 
+    // Simulate a daemon started from another Session without changing the test process.
+    let host_env = BTreeMap::from([
+        (
+            keys::PATH.to_string(),
+            lody_env::env_var_trimmed(keys::PATH).expect("node PATH"),
+        ),
+        (
+            keys::HOME.to_string(),
+            temp.path().to_string_lossy().into_owned(),
+        ),
+        (
+            keys::LODY_SESSION_ID.to_string(),
+            "host-session".to_string(),
+        ),
+        (
+            keys::LODY_OPENED_BY_SESSION_ID.to_string(),
+            "host-opener".to_string(),
+        ),
+        (
+            keys::LODY_AGENT_ROLE_ID.to_string(),
+            "host-role".to_string(),
+        ),
+    ]);
+    let agent_env_builder = move |_: &Path| host_env.clone();
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: proj_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(TestEngine::default()),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(ScriptedArtifacts {
                 script: script.clone(),
                 log_dir: log_dir.clone(),
             }),
             acp: Arc::new(StdioAcpLauncher::default()),
-            pty: Arc::new(UnavailablePtyPort),
+            agent_env_builder: Arc::new(agent_env_builder.clone()),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -618,6 +648,18 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         )
         .expect("a0");
 
+        if sid == "s-v1-ok" {
+            hub.update_loro_session_meta_fields(
+                &ws,
+                sid,
+                &BTreeMap::from([
+                    ("parentSessionId".to_string(), json!("s-v2-ok")),
+                    ("openedBySessionId".to_string(), json!("other-opener")),
+                    ("agentRoleId".to_string(), json!("role-1")),
+                ]),
+            )
+            .unwrap();
+        }
         drive_turn(sid, "t1", "turn 1 only", None);
         wait_for_turn_settled(&hub, &push_sig, &ws, sid, "t1").await;
 
@@ -630,9 +672,14 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
             }),
             "successful resume/load must not write fallback notice"
         );
-    }
-    for cfg_id in ["cfg-v2-ok", "cfg-v1-load-ok"] {
         let log = read_rpc_log(&log_dir.join(format!("{cfg_id}.jsonl")));
+        let expected = if sid == "s-v1-ok" {
+            json!({"method":"process_identity", "session":sid, "workspaceSession":"s-v2-ok",
+                   "parent":"s-v2-ok", "openedBy":"other-opener", "role":"role-1"})
+        } else {
+            json!({"method":"process_identity", "session":sid, "workspaceSession":sid})
+        };
+        assert_process_identity(&log, expected);
         let prompts: Vec<&str> = log
             .iter()
             .filter(|v| v["method"] == "prompt_body")
@@ -641,6 +688,44 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         assert_eq!(prompts, vec!["turn 1 only"]);
         assert!(!log.iter().any(|v| v["method"] == "session/new"));
     }
+
+    // The same machine and config can start an unrelated Session in another workspace.
+    let other = WorkspaceId("ws-other".to_string());
+    let other_sid = "s-other";
+    let shared_log = log_dir.join("cfg-v2-ok.jsonl");
+    let prior = read_rpc_log(&shared_log).len();
+    register_config(&hub, &other, &mid.0, configs[0]);
+    seed_session_meta(
+        &hub,
+        &other,
+        other_sid,
+        &mid.0,
+        Some("cfg-v2-ok"),
+        "custom",
+        "cfg-v2-ok",
+        None,
+        None,
+        None,
+    );
+    append_roost_user_turn(&hub, &other, other_sid, "first", "other workspace", None);
+    hub.update_loro_session_meta_fields(
+        &other,
+        other_sid,
+        &BTreeMap::from([
+            ("latestUserMsgId".to_string(), json!("first")),
+            ("openedBySessionId".to_string(), json!("opener-only")),
+        ]),
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&other, &DataPlaneRoom::Meta);
+    wait_for_turn_settled(&hub, &push_sig, &other, other_sid, "first").await;
+    assert_process_identity(
+        &read_rpc_log(&shared_log)[prior..],
+        json!({
+            "method":"process_identity", "session":other_sid, "workspaceSession":other_sid,
+            "openedBy":"opener-only"
+        }),
+    );
 
     // 2. Fallback to new ACP session on v1 no-load, v1 -32001, v2 -32001, v2 -32601,
     //    and definitive "Session not found" -32603 (v1/v2).
@@ -891,35 +976,20 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
 
     let runtime2 = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: proj_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(TestEngine::default()),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(ScriptedArtifacts {
                 script: script.clone(),
                 log_dir: log_dir.clone(),
             }),
             acp: Arc::new(StdioAcpLauncher::default()),
-            pty: Arc::new(UnavailablePtyPort),
+            agent_env_builder: Arc::new(agent_env_builder.clone()),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -985,6 +1055,12 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         1
     );
     let log_b5 = read_rpc_log(&log_dir.join("cfg-switch-b.jsonl"));
+    assert_process_identity(
+        &log_b5,
+        json!({
+            "method":"process_identity", "session":"s-v2-32001", "workspaceSession":"s-v2-32001"
+        }),
+    );
     let prompts_b5: Vec<&str> = log_b5
         .iter()
         .filter(|v| v["method"] == "prompt_body")
@@ -1001,6 +1077,142 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
     );
 
     runtime2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_synced_inputs_survive_rust_restart_and_node_rollback() {
+    use lody_sqlite::{SqliteDataLayout, SqliteStore};
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("mock-acp.mjs");
+    build_mock_acp_script(&script);
+    let mid = MachineId("machine-rollback".into());
+    let ws = WorkspaceId("workspace-rollback".into());
+    let sid = SessionId("session-rollback".into());
+    let layout = SqliteDataLayout::with_machine_id(temp.path(), &mid.0);
+    let hub = LoroEngineHub::open_dir(temp.path().join("engine"), mid.clone()).unwrap();
+    let cfg = "cfg-rollback";
+    register_config(
+        &hub,
+        &ws,
+        &mid.0,
+        (cfg, cfg, "v2_ok", "acp-rollback", "answer"),
+    );
+    seed_session_meta(
+        &hub,
+        &ws,
+        &sid.0,
+        &mid.0,
+        Some(cfg),
+        "custom",
+        cfg,
+        None,
+        None,
+        None,
+    );
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([("historyBackend".into(), json!("loro"))]),
+    )
+    .unwrap();
+
+    for tid in ["first", "second"] {
+        let push = Arc::new(WatchSignal::default());
+        let runtime = DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                default_cwd: temp.path().to_owned(),
+                engine: Arc::new(TestEngine::default()),
+                history: Arc::new(MemoryHistory::default()),
+                inbox: Arc::new(SqliteStore::open(layout.clone()).unwrap()),
+                projects: Arc::new(FixedProjects),
+                diff_store: Arc::new(RecordingDiff::default()),
+                artifacts: Arc::new(ScriptedArtifacts {
+                    script: script.clone(),
+                    log_dir: temp.path().to_owned(),
+                }),
+                acp: Arc::new(StdioAcpLauncher::default()),
+                worktree: Arc::new(RecordingWorktree::default()),
+                ..crate::support::noop_deps(mid.clone())
+            },
+            Duration::from_millis(50),
+        )
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+        runtime.set_data_plane_push_sink(Arc::new(ResumePushSink(Arc::clone(&push))));
+        hub.mutate_loro_session_doc(
+            &ws,
+            &sid.0,
+            false,
+            &LoroSessionDocMutation::AppendUserTurn {
+                turn_id: tid.into(),
+                user_id: "u_host".into(),
+                author: None,
+                status: "pending".into(),
+                text: tid.into(),
+                items: None,
+                input_config: json!({"prompt": tid}),
+                timestamp: "2026-01-01T00:00:00.000Z".into(),
+            },
+        )
+        .unwrap();
+        hub.update_loro_session_meta_fields(
+            &ws,
+            &sid.0,
+            &BTreeMap::from([("latestUserMsgId".into(), json!(tid))]),
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+        wait_for_turn_settled(&hub, &push, &ws, &sid.0, tid).await;
+        let history = hub.read_history_entries(&ws, &sid.0, false).unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|e| e["id"] == tid && e["status"] == "handled")
+        );
+        let answer = history
+            .iter()
+            .find(|e| e["userTurnId"] == tid && e["endedAt"].is_number())
+            .unwrap();
+        // The exact release must already be readable by another connection at idle.
+        let db = rusqlite::Connection::open(layout.operations_db()).unwrap();
+        let release: String = db
+            .query_row(
+                "SELECT outcome FROM inbox_releases WHERE workspace_id=?1 AND session_id=?2
+                 AND user_id='u_host' AND execution_id=?3",
+                [
+                    ws.0.as_str(),
+                    sid.0.as_str(),
+                    answer["id"].as_str().unwrap(),
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(release, "normal");
+        runtime.shutdown().await;
+    }
+
+    let log = read_rpc_log(&temp.path().join("cfg-rollback.jsonl"));
+    let prompts: Vec<_> = log
+        .iter()
+        .filter(|row| row["method"] == "prompt_body")
+        .map(|row| row["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(prompts, ["first", "second"]);
+    // Node can observe the first pending row before its history updates. Its
+    // inputEnded check must still reject it after lastHandled advances.
+    let db = rusqlite::Connection::open(layout.operations_db()).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT input_id FROM inbox_inputs WHERE workspace_id=? AND session_id=?
+             AND user_id='u_host' AND finished=1 AND canceled=0 ORDER BY input_id",
+        )
+        .unwrap();
+    let ended = query
+        .query_map([&ws.0, &sid.0], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ended, ["first", "second"]);
 }
 
 #[derive(Default)]
@@ -1209,34 +1421,19 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(TestEngine::default()),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(DummyArtifacts),
             acp: Arc::new(SyncBarrierAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::clone(&vclock) as Arc<dyn lody_ports::ClockPort>,
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )

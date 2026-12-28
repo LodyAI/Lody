@@ -1,0 +1,32 @@
+---
+title: '20261222-0.124.0'
+version: 0.124.0
+date: 2026-12-22
+description: Añade una página unificada de Comentarios en Ajustes, secciones de sesión unificadas entre vistas, ajustes móviles nativos alineados con escritorio y actualizaciones en tiempo real al unirse a espacios de trabajo, amplia localización de interfaz y errores, archivado masivo y renderizado de respuestas largas más rápidos, y correcciones de estabilidad en Codex/InstaBox/CLI.
+---
+
+Versión 0.124.0
+
+### ✨ Funciones
+
+- **Página unificada de Comentarios en Ajustes**: Envía comentarios sobre el producto directamente desde Ajustes con un backend unificado (reemplazando el portal independiente `feedback.lody.ai`).
+- **Secciones de sesión unificadas**: Se unificó la agrupación de sesiones entre vistas manteniendo visibles las conversaciones hijas y listando las conversaciones de repositorio bajo las máquinas incluso sin carpetas configuradas.
+- **Mejoras móviles (iOS y Android)**:
+  - Se alinearon los Ajustes móviles nativos y los Proveedores de Agentes con escritorio.
+  - Se simplificó la barra superior de inicio en móvil y se compactó el diseño de las píldoras de estado.
+  - Se adoptaron actualizaciones en tiempo real al unirse a espacios de trabajo tanto en iOS como en Android.
+- **Localización integral**: Se localizaron los textos restantes de la interfaz, mensajes de error y estado, textos del proceso principal de escritorio, valores predeterminados de primitivas de interfaz y etiquetas de configuración de ejecución de agentes con terminología unificada; se alinearon los Términos de Servicio y la Política de Privacidad en ocho idiomas.
+
+### 🛠️ Mejoras
+
+- **Archivado más rápido y respuestas largas más fluidas**: Se fragmentó y aceleró el archivado masivo de conversaciones, y se mantuvo la fluidez en respuestas largas del asistente al leer el historial de conversación.
+- **Arneses de agente integrados y diagnósticos de CLI**: Se actualizaron los arneses de agente integrados y se actualizó `install.sh` para detectar bibliotecas compartidas faltantes en Linux con comandos de instalación listos para copiar y pegar.
+- **Pulido de barra lateral y editor**: Se mostró el icono de GitLab en lugar de un avatar de GitHub para proyectos de GitLab en la barra lateral, se mantuvieron los atajos numerados de Control ordenadamente dentro de las filas de la barra lateral y se permitió eliminar un mensaje en cola mientras se edita.
+
+### 🐛 Correcciones de errores
+
+- Se corrigió un cierre inesperado de TextKit 2 de Herramientas de Escritura en iOS.
+- Se corrigió que las menciones de Agent Role se perdieran al insertar un Prompt desde el Slash Hub, y se dejó de pedir a los agentes que finalizaran subconversaciones ya completadas.
+- Se corrigió la verificación de endpoints API personalizados de Codex para alinearse con el formato de transmisión de Codex Responses, se reconstruyó la interfaz de ajustes de InstaBox para evitar tiempos de espera agotados en el aprovisionamiento y se evitó que un catálogo ACP vacío reemplazara una entrada de capacidad utilizable.
+- Se corrigió que las insignias de no leídos de pestañas hijas se filtraran a la pestaña principal del espacio de trabajo, se asignó orden en la parte superior de Focus a sesiones independientes, se evitó que la preparación del repositorio bloqueara la reanudación de sesiones y se mantuvieron sincronizados el servidor HTTP MCP y el ejecutor del demonio ante fallos y reinicios.
+- Se corrigió que la entrega automática reaccionara al estado local del espacio de trabajo, se conservó el contenido listo de archivos de Code Collab durante reconexiones transitorias y se habilitaron hosts de plugins por IPC local en espacios de trabajo en la nube.

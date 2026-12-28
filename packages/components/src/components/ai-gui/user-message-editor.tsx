@@ -1,6 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Dialog } from '@/ui/dialog';
-import type { PastedTextDraft } from '@/lib/pasted-text-draft';
+import {
+  readPastedTextMentionMeta,
+  toPastedTextMentionMeta,
+  type PastedTextDraft,
+} from '@/lib/pasted-text-draft';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
@@ -20,6 +24,7 @@ import { useAtomValue } from 'jotai';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { useComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { isMac } from '@/lib/commands/platform';
 import type { Mention as MentionRange } from '@/ui/mention/index';
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import type { SkillMentionAgent } from '@/components/mentions/mention-skill-source';
@@ -63,10 +68,10 @@ const styles = stylex.create({
     '--mention-chip-surface': card.background,
     '--mention-chip-overlay': 'none',
     paddingInline: themeSpace[3],
-    paddingBlock: themeSpace[2.5],
+    paddingBlock: themeSpace[2],
     boxShadow: {
       default: card.shadow,
-      ':has(textarea:focus)': `0 0 0 2px ${colors.accent}, ${card.shadow}`,
+      ':focus-within': `0 0 0 2px ${colors.accent}, ${card.shadow}`,
     },
     transitionProperty: 'background-color, box-shadow',
     transitionDuration: duration.fast,
@@ -80,11 +85,33 @@ const styles = stylex.create({
   },
   inputSaving: { color: colors.secondaryLabel },
   actions: {
-    marginTop: themeSpace[2],
+    marginTop: themeSpace[1.5],
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'flex-end',
     gap: themeSpace[1],
+    containerType: 'inline-size',
+  },
+  shortcutHint: {
+    marginInlineEnd: 'auto',
+    display: {
+      default: 'inline-flex',
+      '@media (pointer: coarse)': 'none',
+      '@container (max-width: 359px)': 'none',
+    },
+    alignItems: 'center',
+    gap: themeSpace[1],
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    color: colors.tertiaryLabel,
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  },
+  shortcutKey: {
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    lineHeight: 'inherit',
+    color: colors.secondaryLabel,
   },
 });
 
@@ -152,8 +179,6 @@ function UserMessageEditorContent({
   // Live ranges the before-send rewrite needs; they only leave the component
   // on save, alongside the text they were measured against.
   const mentionRangesRef = useRef<MentionRange[]>([]);
-  const archive = useRef(new Map<string, PastedTextDraft>());
-  for (const draft of quoteDrafts) archive.current.set(draft.id, draft);
   const [preview, setPreview] = useState<PastedTextDraft | null>(null);
   const canSave = value.trim().length > 0 && !isSaving;
   const { expand: expandMentions } = useMentionPromptExpansion({
@@ -253,8 +278,11 @@ function UserMessageEditorContent({
               inlineAttachmentsPolicy.chipDetail
             );
           }
+          const meta = readPastedTextMentionMeta(range.meta);
+          const isQuote =
+            meta?.kind === 'message_quote' || quoteDrafts.some((draft) => draft.id === range.value);
           return getComposerMentionChip(
-            archive.current.has(range.value) ? { ...range, kind: 'message_quote' } : range,
+            isQuote ? { ...range, kind: 'message_quote' } : range,
             text
           );
         }}
@@ -263,19 +291,46 @@ function UserMessageEditorContent({
           end: draft.end,
           value: draft.id,
           kind: 'pasted_text',
+          meta: toPastedTextMentionMeta(draft),
         }))}
-        atomicUndoHistory={archive.current.size > 0}
         onExternalMentionsChange={(ranges) =>
           onQuoteDraftsChange?.(
             ranges.flatMap((range) => {
-              const draft = archive.current.get(range.value);
+              const meta = readPastedTextMentionMeta(range.meta);
+              if (meta) {
+                return [
+                  {
+                    id: range.value,
+                    text: meta.text,
+                    displayText: meta.displayText,
+                    start: range.start,
+                    end: range.end,
+                    ...(meta.kind ? { kind: meta.kind } : {}),
+                  } satisfies PastedTextDraft,
+                ];
+              }
+              const draft = quoteDrafts.find((item) => item.id === range.value);
               return draft ? [{ ...draft, start: range.start, end: range.end }] : [];
             })
           )
         }
         onMentionClick={(range) => {
-          const draft = archive.current.get(range.value);
-          if (draft) setPreview(draft);
+          const draft = quoteDrafts.find((item) => item.id === range.value);
+          if (draft) {
+            setPreview(draft);
+            return;
+          }
+          const meta = readPastedTextMentionMeta(range.meta);
+          if (meta) {
+            setPreview({
+              id: range.value,
+              text: meta.text,
+              displayText: meta.displayText,
+              start: range.start,
+              end: range.end,
+              ...(meta.kind ? { kind: meta.kind } : {}),
+            });
+          }
         }}
         onKeyDown={(event) => {
           if (isImeComposingKeyboardEvent(event)) return;
@@ -309,6 +364,11 @@ function UserMessageEditorContent({
         </Dialog.Content>
       </Dialog.Root>
       <div {...stylex.props(styles.actions)}>
+        <span aria-hidden="true" {...stylex.props(styles.shortcutHint)}>
+          <kbd {...stylex.props(styles.shortcutKey)}>Esc</kbd>
+          <span>/</span>
+          <kbd {...stylex.props(styles.shortcutKey)}>{isMac() ? '⌘↵' : 'Ctrl+↵'}</kbd>
+        </span>
         <Button
           type="button"
           variant="ghost"

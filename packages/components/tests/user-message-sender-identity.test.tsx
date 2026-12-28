@@ -20,13 +20,30 @@ import {
 import { EMPTY_WORKSPACE_CATALOG } from '../src/lib/workspace-catalog-room';
 
 let testWorkspaceBots: WorkspaceBot[] = [];
-vi.mock('../src/hooks/use-workspace-catalog', () => ({
-  useWorkspaceCatalog: () => ({
+let testBotAvatars: Record<string, { v: 1; rev: string; dataUrl: string; updatedAt: number }> = {};
+vi.mock('../src/hooks/use-workspace-catalog', () => {
+  const getSnapshot = () => ({
     ...EMPTY_WORKSPACE_CATALOG,
     bots: testWorkspaceBots,
     loaded: true,
-  }),
-}));
+  });
+  return {
+    useWorkspaceCatalog: getSnapshot,
+    useWorkspaceCatalogSelector: <T,>(selector: (snapshot: ReturnType<typeof getSnapshot>) => T) =>
+      selector(getSnapshot()),
+  };
+});
+vi.mock('../src/lib/bot-flock-rooms', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/bot-flock-rooms')>();
+  return {
+    ...actual,
+    peekBotAvatarsRoom: () => testBotAvatars,
+    acquireBotAvatarsRoom: (_runtime: unknown, _listener: unknown) => ({
+      snapshot: testBotAvatars,
+      release: () => {},
+    }),
+  };
+});
 
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
 import { setDocMetaByRoomIdAtom } from '../src/atoms/doc-meta';
@@ -75,6 +92,7 @@ describe('user message sender identity', () => {
 
   beforeEach(async () => {
     testWorkspaceBots = [];
+    testBotAvatars = {};
     await initI18n('en');
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -430,6 +448,14 @@ describe('user message sender identity', () => {
     const botSessionId = 'bot-source-session' as SessionId;
     const botId = 'bot:primary:ws-1:user-maya' as BotId;
     const customAvatarUrl = 'data:image/jpeg;base64,ZmFrZS1ib3QtYXZhdGFy';
+    testBotAvatars = {
+      [botId]: {
+        v: 1,
+        rev: 'rev-zelda',
+        dataUrl: customAvatarUrl,
+        updatedAt: 1,
+      },
+    };
     testWorkspaceBots = [
       {
         v: WORKSPACE_BOT_VERSION,
@@ -438,7 +464,7 @@ describe('user message sender identity', () => {
         kind: 'primary',
         visibility: 'private',
         name: '塞尔达',
-        avatarUrl: customAvatarUrl,
+        avatarRev: 'rev-zelda',
         activeSessionId: botSessionId,
         machineId: 'machine-1' as MachineId,
         createdAt: 1,
@@ -446,6 +472,7 @@ describe('user message sender identity', () => {
         revision: 1,
       },
     ];
+    store.set(runtimeAtom, { workspaceId: 'ws-1' as WorkspaceId } as never);
     store.set(setDocMetaByRoomIdAtom, getSessionRoomId(botSessionId), {
       id: botSessionId,
       title: '塞尔达',

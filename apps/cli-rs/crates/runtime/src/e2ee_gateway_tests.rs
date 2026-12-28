@@ -147,6 +147,7 @@ pub(super) fn setup_gateway() -> TestContext {
             signing_public_key: member.signing_pk.clone(),
         },
     );
+    trust.set_device_transport_key_hex(ws.clone(), owner.device_id, hex::encode(&owner.tr_pk));
     trust.insert_ledger_head(ws.clone(), 1, ledger_head);
     trust.insert_epoch_key(ws.clone(), 1, Zeroizing::new([0x42u8; 32]));
 

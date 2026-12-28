@@ -79,12 +79,40 @@ describe('AcpAuthenticationAuthorizationView', () => {
     }
   });
 
+  function createFakePopup() {
+    const doc = document.implementation.createHTMLDocument('');
+    const replace = vi.fn();
+    let href = 'about:blank';
+    const popup = {
+      opener: window as Window | null,
+      closed: false,
+      document: doc,
+      location: {
+        get href() {
+          return href;
+        },
+        set href(value: string) {
+          href = value;
+        },
+        replace,
+      },
+      close: vi.fn(() => {
+        popup.closed = true;
+      }),
+    };
+    return { popup: popup as unknown as Window, doc, replace };
+  }
+
   it.each([false, true])('recovers Google sign-in with unknown receipt=%s', async (unknown) => {
     const signInUrl = 'https://accounts.google.com/o/oauth2/auth?state=synthetic';
     let canOpen = true;
-    const browser = vi.spyOn(window, 'open').mockImplementation((url) => {
-      if (canOpen && url === signInUrl) return { opener: null } as Window;
-      return null;
+    const openedPopups: Array<ReturnType<typeof createFakePopup>> = [];
+    const browser = vi.spyOn(window, 'open').mockImplementation((_url, _target, features) => {
+      if (features?.includes('noopener') || features?.includes('noreferrer')) return null;
+      if (!canOpen) return null;
+      const next = createFakePopup();
+      openedPopups.push(next);
+      return next.popup;
     });
     const store = createStore();
     const machineId = 'remote' as MachineId;
@@ -176,19 +204,32 @@ describe('AcpAuthenticationAuthorizationView', () => {
     const signIn = button('Sign in with Google');
     expect(signIn?.disabled).toBe(false);
     await act(async () => signIn?.click());
-    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(1);
+    expect(browser).toHaveBeenCalledTimes(1);
+    expect(openedPopups[0]?.popup.opener).toBeNull();
+    expect(openedPopups[0]?.popup.location.href).toBe(signInUrl);
     const reopen = button('Open authorization page');
     expect(reopen?.disabled).toBe(false);
     canOpen = false;
     await act(async () => reopen?.click());
-    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(2);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
-      'Could not open the authorization page'
+    expect(browser).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain("Didn't open automatically?");
+    const fallbackLink = Array.from(container.querySelectorAll('a')).find(
+      (item) => item.textContent?.trim() === 'Click here'
     );
+    expect(fallbackLink?.getAttribute('href')).toBe(signInUrl);
+    expect(fallbackLink?.getAttribute('target')).toBe('_blank');
+    expect(fallbackLink?.getAttribute('rel')).toBe('noopener noreferrer');
     canOpen = true;
     await act(async () => reopen?.click());
-    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(3);
+    expect(browser).toHaveBeenCalledTimes(3);
+    expect(openedPopups[1]?.popup.opener).toBeNull();
+    expect(
+      openedPopups[1]?.doc.head.querySelector('meta[name="referrer"]')?.getAttribute('content')
+    ).toBe('no-referrer');
+    expect(openedPopups[1]?.replace).toHaveBeenCalledWith(signInUrl);
     expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).not.toContain("Didn't open automatically?");
 
     const input = container.querySelector('input');
     expect(input?.type).toBe('password');
@@ -338,7 +379,8 @@ describe('AcpAuthenticationAuthorizationView', () => {
   ])(
     'handles authentication progress=$progress and verification=$verified',
     async ({ progress, verified }) => {
-      vi.spyOn(window, 'open').mockReturnValue(null);
+      const preopened = createFakePopup();
+      vi.spyOn(window, 'open').mockReturnValueOnce(preopened.popup);
       const store = createStore();
       const machineId = 'local' as MachineId;
       store.set(machineMetaCacheAtom, {
@@ -404,6 +446,7 @@ describe('AcpAuthenticationAuthorizationView', () => {
           interactionId: 'consent-1',
         });
       });
+      expect(preopened.popup.closed).toBe(true);
       expect(container.textContent).toContain('Finish signing in');
       if (progress) {
         await act(async () => {
@@ -672,6 +715,8 @@ describe('AcpAuthenticationAuthorizationView', () => {
       );
       expect(action?.disabled).toBe(false);
       await act(async () => action?.click());
+      expect(action?.getAttribute('aria-busy')).toBe('true');
+      expect(action?.querySelector('[data-slot="spinner"]')).not.toBeNull();
       expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(
         'Add sorbet API key'
       );
@@ -806,7 +851,14 @@ describe('AcpAuthenticationAuthorizationView', () => {
   });
 
   function setupClipboardAndStore() {
-    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => ({ opener: null }) as Window);
+    const openedPopups: Array<ReturnType<typeof createFakePopup>> = [];
+    // Match the HTML spec: window.open returns null whenever noopener/noreferrer is passed.
+    const openSpy = vi.spyOn(window, 'open').mockImplementation((_url, _target, features) => {
+      if (features?.includes('noopener') || features?.includes('noreferrer')) return null;
+      const next = createFakePopup();
+      openedPopups.push(next);
+      return next.popup;
+    });
     const copiedTexts: string[] = [];
     Object.defineProperty(window, '__LODY_CLIPBOARD__', {
       configurable: true,
@@ -830,12 +882,13 @@ describe('AcpAuthenticationAuthorizationView', () => {
       Array.from(container.querySelectorAll('button')).find(
         (item) => item.textContent?.trim() === label
       );
-    return { openSpy, copiedTexts, store, machineId, findButton };
+    return { openSpy, openedPopups, copiedTexts, store, machineId, findButton };
   }
 
   it('offers Copy link and suppresses automatic browser launch when disableAutoOpenBrowser is true', async () => {
     const signInUrl = 'https://claude.ai/oauth/authorize?state=synthetic';
-    const { openSpy, copiedTexts, store, machineId, findButton } = setupClipboardAndStore();
+    const { openSpy, openedPopups, copiedTexts, store, machineId, findButton } =
+      setupClipboardAndStore();
     const workspaceId = 'workspace' as WorkspaceId;
     const configId = 'provider-claude-isolated' as AgentConfigId;
     let onProgress: ((progress: MachineAcpAuthenticationProgressMessage) => void) | undefined;
@@ -900,7 +953,15 @@ describe('AcpAuthenticationAuthorizationView', () => {
       expect(findButton('Copied link')).toBeDefined();
 
       await act(async () => findButton('Open authorization page')?.click());
-      expect(openSpy).toHaveBeenCalledWith(signInUrl, '_blank', 'noopener,noreferrer');
+      expect(openSpy).toHaveBeenCalledWith('', '_blank');
+      expect(openedPopups).toHaveLength(1);
+      expect(openedPopups[0]?.popup.opener).toBeNull();
+      expect(
+        openedPopups[0]?.doc.head.querySelector('meta[name="referrer"]')?.getAttribute('content')
+      ).toBe('no-referrer');
+      expect(openedPopups[0]?.replace).toHaveBeenCalledWith(signInUrl);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).not.toContain("Didn't open automatically?");
     } finally {
       Reflect.deleteProperty(window, '__LODY_CLIPBOARD__');
     }
@@ -908,7 +969,8 @@ describe('AcpAuthenticationAuthorizationView', () => {
 
   it('authorizes URL consent and copies the link without opening the browser', async () => {
     const signInUrl = 'https://platform.minimaxi.com/oauth/device?user_code=ABCD1234';
-    const { openSpy, copiedTexts, store, machineId, findButton } = setupClipboardAndStore();
+    const { openSpy, openedPopups, copiedTexts, store, machineId, findButton } =
+      setupClipboardAndStore();
     let onProgress: authenticationHook.MachineAcpAuthenticationArgs['onProgress'];
     const submitAuthenticationInput = vi.fn(async () => {});
     vi.spyOn(authenticationHook, 'useMachineAcpAuthentication').mockReturnValue({
@@ -1033,5 +1095,163 @@ describe('AcpAuthenticationAuthorizationView', () => {
     expect(resyncSpy).toHaveBeenCalledOnce();
     expect(onAuthenticated).toHaveBeenCalledOnce();
     expect(container.textContent).toContain('sign-in completed');
+  });
+
+  it('uses the inline fallback link instead of a red alert when opening fails in Electron', async () => {
+    const signInUrl = 'https://accounts.google.com/o/oauth2/auth?state=electron';
+    const openExternalUrl = vi
+      .fn<(url: string) => Promise<{ opened: boolean; error?: string }>>()
+      .mockResolvedValueOnce({ opened: false, error: 'open failed' })
+      .mockResolvedValueOnce({ opened: true });
+    Object.defineProperty(window, '__LODY_ELECTRON__', {
+      configurable: true,
+      value: true,
+    });
+    const prevBridge = window.ipc;
+    Object.defineProperty(window, 'ipc', {
+      configurable: true,
+      value: {
+        invoke: (channel: string, url: string) => {
+          if (channel === 'app.openExternalUrl') return openExternalUrl(url);
+          throw new Error(`Unexpected IPC channel: ${channel}`);
+        },
+      },
+    });
+    const store = createStore();
+    const machineId = 'local-electron' as MachineId;
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        protocolCapabilities: { acpAuthenticationInteractions: 2 },
+      } as never,
+    });
+    let onProgress: authenticationHook.MachineAcpAuthenticationArgs['onProgress'];
+    vi.spyOn(authenticationHook, 'useMachineAcpAuthentication').mockReturnValue({
+      startAuthentication: (args) => {
+        onProgress = args.onProgress;
+        return {
+          requestId: 'auth-electron-1',
+          promise: new Promise<MachineAcpAuthenticateResponse>(() => {}),
+        };
+      },
+      cancelAuthentication: vi.fn(),
+      submitAuthorizationCode: vi.fn(),
+      submitAuthenticationInput: vi.fn(),
+    });
+    vi.spyOn(machineFlock, 'resyncMachineFlockRows').mockResolvedValue(undefined as never);
+
+    try {
+      await act(async () => {
+        root.render(
+          <Provider store={store}>
+            <AcpAuthenticationPanel
+              machineId={machineId}
+              configId={'provider-agy-electron' as AgentConfigId}
+              cliType="builtin"
+              agentType="antigravity"
+            />
+          </Provider>
+        );
+      });
+      const signIn = Array.from(container.querySelectorAll('button')).find(
+        (item) => item.textContent?.trim() === 'Sign in with Google'
+      );
+      await act(async () => signIn?.click());
+      await act(async () => {
+        onProgress?.({
+          type: 'machine/acp-authentication-progress',
+          machineId,
+          agentType: 'antigravity',
+          requestId: 'auth-electron-1',
+          status: 'authorization',
+          authorizationUrl: signInUrl,
+          acceptsAuthorizationCode: true,
+        });
+      });
+
+      expect(openExternalUrl).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("Didn't open automatically?");
+      const fallbackLink = Array.from(container.querySelectorAll('a')).find(
+        (item) => item.textContent?.trim() === 'Click here'
+      );
+      expect(fallbackLink?.getAttribute('href')).toBe(signInUrl);
+
+      let defaultPrevented = false;
+      await act(async () => {
+        const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+        fallbackLink?.dispatchEvent(event);
+        defaultPrevented = event.defaultPrevented;
+      });
+      expect(defaultPrevented).toBe(true);
+      expect(openExternalUrl).toHaveBeenCalledTimes(2);
+      expect(openExternalUrl).toHaveBeenLastCalledWith(signInUrl);
+      expect(container.textContent).not.toContain("Didn't open automatically?");
+    } finally {
+      Reflect.deleteProperty(window, '__LODY_ELECTRON__');
+      if (prevBridge === undefined) {
+        Reflect.deleteProperty(window, 'ipc');
+      } else {
+        Object.defineProperty(window, 'ipc', {
+          configurable: true,
+          value: prevBridge,
+        });
+      }
+    }
+  });
+
+  it('does not pre-open a blank popup for protocol-authenticated builtins before URL consent', async () => {
+    const signInUrl = 'https://platform.minimaxi.com/oauth/device?user_code=WXYZ5678';
+    const { openSpy, openedPopups, store, machineId, findButton } = setupClipboardAndStore();
+    let onProgress: authenticationHook.MachineAcpAuthenticationArgs['onProgress'];
+    vi.spyOn(authenticationHook, 'useMachineAcpAuthentication').mockReturnValue({
+      startAuthentication: (args) => {
+        onProgress = args.onProgress;
+        return {
+          requestId: 'auth-minimax-consent-1',
+          promise: new Promise<MachineAcpAuthenticateResponse>(() => {}),
+        };
+      },
+      cancelAuthentication: vi.fn(),
+      submitAuthorizationCode: vi.fn(),
+      submitAuthenticationInput: vi.fn(async () => {}),
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <Provider store={store}>
+            <AcpAuthenticationPanel
+              machineId={machineId}
+              configId={'provider-minimax-default' as AgentConfigId}
+              cliType="builtin"
+              agentType="minimax"
+            />
+          </Provider>
+        );
+      });
+
+      await act(async () => findButton('Sign in with MiniMax')?.click());
+      await act(async () => {
+        onProgress?.({
+          type: 'machine/acp-authentication-progress',
+          machineId,
+          agentType: 'minimax',
+          requestId: 'auth-minimax-consent-1',
+          status: 'authorization',
+          authorizationUrl: signInUrl,
+          userCode: 'WXYZ5678',
+          requiresAuthorizationConsent: true,
+          interactionId: 'consent-minimax-default',
+        });
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+
+      await act(async () => findButton('Authorize and open page')?.click());
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(openedPopups[0]?.popup.location.href).toBe(signInUrl);
+    } finally {
+      Reflect.deleteProperty(window, '__LODY_CLIPBOARD__');
+    }
   });
 });

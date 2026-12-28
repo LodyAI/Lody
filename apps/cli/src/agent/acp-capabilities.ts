@@ -270,6 +270,7 @@ export async function fetchAcpCapabilities(
     cliType,
     agentType,
     runtimeOverrides,
+    magpieGatewayUrl: options.magpieGatewayUrl,
     env: probeEnv,
     userExplicitEnv: env,
     managedProfile: options.managedProfile,
@@ -388,6 +389,7 @@ export async function fetchAcpCapabilities(
         agentProcess,
         client,
         acpSessionId,
+        force: options.signal?.aborted,
         logger,
         sessionLabel: `acp-capabilities:${cliType}/${agentType}`,
       });

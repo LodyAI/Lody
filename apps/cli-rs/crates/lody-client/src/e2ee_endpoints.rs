@@ -55,6 +55,13 @@ pub enum E2eeConvexEndpoint {
         from_index: u64,
         limit: Option<u64>,
     },
+    E2eeWorkspacesHistoryAudit {
+        workspace_id: String,
+        credential: Option<Zeroizing<String>>,
+        checkpoint_length: u64,
+        checkpoint_head_hash: String,
+        cursor: Option<String>,
+    },
     E2eeWorkspacesDeleteWorkspace {
         workspace_id: String,
     },
@@ -179,12 +186,22 @@ pub enum E2eeConvexEndpoint {
         /// Explicitly cancels a request that is still pending.
         cancel_pending: bool,
     },
+    E2eeEpochStagingReadGroup {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        key: loro_e2ee::EpochStagedGroupKeyDto,
+    },
     E2eeMailboxPut {
         workspace_id: String,
         credential: Zeroizing<String>,
         id: String,
         frame_hex: String,
         include_receipt: bool,
+    },
+    E2eeMailboxRead {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        id: String,
     },
     E2eeMailboxFetch {
         workspace_id: String,
@@ -305,6 +322,8 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersPreview { .. }
             | Self::E2eeMembersPending { .. }
             | Self::E2eeMembersRead { .. }
+            | Self::E2eeMailboxRead { .. }
+            | Self::E2eeEpochStagingReadGroup { .. }
             | Self::E2eeMailboxFetch { .. }
             | Self::E2eeMailboxBatchStatus { .. }
             | Self::E2eeMailboxSlotStatuses { .. }
@@ -335,6 +354,7 @@ impl E2eeConvexEndpoint {
             Self::E2eeWorkspacesCreate { .. }
             | Self::E2eeWorkspacesAppendRecord { .. }
             | Self::E2eeWorkspacesHistory { .. }
+            | Self::E2eeWorkspacesHistoryAudit { .. }
             | Self::E2eeWorkspacesDeleteWorkspace { .. }
             | Self::E2eeContentStreamsToken { .. }
             | Self::E2eeMachineSharingReadHead { .. }
@@ -349,7 +369,9 @@ impl E2eeConvexEndpoint {
             Self::E2eeWorkspacesDescribe { .. } => "e2eeWorkspaces:describe",
             Self::E2eeWorkspacesCreate { .. } => "e2eeWorkspaces:create",
             Self::E2eeWorkspacesAppendRecord { .. } => "e2eeWorkspaces:appendRecord",
-            Self::E2eeWorkspacesHistory { .. } => "e2eeWorkspaces:history",
+            Self::E2eeWorkspacesHistory { .. } | Self::E2eeWorkspacesHistoryAudit { .. } => {
+                "e2eeWorkspaces:history"
+            }
             Self::E2eeWorkspacesDeleteWorkspace { .. } => "e2eeWorkspaces:deleteWorkspace",
             Self::PrivateRead { .. } => "e2eePrivateKeys:read",
             Self::PrivatePut { .. } => "e2eePrivateKeys:put",
@@ -379,7 +401,9 @@ impl E2eeConvexEndpoint {
             Self::E2eeMembersRead { .. } => "e2eeMembers:read",
             Self::E2eeMembersRevoke { .. } => "e2eeMembers:revoke",
             Self::E2eeMembersRetire { .. } => "e2eeMembers:retire",
+            Self::E2eeEpochStagingReadGroup { .. } => "e2eeEpochStaging:readGroup",
             Self::E2eeMailboxPut { .. } => "e2eeMailbox:put",
+            Self::E2eeMailboxRead { .. } => "e2eeMailbox:read",
             Self::E2eeMailboxFetch { .. } => "e2eeMailbox:fetch",
             Self::E2eeMailboxBatchStatus { .. } | Self::E2eeMailboxSlotStatuses { .. } => {
                 "e2eeMailbox:batchStatus"
@@ -417,6 +441,7 @@ impl E2eeConvexEndpoint {
             Self::E2eeWorkspacesDescribe { workspace_id }
             | Self::E2eeWorkspacesAppendRecord { workspace_id, .. }
             | Self::E2eeWorkspacesHistory { workspace_id, .. }
+            | Self::E2eeWorkspacesHistoryAudit { workspace_id, .. }
             | Self::E2eeWorkspacesDeleteWorkspace { workspace_id }
             | Self::PrivateRead { workspace_id, .. }
             | Self::PrivatePut { workspace_id, .. }
@@ -438,7 +463,9 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersRead { workspace_id, .. }
             | Self::E2eeMembersRevoke { workspace_id, .. }
             | Self::E2eeMembersRetire { workspace_id, .. }
+            | Self::E2eeEpochStagingReadGroup { workspace_id, .. }
             | Self::E2eeMailboxPut { workspace_id, .. }
+            | Self::E2eeMailboxRead { workspace_id, .. }
             | Self::E2eeMailboxFetch { workspace_id, .. }
             | Self::E2eeMailboxBatchStatus { workspace_id, .. }
             | Self::E2eeMailboxSlotStatuses { workspace_id, .. }
@@ -528,6 +555,30 @@ impl E2eeConvexEndpoint {
                     && let Some(obj) = args.as_object_mut()
                 {
                     obj.insert("limit".to_string(), json!(lim));
+                }
+                args
+            }
+            Self::E2eeWorkspacesHistoryAudit {
+                workspace_id,
+                credential,
+                checkpoint_length,
+                checkpoint_head_hash,
+                cursor,
+            } => {
+                let mut args = json!({
+                    "workspaceId": workspace_id,
+                    "checkpoint": {
+                        "length": checkpoint_length,
+                        "headHash": checkpoint_head_hash,
+                    },
+                });
+                if let Some(obj) = args.as_object_mut() {
+                    if let Some(cred) = credential {
+                        obj.insert("credential".to_string(), json!(cred.as_str()));
+                    }
+                    if let Some(cur) = cursor {
+                        obj.insert("cursor".to_string(), json!(cur));
+                    }
                 }
                 args
             }
@@ -745,6 +796,15 @@ impl E2eeConvexEndpoint {
                 }
                 args
             }
+            Self::E2eeEpochStagingReadGroup {
+                workspace_id,
+                credential,
+                key,
+            } => json!({
+                "workspaceId": workspace_id,
+                "credential": credential.as_str(),
+                "key": key,
+            }),
             Self::E2eeMailboxPut {
                 workspace_id,
                 credential,
@@ -757,6 +817,15 @@ impl E2eeConvexEndpoint {
                 "id": id,
                 "frameHex": frame_hex,
                 "includeReceipt": include_receipt,
+            }),
+            Self::E2eeMailboxRead {
+                workspace_id,
+                credential,
+                id,
+            } => json!({
+                "workspaceId": workspace_id,
+                "credential": credential.as_str(),
+                "id": id,
             }),
             Self::E2eeMailboxFetch {
                 workspace_id,

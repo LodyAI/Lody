@@ -18,7 +18,11 @@ export type CompensationCheck = 'none' | 'pending' | 'moved';
 
 export type InputState =
   | { readonly kind: 'idle' }
-  | { readonly kind: 'pointer'; readonly gesture: ScrollGesture | null }
+  | {
+      readonly kind: 'pointer';
+      readonly gesture: ScrollGesture | null;
+      readonly scrollEnded: boolean;
+    }
   | { readonly kind: 'settling'; readonly gesture: ScrollGesture }
   | {
       readonly kind: 'discrete';
@@ -51,7 +55,7 @@ export function withInputGesture(state: InputState, gesture: ScrollGesture | nul
     case 'settling':
       return gesture ? { kind: 'settling', gesture } : IDLE_INPUT;
     case 'pointer':
-      return { kind: 'pointer', gesture };
+      return { kind: 'pointer', gesture, scrollEnded: false };
     case 'discrete':
       return { kind: 'discrete', frame: gesture ? null : state.frame, gesture };
     case 'touch-dragging':
@@ -59,6 +63,41 @@ export function withInputGesture(state: InputState, gesture: ScrollGesture | nul
     case 'touch-momentum':
       return { ...state, gesture };
   }
+}
+
+export function stepPointerHeld(
+  state: InputState,
+  held: boolean
+): { readonly state: InputState; readonly settledGesture: ScrollGesture | null } {
+  if (held) {
+    return {
+      state:
+        state.kind === 'pointer'
+          ? state
+          : { kind: 'pointer', gesture: null, scrollEnded: false },
+      settledGesture: null,
+    };
+  }
+  if (state.kind !== 'pointer') {
+    return { state, settledGesture: null };
+  }
+  if (state.gesture && state.scrollEnded) {
+    return { state: IDLE_INPUT, settledGesture: state.gesture };
+  }
+  return {
+    state: state.gesture ? { kind: 'settling', gesture: state.gesture } : IDLE_INPUT,
+    settledGesture: null,
+  };
+}
+
+export function stepPointerScrollEnd(
+  state: Extract<InputState, { kind: 'pointer' }>
+): Extract<InputState, { kind: 'pointer' }> {
+  return {
+    kind: 'pointer',
+    gesture: state.gesture,
+    scrollEnded: state.gesture !== null,
+  };
 }
 
 export function recordInputBottom(

@@ -2,7 +2,14 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi, type MockInstance } from 'vitest';
+import {
+  CLOUD_PLATFORM_CAPABILITIES,
+  createStore as createPlatformStore,
+  type CloudMemoryStoragePort,
+  type PlatformProvider,
+} from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import {
   AGENT_ROLE_VERSION,
   LODY_MEMORY_PROVIDER_ID,
@@ -32,17 +39,28 @@ import {
 } from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
-import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import {
   EMPTY_WORKSPACE_CATALOG,
   type WorkspaceCatalogSnapshot,
 } from '../src/lib/workspace-catalog-room';
+import {
+  resolveCloudMemoryAdmissionStatus,
+  resolveMemoryRepoTargetMachineId,
+} from '../src/hooks/use-memory-catalog';
 import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memory-setting';
 import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
 import { MemoryInstallCard } from '../src/components/settings/memory-install';
 import { initI18n } from '../src/i18n';
+import { toastManager } from '../src/lib/toast';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+let toastSpy: MockInstance<typeof toastManager.add>;
+beforeEach(() => {
+  toastSpy = vi.spyOn(toastManager, 'add');
+});
+afterEach(() => toastSpy.mockRestore());
 
 const mocks = vi.hoisted(() => ({
   entries: [] as MemoryAssociation[],
@@ -98,6 +116,8 @@ vi.mock('../src/lib/app-platform', () => ({
 }));
 vi.mock('../src/hooks/use-workspace-catalog', () => ({
   useWorkspaceCatalog: () => mocks.catalog ?? EMPTY_WORKSPACE_CATALOG,
+  useWorkspaceCatalogSelector: <T,>(selector: (snapshot: typeof EMPTY_WORKSPACE_CATALOG) => T) =>
+    selector(mocks.catalog ?? EMPTY_WORKSPACE_CATALOG),
 }));
 vi.mock('../src/hooks/use-machine-flock-agent-configs', () => ({
   useMachineFlockAgentConfigsForMachineIds: () => {},
@@ -257,6 +277,12 @@ async function fill(label: string, value: string) {
     Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(node, value);
     node.dispatchEvent(new Event('input', { bubbles: true }));
   });
+}
+/** Answers the action of the newest toast, as a click on it would. */
+async function answerToast(label: string) {
+  const { actionProps } = toastSpy.mock.lastCall![0];
+  expect(actionProps?.children).toBe(label);
+  await act(async () => actionProps?.onClick?.({} as never));
 }
 async function submit() {
   await act(async () =>
@@ -858,6 +884,7 @@ it('shows only saved associations and links exactly one external identity using 
   expect(mocks.entries).toEqual([
     { ...saved, memoryId: 'designer', name: 'Designer', description: 'Design lessons' },
   ]);
+  await renderSetting();
   expect(container.textContent).toContain('Design lessons');
   expect(container.textContent).not.toContain('Review lessons');
   await click('Add memory');
@@ -890,8 +917,9 @@ it('retains successful imports and retries only the remaining selections after a
   await click('Designer');
   await submit();
   expect(mocks.entries).toEqual([saved]);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
   await renderSetting();
-  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  await answerToast('Edit');
   expect(checkbox('Reviewer').disabled).toBe(true);
   expect(checkbox('Reviewer').getAttribute('aria-checked')).toBe('false');
   expect(checkbox('Designer').getAttribute('aria-checked')).toBe('true');
@@ -901,7 +929,7 @@ it('retains successful imports and retries only the remaining selections after a
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
-it('locks selection and navigation until the batch finishes saving', async () => {
+it('closes at once and leaves the page usable while the batch is still saving', async () => {
   ready();
   let release!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -914,16 +942,14 @@ it('locks selection and navigation until the batch finishes saving', async () =>
   await click('Reviewer');
   await click('Designer');
   await submit();
-  expect(checkbox('Reviewer').disabled).toBe(true);
-  expect(checkbox('Designer').disabled).toBe(true);
-  expect(importButton().disabled).toBe(true);
-  expect(button('Cancel').disabled).toBe(true);
-  await click('Create');
-  expect(checkbox('Designer')).not.toBeNull();
-  expect(document.querySelector('[aria-label="Agent ID"]')).toBeNull();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(mocks.entries).toEqual([]);
+  await click('Add memory');
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
   await act(async () => release());
   expect(mocks.entries.map((entry) => entry.memoryId)).toEqual(['reviewer', 'designer']);
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  // The form opened meanwhile belongs to the person, not to the finished save.
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
 });
 
 it('creates in nmem then retries only the Lody association if saving fails', async () => {
@@ -958,6 +984,8 @@ it('creates in nmem then retries only the Lody association if saving fails', asy
   await fill('Name', 'Writer');
   await fill('Description (optional)', 'Writing lessons');
   await submit();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  await answerToast('Edit');
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
     'Created in the provider'
   );
@@ -967,6 +995,7 @@ it('creates in nmem then retries only the Lody association if saving fails', asy
   expect(mocks.entries).toEqual([
     { ...saved, memoryId: 'writer', name: 'Writer', description: 'Writing lessons' },
   ]);
+  await renderSetting();
   expect(container.textContent).toContain('Writing lessons');
 });
 
@@ -1204,6 +1233,43 @@ it('adds search to the Memory page only above seven imported memories on the mac
   expect(container.textContent).not.toContain('Role 3');
   await fill('Search memories', 'nothing like this');
   expect(container.textContent).toContain('No memories match');
+  await click('Clear');
+  expect(container.textContent).toContain('Role 0');
+  expect(container.textContent).toContain('Role 7');
+});
+
+it('shows a calm loading card instead of the empty state while probing an online machine with no memories yet', async () => {
+  mocks.byProvider.everme = { ...mocks.provider, result: undefined };
+  await renderSetting();
+
+  const status = container.querySelector('[role="status"]');
+  expect(status?.textContent).toContain('Checking');
+  expect(container.textContent).not.toContain('No memories added yet');
+  expect(container.textContent).not.toContain('Add memory');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+});
+
+it('shows a quiet empty list without disabled provider chips or CTA when the machine is offline or unsupported', async () => {
+  mocks.online = 'offline';
+  await renderSetting();
+
+  expect(container.textContent).toContain('Connect this machine to manage its memories.');
+  expect(container.textContent).toContain('No memories added yet');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+  const buttons = [...container.querySelectorAll('button')].map((node) => node.textContent?.trim());
+  expect(buttons).not.toContain('Add memory');
+  expect(buttons).not.toContain('EverMe');
+
+  mocks.online = 'online';
+  mocks.machines.set(localId, machine(localId, 'This Mac', false));
+  await renderSetting();
+
+  expect(container.textContent).toContain('Update this machine’s Lody agent');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+  const unsupportedButtons = [...container.querySelectorAll('button')].map((node) =>
+    node.textContent?.trim()
+  );
+  expect(unsupportedButtons).not.toContain('Add memory');
 });
 
 function makeMemoryRepo(
@@ -1300,8 +1366,18 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
     store.set(botModeBetaEnabledAtom, true);
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws');
     store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
-    store.set(workspaceContentModeAtom, null);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceSlug: 'ws',
+      workspaceId: 'ws-1',
+      descriptor: {
+        workspaceId: 'ws-1',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      } as never,
+    });
   };
 
   // Hidden when Bot developer beta is off.
@@ -1358,6 +1434,25 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
   expect(encryptedMigrate?.disabled).toBe(true);
   expect(encryptedMigrate?.textContent).toContain('Move to cloud');
   expect(container.textContent).toContain('end-to-end encrypted');
+  expect(recorded).toEqual([]);
+
+  // Unknown/unverified workspace admission (`descriptor: null`) also fails closed:
+  // no cloudStatus probe is issued and Move to cloud stays unavailable.
+  await renderSetting((store) => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(botModeBetaEnabledAtom, true);
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws');
+    store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceSlug: 'ws',
+      workspaceId: 'ws-1',
+      descriptor: null,
+    });
+  });
+  expect(container.querySelector('[data-lody-memory-migrate="team-notes"]')).toBeNull();
   expect(recorded).toEqual([]);
 
   await renderSetting(configureOrdinary);
@@ -1510,4 +1605,325 @@ it('expands archived Lody Memory repos to restore or permanently delete with loc
       deleteLocalFiles: true,
     },
   });
+});
+
+it('browses, edits, and views snapshot history on cloud memory repos without any online machine via PlatformProvider.cloudMemory', async () => {
+  mocks.cloudMemory = true;
+  mocks.remote = true;
+  mocks.online = 'offline';
+  mocks.onlineIds = new Set();
+  mocks.machines = new Map();
+  mocks.catalog = {
+    ...EMPTY_WORKSPACE_CATALOG,
+    memoryRepos: [
+      makeMemoryRepo({
+        id: 'cloud-notes',
+        name: 'Cloud Notes',
+        storage: { kind: 'cloud' },
+      }),
+    ],
+    loaded: true,
+  };
+
+  let soulContent = '# Cloud Soul\n';
+  let soulRev = 2;
+  const directCalls: string[] = [];
+  const openedRefs: Array<{ ownerUserId: string; scope: string; memoryId: string }> = [];
+  const cloudMemoryPort: CloudMemoryStoragePort = {
+    async getStatus() {
+      directCalls.push('status');
+      return { available: true, provisioned: true };
+    },
+    async ensureProvisioned() {
+      return { available: true, provisioned: true };
+    },
+    async deleteRepo() {},
+    async moveRepoScope() {},
+    openRepo(ref) {
+      openedRefs.push({
+        ownerUserId: ref.ownerUserId,
+        scope: ref.scope,
+        memoryId: ref.memoryId,
+      });
+      return {
+        async stat(filePath) {
+          return {
+            path: filePath,
+            kind: 'file',
+            sizeBytes: soulContent.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+          };
+        },
+        async list() {
+          directCalls.push('list');
+          return [
+            {
+              path: 'SOUL.md',
+              kind: 'file',
+              sizeBytes: soulContent.length,
+              revision: soulRev,
+              updatedAt: 1_700_000_000_000,
+            },
+          ];
+        },
+        async read(filePath) {
+          directCalls.push(`read:${filePath}`);
+          return {
+            path: filePath,
+            content: soulContent,
+            sizeBytes: soulContent.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+          };
+        },
+        async write(filePath, content) {
+          directCalls.push(`write:${filePath}`);
+          soulContent = content;
+          soulRev += 1;
+          return {
+            path: filePath,
+            sizeBytes: content.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+            changed: true,
+          };
+        },
+        async move(_from, to) {
+          return {
+            path: to,
+            sizeBytes: 0,
+            revision: soulRev + 1,
+            updatedAt: 1_700_000_000_000,
+            changed: true,
+          };
+        },
+        async delete() {
+          return { deleted: true };
+        },
+        async search() {
+          return [];
+        },
+        async listHistory() {
+          directCalls.push('history');
+          return [
+            {
+              sha: '20261224T110000Z-01JCLOUD0001',
+              shortSha: '20261224T110000Z',
+              message: 'Updated SOUL.md',
+              authorName: 'Lody Memory',
+              authorEmail: 'memory@lody.local',
+              timestamp: '2026-12-24T10:00:00Z',
+            },
+          ];
+        },
+        async revertCommit(sha) {
+          directCalls.push(`revert:${sha}`);
+          soulContent = '# Reverted Soul\n';
+          soulRev += 1;
+          return { restoredFiles: 1 };
+        },
+      };
+    },
+  };
+
+  const platform: PlatformProvider = {
+    kind: 'cloud',
+    identity: {
+      session: createPlatformStore({
+        status: 'authenticated',
+        user: { id: 'user-1', name: 'Owner' },
+      }),
+      signOut: async () => {},
+    },
+    workspaces: {
+      state: createPlatformStore({
+        status: 'ready',
+        workspaces: [{ id: 'ws-1', name: 'WS', slug: 'ws', role: 'owner' }],
+        activeWorkspaceId: 'ws-1',
+      }),
+      setActive: async () => {},
+    },
+    cloudMemory: cloudMemoryPort,
+    capabilities: CLOUD_PLATFORM_CAPABILITIES,
+    cloudApi: null,
+    sync: { mode: 'cloud' },
+  };
+
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: false, error: 'offline' });
+  store.set(developerModeEnabledAtom, true);
+  store.set(botModeBetaEnabledAtom, true);
+  store.set(userAtom, { id: 'user-1' } as never);
+  store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+  store.set(currentWorkspaceSlugAtom, 'ws');
+  store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+  store.set(workspaceContentModeAtom, {
+    accountId: 'user-1',
+    workspaceSlug: 'ws',
+    workspaceId: 'ws-1',
+    descriptor: {
+      workspaceId: 'ws-1',
+      contentMode: 'plaintext',
+      contentModeVersion: 1,
+    } as never,
+  });
+
+  await act(async () =>
+    root.render(
+      <PlatformContext.Provider value={platform}>
+        <Provider store={store}>
+          <MemorySetting />
+        </Provider>
+      </PlatformContext.Provider>
+    )
+  );
+
+  expect(directCalls).toContain('status');
+  expect(mocks.requestMemoryRepo).not.toHaveBeenCalled();
+
+  const browseBtn = container.querySelector<HTMLButtonElement>(
+    '[data-lody-memory-browse="cloud-notes"]'
+  );
+  expect(browseBtn).not.toBeNull();
+  expect(browseBtn?.disabled).toBe(false);
+  await act(async () => browseBtn!.click());
+
+  expect(directCalls).toContain('list');
+  expect(directCalls).toContain('read:SOUL.md');
+  expect(openedRefs).toContainEqual({
+    ownerUserId: 'user-1',
+    scope: 'private',
+    memoryId: 'cloud-notes',
+  });
+  expect(document.body.textContent).toContain('Cloud Soul');
+  expect(mocks.requestMemoryRepo).not.toHaveBeenCalled();
+
+  const historyBtn = document.querySelector<HTMLButtonElement>('[data-memory-history-toggle]');
+  expect(historyBtn).not.toBeNull();
+  await act(async () => historyBtn!.click());
+  expect(directCalls).toContain('history');
+  expect(document.body.textContent).toContain('Updated SOUL.md');
+});
+
+it('classifies Cloud Memory admission across local, E2EE, pending/unclassified, and plaintext states', () => {
+  const baseMode = {
+    accountId: 'user-1',
+    workspaceSlug: 'ws',
+    workspaceId: 'ws-1',
+  };
+  const cloudPlatform: PlatformProvider = {
+    kind: 'cloud',
+    identity: {
+      session: createPlatformStore({ status: 'authenticated', user: { id: 'user-1' } }),
+      signOut: async () => {},
+    },
+    workspaces: {
+      state: createPlatformStore({
+        status: 'ready',
+        workspaces: [{ id: 'ws-1', name: 'WS', slug: 'ws', role: 'owner' }],
+        activeWorkspaceId: 'ws-1',
+      }),
+      setActive: async () => {},
+    },
+    cloudMemory: null,
+    capabilities: CLOUD_PLATFORM_CAPABILITIES,
+    cloudApi: null,
+    sync: { mode: 'cloud' },
+  };
+  const baseArgs = {
+    workspaceId: 'ws-1',
+    platform: cloudPlatform,
+    runtime: makeFakeRuntime({ contentMode: 'ordinary' }),
+    accountId: 'user-1',
+    currentWorkspaceId: 'ws-1',
+    routeSlug: 'ws',
+  };
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      platform: { ...cloudPlatform, kind: 'local' },
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 1,
+        } as never,
+      },
+    })
+  ).toBe('blocked_local');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: { ...baseMode, descriptor: { workspaceId: 'ws-1', contentMode: 'e2ee' } as never },
+    })
+  ).toBe('blocked_e2ee');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: { ...baseMode, descriptor: null },
+    })
+  ).toBe('pending');
+
+  // Server-verified legacy-unclassified ordinary workspaces (zero E2EE evidence) are admitted,
+  // matching Streams and attachments; unsupported or corrupted descriptors remain pending.
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: { workspaceId: 'ws-1', admission: 'legacy-unclassified' } as never,
+      },
+    })
+  ).toBe('allowed');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 2,
+        } as never,
+      },
+    })
+  ).toBe('pending');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 1,
+        } as never,
+      },
+    })
+  ).toBe('allowed');
+
+  // Target machine selection prefers host machine for local repos and online local -> preferred -> any for cloud.
+  expect(
+    resolveMemoryRepoTargetMachineId(
+      { storage: { kind: 'local', machineId: remoteId } },
+      { localMachineId: localId, onlineMachineIds: new Set([localId]) }
+    )
+  ).toBe(remoteId);
+  expect(
+    resolveMemoryRepoTargetMachineId(
+      { storage: { kind: 'cloud' } },
+      {
+        localMachineId: localId,
+        preferredMachineId: remoteId,
+        onlineMachineIds: new Set([remoteId]),
+      }
+    )
+  ).toBe(remoteId);
 });

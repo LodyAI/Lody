@@ -26,7 +26,9 @@ export async function runSorbetControlCommand(raw: {
   if (raw.method === SORBET_STORE_MIRROR_METHOD) {
     return await readSorbetStore(getSorbetDataDirectory());
   }
-  const machineWide = /^sorbet\/(?:host-settings|plugins)-/u.test(raw.method);
+  const machineWide =
+    /^sorbet\/(?:host-settings|plugins)-/u.test(raw.method) ||
+    raw.method === 'sorbet/local-providers-probe';
   const operation = SorbetRemoteControlOperationSchema.parse({
     method: raw.method,
     params: { ...raw.params, ...(machineWide ? {} : { configId }) },
@@ -52,13 +54,27 @@ export async function runSorbetControlCommand(raw: {
       return { type };
     case 'sorbet/models-list':
       return { type, models: await sorbet.listModels(configId, operation.params.providerId) };
+    case 'sorbet/provider-endpoints-list':
+      return { type, endpoints: await sorbet.listProviderEndpoints(configId) };
+    case 'sorbet/provider-endpoints-set':
+      await sorbet.setProviderEndpoint(
+        configId,
+        operation.params.providerId,
+        operation.params.apiType,
+        operation.params.baseUrl
+      );
+      return { type };
+    case 'sorbet/provider-endpoints-reset':
+      await sorbet.resetProviderEndpoint(configId, operation.params.providerId);
+      return { type };
+    case 'sorbet/local-providers-probe':
+      return { type, results: await sorbet.probeLocalProviders() };
     case 'sorbet/host-settings-get':
       return {
         type,
         settings: await sorbet.getHostSettings({
           includeHarnessFeedback: operation.params.includeHarnessFeedback === true,
           includeLocale: operation.params.includeLocale === true,
-          includeTools: operation.params.includeTools === true,
         }),
       };
     case 'sorbet/host-settings-update':
@@ -66,7 +82,6 @@ export async function runSorbetControlCommand(raw: {
         type,
         settings: await sorbet.updateHostSettings(operation.params.patch, undefined, {
           includeLocale: operation.params.includeLocale === true,
-          includeTools: operation.params.includeTools === true,
         }),
       };
     case 'sorbet/plugins-scan':

@@ -2,9 +2,10 @@ import {
   LODY_MEMORY_PROVIDER_ID,
   machineSupportsMemoryRepos,
   type MachineId,
-  type MachineMemoryRepoResponse,
   type MemoryRepoDoc,
   type MemoryRepoId,
+  type MemoryRepoSearchHit,
+  type MemoryRepoStatus,
   type MemoryRepoVisibility,
 } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
@@ -36,6 +37,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -72,8 +74,8 @@ import {
 } from './surface';
 import { settingsType as type } from './type.stylex';
 
-type CloudStatus = NonNullable<MachineMemoryRepoResponse['cloudStatus']>;
-type SearchHit = NonNullable<MachineMemoryRepoResponse['hits']>[number];
+type CloudStatus = MemoryRepoStatus;
+type SearchHit = MemoryRepoSearchHit;
 type StorageKind = 'local' | 'cloud';
 
 type BrowseState = {
@@ -421,8 +423,14 @@ export function LodyMemorySection({
 
   const [cloudStatus, setCloudStatus] = useState<CloudStatus | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const saveForm = useConfirmedForm();
+  /** What was typed before a save that failed, to show in the form it came from. */
+  const [failedCreate, setFailedCreate] = useState<FailedForm<MemoryCreateDraft> | null>(null);
+  const [failedEdit, setFailedEdit] = useState<FailedForm<MemoryEditDraft> | null>(null);
   const [browseState, setBrowseState] = useState<BrowseState | null>(null);
   const [editRepoId, setEditRepoId] = useState<MemoryRepoId | null>(null);
+  const formOpenRef = useRef(false);
+  formOpenRef.current = createOpen || editRepoId !== null;
   const [migratingRepoId, setMigratingRepoId] = useState<MemoryRepoId | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -458,17 +466,20 @@ export function LodyMemorySection({
   }, [onlineIds, rpcMachines]);
 
   const canCreate = Boolean(selectedMachineId && selectedMachineOnline && selectedMachineSupported);
-  const canProbeCloud = cloudMemoryCapability && !isEncryptedWorkspace && canCreate;
+  const cloudAdmissionAllowed = actions.cloudAdmission === 'allowed';
+  const cloudAdmissionBlocked = actions.cloudAdmission === 'blocked_e2ee' || isEncryptedWorkspace;
+  const canProbeCloud =
+    cloudMemoryCapability && cloudAdmissionAllowed && (actions.canUseDirectCloud || canCreate);
 
   useEffect(() => {
-    if (!canProbeCloud || !selectedMachineId) {
+    if (!canProbeCloud || (!actions.canUseDirectCloud && !selectedMachineId)) {
       setCloudStatus(null);
       return undefined;
     }
     let cancelled = false;
     setCloudStatus(null);
     void actions
-      .getCloudStatus(selectedMachineId)
+      .getCloudStatus(actions.canUseDirectCloud ? null : selectedMachineId)
       .then((response) => {
         if (cancelled) return;
         setCloudStatus(response.ok && response.cloudStatus ? response.cloudStatus : null);
@@ -482,7 +493,7 @@ export function LodyMemorySection({
   }, [actions, canProbeCloud, refreshToken, selectedMachineId]);
 
   const cloudAvailable =
-    cloudMemoryCapability && !isEncryptedWorkspace && Boolean(cloudStatus?.available);
+    cloudMemoryCapability && cloudAdmissionAllowed && Boolean(cloudStatus?.available);
 
   const sortedRepos = useMemo(
     () => repos.slice().sort((left, right) => left.name.localeCompare(right.name)),
@@ -499,11 +510,18 @@ export function LodyMemorySection({
     [sortedRepos]
   );
 
+  const hasCloudRepos = useMemo(
+    () => sortedRepos.some((repo) => repo.storage.kind === 'cloud'),
+    [sortedRepos]
+  );
+
   const searchMachineId = useMemo(() => {
     if (canCreate && selectedMachineId) return selectedMachineId;
     if (localMachineId && supportedOnlineIds.has(localMachineId)) return localMachineId;
     return null;
   }, [canCreate, localMachineId, selectedMachineId, supportedOnlineIds]);
+
+  const canSearchAll = Boolean(searchMachineId) || (actions.canUseDirectCloud && hasCloudRepos);
 
   const clearSearch = () => {
     searchGenRef.current += 1;
@@ -519,7 +537,7 @@ export function LodyMemorySection({
       clearSearch();
       return;
     }
-    if (!searchMachineId) {
+    if (!canSearchAll) {
       setSearchError(t('settings.memory.offline'));
       return;
     }
@@ -563,7 +581,9 @@ export function LodyMemorySection({
       preferredMachineId: selectedMachineId,
       onlineMachineIds: supportedOnlineIds,
     });
-    const online = Boolean(machineId && supportedOnlineIds.has(machineId));
+    const online =
+      (repo.storage.kind === 'cloud' && actions.canUseDirectCloud) ||
+      Boolean(machineId && supportedOnlineIds.has(machineId));
     return { machineId, online, label: resolveMachineLabel(machineId) };
   };
 
@@ -736,7 +756,7 @@ export function LodyMemorySection({
         <span {...stylex.props(catalog.meta)}>{unsupportedNotice}</span>
       ) : null}
 
-      {cloudMemoryCapability && isEncryptedWorkspace ? (
+      {cloudMemoryCapability && cloudAdmissionBlocked ? (
         <FormMessage tone="warning">{encryptedCloudNotice}</FormMessage>
       ) : null}
 
@@ -761,7 +781,7 @@ export function LodyMemorySection({
                 'Search across Lody Memory'
               )}
               value={searchQuery}
-              disabled={!searchMachineId || searching}
+              disabled={!canSearchAll || searching}
               onChange={(event) => {
                 const next = event.target.value;
                 setSearchQuery(next);
@@ -857,9 +877,9 @@ export function LodyMemorySection({
             );
             const isMigrating = migratingRepoId === repo.id;
             const showMigrateButton =
-              isOwner && cloudMemoryCapability && (isEncryptedWorkspace || cloudAvailable);
+              isOwner && cloudMemoryCapability && (cloudAdmissionBlocked || cloudAvailable);
             const migrateDisabled =
-              isEncryptedWorkspace || !migrateMachineReady || Boolean(migratingRepoId);
+              !cloudAdmissionAllowed || !migrateMachineReady || Boolean(migratingRepoId);
             const migrateLabel = isCloud
               ? t('settings.memory.lodyMemory.moveToLocal', 'Move to local')
               : t('settings.memory.lodyMemory.moveToCloud', 'Move to cloud');
@@ -1158,8 +1178,40 @@ export function LodyMemorySection({
           showEncryptedNotice={cloudMemoryCapability && isEncryptedWorkspace}
           encryptedCloudNotice={encryptedCloudNotice}
           unsupportedNotice={unsupportedNotice}
-          onClose={() => setCreateOpen(false)}
-          onCreate={actions.createRepo}
+          failed={failedCreate}
+          onClose={() => {
+            setCreateOpen(false);
+            setFailedCreate(null);
+          }}
+          onCreate={(machineId, draft) => {
+            setCreateOpen(false);
+            setFailedCreate(null);
+            void saveForm(
+              async () => {
+                const { description, ...rest } = draft;
+                const response = await actions.createRepo(machineId, {
+                  ...rest,
+                  ...(description ? { description } : {}),
+                });
+                if (!response.ok) {
+                  throw new Error(
+                    response.error ||
+                      t('memoryPicker.createFailed', 'Could not create memory repository.')
+                  );
+                }
+              },
+              {
+                pendingTitle: t('common.saving'),
+                failureTitle: t('common.saveNamedFailed', { name: draft.name }),
+                reopen: (message) => {
+                  if (formOpenRef.current) return false;
+                  setFailedCreate({ draft, message });
+                  setCreateOpen(true);
+                  return true;
+                },
+              }
+            );
+          }}
         />
       ) : null}
 
@@ -1176,9 +1228,41 @@ export function LodyMemorySection({
             activeEditRepo.storage.kind === 'local' &&
             Boolean(localMachineId && activeEditRepo.storage.machineId === localMachineId)
           }
-          onClose={() => setEditRepoId(null)}
+          failed={failedEdit}
+          onClose={() => {
+            setEditRepoId(null);
+            setFailedEdit(null);
+          }}
           onGetRepoInfo={actions.getRepoInfo}
-          onUpdate={actions.updateRepo}
+          onUpdate={(machineId, draft) => {
+            const repo = activeEditRepo;
+            setEditRepoId(null);
+            setFailedEdit(null);
+            void saveForm(
+              async () => {
+                const response = await actions.updateRepo(machineId, {
+                  memoryId: repo.id,
+                  ...draft,
+                });
+                if (!response.ok) {
+                  throw new Error(response.error || t('settings.memory.saveError'));
+                }
+              },
+              {
+                pendingTitle: t('common.saving'),
+                failureTitle: t('common.saveNamedFailed', { name: repo.name }),
+                reopen:
+                  'isArchived' in draft
+                    ? undefined
+                    : (message) => {
+                        if (formOpenRef.current) return false;
+                        setFailedEdit({ draft, message });
+                        setEditRepoId(repo.id);
+                        return true;
+                      },
+              }
+            );
+          }}
         />
       ) : null}
 
@@ -1245,12 +1329,10 @@ export function LodyMemorySection({
 function VisibilityToggle({
   labelId,
   value,
-  disabled,
   onChange,
 }: {
   readonly labelId: string;
   readonly value: MemoryRepoVisibility;
-  readonly disabled: boolean;
   readonly onChange: (next: MemoryRepoVisibility) => void;
 }) {
   const { t } = useTranslation();
@@ -1259,7 +1341,6 @@ function VisibilityToggle({
       <ToggleGroup<MemoryRepoVisibility>
         aria-labelledby={labelId}
         size="small"
-        disabled={disabled}
         value={[value]}
         onValueChange={(next) => {
           const picked = next[0];
@@ -1277,7 +1358,16 @@ function VisibilityToggle({
   );
 }
 
+type FailedForm<Draft> = { readonly draft: Draft; readonly message: string };
+type MemoryEditDraft = {
+  readonly name: string;
+  readonly description: string;
+  readonly visibility: MemoryRepoVisibility;
+};
+type MemoryCreateDraft = MemoryEditDraft & { readonly storageKind: StorageKind };
+
 function CreateLodyMemoryDialog({
+  failed,
   selectedMachineId,
   selectedMachineOnline,
   selectedMachineSupported,
@@ -1296,22 +1386,24 @@ function CreateLodyMemoryDialog({
   readonly encryptedCloudNotice: string;
   readonly unsupportedNotice: string;
   readonly onClose: () => void;
-  readonly onCreate: ReturnType<typeof useMemoryRepoActions>['createRepo'];
+  readonly failed: FailedForm<MemoryCreateDraft> | null;
+  /** Creates in the background; the owner has already closed the dialog. */
+  readonly onCreate: (machineId: MachineId, draft: MemoryCreateDraft) => void;
 }) {
   const { t } = useTranslation();
   const visibilityLabelId = useId();
   const storageLabelId = useId();
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [visibility, setVisibility] = useState<MemoryRepoVisibility>('private');
-  const [storageKind, setStorageKind] = useState<StorageKind>('local');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState(failed?.draft.name ?? '');
+  const [description, setDescription] = useState(failed?.draft.description ?? '');
+  const [visibility, setVisibility] = useState<MemoryRepoVisibility>(
+    failed?.draft.visibility ?? 'private'
+  );
+  const [storageKind, setStorageKind] = useState<StorageKind>(failed?.draft.storageKind ?? 'local');
+  const [error, setError] = useState<string | null>(failed?.message ?? null);
 
   const effectiveStorageKind: StorageKind = cloudAvailable ? storageKind : 'local';
 
-  const handleSubmit = async () => {
-    if (saving) return;
+  const handleSubmit = () => {
     const trimmedName = name.trim();
     if (!trimmedName) return;
     if (!selectedMachineId) {
@@ -1326,39 +1418,19 @@ function CreateLodyMemoryDialog({
       setError(unsupportedNotice);
       return;
     }
-    setSaving(true);
-    setError(null);
-    try {
-      const trimmedDescription = description.trim();
-      const response = await onCreate(selectedMachineId, {
-        name: trimmedName,
-        ...(trimmedDescription ? { description: trimmedDescription } : {}),
-        visibility,
-        storageKind: effectiveStorageKind,
-      });
-      if (!response.ok) {
-        setError(
-          response.error || t('memoryPicker.createFailed', 'Could not create memory repository.')
-        );
-        return;
-      }
-      onClose();
-    } catch (createError) {
-      setError(
-        createError instanceof Error
-          ? createError.message
-          : t('memoryPicker.createFailed', 'Could not create memory repository.')
-      );
-    } finally {
-      setSaving(false);
-    }
+    onCreate(selectedMachineId, {
+      name: trimmedName,
+      description: description.trim(),
+      visibility,
+      storageKind: effectiveStorageKind,
+    });
   };
 
   return (
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !saving) onClose();
+        if (!open) onClose();
       }}
     >
       <Dialog.Content
@@ -1381,7 +1453,7 @@ function CreateLodyMemoryDialog({
           {...stylex.props(catalog.editorForm)}
           onSubmit={(event) => {
             event.preventDefault();
-            void handleSubmit();
+            handleSubmit();
           }}
         >
           <div {...stylex.props(catalog.editorBody)}>
@@ -1392,7 +1464,6 @@ function CreateLodyMemoryDialog({
                 aria-label={t('settings.memory.name')}
                 placeholder={t('memoryPicker.newMemoryPlaceholder', 'Memory name')}
                 value={name}
-                disabled={saving}
                 onChange={(event) => setName(event.target.value)}
               />
             </Field>
@@ -1405,14 +1476,12 @@ function CreateLodyMemoryDialog({
                   'What this memory stores'
                 )}
                 value={description}
-                disabled={saving}
                 onChange={(event) => setDescription(event.target.value)}
               />
             </Field>
             <VisibilityToggle
               labelId={visibilityLabelId}
               value={visibility}
-              disabled={saving}
               onChange={setVisibility}
             />
             {cloudAvailable ? (
@@ -1423,7 +1492,6 @@ function CreateLodyMemoryDialog({
                 <ToggleGroup<StorageKind>
                   aria-labelledby={storageLabelId}
                   size="small"
-                  disabled={saving}
                   value={[effectiveStorageKind]}
                   onValueChange={(next) => {
                     const picked = next[0];
@@ -1447,11 +1515,10 @@ function CreateLodyMemoryDialog({
             {error ? <FormMessage tone="error">{error}</FormMessage> : null}
           </div>
           <Dialog.Footer>
-            <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
+            <Button type="button" variant="ghost" onClick={onClose}>
               {t('common.cancel')}
             </Button>
-            <Button type="submit" disabled={saving || !name.trim()}>
-              {saving ? <Spinner size="small" /> : null}
+            <Button type="submit" disabled={!name.trim()}>
               {t('common.create')}
             </Button>
           </Dialog.Footer>
@@ -1462,6 +1529,7 @@ function CreateLodyMemoryDialog({
 }
 
 function EditLodyMemoryDialog({
+  failed,
   repo,
   controlMachineId,
   hostMachineOnline,
@@ -1476,19 +1544,23 @@ function EditLodyMemoryDialog({
   readonly isLocalMachine: boolean;
   readonly onClose: () => void;
   readonly onGetRepoInfo: ReturnType<typeof useMemoryRepoActions>['getRepoInfo'];
-  readonly onUpdate: ReturnType<typeof useMemoryRepoActions>['updateRepo'];
+  readonly failed: FailedForm<MemoryEditDraft> | null;
+  /** Saves in the background; the owner has already closed the dialog. */
+  readonly onUpdate: (machineId: MachineId, draft: MemoryEditDraft | { isArchived: true }) => void;
 }) {
   const { t } = useTranslation();
   const { copyTextToClipboard } = useWindowClipboard();
   const visibilityLabelId = useId();
-  const [name, setName] = useState(repo.name);
-  const [description, setDescription] = useState(repo.description ?? '');
-  const [visibility, setVisibility] = useState<MemoryRepoVisibility>(repo.visibility);
+  const [name, setName] = useState(failed?.draft.name ?? repo.name);
+  const [description, setDescription] = useState(
+    failed?.draft.description ?? repo.description ?? ''
+  );
+  const [visibility, setVisibility] = useState<MemoryRepoVisibility>(
+    failed?.draft.visibility ?? repo.visibility
+  );
   const [localPath, setLocalPath] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [archiving, setArchiving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(failed?.message ?? null);
 
   const hostMachineId = repo.storage.kind === 'local' ? repo.storage.machineId : null;
 
@@ -1552,69 +1624,33 @@ function EditLodyMemoryDialog({
     }
   };
 
-  const busy = saving || archiving;
-
-  const handleSave = async () => {
-    if (busy) return;
+  const handleSave = () => {
     const trimmedName = name.trim();
     if (!trimmedName) return;
     if (!controlMachineId) {
       setError(t('settings.memory.offline'));
       return;
     }
-    setSaving(true);
-    setError(null);
-    try {
-      const response = await onUpdate(controlMachineId, {
-        memoryId: repo.id,
-        name: trimmedName,
-        description: description.trim(),
-        visibility,
-      });
-      if (!response.ok) {
-        setError(response.error || t('settings.memory.saveError'));
-        return;
-      }
-      onClose();
-    } catch (updateError) {
-      setError(updateError instanceof Error ? updateError.message : t('settings.memory.saveError'));
-    } finally {
-      setSaving(false);
-    }
+    onUpdate(controlMachineId, {
+      name: trimmedName,
+      description: description.trim(),
+      visibility,
+    });
   };
 
-  const handleArchive = async () => {
-    if (busy) return;
+  const handleArchive = () => {
     if (!controlMachineId) {
       setError(t('settings.memory.offline'));
       return;
     }
-    setArchiving(true);
-    setError(null);
-    try {
-      const response = await onUpdate(controlMachineId, {
-        memoryId: repo.id,
-        isArchived: true,
-      });
-      if (!response.ok) {
-        setError(response.error || t('settings.memory.saveError'));
-        return;
-      }
-      onClose();
-    } catch (archiveError) {
-      setError(
-        archiveError instanceof Error ? archiveError.message : t('settings.memory.saveError')
-      );
-    } finally {
-      setArchiving(false);
-    }
+    onUpdate(controlMachineId, { isArchived: true });
   };
 
   return (
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !busy) onClose();
+        if (!open) onClose();
       }}
     >
       <Dialog.Content
@@ -1637,7 +1673,7 @@ function EditLodyMemoryDialog({
           {...stylex.props(catalog.editorForm)}
           onSubmit={(event) => {
             event.preventDefault();
-            void handleSave();
+            handleSave();
           }}
         >
           <div {...stylex.props(catalog.editorBody)}>
@@ -1647,7 +1683,6 @@ function EditLodyMemoryDialog({
                 required
                 aria-label={t('settings.memory.name')}
                 value={name}
-                disabled={busy}
                 onChange={(event) => setName(event.target.value)}
               />
             </Field>
@@ -1656,14 +1691,12 @@ function EditLodyMemoryDialog({
                 rows={2}
                 aria-label={t('settings.memory.fields.description')}
                 value={description}
-                disabled={busy}
                 onChange={(event) => setDescription(event.target.value)}
               />
             </Field>
             <VisibilityToggle
               labelId={visibilityLabelId}
               value={visibility}
-              disabled={busy}
               onChange={setVisibility}
             />
             {localPath ? (
@@ -1722,17 +1755,14 @@ function EditLodyMemoryDialog({
                       type="button"
                       size="small"
                       variant="destructive"
-                      disabled={busy}
-                      onClick={() => void handleArchive()}
+                      onClick={handleArchive}
                     >
-                      {archiving ? <Spinner size="small" /> : null}
                       {t('settings.memory.lodyMemory.confirmArchive', 'Confirm archive')}
                     </Button>
                     <Button
                       type="button"
                       size="small"
                       variant="ghost"
-                      disabled={busy}
                       onClick={() => setConfirmArchive(false)}
                     >
                       {t('common.cancel')}
@@ -1745,7 +1775,6 @@ function EditLodyMemoryDialog({
                   size="small"
                   variant="ghost"
                   tone="destructive"
-                  disabled={busy}
                   onClick={() => {
                     setConfirmArchive(true);
                     setError(null);
@@ -1759,11 +1788,10 @@ function EditLodyMemoryDialog({
             {error ? <FormMessage tone="error">{error}</FormMessage> : null}
           </div>
           <Dialog.Footer>
-            <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
+            <Button type="button" variant="ghost" onClick={onClose}>
               {t('common.cancel')}
             </Button>
-            <Button type="submit" disabled={busy || !name.trim()}>
-              {saving ? <Spinner size="small" /> : null}
+            <Button type="submit" disabled={!name.trim()}>
               {t('common.save')}
             </Button>
           </Dialog.Footer>

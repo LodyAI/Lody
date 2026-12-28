@@ -20,8 +20,8 @@ export const hx = stylex.defineVars({
 
   ink: 'hsl(var(--foreground))',
   text: 'hsl(var(--foreground))',
-  muted: 'hsl(var(--muted-foreground))',
-  faint: 'color-mix(in oklab, hsl(var(--muted-foreground)) 55%, transparent)',
+  muted: 'color-mix(in oklab, hsl(var(--foreground)) 26%, hsl(var(--muted-foreground)))',
+  faint: 'color-mix(in oklab, hsl(var(--foreground)) 18%, hsl(var(--muted-foreground)))',
 
   line: 'hsl(var(--border))',
   lineSoft: 'color-mix(in oklab, hsl(var(--border)) 55%, transparent)',

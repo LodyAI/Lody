@@ -5,6 +5,36 @@ Android shells. Invariants live in [`apps/cli-rs/AGENTS.md`](../../AGENTS.md#mob
 and the module docs of `src/lib.rs`; this page lists API surfaces native
 sessions build on.
 
+## Machine presence after resume
+
+Run the opt-in regression from `apps/cli-rs` with `riverrun-sqlite` on `PATH`.
+It starts a temporary loopback server and keeps one Meta presence subscription
+through three background cycles. Each cycle requires a new heartbeat from a
+second engine. Synthetic timestamps exercise expiry without a 90-second wait.
+The final update removes the machine. This covers the SDK and projection,
+leaving native lifecycle callbacks and UI rendering to device tests.
+
+```sh
+cargo test --locked -j1 -p lody-mobile-uniffi --lib machine_presence_survives_repeated_mobile_resume -- --ignored
+```
+
+## Account pairing
+
+When `e2eePairStart` in requester mode recognizes a verified pending request
+shown by a new device, `MobileClientError.Failed.code` is
+`e2ee_pairing_shown_by_new_device`. The shell can use the same code in
+approver mode to show the device for review. Approval still requires an explicit
+user action. A generic `conflict` never triggers this switch.
+
+## Returning after a key rotation
+
+During activation, `syncLedger` can recover the current epoch key for an
+unlocked personal device from a committed publication, even if a mailbox
+copy never arrived. The publication must match the locally verified ledger
+and contain a valid envelope for this device. Both activation and explicit
+refresh also check the ordinary mailbox when staged delivery is unavailable.
+A device that still lacks the key remains in `awaiting_keys`.
+
 ## Encrypted Roost sessions
 
 The iOS and Android shells use `runtime_call` for the same session operations.
@@ -39,6 +69,31 @@ cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_chat_turns \
 cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_chat_turns \
   -- --ignored --exact selfhost_e2e_rust_encrypted_roost
 ```
+
+## Long Loro sessions
+
+The mobile session coordinator coalesces path notifications before reading local
+data. Each observer batch uses one room version. Appends read the new rows or
+items. A gap, an ambiguous list edit or a missing baseline requires a fresh
+local snapshot. Older normalized Loro rows retain the metadata needed for
+execution, billing and composer state. `loadOlderSession` restores their bodies
+from the local room. The visible window stores tool summaries. `itemDetail`
+reads the original row on demand. Both reads tolerate streaming in other turns.
+They verify row identity, reject stale reads and leave the live observer's
+version unchanged so intervening edits are still delivered. Send and control
+operations read authoritative data independently of this display cache.
+
+When a normalized Loro window exceeds the 12 MiB iOS session limit, the
+coordinator drops older complete turns from the displayed window and advances
+its anchor. It stops advertising earlier pages that would exceed the same limit.
+The document stays intact. A single oversized turn still uses the
+shell's overflow handling. Cold reads and recovery can still load a full snapshot.
+
+The [self-hosted projection journey](tests/selfhost_e2e_projection_today.rs)
+uses a second Repo client to seed 27 turns with 700 KiB of synthetic tool output
+per turn. It checks the six-turn initial window, edits inside and outside that
+window, and the original tool result after paging. Use the build setup above
+and run `cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_projection_today`.
 
 ## Today rich nodes
 

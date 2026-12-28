@@ -2,10 +2,27 @@ import { BlogIndexPage, BlogPostPage, blogCopy } from '@site/components/blog';
 import { isBlogGuide, type BlogEntry, type BlogLocale } from '@site/lib/blog';
 import { brandTitle, pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
+import { pageLastmod } from '@site/lib/page-lastmod.generated';
 import { buildLocaleAlternates, localeCode, localizeSitePath, SITE_LOCALES } from './shared';
-import { SITE_URL, absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
+import { absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
 import { articleBreadcrumbs } from '@site/lib/json-ld';
 import guideStyle from '@site/app/blog-guide.css?url';
+
+const GUIDE_VIDEO_BY_SLUG: Record<
+  string,
+  { contentUrl: string; thumbnailUrl: string; duration: string }
+> = {
+  'guides/switch-claude-code-codex-antigravity': {
+    contentUrl: 'https://media.lody.ai/guides/c6a6a3e33b22/switch-agents.mp4',
+    thumbnailUrl: '/_docs-assets/switch-agents/conversation.webp',
+    duration: 'PT27S',
+  },
+  'guides/how-to-orchestrate-any-coding-agent-in-lody': {
+    contentUrl: 'https://media.lody.ai/guides/11157068382a/orchestrate-agents.mp4',
+    thumbnailUrl: '/_docs-assets/helium/children.webp',
+    duration: 'PT14S',
+  },
+};
 
 const indexCopy: Record<
   BlogLocale,
@@ -34,8 +51,9 @@ const indexCopy: Record<
     title: '博客 — AI 编程 Agent 工程实践与团队协作',
     description:
       '来自 Lody 团队的 AI 编程 Agent 工程实践、Claude Code / Codex 并行协作指南与产品发布故事。',
-    guideTitle: '编程 Agent 使用指南',
-    guideDescription: '了解如何与同事共享 Claude Code 会话，让对方在原有上下文里接着工作。',
+    guideTitle: 'Claude Code、Codex 与 Antigravity 使用指南',
+    guideDescription:
+      '在同一个工作区里切换 Claude Code、Codex 与 Antigravity，连接多台电脑，或与同事共享 Claude Code 会话。',
     feedTitle: 'Lody 博客',
     feedPath: '/rss-zh.xml',
     path: '/zh/blog',
@@ -44,8 +62,9 @@ const indexCopy: Record<
     title: '部落格 — AI 程式設計 Agent 工程實踐與團隊協作',
     description:
       '來自 Lody 團隊的 AI 程式設計 Agent 工程實踐、Claude Code / Codex 並行協作指南與產品發布故事。',
-    guideTitle: '程式開發 Agent 使用指南',
-    guideDescription: '瞭解如何與同事分享 Claude Code 工作階段，讓對方接續原本的工作。',
+    guideTitle: 'Claude Code、Codex 與 Antigravity 使用指南',
+    guideDescription:
+      '在同一個工作區中切換 Claude Code、Codex 與 Antigravity，連線多台電腦，或與同事分享 Claude Code 工作階段。',
     feedTitle: 'Lody 部落格',
     feedPath: '/rss-zh-hant.xml',
     path: '/zh-hant/blog',
@@ -54,9 +73,9 @@ const indexCopy: Record<
     title: 'ブログ — AI コーディングエージェント活用と開発ノート',
     description:
       'Lody チームによる Claude Code・Codex 並列開発ワークフロー、エンジニアリングノート、製品アップデートの記事一覧。',
-    guideTitle: 'コーディングエージェントの使い方',
+    guideTitle: 'Claude Code・Codex・Antigravity 活用ガイド',
     guideDescription:
-      'Claude Code のセッションをチームメンバーに共有し、作業をそのまま引き継ぐ方法を紹介します。',
+      '1 つのワークスペースで Claude Code、Codex、Antigravity を切り替え、複数台のコンピューターを接続し、Claude Code セッションをチームメイトと共有する方法を紹介します。',
     feedTitle: 'Lody ブログ',
     feedPath: '/rss-ja.xml',
     path: '/ja/blog',
@@ -65,8 +84,9 @@ const indexCopy: Record<
     title: '블로그 — AI 코딩 에이전트 워크플로와 엔지니어링',
     description:
       'Lody 팀의 Claude Code·Codex 병렬 개발 워크플로, 엔지니어링 노트, 제품 출시 소식을 확인하세요.',
-    guideTitle: '코딩 에이전트 사용 가이드',
-    guideDescription: '팀원과 Claude Code 세션을 공유하고 작업을 이어가는 방법을 알아보세요.',
+    guideTitle: 'Claude Code, Codex, Antigravity 사용 가이드',
+    guideDescription:
+      '하나의 워크스페이스에서 Claude Code, Codex, Antigravity를 전환하고, 여러 컴퓨터를 연결하며, 팀원과 Claude Code 세션을 공유하는 방법을 알아보세요.',
     feedTitle: 'Lody 블로그',
     feedPath: '/rss-ko.xml',
     path: '/ko/blog',
@@ -75,9 +95,9 @@ const indexCopy: Record<
     title: 'Blog — Flujos de agentes de código IA e ingeniería',
     description:
       'Guías prácticas, notas de ingeniería y lanzamientos del equipo de Lody sobre Claude Code, Codex y agentes de código IA en paralelo.',
-    guideTitle: 'Guías de agentes de programación',
+    guideTitle: 'Guías para Claude Code, Codex y Antigravity',
     guideDescription:
-      'Aprende a compartir una sesión de Claude Code para que otra persona de tu equipo pueda continuar el trabajo.',
+      'Cambia entre Claude Code, Codex y Antigravity en un solo espacio de trabajo, conecta varios equipos o comparte una sesión de Claude Code con un compañero.',
     feedTitle: 'Blog de Lody',
     feedPath: '/rss-es.xml',
     path: '/es/blog',
@@ -86,9 +106,9 @@ const indexCopy: Record<
     title: 'Blog — Agents de code IA et ingénierie produit',
     description:
       'Guides pratiques, notes d’ingénierie et annonces produit de l’équipe Lody autour de Claude Code, Codex et des agents de code IA en parallèle.',
-    guideTitle: 'Guides des agents de programmation',
+    guideTitle: 'Guides pour Claude Code, Codex et Antigravity',
     guideDescription:
-      'Découvrez comment partager une session Claude Code pour permettre à un collègue de reprendre votre travail.',
+      'Passez de Claude Code à Codex ou Antigravity dans un même espace de travail, connectez plusieurs ordinateurs ou partagez une session Claude Code avec un collègue.',
     feedTitle: 'Blog Lody',
     feedPath: '/rss-fr.xml',
     path: '/fr/blog',
@@ -97,9 +117,9 @@ const indexCopy: Record<
     title: 'Блог — Рабочие процессы ИИ-агентов и инженерия',
     description:
       'Практические руководства, инженерные заметки и анонсы команды Lody о параллельной работе с Claude Code, Codex и ACP ИИ-агентами.',
-    guideTitle: 'Руководства по работе с ИИ-агентами для программирования',
+    guideTitle: 'Руководства по Claude Code, Codex и Antigravity',
     guideDescription:
-      'Узнайте, как поделиться сеансом Claude Code, чтобы коллега мог продолжить вашу работу.',
+      'Переключайтесь между Claude Code, Codex и Antigravity в одном рабочем пространстве, подключайте несколько компьютеров или делитесь сессией Claude Code с коллегой.',
     feedTitle: 'Блог Lody',
     feedPath: '/rss-ru.xml',
     path: '/ru/blog',
@@ -204,6 +224,40 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
     lang: localeCode(lang),
     path: localizeSitePath(`/blog/${data.slug}`, lang),
   }));
+  const normalizedUrl = data.url.replace(/\/+$/u, '') || '/';
+  const dateModified = pageLastmod[normalizedUrl] ?? data.date;
+  const markdownLink =
+    locale === 'en'
+      ? [
+          {
+            rel: 'alternate',
+            type: 'text/markdown',
+            href: absoluteSiteUrl(`/blog/${data.slug}.md`),
+          },
+        ]
+      : [];
+  const guideVideo = GUIDE_VIDEO_BY_SLUG[data.slug];
+  const videoJsonLd = guideVideo
+    ? [
+        {
+          '@context': 'https://schema.org',
+          '@type': 'VideoObject',
+          name: data.title,
+          description: data.description ?? data.title,
+          contentUrl: guideVideo.contentUrl,
+          thumbnailUrl: absoluteSiteUrl(guideVideo.thumbnailUrl),
+          duration: guideVideo.duration,
+          inLanguage: localeCode(locale),
+          ...(data.date ? { uploadDate: data.date } : {}),
+          publisher: {
+            '@type': 'Organization',
+            name: 'Lody',
+            url: absolutePageUrl('/'),
+          },
+        },
+      ]
+    : [];
+
   return pageHead({
     title: brandTitle(data.title),
     description: data.description,
@@ -214,9 +268,11 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
     image: data.image,
     imageAlt: data.imageAlt,
     alternates: alternates.length > 1 ? alternates : undefined,
-    links: guide
-      ? [...allFeedLinks(locale), { rel: 'stylesheet', href: guideStyle }]
-      : allFeedLinks(locale),
+    links: [
+      ...allFeedLinks(locale),
+      ...markdownLink,
+      ...(guide ? [{ rel: 'stylesheet', href: guideStyle }] : []),
+    ],
     jsonLd: [
       guide
         ? articleBreadcrumbs(
@@ -240,6 +296,7 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
         inLanguage: localeCode(locale),
         ...(data.description ? { description: data.description } : {}),
         ...(data.date ? { datePublished: data.date } : {}),
+        ...(dateModified ? { dateModified } : {}),
         ...(data.image ? { image: absoluteSiteUrl(data.image) } : {}),
         ...(data.tag ? { articleSection: data.tag } : {}),
         author: {
@@ -251,9 +308,10 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
         publisher: {
           '@type': 'Organization',
           name: 'Lody',
-          url: SITE_URL,
+          url: absolutePageUrl('/'),
         },
       },
+      ...videoJsonLd,
     ],
   });
 }

@@ -27,6 +27,11 @@ import {
 } from '../style/theme-scale.stylex';
 import { usePostHog } from '@/lib/posthog-context';
 import {
+  localWorkspacesSupported,
+  signInRequestStore,
+  writeLastLocalWorkspace,
+} from '@/lib/app-composition';
+import {
   consumePendingOAuthLastMethod,
   inferIsNewUser,
   readAndClearPendingOAuth,
@@ -64,7 +69,7 @@ import {
   readElectronAuthorizationCode,
   redirectToElectronDeepLink,
 } from '@/lib/electron-oauth';
-import { signOutWithoutRedirect } from '@/lib/auth';
+import { clearLocalAuthState, signOutWithoutRedirect } from '@/lib/auth';
 import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { useAuthClient } from '../providers/convex-provider';
 import {
@@ -912,6 +917,7 @@ export function LoginPage({
             keepNativeSignInFence = true;
             return;
           }
+          writeLastLocalWorkspace(null);
           setLoginHintCookie(true);
           replaceLocation(getRedirectTarget());
           keepNativeSignInFence = true;
@@ -1173,6 +1179,8 @@ export function LoginPage({
     });
 
     try {
+      // Whoever signs in wants the account's workspaces, not the local one they left.
+      writeLastLocalWorkspace(null);
       await (authClient as AuthClientWithElectronBrowserSignIn).signIn.social({
         callbackURL: '/login',
       });
@@ -1754,6 +1762,20 @@ export function LoginPage({
               'Your browser will return you to Lody Desktop after sign-in.'
             )}
       </p>
+      {localWorkspacesSupported() ? (
+        <Button
+          type="button"
+          variant="ghost"
+          width="100%"
+          onClick={() => {
+            signInRequestStore.set('none');
+            clearLocalAuthState();
+            replaceLocation('/');
+          }}
+        >
+          {t('onboarding.start.useLocally')}
+        </Button>
+      ) : null}
       {isDevElectronEmailPasswordLoginEnabled ? (
         <Button
           type="button"
@@ -2172,13 +2194,15 @@ const styles = stylex.create({
     lineHeight: 1.2,
     fontWeight: 600,
     letterSpacing: '-0.025em',
+    textWrap: 'balance',
     color: colors.label,
   },
   description: {
     margin: 0,
     marginTop: space[2],
-    fontSize: '14px',
+    fontSize: text.bodySize,
     lineHeight: 1.5,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   methods: {
@@ -2215,8 +2239,9 @@ const styles = stylex.create({
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.6,
+    textWrap: 'pretty',
     color: colors.tertiaryLabel,
   },
   legalLink: {
@@ -2267,6 +2292,7 @@ const styles = stylex.create({
   verificationBody: {
     fontSize: themeFontSize.sm,
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   verificationStrong: {
@@ -2366,6 +2392,7 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: themeFontSize.xs,
     lineHeight: themeSpace[5],
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   handoffPanel: {
@@ -2384,9 +2411,7 @@ const styles = stylex.create({
     textAlign: 'center',
   },
   handoffCardLabel: {
-    fontSize: '11px',
-    textTransform: 'uppercase',
-    letterSpacing: '0.12em',
+    fontSize: text.captionSize,
     color: 'hsl(var(--muted-foreground) / 0.8)',
   },
   handoffAccount: {
@@ -2408,6 +2433,7 @@ const styles = stylex.create({
     paddingBlock: themeSpace[2],
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    textWrap: 'pretty',
     color: themeColors.destructive,
   },
   errorDetail: {
@@ -2415,7 +2441,7 @@ const styles = stylex.create({
     marginTop: themeSpace[1],
     userSelect: 'text',
     wordBreak: 'break-all',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     opacity: 0.8,
   },
 });

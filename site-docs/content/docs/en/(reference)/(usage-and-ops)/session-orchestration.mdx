@@ -1,66 +1,114 @@
 ---
 title: Agent Session Control
-description: Reference for Lody's built-in cross-session MCP orchestration tools, delivery modes (queue, steer, interrupt), parent-child hierarchy, and the 16-hop delegation limit.
+description: Complete reference for Lody's 23 public built-in MCP tools, message delivery modes (queue, steer, interrupt), parent-child hierarchy, confirmation rules, and the 16-hop delegation limit.
 ---
 
 # Agent Session Control
 
-Every Lody agent automatically receives a set of **built-in Lody MCP tools** that let it create, inspect, steer, and collect results from other Lody sessions.
+Every Lody agent receives a set of **built-in Lody MCP tools** to coordinate sessions, read workspace context, propose Roles and Schedules, run background automations, edit Today notes, upload chat artifacts, and manage previews.
 
 <Callout type="info" title="Which page do I need?">
 
 - Run several independent sessions yourself in parallel → [Recommended Workflow](/docs/workflow)
 - Step-by-step multi-agent collaboration playbooks (coordinator + `@session` mentions + cross-machine roles) → [Multi-Agent Collaboration](/docs/agent-collaboration)
 - Hand a live session to a human teammate → [Session Handoff](/docs/session-handoff)
-- Technical reference for Lody's built-in MCP session-control tools, delivery modes, hierarchy, and limits → **this page**
+- Complete reference for Lody's built-in MCP tools, delivery modes, hierarchy, and limits → **this page**
 
 </Callout>
 
 <Callout type="idea" title="MCP tools are called by agents, not typed by humans">
-You do not type `lody_session_create` or `lody_session_chat` into the composer. Simply describe how you want work divided in plain language (including preferred Agent Roles, models, or reasoning effort), and the coordinating agent invokes the MCP tools below on your behalf.
+  You do not type `lody_session_create` or `lody_session_chat` into the composer. Describe how you
+  want work divided in plain language, and the coordinating agent calls the tools below on your
+  behalf.
 </Callout>
 
-## Built-in Session Control MCP Tools
+## Built-in MCP Tools (23 public tools)
 
-| MCP Tool | Purpose |
-| --- | --- |
-| `lody_session_create` | Create one or a batch of child or standalone sessions on an authorized machine/project, optionally using an Agent Role or explicit model/mode/config options |
-| `lody_session_create_options` | Discover valid modes, models, and config option choices available on a target machine/provider before creating a session |
-| `lody_session_chat` | Send a follow-up message (or batch of messages) to existing sessions with `queue`, `steer`, or `interrupt` delivery |
-| `lody_session_history` | Read bounded visible transcript history from another accessible session |
-| `lody_session_list` | List and filter workspace sessions (by query, machine, provider, role, archive state, or opener) |
-| `lody_session_status_many` | Check execution status across multiple sessions in a single call |
-| `lody_session_manage` | Manage session metadata and lifecycle: rename, archive, `set_parent`, `settle`, and calling-session PR actions |
-| `lody_session_queue` | Inspect or manage pending queued input for a session |
-| `lody_session_cancel` | Cancel an actively running turn in a target session |
-| `lody_operation` | Track and await coordinated multi-session batches and delegated operations (also inspectable via [`lody operation list`](/docs/cli-automation#lody-operation)) |
+### Session creation and messaging
 
-Agents also have read-only workspace discovery via `lody_catalog` (`machines`, `projects`, `agent_configs`, `agent_roles`, `mcp_servers`) and `lody_help` for inspecting exact tool schemas on demand.
+| MCP Tool                      | Actions / Purpose                                                                                                                                                                                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `lody_session_create_options` | Inspect the current session/worktree mode and discover valid machines, projects, modes, models, and config options before creating a session                                                                             |
+| `lody_session_create`         | Create one or a batch of child, nested (`parentConversationId`), shared-directory Tab (`useCurrentSessionAsParent: true`), or independent fire-and-forget (`standalone: true`) sessions on an authorized machine/project |
+| `lody_session_chat`           | Send a message (or batch) to existing sessions with `queue` (default), `steer`, or `interrupt` delivery                                                                                                                  |
+| `lody_session_queue`          | Manage your own still-pending queued inputs without cancelling an active turn: `list`, `withdraw`, or `replace` (best effort)                                                                                            |
+| `lody_session_cancel`         | Request stopping one session's active turn; preserves queued inputs and does not cancel other sessions or revert edits                                                                                                   |
+| `lody_session_manage`         | `rename`, `archive`, `settle` (only on explicit user request), `set_parent` (reparent or pass `null` to detach as standalone), `share` (user-approved static bearer link), and `pr_link`, `pr_unlink`, `pr_list` (calling session only)                  |
+
+### Inspection and async Operations
+
+| MCP Tool                   | Actions / Purpose                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `lody_session_list`        | List and filter workspace sessions (project, agent, creator `openedBy`, logical parent `parentConversation`, contained Tab `parent`, archive state, or execution state). Default 20, max 100, `nextCursor` pagination                                                                                                                                              |
+| `lody_session_status_many` | Check execution state, machine liveness, recent failures, and unclaimed completed Operations across multiple sessions in one call                                                                                                                                                                                                                                  |
+| `lody_session_history`     | Read bounded visible messages from one session or Tab (paged oldest-to-newest, backward/forward cursor, or one entry via `turnId` + `offset`). Reading all succeeded assistant turns of an unclaimed delegated Operation acknowledges its Inbox notice                                                                                                             |
+| `lody_operation`           | Read-only snapshots of async Operations owned by this session/user: `get` (one snapshot; acknowledges an unclaimed finished Operation's Inbox notice), `batch` (page an announced completion batch by `batchId`), and `list` (summaries). Also inspectable via [`lody operation list`](/docs/cli-automation#lody-operation). Does not wait, resume, or resend work |
+| `lody_operation_cancel`    | Cancel one owned active Operation (`completion.type=cancelled`). Best-effort stop of already-materialized target turns; other queued inputs, Operations, and child delegations are not recursively cancelled                                                                                                                                                       |
+
+### Discovery and schema help
+
+| MCP Tool       | Actions / Purpose                                                                                                                                                                                                                                                      |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_catalog` | Read-only workspace listings: `machines`, `projects`, `mcp_servers`, `agent_configs`, `agent_roles`, `schedules`, and `members`. `agent_configs`, `agent_roles`, and `schedules` also fetch one item by `id`. Uses `nextCursor` pagination (`schedules` uses `offset`) |
+| `lody_help`    | Inspect exact command/action schemas, parameter rules, and retry guidance on demand (`detail: "full"` for the complete signature). Agents should read help before first calling `lody_session_create` or `lody_automation`                                             |
+
+### Roles, Schedules, and Automations
+
+| MCP Tool          | Actions / Purpose                                                                                                                                                                                                                                                                                                                       |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_agent_role` | `create` or `update` Agent Role proposals. Nothing is saved until you click **Save** in Lody                                                                                                                                                                                                                                            |
+| `lody_schedule`   | `propose` (user clicks **Create**), `propose_edit` (user clicks **Apply**), or `pause` an owned Schedule (resume requires a human). Read Schedules via `lody_catalog` → `schedules`                                                                                                                                                     |
+| `lody_automation` | `register` (durable JS condition checks via `ctx.exec({ command, args })`), `run` (commands that outlive the current turn and resume the session on exit), `list`, `show`, `activities`, `cancel`, `settings`, and `configure` for built-in session behavior. Continuation uses existing session permissions and consumes one chain hop |
+
+### Today outline notes
+
+| MCP Tool          | Actions / Purpose                                                                                                                                                                                           |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_today`      | Read-only access to workspace Today notes across members: `read`, `list`, `search` (query and/or todo status), and `getImage`                                                                               |
+| `lody_today_edit` | Mutate Today notes: `add`, `edit`, `todo` (`toggle`/`open`/`done`/`clear`), `move` (same page only), `rm` (`recursive: true` for non-empty subtrees), `uploadImage`, `cell`, `editImage`, and `removeImage` |
+
+### Artifacts, previews, MCP setup, and feedback
+
+| MCP Tool                        | Actions / Purpose                                                                                                                                                                                                                                                                                         |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_upload`                   | Publish 1–8 local images inline (`kind="images"`, PNG/JPG/JPEG/WEBP/GIF, max 5 MB each) or attach 1–8 local files for download (`kind="files"`, max 100 MB each; plain text previews inline) in the current chat when explicitly requested. Returns no reusable URL and writes nothing to workspace files |
+| `lody_report_preview_candidate` | Report a running web dev server (`protocol`, `host`, `port`, optional `path`/metadata) so Lody can show the Browser preview button                                                                                                                                                                        |
+| `lody_simulator_preview`        | `list`, `start`, `status`, or `stop` native device previews (`ios` and `android` on macOS; `android` elsewhere). Does not build or install apps                                                                                                                                                           |
+| `lody_mcp_configure`            | Add one stdio or Streamable HTTP MCP server to the shared workspace catalog on explicit user request only. Not selected by default—review and enable it in trusted UI/CLI. Applies to later turns/sessions, not the current running agent                                                                 |
+| `lody_feedback`                 | Send concise Lody product feedback without secrets, prompts, conversation content, file paths, or logs                                                                                                                                                                                                    |
+
+<Callout type="info" title="Availability and scope">
+  Standard sessions expose the 23 public tools above. `lody_simulator_preview` exposes `ios` only on
+  macOS hosts (`android` works on all supported hosts).
+</Callout>
 
 ## Message Delivery Modes (`lody_session_chat`)
 
 When an agent sends a message to another session, `deliveryMode` controls what happens if that target session is currently busy:
 
-| Mode | Behavior when target session is busy | Confirmation / Ordering |
-| --- | --- | --- |
-| **`queue`** *(default)* | Appends the message to the target session's inbox queue to run after the active turn finishes | Returns `queued` with no stop confirmation; preserves queue order |
-| **`steer`** | Asks the running agent to redirect its active turn mid-flight | Commits into the active turn if supported; falls back to `queue` when the provider does not support steering or when settings differ |
-| **`interrupt`** | Queues the message first, then requests stopping **only** the specific active turn observed (requires permission to stop that session) | Returns `interrupt_requested` (the turn may still be draining); earlier queued messages keep their place ahead of the new message |
+| Mode                    | Behavior when target session is busy                                                                                                   | Confirmation / Ordering                                                                                                           |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| **`queue`** _(default)_ | Appends the message to the target session's queue to run after the active turn finishes                                                | Returns `queued` with no stop confirmation; preserves queue order                                                                 |
+| **`steer`**             | Asks the running agent to redirect its active turn mid-flight                                                                          | Returns `steered` when accepted into the active turn; falls back to `queue` if unsupported or when settings differ                |
+| **`interrupt`**         | Queues the message first, then requests stopping **only** the specific active turn observed (requires permission to stop that session) | Returns `interrupt_requested` (the turn may still be draining); earlier queued messages keep their place ahead of the new message |
 
 ## Parent-Child Hierarchy, `standalone: true`, and `settle`
 
-Lody keeps orchestrated sessions tidy in your sidebar so delegated sub-tasks do not flood your unread list:
+Lody keeps orchestrated sessions organized in your sidebar:
 
-- **Quiet child completion:** delegated child sessions deliver their completion receipt back to the coordinating agent **without** lighting up a human unread dot. Permission prompts and failed turns still alert you immediately.
-- **Fire-and-forget spin-offs (`standalone: true`):** creating a session with `standalone: true` detaches it from waiting on a parent receipt and lights up unread for you when it finishes.
-- **Flexible reparenting (`set_parent`):** both you (from the sidebar `⋯` menu, conversation header, or Info Bar relations panel) and agents (`lody_session_manage` → `set_parent`) can nest a standalone session under a parent, move it to another parent, or detach it without losing creation provenance.
-- **Folded parent indicators & `settle`:** collapsing a parent row rolls hidden children's attention states (`waiting`, `working`, `failed`, `unread`) onto the parent row. Once a child's work is integrated, either you or the coordinating agent can mark it **`settle`** (or archive it) to clear it from active attention.
+- **Automatic result return:** delegated child sessions save their completion results and deliver them back to the coordinating agent automatically at the next permitted input boundary (after a normal turn release or with a later user message). Do not poll `lody_operation` or `lody_session_status_many` waiting for results.
+- **Quiet child completion:** normal child completions return to the coordinator **without** lighting up a human unread dot. Permission prompts and failed turns still alert you immediately.
+- **Shared-directory Tabs (`useCurrentSessionAsParent: true`):** creates a child Tab on the same machine sharing the actual directory/worktree and uncommitted files; sharing the working directory does not copy conversation history. Forbidden with `workContext`, `standalone: true`, or `parentConversationId`.
+- **Fire-and-forget (`standalone: true`):** creates an independent top-level conversation whose completion receipt the caller does **not** need (no automatic wake-up back to the caller). Cannot be combined with `useCurrentSessionAsParent: true` or `parentConversationId`.
+- **Flexible reparenting (`set_parent`):** both you (sidebar `⋯` menu, conversation header, or Info Bar relations panel) and agents (`lody_session_manage` → `set_parent`) can attach a non-archived root conversation under a parent or pass `null` to detach it as standalone while preserving creation provenance (`openedBySessionId`). Shared-directory child Tabs cannot be reparented.
+- **Folded parent indicators & `settle`:** collapsing a parent row rolls hidden children's attention states (`waiting`, `working`, `failed`, `unread`) onto the parent row. Completed sub-conversations stay in Focus for you to review and agents do not settle them automatically; mark them **`settle`** (or archive them) yourself, or explicitly ask an agent to call `lody_session_manage` → `settle` when you want them cleared from active attention.
 
-## Guardrails & Delegation Limits
+## Permissions, Limits, and Guardrails
 
-- **16-hop delegation chain limit:** every delegated turn consumes one hop (maximum **16 hops**). Starting at hop **8**, Lody attaches a remaining chain-budget warning to operation snapshots. A turn arriving at hop **16** can still read completed results and report back to you, but cannot create new sessions or send further chats—sending a new message yourself starts a fresh chain.
-- **Bounded scope:** agents can inspect only Lody-owned conversation records and workspace catalogs they are authorized to see.
-- **Not an unbounded background scheduler:** delegated waits are bounded by timeouts; if a child finishes after a timeout, its output remains saved in that child session. For recurring schedules or condition-driven waits, use [Scheduled Tasks](/docs/scheduled-tasks) and [Automations](/docs/automations).
+- **Human confirmation required for sensitive actions:** `lody_agent_role` proposals require clicking **Save**; `lody_schedule` proposals require **Create** / **Apply** (and resuming a paused Schedule requires a human); `lody_session_manage` → `share` shows a user consent card before publishing a static bearer link; `lody_mcp_configure` only runs on explicit user request and leaves new servers unselected until reviewed in trusted UI/CLI.
+- **16-hop delegation chain limit:** every delegated turn consumes one hop (maximum **16 hops**). Starting at hop **8**, Lody attaches a `chainBudget` warning to Operation snapshots. A turn reaching hop **16** receives `CHAIN_DEPTH_EXCEEDED` and cannot create new sessions or send further chats—it can still read completed results and report back. Sending a new message yourself starts a fresh chain.
+- **Bounded scope:** agents can only access workspace catalogs and Lody-owned conversation records they are authorized to see. `lody_session_manage` PR actions (`pr_link`, `pr_unlink`, `pr_list`) apply strictly to the calling session.
+- **Operation retries:** reuse the same `operationId` and identical input when retrying `lody_session_create` or `lody_session_chat`. For recurring schedules or condition-driven waits, use [Scheduled Tasks](/docs/scheduled-tasks) and [Automations](/docs/automations).
 
 ## Next
 

@@ -117,9 +117,9 @@ describe('Session buildShellEnv', () => {
       onError: () => {},
     } as unknown as CreateAgentConfig;
 
-    await expect(
-      session.createAgent({ ...baseCallbacks, command: process.execPath })
-    ).rejects.toBe(reachedSandbox);
+    await expect(session.createAgent({ ...baseCallbacks, command: process.execPath })).rejects.toBe(
+      reachedSandbox
+    );
     await expect(
       session.createAgent({ ...baseCallbacks, command: '/usr/local/bin/custom-agent' })
     ).rejects.toBe(reachedSandbox);
@@ -499,7 +499,8 @@ describe('Session.createAgent DeepSeek Node prerequisites', () => {
     expect(f.captured[0]?.env.LODY_DSH_NODE_EXECUTABLE).toBe(actualNode);
   });
 
-  it.skipIf(process.platform === 'win32')(
+  // Root can search a mode-000 directory, so the denied lookup cannot be staged.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'searches past an inaccessible PATH directory without changing its permissions',
     async () => {
       const f = await fixture();

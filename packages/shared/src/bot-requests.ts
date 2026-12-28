@@ -16,8 +16,10 @@ export const BOT_COLLAB_REQUEST_REPLY_MAX_CHARS = 16_000;
 export const BOT_COLLAB_REQUEST_REASON_MAX_CHARS = 500;
 const BOT_COLLAB_REQUEST_ERROR_MAX_CHARS = 500;
 
-/** Max settled requests kept per target Bot in Workspace Flock so the catalog stays bounded. */
-export const BOT_COLLAB_REQUEST_RETENTION_LIMIT = 50;
+/** Max settled requests kept per target Bot in `{workspaceId}:br` so the collab Flock stays bounded. */
+export const BOT_COLLAB_REQUEST_RETENTION_LIMIT = 20;
+/** Max age for settled collaboration requests before automatic pruning (7 days). */
+export const BOT_COLLAB_REQUEST_SETTLED_TTL_MS = 7 * 24 * 60 * 60_000;
 
 export const BOT_COLLAB_REQUEST_KINDS = ['request', 'notify'] as const;
 
@@ -45,8 +47,8 @@ export const toRequesterVisibleCollabStatus = (
   status === 'draft_ready' ? 'running' : status;
 
 /**
- * Cross-member Bot collaboration request stored in Workspace Flock
- * (`['botRequest', toBotId, requestId]`).
+ * Cross-member Bot collaboration request stored in the dedicated Bot Requests
+ * Flock (`{workspaceId}:br`, key `['request', toBotId, requestId]`).
  *
  * Security invariants:
  * - While `status === 'pending'`, the target Bot's owner model is NEVER woken and
@@ -337,20 +339,39 @@ export const normalizeBotCollabRequestDoc = (
 };
 
 /**
- * Selects the oldest settled collaboration requests exceeding `maxRetained`
- * for pruning from Workspace Flock. Active (`pending`, `running`, `draft_ready`)
- * requests are never pruned.
+ * Selects settled collaboration requests that either expired past `ttlMs` (when
+ * `now` is provided) or exceed `maxRetained`, ordered oldest first. Active
+ * (`pending`, `running`, `draft_ready`) requests are never pruned.
  */
 export const selectPrunableCollabRequestIds = (
   requests: Readonly<Record<string, BotCollabRequestDoc>>,
-  maxRetained: number = BOT_COLLAB_REQUEST_RETENTION_LIMIT
-): string[] =>
-  selectPrunableIds(
-    Object.values(requests),
-    (item) => isTerminalBotCollabRequestStatus(item.status),
+  maxRetained: number = BOT_COLLAB_REQUEST_RETENTION_LIMIT,
+  now?: number,
+  ttlMs: number = BOT_COLLAB_REQUEST_SETTLED_TTL_MS
+): string[] => {
+  const values = Object.values(requests);
+  const expiredIds = new Set<string>();
+  const retainedCandidates: BotCollabRequestDoc[] = [];
+  for (const item of values) {
+    if (!isTerminalBotCollabRequestStatus(item.status)) continue;
+    const settledAt =
+      ('completedAt' in item && typeof item.completedAt === 'number' ? item.completedAt : undefined) ??
+      item.updatedAt ??
+      item.createdAt;
+    if (typeof now === 'number' && Number.isFinite(now) && ttlMs > 0 && now - settledAt > ttlMs) {
+      expiredIds.add(item.id);
+    } else {
+      retainedCandidates.push(item);
+    }
+  }
+  const overLimitIds = selectPrunableIds(
+    retainedCandidates,
+    () => true,
     maxRetained,
     'keep-newest'
   );
+  return [...expiredIds, ...overLimitIds];
+};
 
 export type BotCollabResultWakeStatus = 'completed' | 'rejected' | 'failed';
 

@@ -3,7 +3,10 @@ import { CLAUDE_ENV_AUTH_KEYS } from './agent-authentication';
 
 export type SubscriptionQuotaConfig = Pick<AgentConfigMeta, 'cliType' | 'agentType'> &
   Partial<
-    Pick<AgentConfigMeta, 'env' | 'brandId' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl'>
+    Pick<
+      AgentConfigMeta,
+      'env' | 'brandId' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl' | 'accountKind'
+    >
   >;
 
 // These change credential/config discovery or execute code before the adapter.
@@ -95,7 +98,13 @@ const ANTIGRAVITY_NON_ACCOUNT_ENV = new Set([
 export function isSubscriptionQuotaEligible(config: SubscriptionQuotaConfig): boolean {
   // Custom/registry adapters own their declared account semantics.
   if (config.cliType !== 'builtin') return true;
-  if (config.brandId || Boolean(config.magpieGatewayUrl) || config.codexAuth?.mode === 'api-key') {
+  if (
+    config.brandId ||
+    Boolean(config.magpieGatewayUrl) ||
+    config.accountKind === 'gateway' ||
+    config.accountKind === 'custom-api' ||
+    config.codexAuth?.mode === 'api-key'
+  ) {
     return false;
   }
 

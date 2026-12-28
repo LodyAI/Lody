@@ -6,7 +6,7 @@ import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import magpieMark from '@/assets/magpie.svg?raw';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { InlineSvg } from '@/components/icons/inline-svg';
@@ -55,6 +55,8 @@ export interface MagpieImportDialogProps {
    * in flight the dialog hides it.
    */
   error?: string;
+  /** What a failed import had selected, when the host shows the same request again. */
+  initialSelection?: readonly MagpieTarget[];
 }
 
 const styles = stylex.create({
@@ -107,12 +109,34 @@ const styles = stylex.create({
     gap: space[3],
     minWidth: 0,
     paddingBlock: space[3],
+    paddingInline: space[2],
+    marginInline: `calc(-1 * ${space[2]})`,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
   },
   rowRuled: {
     boxShadow: `inset 0 1px 0 ${colors.separator}`,
   },
   rowEnabled: {
     cursor: 'pointer',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.hoverFill,
+      [stylex.when.descendant(':focus-visible')]: colors.hoverFill,
+    },
+    boxShadow: {
+      default: 'none',
+      [stylex.when.descendant(':focus-visible')]: `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    transitionProperty: 'background-color, box-shadow',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  rowEnabledRuled: {
+    boxShadow: {
+      default: `inset 0 1px 0 ${colors.separator}`,
+      [stylex.when.descendant(':focus-visible')]: `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
   },
   rowDisabled: {
     cursor: 'default',
@@ -220,6 +244,7 @@ export function MagpieImportDialog({
   requestKey,
   onImport,
   error,
+  initialSelection,
 }: MagpieImportDialogProps) {
   const { t } = useTranslation();
   const resetToken = open ? `${requestKey ?? ''}\0${gatewayUrl}` : null;
@@ -242,7 +267,7 @@ export function MagpieImportDialog({
   const rows = uniqueOptions(options);
   const available = new Set(enabledIds(rows));
   const selected = (
-    active.touched ? active.selected.filter((id) => available.has(id)) : enabledIds(rows)
+    active.touched ? active.selected : (initialSelection ?? enabledIds(rows))
   ).filter((id) => available.has(id));
   const visibleError = active.submitting ? null : error?.trim() || active.localError;
 
@@ -353,12 +378,14 @@ export function MagpieImportDialog({
                     key={option.id}
                     {...stylex.props(
                       styles.row,
-                      index > 0 && styles.rowRuled,
-                      disabled ? styles.rowDisabled : styles.rowEnabled
+                      disabled
+                        ? [index > 0 && styles.rowRuled, styles.rowDisabled]
+                        : [styles.rowEnabled, index > 0 && styles.rowEnabledRuled]
                     )}
                   >
                     <span {...stylex.props(styles.checkbox)}>
                       <Checkbox
+                        xstyle={stylex.defaultMarker()}
                         checked={checked}
                         disabled={disabled}
                         onCheckedChange={(next) => {

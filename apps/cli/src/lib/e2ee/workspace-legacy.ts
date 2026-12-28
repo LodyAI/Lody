@@ -89,7 +89,7 @@ import {
   verifyMachineBootstrapV2,
 } from '@lody/shared/e2ee-remote-pairing';
 import { constants, existsSync, mkdirSync } from 'node:fs';
-import { link, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Context, Effect, Exit, Fiber, Layer, Result, Schedule, Scope } from 'effect';
@@ -683,6 +683,52 @@ const pairingIntent = (options: ActivationOptions): PairingIntent => ({
   ...(options.checkpointHash !== undefined ? { checkpointHash: options.checkpointHash } : {}),
 });
 type PairingOwner = Awaited<ReturnType<typeof openWorkspace>>;
+
+/**
+ * Whether `confirmedAt` proves a ledger refresh round that started at or after
+ * `requestedAt` (so an earlier in-flight round finishing cannot mask a failure
+ * of the round requested by this call).
+ */
+export function isAuthorityConfirmedSince(
+  confirmedAt: AuthorityStamp | undefined,
+  requestedAt: AuthorityStamp
+): boolean {
+  return confirmedAt !== undefined && confirmedAt.monotonic >= requestedAt.monotonic;
+}
+
+/**
+ * Resolves a verified member role from an encrypted workspace's ledger after a
+ * confirmed fresh catch-up. Returns `null` in every uncertain case: closed,
+ * refresh not confirmed, upgrade required, no current key, or missing member.
+ */
+export async function resolveVerifiedEncryptedMemberRole(input: {
+  isClosed: () => boolean;
+  refreshAndConfirm: () => Promise<boolean>;
+  readStatus: () => Promise<{
+    upgradeRequired: number | null;
+    hasCurrentKey: boolean;
+    membershipId: string | null;
+  }>;
+  readLedgerRole: (membershipId: string) => Promise<'owner' | 'admin' | 'member' | 'guest' | null>;
+}): Promise<'owner' | 'admin' | 'member' | 'guest' | null> {
+  if (input.isClosed()) return null;
+  try {
+    const confirmed = await input.refreshAndConfirm();
+    if (!confirmed || input.isClosed()) return null;
+    const status = await input.readStatus();
+    if (
+      input.isClosed() ||
+      status.upgradeRequired !== null ||
+      !status.hasCurrentKey ||
+      !status.membershipId
+    ) {
+      return null;
+    }
+    return (await input.readLedgerRole(status.membershipId)) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /** Core's verified ledger must show this exact device admitted and its current key installed. */
 async function verifiedActivation(pending: PairingOwner, options: ActivationOptions) {
@@ -3175,11 +3221,54 @@ async function openWorkspaceOwned(
                   client,
                 });
                 let failureReported = false;
+                let lastStreamFailureKey = '';
+                let lastStreamFailureLogAt = 0;
+                const STREAM_FAILURE_LOG_INTERVAL_MS = 60_000;
                 yield* makeEncryptedRpcListener({
                   workspaceId: options.workspaceId,
                   machineId,
                   client,
                   trace,
+                  onStreamEvent: (event) => {
+                    const log = getLogger('e2ee');
+                    if (event.kind === 'read-recovery') {
+                      log.warn('[e2ee] rpc stream recovery', {
+                        stream: event.stream,
+                        recovery: event.recovery,
+                        previousOffset: event.previousOffset,
+                        status: event.status,
+                        message: event.message,
+                        retryMs: event.retryMs,
+                      });
+                      return;
+                    }
+                    if (event.kind === 'recovered') {
+                      lastStreamFailureKey = '';
+                      lastStreamFailureLogAt = 0;
+                      log.info('[e2ee] rpc stream recovered', {
+                        stream: event.stream,
+                        failures: event.failures,
+                      });
+                      return;
+                    }
+                    const key = `${event.kind}:${event.stream}:${event.status ?? ''}:${event.message}`;
+                    const now = Date.now();
+                    if (
+                      key === lastStreamFailureKey &&
+                      now - lastStreamFailureLogAt < STREAM_FAILURE_LOG_INTERVAL_MS
+                    ) {
+                      return;
+                    }
+                    lastStreamFailureKey = key;
+                    lastStreamFailureLogAt = now;
+                    log.warn(`[e2ee] rpc stream ${event.kind}`, {
+                      stream: event.stream,
+                      status: event.status,
+                      message: event.message,
+                      attempt: event.attempt,
+                      retryMs: event.retryMs,
+                    });
+                  },
                   receive: (envelope) =>
                     Effect.gen(function* () {
                       if (receiveFeature && (yield* receiveFeature(envelope))) return;
@@ -3411,7 +3500,31 @@ async function openWorkspaceOwned(
         : run(opened.runtime.status()).then((status) => ({
             ...status,
             epochPhase: epochTransition.phase(),
+            memberRole:
+              status.upgradeRequired === null && status.hasCurrentKey && status.membershipId
+                ? (latestVerifiedLedgerState?.members.get(status.membershipId)?.role ?? null)
+                : null,
           })),
+    readVerifiedMemberRole: () =>
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => closed || memberRemoved || deviceRevoked,
+        refreshAndConfirm: async () => {
+          skipInitialHistoryFetch = false;
+          const requestedAt = authorityStamp();
+          await refreshInBackground(false);
+          return (
+            !closed &&
+            !memberRemoved &&
+            !deviceRevoked &&
+            isAuthorityConfirmedSince(authorityConfirmedAt, requestedAt)
+          );
+        },
+        readStatus: () => run(opened.runtime.status()),
+        readLedgerRole: async (membershipId) => {
+          const state = (await run(opened.runtime.executionLedger())).inspectState();
+          return state.members.get(membershipId)?.role ?? null;
+        },
+      }),
     refresh: () => refreshInBackground(),
     verifyEncryptedUserPrimary: (input: {
       readonly sessionId: string;
@@ -3587,6 +3700,32 @@ export async function loadCliE2eeMachineBootstrapLegacy(reference: string, machi
     loadMachineBootstrap(reference, machineId)
   );
 }
+
+function missingBootstrapFile(error: unknown): never {
+  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  throw new Error('e2ee_pairing_required');
+}
+
+async function readBootstrapActivation(directory: string, devicePath: string) {
+  try {
+    return Activation.parse(JSON.parse(await readFile(join(directory, 'activation.json'), 'utf8')));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // Rust shares the routing record, but not TS custody. Use file metadata only
+    // to explain an already failed open. It never authorizes a workspace.
+    const rustState = await lstat(join(directory, 'runtime-state.json')).catch(
+      missingBootstrapFile
+    );
+    if (rustState.isFile()) {
+      await lstat(devicePath).catch((cause: unknown) => {
+        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+        throw new Error('e2ee_incompatible_pairing');
+      });
+    }
+    throw new Error('e2ee_pairing_required');
+  }
+}
+
 async function loadMachineBootstrap(reference: string, machineId: string) {
   const [accountId, workspaceId, extra] = reference.split('/');
   if (!accountId || !workspaceId || extra !== undefined) throw new Error('e2ee_pairing_required');
@@ -3594,7 +3733,7 @@ async function loadMachineBootstrap(reference: string, machineId: string) {
   const file = await open(
     join(directory, 'remote-bootstrap.json'),
     constants.O_RDONLY | constants.O_NOFOLLOW
-  );
+  ).catch(missingBootstrapFile);
   let bootstrap: z.infer<typeof MachineBootstrapV2Schema>;
   try {
     const stat = await file.stat();
@@ -3613,15 +3752,13 @@ async function loadMachineBootstrap(reference: string, machineId: string) {
   )
     throw new Error('e2ee_binding_conflict');
   const pointer = await readRemoteActivationPointer(directory);
+  const devicePath = join(directory, 'custody', `${bootstrap.genesisHash}.machine.device`);
   // While a pairing is pending, an older identity's marker may remain; activation replaces it.
-  const marker = pointer
-    ? undefined
-    : Activation.parse(JSON.parse(await readFile(join(directory, 'activation.json'), 'utf8')));
+  const marker = pointer ? undefined : await readBootstrapActivation(directory, devicePath);
   if (marker && marker.genesisHash !== bootstrap.genesisHash)
     throw new Error('e2ee_pairing_required');
-  const original = await open(
-    join(directory, 'custody', `${bootstrap.genesisHash}.machine.device`),
-    constants.O_RDONLY | constants.O_NOFOLLOW
+  const original = await open(devicePath, constants.O_RDONLY | constants.O_NOFOLLOW).catch(
+    missingBootstrapFile
   );
   await original.close();
   const credential = await Effect.runPromise(

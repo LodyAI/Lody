@@ -113,8 +113,12 @@ export type AcpSessionConfigSelectionHandle = {
   /** Whether the current run config contains an unsent user edit. */
   hasUserEdits: boolean;
   selectMode: (value: string | null) => void;
-  selectModel: (value: string | null) => void;
-  selectConfigOption: (configId: string, value: AcpConfigOptionValue) => void;
+  selectModel: (value: string | null, options?: { preserveUnlisted?: boolean }) => void;
+  selectConfigOption: (
+    configId: string,
+    value: AcpConfigOptionValue,
+    options?: { preserveUnlisted?: boolean }
+  ) => void;
   captureForSend: (inputConfig: AcpSessionConfigPreferences) => (() => void) | undefined;
 };
 
@@ -355,12 +359,22 @@ export function useAcpSessionConfigSelectionState({
     [applyEdit]
   );
   const selectModel = useCallback(
-    (value: string | null) => applyEdit({ type: 'model', value }),
+    (value: string | null, options?: { preserveUnlisted?: boolean }) =>
+      applyEdit({
+        type: 'model',
+        value,
+        ...(options?.preserveUnlisted ? { preserveUnlisted: true } : {}),
+      }),
     [applyEdit]
   );
   const selectConfigOption = useCallback(
-    (configId: string, value: AcpConfigOptionValue) =>
-      applyEdit({ type: 'config', configId, value }),
+    (configId: string, value: AcpConfigOptionValue, options?: { preserveUnlisted?: boolean }) =>
+      applyEdit({
+        type: 'config',
+        configId,
+        value,
+        ...(options?.preserveUnlisted ? { preserveUnlisted: true } : {}),
+      }),
     [applyEdit]
   );
   const captureForSend = useCallback(

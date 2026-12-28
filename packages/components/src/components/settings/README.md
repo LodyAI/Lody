@@ -42,7 +42,8 @@ Mouse side buttons and app navigation commands restore the settings page and
 its resource selection without replaying editor actions. A dialog or menu above
 Settings pauses this navigation. Closing Settings clears its history. Switching
 workspaces advances the workspace switch revision, which closes Settings and
-clears its resource targets.
+clears its resource targets. Reject machine selections from stale visits and
+resolve automatic selections in place.
 
 ## Loading settings
 
@@ -127,6 +128,12 @@ and runtime. Check the saved model choices directly, including registry and
 custom providers. An empty model selector overrides any legacy model array.
 The timestamp can predate a successful check that returned unchanged data.
 It describes the previous list even if the refresh replaced it with an empty one.
+
+In ordinary workspaces, Rust CLI 0.121.0 only probes built-in Agents over remote
+RPC. **Test command** saves the custom configuration before requesting the same
+probe as model refresh. When this CLI rejects the probe, both surfaces suggest
+using the TypeScript CLI on the target machine. The editor drops the Retry prompt
+and keeps **Test command** available for a fresh check after the switch.
 
 ## Built-in runtime status
 
@@ -251,12 +258,6 @@ answer always wins; the rows are never merged with it.
 The Support tab patches only `harnessFeedback.enabled` in Sorbet Host settings on the
 selected machine. It defaults to off; ACP and TUI register `harness_feedback` when
 assembling a new Session, so changing it leaves existing tool lists intact.
-
-The Tools tab patches Sorbet's `tools` read/search/edit execution policy on the selected
-machine. Control replaces the whole `tools` object on update, so each control merges its
-change over the stored policy; omitted fields keep Sorbet's defaults. The running agent
-re-reads the policy before each new Session and Run. Machines below Host settings v5,
-which do not carry `tools` or accept `includeTools`, show these controls as unsupported.
 
 ### Session defaults
 

@@ -21,6 +21,9 @@ export const GENERATED_FILES = [
   ...SITE_LOCALES.map((locale) => 'public/docs-search-' + locale + '.json'),
   'public/llms.txt',
   'public/llms-full.txt',
+  'public/zh/llms.txt',
+  'public/ja/llms.txt',
+  'public/ko/llms.txt',
   'public/rss.xml',
   'public/rss-zh.xml',
   'public/rss-zh-hant.xml',
@@ -31,6 +34,7 @@ export const GENERATED_FILES = [
   'public/rss-ru.xml',
   'lib/blog-reading-time.generated.ts',
   'lib/docs-faq.generated.ts',
+  'lib/page-lastmod.generated.ts',
   'lib/views-i18n.generated.ts',
   'src/routeTree.gen.ts',
 ];

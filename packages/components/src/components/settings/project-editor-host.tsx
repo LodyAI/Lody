@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAtom, useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import type { LocalProjectId, MachineId, WorkspaceProject } from '@lody/shared';
+import type { WorkspaceProject } from '@lody/shared';
 import { Button } from '@lody/ui/button';
-import { Spinner } from '@lody/ui/spinner';
 import { AlertDialog } from '@/ui/dialog';
 import { userAtom } from '@/atoms';
 import { projectEditorRequestAtom } from '@/atoms/project-editor';
@@ -15,6 +14,7 @@ import {
 } from '@/hooks/use-workspace-projects';
 import { addProjectGroupMember, EMPTY_PROJECT_GROUP_FORM_VALUE } from '@/lib/project-group-form';
 import { resolveProjectEditorSource } from '@/lib/project-member-sources';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import {
   openProjectGroupEditorForCreate,
   openProjectGroupEditorForEdit,
@@ -37,17 +37,9 @@ export function ProjectEditorHost() {
   const { remove } = useWorkspaceProjectActions();
   const [editor, setEditor] = useState<ProjectGroupEditorState | null>(null);
   const [pendingRemoval, setPendingRemoval] = useState<WorkspaceProject | null>(null);
-  const [removing, setRemoving] = useState(false);
-  // Belongs to the open create editor; a later request replaces or clears it.
-  const onCreatedRef = useRef<((projectId: string) => void) | undefined>(undefined);
-  const onFolderReadyRef = useRef<
-    ((folder: { machineId: MachineId; localProjectId: LocalProjectId }) => void) | undefined
-  >(undefined);
 
   useEffect(() => {
     if (!request) return;
-    onCreatedRef.current = request.kind === 'create' ? request.onCreated : undefined;
-    onFolderReadyRef.current = request.kind === 'create' ? request.onFolderReady : undefined;
     if (request.kind === 'edit' || request.kind === 'delete') {
       const project = projects.find((candidate) => candidate.id === request.projectId);
       if (!project) {
@@ -61,7 +53,11 @@ export function ProjectEditorHost() {
       setRequest(null);
       return;
     }
-    const created = openProjectGroupEditorForCreate();
+    const created = {
+      ...openProjectGroupEditorForCreate(),
+      onCreated: request.onCreated,
+      onFolderReady: request.onFolderReady,
+    };
     // A folder's catalog row may be merged with other machines' copies. Keep
     // the entry point's exact folder identity when seeding the editor.
     const seed = request.seedSourceKey ? byKey.get(request.seedSourceKey) : undefined;
@@ -81,17 +77,13 @@ export function ProjectEditorHost() {
     setRequest(null);
   }, [byKey, currentUserId, projects, request, setRequest, synced]);
 
-  const confirmRemoval = async () => {
+  const confirmRemoval = () => {
     if (!pendingRemoval) return;
-    setRemoving(true);
-    try {
-      await remove(pendingRemoval.id);
-    } catch (cause) {
-      console.error('Failed to delete project', cause);
-    } finally {
-      setRemoving(false);
-      setPendingRemoval(null);
-    }
+    const project = pendingRemoval;
+    setPendingRemoval(null);
+    void runConfirmedAction(t, () => remove(project.id), {
+      failureTitle: t('common.removeNamedFailed', { name: project.name }),
+    });
   };
 
   return (
@@ -100,15 +92,11 @@ export function ProjectEditorHost() {
         editor={editor}
         onChange={setEditor}
         onClose={() => setEditor(null)}
-        onSaved={(project, { created }) => {
-          if (created) onCreatedRef.current?.(project.id);
-        }}
-        onFolderReady={(folder) => onFolderReadyRef.current?.(folder)}
       />
       <AlertDialog.Root
         open={pendingRemoval !== null}
         onOpenChange={(open) => {
-          if (!open && !removing) setPendingRemoval(null);
+          if (!open) setPendingRemoval(null);
         }}
       >
         <AlertDialog.Content>
@@ -119,15 +107,8 @@ export function ProjectEditorHost() {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={removing}>{t('common.cancel')}</AlertDialog.Cancel>
-            <Button
-              disabled={removing}
-              variant="destructive"
-              onClick={() => {
-                void confirmRemoval();
-              }}
-            >
-              {removing ? <Spinner size="small" /> : null}
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
+            <Button variant="destructive" onClick={confirmRemoval}>
               {t('common.remove')}
             </Button>
           </AlertDialog.Footer>

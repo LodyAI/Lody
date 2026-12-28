@@ -311,7 +311,13 @@ const ops: Record<string, (p: any) => Promise<unknown>> = {
   },
 
   /** One controller turn through the daemon's real ACP host; returns the reply text. */
-  async turn(p: { name: string; prompt: string; timeoutMs?: number }) {
+  async turn(p: {
+    name: string
+    prompt: string
+    turnId?: string
+    e2eeIntent?: string
+    timeoutMs?: number
+  }) {
     const c = must(controllers.get(p.name), `${p.name} controller`)
     const res = await rig.runLoroTurnAndWaitReply({
       deps: rig.journeyDeps,
@@ -323,17 +329,27 @@ const ops: Record<string, (p: any) => Promise<unknown>> = {
       sessionRoom: c.sessionRoom,
       userId: c.userId,
       prompt: p.prompt,
-      turnId: `t-${hex(4)}`,
+      turnId: p.turnId ?? `t-${hex(4)}`,
+      e2eeIntent: p.e2eeIntent,
       timeoutMs: p.timeoutMs ?? 30_000
     })
     return { text: rig.assistantText(res.replyEntry) }
   },
 
   /** A `lody` MCP tool call made by the controller's scripted agent. */
-  async mcp(p: { name: string; tool: string; args: Record<string, unknown>; timeoutMs?: number }) {
+  async mcp(p: {
+    name: string
+    tool: string
+    args: Record<string, unknown>
+    turnId?: string
+    e2eeIntent?: string
+    timeoutMs?: number
+  }) {
     const { text } = (await ops.turn({
       name: p.name,
       prompt: `[SCRIPTED:MCP_CALL:lody:${p.tool}:${JSON.stringify(p.args)}]`,
+      turnId: p.turnId,
+      e2eeIntent: p.e2eeIntent,
       timeoutMs: p.timeoutMs ?? 40_000
     })) as { text: string }
     const raw = rig.parseMcpCallRaw(text, 'lody', p.tool)

@@ -6,7 +6,14 @@
  * The product's actions, keys, switches, spinners and inputs are the design
  * system's: a control it already owns is not redrawn here.
  */
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { motion, useReducedMotion } from 'framer-motion';
 import { AlertCircle, Info } from 'lucide-react';
@@ -98,6 +105,36 @@ export function Segmented<T extends string>({
   disabled?: boolean;
 }) {
   const { containerRef, register, box, animate } = useSlidingSelection(value);
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activeIndex = options.findIndex((option) => option.id === value);
+  const tabbableIndex = activeIndex >= 0 ? activeIndex : 0;
+
+  const moveSelection = (nextIndex: number) => {
+    if (disabled || options.length === 0) return;
+    const bounded = ((nextIndex % options.length) + options.length) % options.length;
+    const target = options[bounded];
+    if (!target) return;
+    onChange(target.id);
+    buttonRefs.current[bounded]?.focus();
+  };
+
+  const handleKeyDown = (index: number, event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      moveSelection(index + 1);
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      moveSelection(index - 1);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      moveSelection(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      moveSelection(options.length - 1);
+    }
+  };
+
   return (
     <div
       ref={containerRef}
@@ -110,21 +147,27 @@ export function Segmented<T extends string>({
           the thumb on `disabled` blinked the selection away for the length of
           every save that disabled this control. */}
       <SelectionIndicator box={box} animate={animate} variant="thumb" radius={6} />
-      {options.map((option) => {
+      {options.map((option, index) => {
         const active = option.id === value;
+        const setButtonRef = register(option.id);
         return (
           <button
             key={option.id}
-            ref={register(option.id)}
+            ref={(node) => {
+              buttonRefs.current[index] = node;
+              setButtonRef(node);
+            }}
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={!disabled && index === tabbableIndex ? 0 : -1}
             disabled={disabled}
             {...stylex.props(
               parts.segItem,
               size === 'sm' && parts.segItemSm,
               active && parts.segItemActive
             )}
+            onKeyDown={(event) => handleKeyDown(index, event)}
             onClick={() => onChange(option.id)}
           >
             <span {...stylex.props(parts.segLabel)}>{option.label}</span>
@@ -281,6 +324,7 @@ export function Spinner({ size = 14 }: { size?: number }) {
 
 /** A check that draws itself in; used for every "done" moment. */
 export function DrawnCheck({ size = 14 }: { size?: number }) {
+  const reducedMotion = useReducedMotion();
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
       <motion.path
@@ -290,9 +334,13 @@ export function DrawnCheck({ size = 14 }: { size?: number }) {
         strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
-        initial={{ pathLength: 0 }}
+        initial={reducedMotion ? false : { pathLength: 0 }}
         animate={{ pathLength: 1 }}
-        transition={{ duration: 0.35, ease: [0.65, 0, 0.35, 1], delay: 0.05 }}
+        transition={
+          reducedMotion
+            ? { duration: 0 }
+            : { duration: 0.35, ease: [0.65, 0, 0.35, 1], delay: 0.05 }
+        }
       />
     </svg>
   );
@@ -396,7 +444,7 @@ export function Row({
 }) {
   return (
     <div {...stylex.props(parts.row)}>
-      <div>
+      <div {...stylex.props(parts.rowText)}>
         <div {...stylex.props(parts.rowTitle)}>
           {title}
           {badge}

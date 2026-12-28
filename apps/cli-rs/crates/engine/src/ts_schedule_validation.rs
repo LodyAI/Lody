@@ -3,6 +3,7 @@ use super::{
     trimmed_non_empty_str,
 };
 use lody_ports::backend::GithubRepository;
+use lody_ports::is_sensitive_acp_config_id;
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use serde_json::{Map, Value, json};
 
@@ -212,20 +213,6 @@ const ALLOWED_LOCAL_PROJECT_KEYS: &[&str] = &[
     "useWorktree",
 ];
 const ALLOWED_GITHUB_PROJECT_KEYS: &[&str] = &["kind", "repoFullName", "branch"];
-
-pub(crate) fn is_sensitive_acp_config_id(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("bearer")
-        || lower.contains("credential")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
-}
 
 pub(crate) fn is_warning_permission_value(val: &str) -> bool {
     matches!(

@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   getSessionRoomId,
+  readBotWorkItemsFromBotFlock,
   readSessionBotContextKind,
-  readWorkspaceBotConnectionsFromFlock,
-  readWorkspaceBotWorkItemsFromFlock,
   type BotId,
   type MachineId,
   type SessionId,
@@ -55,7 +54,9 @@ describe('BotTriggerService Feishu channel integration', () => {
       }),
     });
     expect(badUpsert.ok).toBe(false);
-    expect(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)).toEqual({});
+    expect((await h.service.handleAction(h.coordinatorId, { kind: 'status' })).connections).toEqual(
+      []
+    );
 
     const connectRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
@@ -70,9 +71,10 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(connectRes.remoteBotName).toBe('Chief (cli_a1b2c3d4e5f60001)');
     expect(await h.secretStore!.get('conn_feishu_poc')).toEqual({ appSecret: 'sec_valid_feishu' });
 
-    const flockConn = readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)['conn_feishu_poc'];
-    expect(flockConn?.accountLabel).toBe('cli_a1b2c3d4e5f60001');
-    expect(JSON.stringify(flockConn)).not.toContain('sec_valid_feishu');
+    const rpcConn = connectRes.connections?.find((c) => c.id === 'conn_feishu_poc');
+    expect(rpcConn?.accountLabel).toBe('cli_a1b2c3d4e5f60001');
+    expect(JSON.stringify(rpcConn)).not.toContain('sec_valid_feishu');
+    expect(h.service.listConnectedChannels(h.botId)).toEqual(['Feishu / Lark']);
 
     await feishu.emit(
       makeFeishuMessageInput({
@@ -113,13 +115,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(okPair.ok).toBe(true);
     expect(feishu.sent).toHaveLength(2);
     expect(feishu.sent[1]!.text).toContain('身份绑定');
-
-    const flockConnAfterPair = readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)[
-      'conn_feishu_poc'
-    ];
-    expect(flockConnAfterPair?.boundIdentities).toEqual([]);
-    expect(flockConnAfterPair?.boundIdentityCount).toBe(1);
-    expect(JSON.stringify(flockConnAfterPair)).not.toContain('ou_owner_feishu');
 
     const statusAfterPair = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
     const rpcConnAfterPair = statusAfterPair.connections?.find((c) => c.id === 'conn_feishu_poc');
@@ -165,7 +160,7 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(await h.getQueue(h.coordinatorId)).toHaveLength(0);
 
     const channelWorkItem = Object.values(
-      readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId)
+      readBotWorkItemsFromBotFlock(await h.getBotStateFlock())
     ).find((wi) => wi.contextSessionId === channelSessionId);
     expect(channelWorkItem).toMatchObject({
       origin: 'channel',
@@ -256,7 +251,7 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(delRes.connections).toEqual([]);
     expect(feishu.disposedCount).toBe(1);
     expect(await h.secretStore!.get('conn_feishu_poc')).toBeNull();
-    expect(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)).toEqual({});
+    expect(h.service.listConnectedChannels(h.botId)).toEqual([]);
   });
 
   it('deduplicates concurrent and retried connection upserts on the same Bot and blocks cross-Bot account conflicts', async () => {
@@ -273,7 +268,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       extraBots: [{ id: bot2Id, sessionId: bot2SessionId, name: 'Helper' }],
       start: true,
       withFeishu: {
-        useKnownRemoteBot: true,
         async testConnection(_config, _secrets, callIndex) {
           if (callIndex === 1) {
             firstTestEntered.resolve();
@@ -312,13 +306,9 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(thirdRes.ok).toBe(true);
     expect(secondRes.connectionId).toBe(firstRes.connectionId);
     expect(thirdRes.connectionId).toBe(firstRes.connectionId);
-    expect(thirdRes.connections).toHaveLength(1);
-    expect(Object.keys(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId))).toEqual([
-      firstRes.connectionId!,
-    ]);
+    expect(thirdRes.connections?.map((c) => c.id)).toEqual([firstRes.connectionId!]);
     expect(feishu.startCallCount).toBe(1);
     expect(feishu.testCallCount).toBe(1);
-    expect(feishu.seenKnownRemoteBots[0]).toEqual({ name: 'Lody', id: 'ou_bot_lody' });
 
     const noPendingRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_pair_confirm',
@@ -334,7 +324,7 @@ describe('BotTriggerService Feishu channel integration', () => {
     });
     expect(conflictRes.ok).toBe(false);
     expect(conflictRes.error).toContain('already connected to another Bot');
-    expect(readWorkspaceBotConnectionsFromFlock(h.flock, bot2Id)).toEqual({});
+    expect(h.service.listConnectedChannels(bot2Id)).toEqual([]);
 
     const toggleGroupRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
@@ -360,7 +350,7 @@ describe('BotTriggerService Feishu channel integration', () => {
         remoteBotId: 'ou_bot',
         getChatTitle: async (chatId) =>
           chatId === 'oc_eng' ? '研发群' : chatId === 'oc_product' ? '产品群' : undefined,
-        getMessage: async (messageId) =>
+        getMessage: async ({ messageId }) =>
           messageId === 'om_unmentioned_err'
             ? {
                 messageId: 'om_unmentioned_err',
@@ -466,8 +456,8 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(h.enqueuedSessions).toHaveLength(2);
     expect(h.enqueuedSessions[1]).toBe(h.enqueuedSessions[0]);
     expect(feishu.addedReactions).toEqual([
-      { messageId: 'om_topic_1', emoji: 'OnIt' },
-      { messageId: 'om_main_2', emoji: 'OnIt' },
+      { chatId: 'oc_eng', messageId: 'om_topic_1', emoji: 'OnIt' },
+      { chatId: 'oc_eng', messageId: 'om_main_2', emoji: 'OnIt' },
     ]);
     const groupSessionId = h.enqueuedSessions[0]!;
     expect(h.metaMap.get(groupSessionId)?.title).toBe('Feishu Group · 研发群');
@@ -610,7 +600,11 @@ describe('BotTriggerService Feishu channel integration', () => {
     );
     expect(bareQuoteParsed?.quotedMessage?.messageId).toBe('om_unmentioned_err');
     expect(bareQuoteParsed?.body).toBe('');
-    expect(feishu.addedReactions.at(-1)).toEqual({ messageId: 'om_bare_quote_ok', emoji: 'OnIt' });
+    expect(feishu.addedReactions.at(-1)).toEqual({
+      chatId: 'oc_eng',
+      messageId: 'om_bare_quote_ok',
+      emoji: 'OnIt',
+    });
 
     await feishu.emit(
       makeFeishuMessageInput({
@@ -926,12 +920,11 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(await readReceipts()).toHaveLength(2);
   });
 
-  it('renders interactive card buttons on Feishu and executes bot_prompt callbacks with auth & one-shot protection', async () => {
+  it('renders interactive card buttons, enforces auth & one-shot protection, and revokes group cards on last owner unbind', async () => {
     const h = await createTriggerHarness({
       workspaceId: 'ws-card-cb' as WorkspaceId,
       machineId: 'machine-card-cb' as MachineId,
       coordinatorId: 'bot-card-cb' as SessionId,
-      withFlock: false,
       initialNowMs: Date.parse('2026-12-16T01:30:00.000Z'),
       start: true,
       withFeishu: { remoteBotId: 'ou_bot_cb', emitConnectedStatus: false },
@@ -944,6 +937,7 @@ describe('BotTriggerService Feishu channel integration', () => {
       appId: 'cli_card_cb',
       appSecret: 'sec_card_cb',
       enableGroupAt: true,
+      allowedGroupIds: ['oc_team_card'],
       pairMessageId: 'om_pair',
     });
 
@@ -1050,6 +1044,64 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(repeatResp?.toast).toEqual({ type: 'info', content: '已完成操作：开始排查' });
     await h.service.awaitPendingWork();
     expect(h.enqueuedSessions).toHaveLength(2);
+
+    // Allowlisted group card action is revoked once the owner unbinds the last identity.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_team_card',
+        senderId: 'ou_member',
+        messageId: 'om_group_init',
+        occurredAt: h.now() + 5_000,
+        text: '请给个审批卡片',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    const groupSession = h.findChannelContextSession(connectionId, 'group:t1:oc_team_card')!;
+    expect(groupSession).toBeDefined();
+    await h.service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: groupSession.id,
+      messageId: 'bm_group_card_unbind',
+      body: '是否继续执行？',
+      card: {
+        kind: 'decision',
+        title: '群卡片操作',
+        actions: [
+          {
+            id: 'act_proceed',
+            label: '继续执行',
+            tone: 'primary',
+            intent: { kind: 'bot_prompt', prompt: '执行群卡片审批通过后的步骤' },
+          },
+        ],
+      },
+    });
+    const groupActionToken = feishu.sent.at(-1)!.card!.buttons![0]!.token;
+    const unbindRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_unbind_identity',
+      connectionId,
+      externalUserId: 'ou_owner',
+    });
+    expect(unbindRes.ok).toBe(true);
+    expect(unbindRes.connectionStatus?.boundIdentities ?? []).toHaveLength(0);
+
+    const revokedResp = await feishu.emit(
+      makeFeishuCardActionInput({
+        connectionId,
+        operatorId: 'ou_member',
+        messageId: 'om_group_card_click_after_unbind',
+        chatId: 'oc_team_card',
+        actionToken: groupActionToken,
+        occurredAt: h.now() + 6_000,
+      })
+    );
+    expect(revokedResp?.toast?.type).toBe('warning');
+    expect(revokedResp?.toast?.content).toContain('权限');
+    expect(revokedResp?.updatedCard).toBeUndefined();
+    await h.service.awaitPendingWork();
+    expect(await h.getQueue(groupSession.id)).toHaveLength(1);
   });
 
   it('ACKs inbound messages and card actions after SQLite staging before slow lookups/enqueue finish, and rolls back dedup on pre-enqueue failure', async () => {
@@ -1069,7 +1121,7 @@ describe('BotTriggerService Feishu channel integration', () => {
           chatTitleEntered.resolve();
           return await chatTitleGate.promise;
         },
-        getMessage: async (messageId) => {
+        getMessage: async ({ messageId }) => {
           quoteEntered.resolve();
           return {
             messageId,
@@ -1326,86 +1378,5 @@ describe('BotTriggerService Feishu channel integration', () => {
     } finally {
       connection.close();
     }
-  });
-
-  it('revokes allowlisted group card actions once the owner unbinds the last identity', async () => {
-    const h = await createTriggerHarness({
-      initialNowMs: Date.parse('2026-12-24T01:00:00.000Z'),
-      start: true,
-      withFeishu: {
-        validSecret: 'sec_unbind_card',
-      },
-    });
-    const feishu = h.feishu!;
-
-    const { connectionId } = await connectAndPairFeishu(h, {
-      connectionId: 'conn_feishu_unbind_card',
-      appId: 'cli_unbind_card',
-      appSecret: 'sec_unbind_card',
-      enableGroupAt: true,
-      allowedGroupIds: ['oc_team_card'],
-      chatId: 'oc_dm_owner',
-      pairMessageId: 'om_pair_unbind',
-    });
-
-    await feishu.emit(
-      makeFeishuMessageInput({
-        connectionId,
-        chatType: 'group',
-        chatId: 'oc_team_card',
-        senderId: 'ou_member',
-        messageId: 'om_group_init',
-        occurredAt: h.now() + 2_000,
-        text: '请给个审批卡片',
-        mentionedBot: true,
-      })
-    );
-    await h.service.awaitPendingWork();
-    const groupSession = h.findChannelContextSession(connectionId, 'group:t1:oc_team_card')!;
-    expect(groupSession).toBeDefined();
-    expect(await h.getQueue(groupSession.id)).toHaveLength(1);
-
-    await h.service.getConnectionRuntime().deliverChannelBotMessage({
-      sessionId: groupSession.id,
-      messageId: 'bm_group_card_unbind',
-      body: '是否继续执行？',
-      card: {
-        kind: 'decision',
-        title: '群卡片操作',
-        actions: [
-          {
-            id: 'act_proceed',
-            label: '继续执行',
-            tone: 'primary',
-            intent: { kind: 'bot_prompt', prompt: '执行群卡片审批通过后的步骤' },
-          },
-        ],
-      },
-    });
-    const actionToken = feishu.sent.at(-1)!.card!.buttons![0]!.token;
-
-    const unbindRes = await h.service.handleAction(h.coordinatorId, {
-      kind: 'connection_unbind_identity',
-      connectionId,
-      externalUserId: 'ou_owner',
-    });
-    expect(unbindRes.ok).toBe(true);
-    expect(unbindRes.connectionStatus?.boundIdentities ?? []).toHaveLength(0);
-
-    const revokedResp = await feishu.emit(
-      makeFeishuCardActionInput({
-        connectionId,
-        operatorId: 'ou_member',
-        messageId: 'om_group_card_click_after_unbind',
-        chatId: 'oc_team_card',
-        actionToken,
-        occurredAt: h.now() + 3_000,
-      })
-    );
-    expect(revokedResp?.toast?.type).toBe('warning');
-    expect(revokedResp?.toast?.content).toContain('权限');
-    expect(revokedResp?.updatedCard).toBeUndefined();
-    await h.service.awaitPendingWork();
-    expect(await h.getQueue(groupSession.id)).toHaveLength(1);
   });
 });

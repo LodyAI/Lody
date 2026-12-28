@@ -206,6 +206,9 @@ function Harness({
       onRedeemCode={() => {}}
       onRetryInvoices={() => {}}
       onViewInvoice={() => {}}
+      onCancelCheckout={() => {}}
+      onCancelPendingSwitch={() => {}}
+      onViewPendingSwitch={() => {}}
       referralOffer={referralOffer}
       referral={referral}
       referralCreditCents={referralCreditCents}
@@ -519,6 +522,38 @@ export const PaidCancelPending: Story = {
 
 export const PaidPastDue: Story = {
   args: { overview: { ...paidOverview, subscriptionStatus: 'past_due' }, invoices: mockInvoices },
+};
+
+/* Live pending interval switch (month -> year): payment has not completed yet,
+   so the current monthly plan stays unchanged and a dedicated banner lets the
+   admin pay or cancel the switch without showing a duplicate open-invoice banner. */
+export const PendingIntervalSwitch: Story = {
+  args: {
+    overview: {
+      ...paidOverview,
+      pendingUpdate: {
+        invoiceId: 'in_pending_switch',
+        targetInterval: 'year',
+        expiresAt: Date.now() + 22 * 60 * 60 * 1000,
+      },
+    },
+    invoices: [
+      {
+        ...mockInvoices[0]!,
+        id: 'in_pending_switch',
+        number: 'A1B2-0004',
+        status: 'open',
+        amountPaid: 0,
+        amountDue: 46500,
+        amountRemaining: 46500,
+        total: 46500,
+        interval: 'year',
+        reason: 'plan_changed',
+        createdAt: Date.now() - 10 * 60 * 1000,
+      },
+      ...mockInvoices,
+    ],
+  },
 };
 
 export const PaidHistoryLoading: Story = {

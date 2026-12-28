@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
 
-//! Desktop resident app-server transport, three-role isolation, bidirectional
-//! JSON-RPC 2.0 + binary frame router, and schema codegen CLI support.
+//! Desktop resident app-server transport, three-role isolation, and bidirectional
+//! JSON-RPC 2.0 + binary frame router.
 
 pub mod assembly;
 pub mod auth;
@@ -10,10 +10,9 @@ pub mod cas;
 pub mod cli;
 #[cfg(feature = "connected")]
 mod connected_rpc;
-pub mod diagnostics;
 #[cfg(feature = "connected")]
-mod engine_rooms;
-pub mod lock;
+mod desktop_rpc_http;
+pub mod diagnostics;
 pub mod ports;
 pub mod queue;
 #[cfg(feature = "connected")]
@@ -44,21 +43,18 @@ use crate::router::{AppServerState, ConnectionDispatchConfig, ShutdownCoordinato
 pub use assembly::{
     AgentSubsystemController, AgentSubsystemDisableParams, AgentSubsystemEnableParams,
     AgentSubsystemStatusResult, AgentSubsystemWorkspace, AppServerAssemblyConfig,
-    AssembledLodyClientPort, DaemonAgentRunnerPort, DaemonSubsystemConfig, DaemonSubsystemFactory,
+    DaemonAgentRunnerPort, DaemonSubsystemConfig, DaemonSubsystemFactory,
     LocalAppServerControlBackend, LocalDaemonSubsystemFactory, METHOD_AGENT_SUBSYSTEM_DISABLE,
     METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS, build_assembled_server_state,
     build_client_runtime_with_e2ee,
 };
 use lody_app_protocol::{
     APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, CAS_BYPASS_THRESHOLD_BYTES, HandshakeState,
-    InitializeParams, InitializeResult, ServerHandshakeInfo, generate_json_schema_bundle,
-    generate_json_schema_document, generate_typescript_bundle, generate_typescript_single_file,
+    InitializeParams, InitializeResult, ServerHandshakeInfo,
 };
 use lody_core::OFFICIAL_CLOUD_SERVER_ID;
-use lody_ports::{ClockPort, IdGeneratorPort, PortError, PortErrorKind, PortResult};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use lody_ports::{ClockPort, IdGeneratorPort, PortResult};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -187,76 +183,4 @@ pub fn build_server_state_with_data_dir_and_ports(
         owned_engine_hub: None,
         storage_lease: None,
     }))
-}
-
-/// Writes a generated file bundle deterministically to `out_dir`.
-pub fn write_generated_bundle(
-    out_dir: &Path,
-    bundle: &BTreeMap<String, String>,
-) -> PortResult<Vec<PathBuf>> {
-    fs::create_dir_all(out_dir).map_err(|e| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            format!("failed to create output dir {}: {e}", out_dir.display()),
-            e,
-        )
-    })?;
-    let mut written = Vec::with_capacity(bundle.len());
-    for (rel_path, content) in bundle {
-        let dest = out_dir.join(rel_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                PortError::from_source(
-                    PortErrorKind::Internal,
-                    format!("failed to create parent dir {}: {e}", parent.display()),
-                    e,
-                )
-            })?;
-        }
-        fs::write(&dest, content).map_err(|e| {
-            PortError::from_source(
-                PortErrorKind::Internal,
-                format!("failed to write {}: {e}", dest.display()),
-                e,
-            )
-        })?;
-        written.push(dest);
-    }
-    Ok(written)
-}
-
-/// Executes `generate-ts` either writing to `out_dir` or returning single-file TypeScript.
-pub fn run_generate_ts(out_dir: Option<&Path>) -> PortResult<String> {
-    match out_dir {
-        Some(dir) => {
-            let bundle = generate_typescript_bundle();
-            let paths = write_generated_bundle(dir, &bundle)?;
-            Ok(paths
-                .into_iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n"))
-        }
-        None => Ok(generate_typescript_single_file()),
-    }
-}
-
-/// Executes `generate-json-schema` either writing to `out_dir` or returning `protocol.schema.json`.
-pub fn run_generate_json_schema(out_dir: Option<&Path>) -> PortResult<String> {
-    match out_dir {
-        Some(dir) => {
-            let bundle = generate_json_schema_bundle();
-            let paths = write_generated_bundle(dir, &bundle)?;
-            Ok(paths
-                .into_iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n"))
-        }
-        None => {
-            let doc = generate_json_schema_document();
-            serde_json::to_string_pretty(&doc)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
-        }
-    }
 }

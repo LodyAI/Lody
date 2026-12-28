@@ -186,7 +186,7 @@ async fn mock_convex_rpc(
         "e2eeContent:contentStreamsToken" => {
             json!({
                 "token": "e2ee_stream_tok",
-                "bucketId": "bucket_1",
+                "bucketId": crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID,
                 "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
                 "expiresIn": 1200,
                 "expiresAt": 1_760_001_200_000u64
@@ -1188,4 +1188,240 @@ fn cached_user_id_returns_stored_account_id_for_opaque_cli_token_without_network
         adapter.control_plane().cached_authenticated_user_id(),
         Some(UserId("user_stored_owner".to_string()))
     );
+}
+
+#[tokio::test]
+async fn cli_token_fetch_ordinary_workspace_role_binds_workspace_and_user() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let st = Arc::new(MockConvexState {
+        origin: origin.clone(),
+        expected_token: "cli_tok_roles".to_string(),
+    });
+    let app = Router::new()
+        .route("/.well-known/lody-configuration", get(mock_well_known))
+        .route(
+            "/api/query",
+            post(
+                |State(st): State<Arc<MockConvexState>>, Json(body): Json<Value>| async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                    let tok = body
+                        .get("args")
+                        .and_then(|a| a.get("token"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if path == "deviceAuth:listMyWorkspacesForCliToken" && tok == st.expected_token
+                    {
+                        Json(json!({
+                            "status": "success",
+                            "value": {
+                                "valid": true,
+                                "userId": "user_cli_1",
+                                "workspaces": [
+                                    { "id": "ws_owner", "role": "owner" },
+                                    { "id": "ws_multi", "role": "member, admin" },
+                                    { "id": "ws_no_role" }
+                                ]
+                            }
+                        }))
+                    } else {
+                        Json(json!({
+                            "status": "success",
+                            "value": { "valid": false, "userId": null, "workspaces": [] }
+                        }))
+                    }
+                },
+            ),
+        )
+        .with_state(st);
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+        .await
+        .expect("discover profile");
+    let backend = Arc::new(
+        ConvexControlBackend::from_profile(profile, Some("cli_tok_roles".to_string()), clock)
+            .expect("construct backend"),
+    );
+
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_owner".to_string()),
+                &UserId("user_cli_1".to_string()),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_multi".to_string()),
+                &UserId("user_cli_1".to_string()),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("member, admin")
+    );
+    // Missing role field or unknown workspace -> Ok(None) (unknown role)
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_no_role".to_string()),
+                &UserId("user_cli_1".to_string()),
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_other".to_string()),
+                &UserId("user_cli_1".to_string()),
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    // Bound to expected signed-in user: mismatched userId -> Ok(None)
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_owner".to_string()),
+                &UserId("user_someone_else".to_string()),
+            )
+            .await
+            .unwrap(),
+        None
+    );
+
+    server.abort();
+}
+
+struct StaticAuthProvider;
+
+#[async_trait]
+impl ConvexAuthProvider for StaticAuthProvider {
+    async fn convex_bearer(&self) -> PortResult<Option<String>> {
+        Ok(Some("jwt-test-token".to_string()))
+    }
+
+    fn invalidate(&self, _rejected: &str) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn mint_encrypted_content_token_enforces_lody_ec_bucket_on_both_auth_paths() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let st = Arc::new(MockConvexState {
+        origin: origin.clone(),
+        expected_token: "cli_tok".to_string(),
+    });
+    let reply_override = Arc::new(parking_lot::Mutex::new(json!({
+        "token": "e2ee_stream_tok",
+        "bucketId": crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID,
+        "gatewayBaseUrl": format!("{origin}/e2ee-streams"),
+        "expiresIn": 300,
+        "expiresAt": 1_760_000_300_000u64
+    })));
+    let app = Router::new()
+        .route("/.well-known/lody-configuration", get(mock_well_known))
+        .route(
+            "/api/action",
+            post({
+                let reply_override = Arc::clone(&reply_override);
+                move |Json(_body): Json<Value>| {
+                    let reply_override = Arc::clone(&reply_override);
+                    async move {
+                        let val = reply_override.lock().clone();
+                        Json(json!({ "status": "success", "value": val }))
+                    }
+                }
+            }),
+        )
+        .with_state(st);
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+        .await
+        .expect("discover profile");
+    let fallback_backend = ConvexControlBackend::from_profile(
+        profile.clone(),
+        Some("cli_tok".to_string()),
+        clock.clone(),
+    )
+    .expect("construct fallback backend");
+    let auth_backend = ConvexControlBackend::from_profile(profile, None, clock)
+        .expect("construct auth_provider backend")
+        .with_auth_provider(Arc::new(StaticAuthProvider));
+
+    let ws = WorkspaceId("ws_bucket_check".to_string());
+    let base_ok = json!({
+        "token": "e2ee_stream_tok",
+        "bucketId": crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID,
+        "gatewayBaseUrl": format!("{origin}/e2ee-streams"),
+        "expiresIn": 300,
+        "expiresAt": 1_760_000_300_000u64
+    });
+
+    for (label, backend) in [
+        ("fallback", &fallback_backend),
+        ("auth_provider", &auth_backend),
+    ] {
+        *reply_override.lock() = base_ok.clone();
+        let ok = backend
+            .mint_encrypted_content_token(&ws, "dev-cred")
+            .await
+            .unwrap_or_else(|e| panic!("{label}: lody-ec must succeed: {e:?}"));
+        assert_eq!(ok.token, "e2ee_stream_tok", "{label}");
+
+        let invalid_cases = vec![
+            ("legacy", json!("lody-e2ee-content")),
+            ("plaintext", json!("lody")),
+            ("empty", json!("")),
+            ("null", Value::Null),
+            ("number", json!(123)),
+        ];
+        for (case, bad_bucket) in invalid_cases {
+            let mut bad = base_ok.clone();
+            bad["bucketId"] = bad_bucket;
+            *reply_override.lock() = bad;
+            let err = backend
+                .mint_encrypted_content_token(&ws, "dev-cred")
+                .await
+                .expect_err("invalid bucketId must fail closed");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}/{case}");
+            assert_eq!(
+                err.message, "invalid encrypted content bucket",
+                "{label}/{case}"
+            );
+        }
+
+        let mut missing = base_ok.clone();
+        missing.as_object_mut().unwrap().remove("bucketId");
+        *reply_override.lock() = missing;
+        let err = backend
+            .mint_encrypted_content_token(&ws, "dev-cred")
+            .await
+            .expect_err("missing bucketId must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}/missing");
+        assert_eq!(
+            err.message, "invalid encrypted content bucket",
+            "{label}/missing"
+        );
+    }
+
+    server.abort();
 }

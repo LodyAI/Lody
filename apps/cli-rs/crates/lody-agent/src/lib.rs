@@ -437,10 +437,6 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
         })
     }
 
-    fn pi_extensions_supported(&self) -> bool {
-        managed_runtime::pi_extensions_supported()
-    }
-
     fn discover_pi_extensions(
         &self,
         provider_env: Option<&BTreeMap<String, String>>,
@@ -493,16 +489,6 @@ impl StdioAcpLauncher {
             cold_npx_handshake_timeout: launch::ACP_COLD_NPX_INIT_TIMEOUT,
             version_cache: Arc::new(protocol::ProtocolVersionCache::default()),
         }
-    }
-
-    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.handshake_timeout = timeout;
-        self
-    }
-
-    pub fn with_cold_npx_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.cold_npx_handshake_timeout = timeout;
-        self
     }
 
     pub fn with_version_cache(mut self, cache: Arc<protocol::ProtocolVersionCache>) -> Self {
@@ -602,9 +588,14 @@ impl AcpLauncherPort for StdioAcpLauncher {
             .tempdir()
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
 
+        let archive_args = if spec.adapter_id == "builtin/pi" {
+            strip_pi_extension_flags(&spec.args)
+        } else {
+            spec.args.clone()
+        };
         let (supervisor, stdout) = ProcessSupervisor::spawn(
             &spec.command,
-            &spec.args,
+            &archive_args,
             Some(temp_dir.path()),
             &spec.env,
             &spec.adapter_id,
@@ -652,6 +643,28 @@ impl AcpLauncherPort for StdioAcpLauncher {
     }
 }
 
+/// Strip `-e <path>` / `--extension <path>` flags from a builtin Pi launch spec
+/// for standalone `initialize`-only handshakes (such as session archive) that
+/// never start a session or load user extensions.
+fn strip_pi_extension_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-e" || arg == "--extension" {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with("--extension=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +672,28 @@ mod tests {
         AcpFailure, AcpPhase, AcpUserAction, ErrorDisposition, MissingRuntime, PermissionDecision,
     };
     use serde_json::json;
+
+    #[test]
+    fn strip_pi_extension_flags_omits_user_extensions_for_standalone_handshakes() {
+        let args = vec![
+            "/managed/pi/dist/index.js".to_string(),
+            "-e".to_string(),
+            "/user/ext-a.ts".to_string(),
+            "--model".to_string(),
+            "gpt-5".to_string(),
+            "--extension".to_string(),
+            "/user/ext-b.ts".to_string(),
+            "--extension=/user/ext-c.ts".to_string(),
+        ];
+        assert_eq!(
+            strip_pi_extension_flags(&args),
+            vec![
+                "/managed/pi/dist/index.js".to_string(),
+                "--model".to_string(),
+                "gpt-5".to_string(),
+            ]
+        );
+    }
 
     #[test]
     fn v2_initialize_params_carries_v1_client_info_for_steering_peers() {

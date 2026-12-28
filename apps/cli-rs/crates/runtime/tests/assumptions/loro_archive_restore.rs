@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::NoopArtifacts;
 use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, DataPlaneRoom, DataPlaneSyncPort, ErrorCode, LoroPendingUserTurn,
@@ -123,36 +124,6 @@ impl AcpSessionPort for RecordingAcpSession {
     }
 }
 
-struct StubArtifacts;
-
-impl lody_ports::ArtifactRegistryPort for StubArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &ManagedArtifactSource::Disabled
-    }
-
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        mcp_mounts: Vec<McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts,
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-    }
-}
-
 struct RecordingAcpLauncher {
     state: Arc<RecordingAcpState>,
 }
@@ -267,32 +238,16 @@ fn build_real_loro_runtime_with_hub_and_dp(
     let push_sink = Arc::new(WatchPushSink::default());
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
             history,
             inbox,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecordingAcpLauncher { state: acp_state }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1105,36 +1060,21 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
             agent_env_builder: Arc::new(move |_| {
                 BTreeMap::from([("HOME".to_string(), home_str.clone())])
             }),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(projects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: worktree_mgr as Arc<dyn WorktreePort>,
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1579,36 +1519,21 @@ async fn loro_restore_recycled_worktree_attaches_recorded_ts_branch_at_original_
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
             agent_env_builder: Arc::new(move |_| {
                 BTreeMap::from([("HOME".to_string(), home_str.clone())])
             }),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(projects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: worktree_mgr as Arc<dyn WorktreePort>,
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1867,36 +1792,21 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
             agent_env_builder: Arc::new(move |_| {
                 BTreeMap::from([("HOME".to_string(), home_str.clone())])
             }),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(projects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: worktree_mgr as Arc<dyn WorktreePort>,
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -3593,16 +3503,6 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         self.inner.import_room_delta(workspace_id, room, payload)
     }
 
-    fn merge_imported_delta_versions(
-        &self,
-        room: &DataPlaneRoom,
-        have_version: Option<&str>,
-        payloads: &[lody_ports::DataPlaneDelta],
-    ) -> lody_ports::PortResult<Option<String>> {
-        self.inner
-            .merge_imported_delta_versions(room, have_version, payloads)
-    }
-
     fn flock_get_value(
         &self,
         workspace_id: &WorkspaceId,
@@ -3805,6 +3705,15 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .list_machine_sessions_needing_dispatch(workspace_id, machine_id)
     }
 
+    fn scan_machine_session_lifecycle(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner
+            .scan_machine_session_lifecycle(workspace_id, machine_id)
+    }
+
     fn read_local_project_root(
         &self,
         workspace_id: &WorkspaceId,
@@ -3897,15 +3806,6 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .push((session_id.to_string(), format!("{mutation:?}")));
         self.inner
             .mutate_loro_session_doc(workspace_id, session_id, is_roost, mutation)
-    }
-
-    fn drain_machine_flock_session_commands(
-        &self,
-        workspace_id: &WorkspaceId,
-        machine_id: &str,
-    ) -> lody_ports::PortResult<Vec<lody_ports::MachineFlockSessionCommand>> {
-        self.inner
-            .drain_machine_flock_session_commands(workspace_id, machine_id)
     }
 
     fn discard_legacy_machine_flock_session_commands(

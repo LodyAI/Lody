@@ -27,8 +27,10 @@ const WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS = 512;
 const WORK_ITEM_EXTERNAL_REF_LABEL_MAX_CHARS = 120;
 export const WORK_ITEM_MEMBERS_MAX_COUNT = 32;
 export const BOT_WORK_ITEMS_MAX_COUNT = 500;
-/** Max settled (`done`/accepted/archived) trigger-originated WorkItems retained per Bot in Workspace Flock. */
+/** Max settled (`done`/accepted/archived) trigger-originated WorkItems retained per Bot in its lazy state Flock. */
 export const BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT = 40;
+/** Max settled (`done`/accepted/archived) non-trigger (chat/channel) WorkItems retained per Bot. */
+export const BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT = 100;
 export const BOT_WAKE_DEBOUNCE_MS = 4_000;
 const BOT_CARD_SNAPSHOT_SESSIONS_MAX_COUNT = 32;
 const BOT_CARD_SNAPSHOT_SESSION_ID_MAX_CHARS = 200;
@@ -207,26 +209,43 @@ export function normalizeBotWorkItemsMap(raw: unknown): Record<string, BotWorkIt
   return out;
 }
 
+const isSettledWorkItem = (item: BotWorkItemDoc): boolean =>
+  item.stage === 'done' ||
+  typeof item.acceptedAt === 'number' ||
+  typeof item.archivedAt === 'number';
+
+const withSortableTimestamp = (items: Readonly<Record<string, BotWorkItemDoc>>): BotWorkItemDoc[] =>
+  Object.values(items).map((item) =>
+    item.updatedAt ? item : { ...item, updatedAt: item.createdAt || 0 }
+  );
+
 /**
  * Returns IDs of the oldest settled (`stage === 'done'`, accepted, or archived)
  * `origin === 'trigger'` WorkItems that exceed `maxRetained`, ordered oldest first.
- *
- * Active trigger WorkItems (`working`, `blocked`, `review`, `proposed`) and all
- * chat-originated WorkItems are never returned.
  */
 export function selectPrunableTriggerWorkItemIds(
   items: Readonly<Record<string, BotWorkItemDoc>>,
   maxRetained: number = BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT
 ): string[] {
   return selectPrunableIds(
-    Object.values(items).map((item) =>
-      item.updatedAt ? item : { ...item, updatedAt: item.createdAt || 0 }
-    ),
-    (item) =>
-      item.origin === 'trigger' &&
-      (item.stage === 'done' ||
-        typeof item.acceptedAt === 'number' ||
-        typeof item.archivedAt === 'number'),
+    withSortableTimestamp(items),
+    (item) => item.origin === 'trigger' && isSettledWorkItem(item),
+    maxRetained,
+    'keep-newest'
+  );
+}
+
+/**
+ * Returns IDs of the oldest settled non-trigger (chat/channel) WorkItems exceeding
+ * `maxRetained`, ordered oldest first. Active WorkItems are never pruned.
+ */
+export function selectPrunableGeneralWorkItemIds(
+  items: Readonly<Record<string, BotWorkItemDoc>>,
+  maxRetained: number = BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT
+): string[] {
+  return selectPrunableIds(
+    withSortableTimestamp(items),
+    (item) => item.origin !== 'trigger' && isSettledWorkItem(item),
     maxRetained,
     'keep-newest'
   );

@@ -195,7 +195,7 @@ pub(super) async fn unseal_custody_blob_with_bridge(
         .transpose()?;
 
     let secrets = if open_secrets {
-        let (s, _ident) = loro_e2ee::custody::open_device_secrets(
+        let (s, ident) = loro_e2ee::custody::open_device_secrets(
             &dek,
             &scope.group_id,
             NodeDeviceKind::Personal,
@@ -203,6 +203,12 @@ pub(super) async fn unseal_custody_blob_with_bridge(
             &container.encrypted_device_blob,
         )
         .map_err(|e| map_runtime_err(&e))?;
+        if ident.device_id != container.device_id {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "custody device_id mismatch after decrypt",
+            ));
+        }
         s
     } else {
         NodeDeviceSecrets {
@@ -284,13 +290,9 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
+        let backend = self.control_backend();
         let scope = CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id,
         };
         let loaded = self

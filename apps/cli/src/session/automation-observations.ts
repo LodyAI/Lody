@@ -3,6 +3,7 @@ import type { RateLimitsSnapshot } from 'acp-extension-core';
 import type {
   AcpCommandSummary,
   SessionId,
+  SessionMeta,
   SessionTurnInputConfig,
   SessionContextWindowUsage,
   SessionPromptCacheObservation,
@@ -70,6 +71,15 @@ export type SessionAutomationObservation = {
   outcome: 'completed' | 'failed' | 'cancelled' | 'unknown';
   capacityFailure?: 'rate_limited' | 'quota_exhausted' | 'provider_overloaded';
   inputConfig: SessionTurnInputConfig;
+  /** Effective inherited selections for system turns; never changes the prompt's configuration. */
+  compactInputConfig?: SessionTurnInputConfig;
+  /** Frozen before Inbox release; omitted for staged observations written by older builds. */
+  compactRuntime?: Pick<SessionMeta, 'cliType' | 'agentType' | 'agentConfigId'>;
+  /** Frozen before Inbox wake so a successor cannot replace the source boundary. */
+  inputPointers?: {
+    latestUserMsgId: string | null;
+    lastHandledUserMsgId: string | null;
+  };
   released: boolean;
   finalized: boolean;
   capacity?: RateLimitsSnapshot;

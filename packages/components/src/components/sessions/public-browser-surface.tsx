@@ -11,6 +11,7 @@ import type {
   ElectronPublicBrowserState,
 } from '@lody/shared';
 
+import { useStableCallback } from '@/hooks/use-stable-callback';
 import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
@@ -193,11 +194,13 @@ export function PublicBrowserSurface({
   navigationRequest,
   active,
   className,
-  onStateChange,
+  onStateChange: onStateChangeProp,
   onNavigationRequestConsumed,
   focusCapture,
 }: PublicBrowserSurfaceProps) {
   const { t } = useTranslation();
+  // A new parent callback must not restart layout cleanup, which hides the native view.
+  const onStateChange = useStableCallback(onStateChangeProp);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const createdBrowserIdRef = useRef<string | null>(null);
   const layoutGenerationRef = useRef(0);

@@ -78,6 +78,7 @@ import { __resetIssuePrFetchFreshnessForTests } from '../src/components/mentions
 import { composerIn } from './composer-test-utils';
 import { initI18n } from '../src/i18n';
 import { commands } from '../src/lib/commands';
+import { __resetPlatformCacheForTests } from '../src/lib/commands/platform';
 import { invalidateGitHubTokensForWorkspace } from '../src/lib/github-token';
 import { installGitHubTokenPort } from '../src/lib/github-token-port';
 
@@ -366,6 +367,81 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
     expect(saved!.text.slice(saved!.spans![0]!.start, saved!.spans![0]!.end)).toContain(
       'lody://session/other-session'
     );
+  });
+
+  it('shows platform-appropriate decorative shortcut hints and handles Escape / Ctrl+Enter', async () => {
+    try {
+      vi.stubGlobal('__LODY_PLATFORM__', { os: 'darwin' });
+      __resetPlatformCacheForTests();
+
+      let canceled = 0;
+      let savedText: string | undefined;
+
+      const renderEditor = async (isSaving: boolean) => {
+        await act(async () =>
+          root.render(
+            <UserMessageEditor
+              value="please rerun"
+              onChange={() => undefined}
+              onCancel={() => {
+                canceled += 1;
+              }}
+              onSave={(submission) => {
+                savedText = submission.text;
+              }}
+              isSaving={isSaving}
+              conversationFontSize={13}
+            />
+          )
+        );
+      };
+
+      await renderEditor(false);
+
+      const getHintKbds = () =>
+        Array.from(container.querySelectorAll('kbd')).map((el) => el.textContent);
+      expect(getHintKbds()).toEqual(['Esc', '⌘↵']);
+      expect(container.querySelector('kbd')?.parentElement?.getAttribute('aria-hidden')).toBe(
+        'true'
+      );
+
+      // Escape cancels when idle, but is ignored while saving.
+      await act(async () => {
+        textarea()!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+        );
+      });
+      expect(canceled).toBe(1);
+
+      await renderEditor(true);
+      await act(async () => {
+        textarea()!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+        );
+      });
+      expect(canceled).toBe(1);
+
+      // Non-Mac platforms show Ctrl+↵ and submit on Ctrl+Enter.
+      vi.stubGlobal('__LODY_PLATFORM__', { os: 'linux' });
+      __resetPlatformCacheForTests();
+      await renderEditor(false);
+      expect(getHintKbds()).toEqual(['Esc', 'Ctrl+↵']);
+
+      await act(async () => {
+        textarea()!.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Enter',
+            ctrlKey: true,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      });
+      expect(savedText).toBe('please rerun');
+    } finally {
+      vi.unstubAllGlobals();
+      __resetPlatformCacheForTests();
+    }
   });
 
   it('starts in the current project and toggles without losing query or focus', async () => {

@@ -1,10 +1,11 @@
 import { RoleMemoryPicker } from './memory-setting';
 import type { SettingsTabId } from '@/components/settings/settings-tabs';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';
 import {
+  getAgentRoleTarget,
   getServerNow,
   type AgentConfigMeta,
   type AgentRole,
@@ -17,6 +18,7 @@ import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { onlineMachineIdsAtom } from '@/atoms/presence';
 import { buildAcpSelectorOptions } from '@/components/shared/acp-selector-options';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useOpenSettings } from '@/hooks/use-open-settings';
@@ -116,7 +118,9 @@ export function AgentRoleEditorDialog({
   // panel fades out with its form rather than emptying first.
   const { shown: editor, onOpenChangeComplete } = useDialogExitSnapshot(openEditor);
 
-  const [submitting, setSubmitting] = useState(false);
+  const saveForm = useConfirmedForm();
+  const openEditorRef = useRef(openEditor);
+  openEditorRef.current = openEditor;
   const [error, setError] = useState<string>();
   const [pendingLeave, setPendingLeave] = useState<{
     kind: Extract<SettingsTabId, 'agents' | 'memory'>;
@@ -189,16 +193,22 @@ export function AgentRoleEditorDialog({
     }
   );
 
-  // A Role pins concrete values, so as soon as an agent config's capabilities
-  // are known its own defaults fill the unset fields of the target being
-  // edited. The user then adjusts a real selection instead of accepting an
-  // "Agent default" that says nothing about what would run. A stored value is
-  // never overwritten — that is what keeps an incompatible one visible.
-  // Derived rather than written back: the defaults are a function of the value
-  // and the capabilities, and the helper returns the value itself when it
-  // changes nothing.
+  // Seed concrete defaults only when authoring a new target (creating a Role,
+  // adding a machine target, or switching a target to a different agent config).
+  // An existing saved target on its original agent config must display only
+  // what is actually stored — never fabricating a pinned value for an option
+  // the agent introduced after the Role was saved (e.g. Pi's `permission_mode`).
+  const existingTargetForActiveMachine =
+    editor?.mode === 'edit' && activeTarget
+      ? getAgentRoleTarget(editor.role, activeTarget.machineId)
+      : undefined;
+  const shouldSeedActiveTargetDefaults =
+    activeTarget !== undefined &&
+    selectedAgentConfig !== undefined &&
+    (editor?.mode === 'add' ||
+      existingTargetForActiveMachine?.agentConfigId !== activeTarget.agentConfigId);
   const editorValue = editor
-    ? activeTarget && selectedAgentConfig
+    ? shouldSeedActiveTargetDefaults
       ? putAgentRoleFormTarget(
           editor.value,
           applyAgentRoleRunConfigDefaults(activeTarget, selectorOptions)
@@ -282,7 +292,7 @@ export function AgentRoleEditorDialog({
     else leaveForSettings(leave);
   };
 
-  const save = async () => {
+  const save = () => {
     if (!openEditor || !editor || !editorValue || formErrors.length > 0 || !currentUserId) return;
     const role = buildAgentRoleFromForm(editorValue, {
       existing: editor.mode === 'edit' ? editor.role : undefined,
@@ -292,29 +302,34 @@ export function AgentRoleEditorDialog({
       selectorOptions: selectedAgentConfig ? selectorOptions : null,
     });
 
-    setSubmitting(true);
-    setError(undefined);
-    try {
-      // Resolves on durability: the row exists, so the editor is done. The
-      // upload runs on its own and is deliberately not reported — a deferred
-      // upload is not a failed save and there is nothing to act on.
-      await upsert(role);
-      if (editor.mode === 'add') {
-        capturePostHogEvent(postHog, 'settings/agent_role_created', {
-          source,
-          visibility: role.visibility,
-          has_prompt_prefix: Boolean(role.promptPrefix),
-          run_config_option_count: Object.keys(role.runConfig.configOptionValues ?? {}).length,
-          machine_target_count: 1 + (role.additionalTargets?.length ?? 0),
-        });
+    close();
+    void saveForm(
+      async () => {
+        // Resolves on durability. The upload runs on its own and is deliberately not
+        // reported — a deferred upload is not a failed save and there is nothing to
+        // act on.
+        await upsert(role);
+        if (editor.mode === 'add') {
+          capturePostHogEvent(postHog, 'settings/agent_role_created', {
+            source,
+            visibility: role.visibility,
+            has_prompt_prefix: Boolean(role.promptPrefix),
+            run_config_option_count: Object.keys(role.runConfig.configOptionValues ?? {}).length,
+            machine_target_count: 1 + (role.additionalTargets?.length ?? 0),
+          });
+        }
+        onSaved?.(role, { created: editor.mode === 'add' });
+      },
+      {
+        failureTitle: t('common.saveNamedFailed', { name: role.name }),
+        reopen: (message) => {
+          if (openEditorRef.current) return false;
+          setError(message);
+          onChange({ ...editor, value: editorValue });
+          return true;
+        },
       }
-      onSaved?.(role, { created: editor.mode === 'add' });
-      close();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setSubmitting(false);
-    }
+    );
   };
 
   return (
@@ -403,10 +418,9 @@ export function AgentRoleEditorDialog({
             selectorOptions={selectedAgentConfig ? selectorOptions : null}
             issues={runConfigIssues}
             errors={formErrors}
-            submitting={submitting}
             error={error}
             isEditing={editor.mode === 'edit'}
-            onSubmit={() => void save()}
+            onSubmit={save}
             onCancel={close}
             onAddAgent={(machineId) => requestLeaveForSettings('agents', machineId)}
           />

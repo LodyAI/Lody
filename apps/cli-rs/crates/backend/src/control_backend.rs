@@ -53,11 +53,22 @@ struct ConvexCanRequestMachineReply {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ConvexWorkspaceRoleEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ConvexWorkspaceListReply {
     #[serde(default)]
     valid: bool,
     #[serde(default)]
     user_id: Option<String>,
+    #[serde(default)]
+    workspaces: Vec<ConvexWorkspaceRoleEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,8 +160,24 @@ pub fn discover_server_profile_blocking(
     server_origin: &str,
     network: BackendNetworkPolicy,
 ) -> PortResult<ServerProfile> {
+    discover_server_profile_blocking_inner(server_origin, network, true)
+}
+
+/// Blocking variant of [`discover_server_profile`] that refuses HTTP redirects (`Policy::none()`).
+pub fn discover_server_profile_blocking_no_redirect(
+    server_origin: &str,
+    network: BackendNetworkPolicy,
+) -> PortResult<ServerProfile> {
+    discover_server_profile_blocking_inner(server_origin, network, false)
+}
+
+fn discover_server_profile_blocking_inner(
+    server_origin: &str,
+    network: BackendNetworkPolicy,
+    follow_redirects: bool,
+) -> PortResult<ServerProfile> {
     let normalized = normalize_server_origin(server_origin)?;
-    let client = crate::build_http_client(&network)?;
+    let client = crate::build_http_client_with_redirect(&network, follow_redirects)?;
     let url = format!("{normalized}{WELL_KNOWN_CONFIGURATION_PATH}");
     let resp = client.get(&url).send().map_err(|e| {
         PortError::new(
@@ -357,6 +384,27 @@ impl ConvexControlBackend {
     pub fn with_auth_provider(mut self, provider: Arc<dyn ConvexAuthProvider>) -> Self {
         self.auth_provider = Some(provider);
         self
+    }
+
+    /// Queries the caller's live Better Auth organization role using an explicit host session
+    /// token, reusing this backend's configured HTTP client and `auth_issuer_url`.
+    pub async fn fetch_ordinary_workspace_role_with_host_session(
+        &self,
+        host_session_token: &str,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        let auth_issuer_url = self.profile.auth_issuer_url()?;
+        let convex = self.current_convex();
+        let http = convex.http_client();
+        crate::convex_auth::fetch_better_auth_organization_role(
+            http,
+            &auth_issuer_url,
+            host_session_token,
+            workspace_id,
+            expected_user_id,
+        )
+        .await
     }
 
     /// Overrides the advertised [`ScmProviderKind`] (e.g., GitHub Enterprise or GitLab).
@@ -773,6 +821,58 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .map(UserId))
     }
 
+    async fn fetch_ordinary_workspace_role(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        if let Some(provider) = &self.auth_provider {
+            let Some(host_session) = provider.host_session_token().await? else {
+                return Ok(None);
+            };
+            let auth_issuer_url = self.profile.auth_issuer_url()?;
+            let convex = self.current_convex();
+            let http = convex.http_client();
+            return crate::convex_auth::fetch_better_auth_organization_role(
+                http,
+                &auth_issuer_url,
+                &host_session,
+                workspace_id,
+                expected_user_id,
+            )
+            .await;
+        }
+        let Some(token) = self.optional_token() else {
+            return Ok(None);
+        };
+        let val = self
+            .current_convex()
+            .call_convex(
+                "query",
+                "deviceAuth:listMyWorkspacesForCliToken",
+                json!({ "token": token }),
+            )
+            .await?;
+        let Ok(reply) = serde_json::from_value::<ConvexWorkspaceListReply>(val) else {
+            return Ok(None);
+        };
+        if !reply.valid {
+            return Ok(None);
+        }
+        if reply.user_id.as_deref().map(str::trim) != Some(expected_user_id.0.trim()) {
+            return Ok(None);
+        }
+        let role = reply.workspaces.into_iter().find_map(|ws| {
+            if ws.id.trim() != workspace_id.0.trim() {
+                return None;
+            }
+            ws.role
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+        });
+        Ok(role)
+    }
+
     fn cached_user_id(&self) -> Option<UserId> {
         let stored_user_id = self
             .current_convex()
@@ -1033,25 +1133,19 @@ impl E2eeControlPort for ConvexControlBackend {
         let val = if let Some(provider) = &self.auth_provider {
             let url = self.profile.control_api_url()?.convex_rpc_url("action")?;
             let (http, url, args) = (convex.http_client(), &url, &args);
-            let grant = with_convex_auth_retry(provider.as_ref(), |bearer| async move {
+            with_convex_auth_retry(provider.as_ref(), |bearer| async move {
                 let token =
                     bearer.ok_or_else(|| PortError::auth_revoked("missing account token"))?;
                 post_convex_rpc(http, url, path, args, Some(&token)).await
             })
-            .await?;
-            if grant["bucketId"] != crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "invalid encrypted content bucket",
-                ));
-            }
-            grant
+            .await?
         } else {
             if let Some(tok) = self.optional_token() {
                 args["cliToken"] = Value::String(tok);
             }
             convex.call_convex("action", path, args).await?
         };
+        crate::loro_streams::validate_e2ee_content_bucket_value(&val)?;
         let reply: ConvexE2eeContentTokenReply = serde_json::from_value(val).map_err(|e| {
             PortError::from_source(
                 PortErrorKind::Internal,

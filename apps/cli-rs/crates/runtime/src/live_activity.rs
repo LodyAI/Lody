@@ -1108,13 +1108,6 @@ mod tests {
         fn upsert_session_meta(&self, meta: &lody_ports::SessionMetaSnapshot) -> PortResult<()> {
             self.inner.upsert_session_meta(meta)
         }
-        fn promote_next_queued_draft(
-            &self,
-            ws: &WorkspaceId,
-            sid: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            self.inner.promote_next_queued_draft(ws, sid)
-        }
         fn set_message_queue_paused(
             &self,
             ws: &WorkspaceId,
@@ -1122,13 +1115,6 @@ mod tests {
             paused: bool,
         ) -> PortResult<()> {
             self.inner.set_message_queue_paused(ws, sid, paused)
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            ws: &WorkspaceId,
-            keys: &[lody_ports::EpochKeyMaterial],
-        ) -> PortResult<()> {
-            self.inner.install_workspace_epoch_keys(ws, keys)
         }
     }
 

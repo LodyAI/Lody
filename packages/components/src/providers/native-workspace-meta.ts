@@ -65,8 +65,150 @@ import {
 
 /** A receipt's revision normally arrives before the IPC reply; bound the gap. */
 const RECEIPT_VISIBILITY_MS = 10_000;
+const REOPEN_RETRY_BASE_MS = 250;
+const REOPEN_RETRY_MAX_MS = 8_000;
+const PERMANENT_REOPEN_ERROR_RE =
+  /(?:^|[^a-z0-9])(?:forbidden|denied|revoked|wiped|not_member|account_mismatch)(?:$|[^a-z0-9])/i;
 const MAX_RENDERER_SOURCE_BODY = 128;
 const RENDERER_SOURCE_HASH_PREFIX = 60;
+
+function isPermanentReopenError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return PERMANENT_REOPEN_ERROR_RE.test(message);
+}
+
+type ObservationId = ReturnType<typeof crypto.randomUUID>;
+
+interface ObservationReopener {
+  invalidate(): void;
+  dispose(): void;
+}
+
+function createObservationReopener(options: {
+  getObservationId: () => ObservationId;
+  setObservationId: (observationId: ObservationId) => void;
+  isClosed: () => boolean;
+  stopPermanent: () => void;
+  release: (observationId: ObservationId) => Promise<unknown>;
+  reopen: (observationId: ObservationId) => Promise<unknown>;
+}): ObservationReopener {
+  let reopening = false;
+  let reopenEpoch = 0;
+  let retryAttempt = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const runAttempt = (expectedEpoch: number, staleObservationId: ObservationId | null) => {
+    if (options.isClosed() || expectedEpoch !== reopenEpoch) {
+      reopening = false;
+      return;
+    }
+    const nextObservationId = crypto.randomUUID();
+    options.setObservationId(nextObservationId);
+    const releaseStale =
+      staleObservationId === null
+        ? Promise.resolve()
+        : Promise.resolve()
+            .then(() => options.release(staleObservationId))
+            .catch(() => {});
+    void releaseStale
+      .then(() => {
+        if (options.isClosed()) {
+          reopening = false;
+          return;
+        }
+        if (expectedEpoch !== reopenEpoch) {
+          runAttempt(reopenEpoch, null);
+          return;
+        }
+        return Promise.resolve()
+          .then(() => options.reopen(nextObservationId))
+          .then(
+            () => {
+              if (options.isClosed()) {
+                reopening = false;
+                void Promise.resolve()
+                  .then(() => options.release(nextObservationId))
+                  .catch(() => {});
+                return;
+              }
+              if (expectedEpoch !== reopenEpoch) {
+                runAttempt(reopenEpoch, nextObservationId);
+                return;
+              }
+              retryAttempt = 0;
+              reopening = false;
+            },
+            (error: unknown) => {
+              if (options.isClosed()) {
+                reopening = false;
+                return;
+              }
+              if (expectedEpoch !== reopenEpoch) {
+                runAttempt(reopenEpoch, nextObservationId);
+                return;
+              }
+              if (isPermanentReopenError(error)) {
+                reopening = false;
+                options.stopPermanent();
+                return;
+              }
+              const delayMs = Math.min(
+                REOPEN_RETRY_MAX_MS,
+                REOPEN_RETRY_BASE_MS * 2 ** Math.min(retryAttempt, 5)
+              );
+              retryAttempt += 1;
+              clearRetryTimer();
+              retryTimer = setTimeout(() => {
+                retryTimer = null;
+                if (options.isClosed()) {
+                  reopening = false;
+                  return;
+                }
+                runAttempt(reopenEpoch, nextObservationId);
+              }, delayMs);
+            }
+          );
+      })
+      .catch(() => {
+        if (options.isClosed()) {
+          reopening = false;
+          return;
+        }
+        if (expectedEpoch !== reopenEpoch) {
+          runAttempt(reopenEpoch, nextObservationId);
+          return;
+        }
+        reopening = false;
+      });
+  };
+
+  return {
+    invalidate() {
+      if (options.isClosed()) return;
+      reopenEpoch += 1;
+      if (reopening) {
+        if (retryTimer !== null) {
+          clearRetryTimer();
+          runAttempt(reopenEpoch, options.getObservationId());
+        }
+        return;
+      }
+      reopening = true;
+      runAttempt(reopenEpoch, options.getObservationId());
+    },
+    dispose() {
+      reopenEpoch += 1;
+      clearRetryTimer();
+    },
+  };
+}
 
 function sha256Text(value: string): string {
   const hasher = new IncrementalSha256();
@@ -187,12 +329,62 @@ export function createRendererNativeFlockDocs(workspaceId: string): ExternalFloc
     capability: EXTERNAL_FLOCK_DOCS_CAPABILITY,
     owns: (id) => isNativeFlockDocId(workspaceId, id),
     async open(flockDocId, onChange) {
-      const observationId = crypto.randomUUID();
+      let currentObservationId = crypto.randomUUID();
       let snapshot: Uint8Array | undefined;
+      let closed = false;
+      let established = false;
+      let invalidatedBeforeReady = false;
+      let settled = false;
       let loaded!: () => void;
-      const firstSnapshot = new Promise<void>((resolve) => (loaded = resolve));
-      const stop = onIpcEvent(NATIVE_FLOCK_CHANNEL, ({ observationId: id, event }) => {
-        if (id !== observationId) return;
+      let failed!: (error: unknown) => void;
+      const firstSnapshot = new Promise<void>((resolve, reject) => {
+        loaded = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        failed = (error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        };
+      });
+      const failFirstSnapshot = (error: unknown) => {
+        if (!settled) {
+          void firstSnapshot.catch(() => {});
+          failed(error);
+        }
+      };
+      let stop = () => {};
+      const reopener = createObservationReopener({
+        getObservationId: () => currentObservationId,
+        setObservationId: (observationId) => {
+          currentObservationId = observationId;
+        },
+        isClosed: () => closed,
+        stopPermanent: () => {
+          if (closed) return;
+          closed = true;
+          reopener.dispose();
+          stop();
+        },
+        release: (observationId) => api.release({ observationId }),
+        reopen: (observationId) => api.openFlockDoc({ workspaceId, flockDocId, observationId }),
+      });
+      stop = onIpcEvent(NATIVE_FLOCK_CHANNEL, ({ observationId: id, event }) => {
+        if (closed || id !== currentObservationId) return;
+        if (event.kind === 'invalidated') {
+          if (!established) {
+            closed = true;
+            invalidatedBeforeReady = true;
+            reopener.dispose();
+            stop();
+            failFirstSnapshot(new Error('native_flock_observation_invalidated'));
+            return;
+          }
+          reopener.invalidate();
+          return;
+        }
         if (event.kind === 'snapshot') {
           if (snapshot === undefined) {
             snapshot = event.file;
@@ -203,17 +395,29 @@ export function createRendererNativeFlockDocs(workspaceId: string): ExternalFloc
         }
       });
       try {
-        await api.openFlockDoc({ workspaceId, flockDocId, observationId });
+        await api.openFlockDoc({ workspaceId, flockDocId, observationId: currentObservationId });
+        if (invalidatedBeforeReady) {
+          throw new Error('native_flock_observation_invalidated');
+        }
         await firstSnapshot;
+        if (invalidatedBeforeReady) {
+          throw new Error('native_flock_observation_invalidated');
+        }
+        established = true;
       } catch (error) {
+        closed = true;
+        reopener.dispose();
         stop();
         throw error;
       }
       return {
         snapshot,
         close: async () => {
+          if (closed) return;
+          closed = true;
+          reopener.dispose();
           stop();
-          await api.release({ observationId });
+          await api.release({ observationId: currentObservationId });
         },
       };
     },
@@ -291,12 +495,62 @@ function rendererNativeDocs(
         await migrate(docId);
         migratedDocs.add(docId);
       }
-      const observationId = crypto.randomUUID();
+      let currentObservationId = crypto.randomUUID();
       let first: Uint8Array | undefined;
+      let closed = false;
+      let established = false;
+      let invalidatedBeforeReady = false;
+      let settled = false;
       let loaded!: () => void;
-      const firstSnapshot = new Promise<void>((resolve) => (loaded = resolve));
-      const stop = onIpcEvent(NATIVE_DOC_CHANNEL, ({ observationId: id, event }) => {
-        if (id !== observationId) return;
+      let failed!: (error: unknown) => void;
+      const firstSnapshot = new Promise<void>((resolve, reject) => {
+        loaded = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        failed = (error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        };
+      });
+      const failFirstSnapshot = (error: unknown) => {
+        if (!settled) {
+          void firstSnapshot.catch(() => {});
+          failed(error);
+        }
+      };
+      let stop = () => {};
+      const reopener = createObservationReopener({
+        getObservationId: () => currentObservationId,
+        setObservationId: (observationId) => {
+          currentObservationId = observationId;
+        },
+        isClosed: () => closed,
+        stopPermanent: () => {
+          if (closed) return;
+          closed = true;
+          reopener.dispose();
+          stop();
+        },
+        release: (observationId) => api.release({ observationId }),
+        reopen: (observationId) => api.openDoc({ workspaceId, docId, observationId }),
+      });
+      stop = onIpcEvent(NATIVE_DOC_CHANNEL, ({ observationId: id, event }) => {
+        if (closed || id !== currentObservationId) return;
+        if (event.kind === 'invalidated') {
+          if (!established) {
+            closed = true;
+            invalidatedBeforeReady = true;
+            reopener.dispose();
+            stop();
+            failFirstSnapshot(new Error('native_doc_observation_invalidated'));
+            return;
+          }
+          reopener.invalidate();
+          return;
+        }
         if (event.kind === 'snapshot') {
           if (first === undefined) {
             first = event.file;
@@ -310,17 +564,29 @@ function rendererNativeDocs(
         await api.openDoc({
           workspaceId,
           docId,
-          observationId,
+          observationId: currentObservationId,
           ...(known ? { since: { ...known.version } } : {}),
         });
+        if (invalidatedBeforeReady) {
+          throw new Error('native_doc_observation_invalidated');
+        }
         await firstSnapshot;
+        if (invalidatedBeforeReady) {
+          throw new Error('native_doc_observation_invalidated');
+        }
+        established = true;
       } catch (error) {
+        closed = true;
+        reopener.dispose();
         stop();
         throw error;
       }
       const close = async () => {
+        if (closed) return;
+        closed = true;
+        reopener.dispose();
         stop();
-        await api.release({ observationId });
+        await api.release({ observationId: currentObservationId });
       };
       if (!first?.byteLength) return { close };
       return known ? { update: first, close } : { snapshot: first, close };

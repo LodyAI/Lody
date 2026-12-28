@@ -21,6 +21,7 @@ import {
   type ClaudeCodeMeta,
 } from './claude-code-raw';
 import {
+  compactSuccessfulCommand,
   deriveLocationsFromRawInput,
   deriveLocationsFromToolCallContent,
   mergeTerminalOutputSnapshot as mergeBoundedTerminalOutputSnapshot,
@@ -446,11 +447,25 @@ const extractSearchCommandFromRawInput = (rawInput: unknown): StoredToolCallCont
 
 const extractTerminalOutputContent = (
   rawOutput: unknown,
-  kind?: ToolKind | null
+  kind: ToolKind | null | undefined,
+  toolName: string | undefined,
+  live: boolean
 ): StoredToolCallContent => {
   const parsed = parseCodexTerminalOutput(rawOutput);
   if (parsed) {
-    return buildTerminalOutputBlocks(parsed);
+    if (!live) return buildTerminalOutputBlocks(parsed);
+    // The import projection predates signals and prefers exit_code. For live
+    // writes a conflicting code or a signal must never authorize dropping output.
+    const raw = asRecordOrUndefined(rawOutput);
+    const conflict =
+      (raw?.exit_code != null && raw.exitCode != null && raw.exit_code !== raw.exitCode) ||
+      (raw?.signal != null && (typeof raw.signal !== 'string' || !raw.signal));
+    return buildTerminalOutputBlocks({
+      ...parsed,
+      exitCode: conflict ? null : parsed.exitCode,
+      signal: typeof raw?.signal === 'string' ? raw.signal : null,
+      keepEmptyExit: kind === 'execute' && toolName === 'exec_command',
+    });
   }
 
   if (
@@ -491,58 +506,32 @@ const extractClaudeCodeTerminalOutputContent = (meta: unknown): StoredToolCallCo
   return buildTerminalOutputBlocks(parsed);
 };
 
-/**
- * Determine if a terminal output block should be kept in history.
- *
- * We skip empty outputs for successful commands (exitCode === 0) unless truncated,
- * as they provide no useful information. Non-zero exits and truncated outputs are
- * always kept for debugging.
- */
-const shouldKeepTerminalOutput = (
-  output: string,
-  exitCode: number | undefined,
-  truncated: boolean | undefined
-): boolean => {
-  return output.length > 0 || exitCode === undefined || exitCode !== 0 || truncated === true;
-};
-
-/**
- * Build terminal_output blocks from parsed output data.
- */
 const buildTerminalOutputBlocks = (parsed: {
   output?: string;
   stdout?: string;
   stderr?: string;
-  exitCode?: number;
+  exitCode?: number | null;
+  signal?: string | null;
   truncated?: boolean;
+  keepEmptyExit?: boolean;
 }): StoredToolCallContent => {
   const exitStatus =
-    parsed.exitCode !== undefined
-      ? {
-          exitCode: parsed.exitCode,
-          signal: null,
-        }
+    parsed.exitCode !== undefined || parsed.signal
+      ? { exitCode: parsed.exitCode ?? null, signal: parsed.signal ?? null }
       : undefined;
-
-  if (parsed.output !== undefined) {
-    if (!shouldKeepTerminalOutput(parsed.output, parsed.exitCode, parsed.truncated)) {
-      return [];
-    }
-    return [
-      {
-        type: 'terminal_output',
-        output: parsed.output,
-        stream: 'combined',
-        truncated: parsed.truncated,
-        exitStatus,
-      },
-    ];
-  }
-
-  const output = [parsed.stdout, parsed.stderr]
-    .filter((value): value is string => Boolean(value))
-    .join('\n');
-  if (!shouldKeepTerminalOutput(output, parsed.exitCode, parsed.truncated)) return [];
+  const output =
+    parsed.output ??
+    [parsed.stdout, parsed.stderr].filter((value): value is string => Boolean(value)).join('\n');
+  // A silent zero exit is evidence for the live command summary. Other
+  // projections omit empty successful outputs as before.
+  if (
+    !output &&
+    parsed.exitCode === 0 &&
+    !parsed.signal &&
+    !parsed.truncated &&
+    !parsed.keepEmptyExit
+  )
+    return [];
   return [
     {
       type: 'terminal_output',
@@ -974,15 +963,20 @@ const isTerminalToolStatus = (status: ToolCallMessage['status'] | undefined): bo
   status === 'completed' || status === 'failed';
 
 /**
- * Latch live wall-clock execution bounds on a tool call without contaminating
- * offline external-history imports or counting pre-approval `pending` waits.
+ * Finalize the live display record and latch execution time without counting
+ * pre-approval waits. External-history imports keep their original projection.
  */
-const stampLiveToolCallTiming = (
+const finalizeToolCall = (
   prev: ToolCallMessage | undefined,
-  current: ToolCallMessage,
-  nowMs: number | undefined
+  merged: ToolCallMessage,
+  options: ApplyNotificationOnHistoryOptions
 ): ToolCallMessage => {
-  if (nowMs === undefined || !Number.isFinite(nowMs)) {
+  const current = options.summarizeSuccessfulCommands
+    ? compactSuccessfulCommand(merged, prev)
+    : merged;
+  if (!options.stampToolTimings) return current;
+  const nowMs = options.now ? Date.parse(options.now()) : Date.now();
+  if (!Number.isFinite(nowMs)) {
     return current;
   }
   const status = current.status || 'pending';
@@ -1016,6 +1010,33 @@ const stampLiveToolCallTiming = (
     ...(endedAtMs !== undefined ? { endedAtMs } : {}),
   };
 };
+
+/** ACP notifications and already decoded message batches share one tool write policy. */
+function upsertToolCallItem(
+  items: MessageContent[],
+  incoming: ToolCallMessage,
+  options: ApplyNotificationOnHistoryOptions,
+  replaceContent = false
+) {
+  const index = items.findIndex(
+    (item) => item.type === 'tool_call' && item.toolCallId === incoming.toolCallId
+  );
+  const previous = items[index];
+  if (previous?.type === 'tool_call') {
+    const merged = mergeToolCallMessage(previous, incoming, replaceContent);
+    items[index] = finalizeToolCall(previous, merged, options);
+    return;
+  }
+  const inserted: ToolCallMessage = {
+    ...incoming,
+    ...(incoming.title ? { title: truncateToolTitleForHistory(incoming.title) } : {}),
+    status: incoming.status || 'pending',
+    content: incoming.content
+      ? compactToolCallContentForHistory(incoming.content, { kind: incoming.kind })
+      : undefined,
+  };
+  items.push(finalizeToolCall(undefined, inserted, options));
+}
 
 /**
  * Parse Claude Code's <thinking> tags and split into thought + text content.
@@ -1246,9 +1267,12 @@ const buildToolCallMessageForHistory = (
     AcpSessionNotification['update'],
     { sessionUpdate: 'tool_call' | 'tool_call_update' }
   >,
-  previousTool?: ToolCallMessage
+  previousTool: ToolCallMessage | undefined,
+  live = false
 ): ToolCallMessage => {
   const kind = (update.kind ?? previousTool?.kind) as ToolKind | null | undefined;
+  const toolName =
+    resolveAcpToolName((update as ToolCallUpdateWithMeta)._meta) ?? previousTool?.toolName;
 
   let baseContent: StoredToolCallContent = update.content ? [...update.content] : [];
   baseContent = stripToolCallContentForHistory(kind, baseContent);
@@ -1267,7 +1291,7 @@ const buildToolCallMessageForHistory = (
     }
 
     if (derivedOutput.length === 0) {
-      derivedOutput = extractTerminalOutputContent(update.rawOutput, kind);
+      derivedOutput = extractTerminalOutputContent(update.rawOutput, kind, toolName, live);
     }
   }
 
@@ -1306,8 +1330,6 @@ const buildToolCallMessageForHistory = (
     explicitLocations ??
     deriveLocationsFromToolCallContent(update.content) ??
     deriveLocationsFromRawInput(update.rawInput);
-  const toolName =
-    resolveAcpToolName((update as ToolCallUpdateWithMeta)._meta) ?? previousTool?.toolName;
   const activityKind = getToolCallActivityKind((update as ToolCallUpdateWithMeta)._meta);
   const isSchedulingTool = toolName !== undefined && SCHEDULING_TOOL_NAMES.has(toolName);
   const input = asRecordOrUndefined(update.rawInput);
@@ -1337,7 +1359,8 @@ const buildToolCallMessageForHistory = (
 
 export const buildMessageContentFromNotification = (
   message: AcpSessionNotification,
-  previousTool?: ToolCallMessage
+  previousTool?: ToolCallMessage,
+  options: Pick<ApplyNotificationOnHistoryOptions, 'summarizeSuccessfulCommands'> = {}
 ): MessageContent[] => {
   const { update } = message;
   switch (update.sessionUpdate) {
@@ -1374,7 +1397,9 @@ export const buildMessageContentFromNotification = (
       const subagentTasks = toolUpdateSubagentTasks(update);
       if (subagentTasks.length > 0) return subagentTasks;
 
-      return [buildToolCallMessageForHistory(update, previousTool)];
+      return [
+        buildToolCallMessageForHistory(update, previousTool, options.summarizeSuccessfulCommands),
+      ];
     }
     case 'plan':
       return [];
@@ -1422,11 +1447,10 @@ export type ApplyNotificationOnHistoryOptions = {
   createId?: () => string;
   now?: () => string;
   targetAssistantEntryId?: string;
-  /**
-   * Stamp write-once `startedAtMs` / `endedAtMs` on live streaming tool calls.
-   * Disabled by default so offline external-history replay stays deterministic.
-   */
+  /** Stamp write-once execution times on live streaming tool calls. */
   stampToolTimings?: boolean;
+  /** Live writes only. External-history hashes include the unabridged title. */
+  summarizeSuccessfulCommands?: boolean;
 };
 
 /**
@@ -1442,7 +1466,6 @@ class NotificationOnHistoryApplier {
   private readonly createId: () => string;
   private readonly now: () => string;
   private readonly targetAssistantEntryId: string | undefined;
-  private readonly stampToolTimings: boolean;
 
   private readonly parsedItemsByEntryIndex: Array<MessageContent[] | null>;
   private readonly toolCallEntryIndexById = new Map<string, number | null>();
@@ -1453,7 +1476,7 @@ class NotificationOnHistoryApplier {
 
   constructor(
     history: SessionHistoryInput[],
-    options: ApplyNotificationOnHistoryOptions,
+    private readonly options: ApplyNotificationOnHistoryOptions,
     private model?: ModelInfo,
     private readonly textAppends?: AgentHistoryTextAppend[]
   ) {
@@ -1461,11 +1484,10 @@ class NotificationOnHistoryApplier {
     this.createId = options.createId ?? defaultCreateId;
     this.now = options.now ?? (() => new Date().toISOString());
     this.targetAssistantEntryId = options.targetAssistantEntryId;
-    this.stampToolTimings = options.stampToolTimings === true;
     this.parsedItemsByEntryIndex = Array.from({ length: history.length }, () => null);
   }
 
-  apply(notifications: AcpSessionNotification[]): SessionHistoryInput[] {
+  apply(notifications: readonly AcpSessionNotification[]): SessionHistoryInput[] {
     if (notifications.length === 0) {
       return this.history;
     }
@@ -1533,7 +1555,11 @@ class NotificationOnHistoryApplier {
               (item): item is ToolCallMessage =>
                 item.type === 'tool_call' && item.toolCallId === toolUpdate?.toolCallId
             );
-      const contents = buildMessageContentFromNotification(notification, previousTool);
+      const contents = buildMessageContentFromNotification(
+        notification,
+        previousTool,
+        this.options
+      );
       for (const message of contents) {
         this.applyMessageContent(message, toolUpdate?.content != null);
       }
@@ -1693,10 +1719,13 @@ class NotificationOnHistoryApplier {
         );
         const previous = run.items[index];
         const tool = previous?.type === 'tool_call' ? previous : undefined;
-        const incoming = this.stampSchedulingToolCall(buildToolCallMessageForHistory(update, tool));
-        const merged = this.applyLiveToolTiming(
+        const incoming = this.stampSchedulingToolCall(
+          buildToolCallMessageForHistory(update, tool, this.options.summarizeSuccessfulCommands)
+        );
+        const merged = finalizeToolCall(
           tool,
-          tool ? mergeToolCallMessage(tool, incoming, update.content != null) : incoming
+          tool ? mergeToolCallMessage(tool, incoming, update.content != null) : incoming,
+          this.options
         );
         const content: Extract<SubagentRunItem, { type: 'tool_call' }> = {
           ...merged,
@@ -1711,7 +1740,7 @@ class NotificationOnHistoryApplier {
     this.changed = true;
   }
 
-  private primeToolCallIndexForBatch(notifications: AcpSessionNotification[]) {
+  private primeToolCallIndexForBatch(notifications: readonly AcpSessionNotification[]) {
     const unresolved = new Set<string>();
 
     for (const notification of notifications) {
@@ -2062,43 +2091,9 @@ class NotificationOnHistoryApplier {
     this.changed = true;
   }
 
-  private applyLiveToolTiming(
-    prev: ToolCallMessage | undefined,
-    current: ToolCallMessage
-  ): ToolCallMessage {
-    if (!this.stampToolTimings) return current;
-    return stampLiveToolCallTiming(prev, current, Date.parse(this.now()));
-  }
-
   private upsertToolCall(entryIndex: number, incoming: ToolCallMessage, replaceContent = false) {
-    const entry = this.history[entryIndex];
-    if (!entry) return;
-
-    const items = this.ensureEntryItems(entryIndex);
-    const toolIndex = items.findIndex(
-      (m) => m.type === 'tool_call' && (m as ToolCallMessage).toolCallId === incoming.toolCallId
-    );
-    if (toolIndex >= 0) {
-      const prevTool = items[toolIndex] as ToolCallMessage;
-      items[toolIndex] = this.applyLiveToolTiming(
-        prevTool,
-        mergeToolCallMessage(prevTool, incoming, replaceContent)
-      );
-      this.changed = true;
-      return;
-    }
-
-    const inserted = this.applyLiveToolTiming(undefined, {
-      ...incoming,
-      ...(incoming.title ? { title: truncateToolTitleForHistory(incoming.title) } : {}),
-      status: incoming.status || 'pending',
-      content: incoming.content
-        ? compactToolCallContentForHistory(incoming.content, {
-            kind: (incoming.kind ?? undefined) as ToolKind | null | undefined,
-          })
-        : undefined,
-    });
-    items.push(inserted);
+    if (!this.history[entryIndex]) return;
+    upsertToolCallItem(this.ensureEntryItems(entryIndex), incoming, this.options, replaceContent);
     this.changed = true;
   }
 
@@ -2181,7 +2176,7 @@ class NotificationOnHistoryApplier {
 
 export const applyNotificationOnHistory = (
   history: SessionHistoryInput[],
-  notifications: AcpSessionNotification[],
+  notifications: readonly AcpSessionNotification[],
   model?: ModelInfo,
   options: ApplyNotificationOnHistoryOptions = {}
 ): SessionHistoryInput[] => {
@@ -2190,7 +2185,7 @@ export const applyNotificationOnHistory = (
 
 export const applyNotificationOnHistoryWithChange = (
   history: SessionHistoryInput[],
-  notifications: AcpSessionNotification[],
+  notifications: readonly AcpSessionNotification[],
   model?: ModelInfo,
   options: ApplyNotificationOnHistoryOptions = {}
 ): { history: SessionHistoryInput[]; changed: boolean } => {
@@ -2275,19 +2270,15 @@ export function planAgentHistoryMutation(
  * When an `available_commands` or new `tool_call` is encountered, accumulated
  * text/thought/plan deltas are flushed first to maintain correct order.
  */
-export type ApplyMessageContentsBatchOptions = {
+export type ApplyMessageContentsBatchOptions = ApplyNotificationOnHistoryOptions & {
   /** Internal planning records; the mutating reader API remains unchanged. */
   textAppends?: AgentHistoryTextAppend[];
-  createId?: () => string;
-  now?: () => string;
-  targetAssistantEntryId?: string;
   model?: ModelInfo;
-  stampToolTimings?: boolean;
 };
 
 export const applyMessageContentsBatch = (
   history: SessionHistoryInput[],
-  messages: MessageContent[],
+  messages: readonly MessageContent[],
   options: ApplyMessageContentsBatchOptions = {}
 ): SessionHistoryInput[] => {
   if (messages.length === 0) {
@@ -2468,32 +2459,7 @@ export const applyMessageContentsBatch = (
     const state = entryStates[entryIndex];
     if (!state) return;
 
-    const toolIndex = state.items.findIndex(
-      (m) => m.type === 'tool_call' && (m as ToolCallMessage).toolCallId === incoming.toolCallId
-    );
-    if (toolIndex >= 0) {
-      const prevTool = state.items[toolIndex] as ToolCallMessage;
-      const merged = mergeToolCallMessage(prevTool, incoming);
-      state.items[toolIndex] = options.stampToolTimings
-        ? stampLiveToolCallTiming(prevTool, merged, Date.parse(now()))
-        : merged;
-    } else {
-      const inserted: ToolCallMessage = {
-        ...incoming,
-        ...(incoming.title ? { title: truncateToolTitleForHistory(incoming.title) } : {}),
-        status: incoming.status || 'pending',
-        content: incoming.content
-          ? compactToolCallContentForHistory(incoming.content, {
-              kind: (incoming.kind ?? undefined) as ToolKind | null | undefined,
-            })
-          : undefined,
-      };
-      state.items.push(
-        options.stampToolTimings
-          ? stampLiveToolCallTiming(undefined, inserted, Date.parse(now()))
-          : inserted
-      );
-    }
+    upsertToolCallItem(state.items, incoming, options);
     state.dirty = true;
   };
 

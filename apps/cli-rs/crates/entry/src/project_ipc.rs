@@ -145,7 +145,7 @@ fn active_workspace_candidates(
     {
         for view in workspaces {
             let id = view.workspace_id.0;
-            let is_local = id == "local" || id.starts_with("lw_");
+            let is_local = lody_ports::names_local_workspace(&id);
             active.insert(
                 id.clone(),
                 WorkspaceCandidate {
@@ -177,15 +177,18 @@ fn active_workspace_candidates(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             let is_local =
-                id == "local" || id.starts_with("lw_") || slug.as_deref() == Some("local");
-            let mode = row["contentMode"].as_str();
-            let cached_plaintext = (mode == Some("plaintext") || (is_local && mode.is_none()))
-                && row["genesisHash"]
-                    .as_str()
-                    .is_none_or(|hash| hash.trim().is_empty())
-                && ["e2eeBinding", "e2ee", "encryption"]
-                    .iter()
-                    .all(|key| row[*key].is_null());
+                lody_ports::names_local_workspace(id) || slug.as_deref() == Some("local");
+            let disk_evidence = if lody_ports::names_local_workspace(id) {
+                lody_ports::CatalogE2eeEvidence::None
+            } else {
+                crate::startup_workspaces::classify_disk_e2ee_catalog_or_binding(data_dir, id)
+            };
+            let cached_plaintext = lody_ports::allows_cached_plaintext_catalog_workspace(
+                &catalog,
+                row,
+                id,
+                disk_evidence,
+            );
             if active.contains_key(id) || cached_plaintext {
                 let name = row["name"].as_str().unwrap_or(id).to_string();
                 active.insert(

@@ -465,6 +465,24 @@ describe('SessionAccessControl', () => {
     expect(trigger().textContent).toContain('Team read-only');
   });
 
+  it('shows the chosen access and stays dismissible while the change is unanswered', async () => {
+    let refuse!: (error: Error) => void;
+    await render({
+      state: {
+        ...privateState,
+        access: 'private',
+        setReadAccess: () => new Promise<void>((_, reject) => (refuse = reject)),
+      },
+    });
+    await openPanel();
+    await act(async () => panelButton('Team read-only').click());
+    expect(trigger().textContent).toContain('Team read-only');
+    await act(async () => trigger().click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => refuse(new Error('offline')));
+    expect(trigger().textContent).toContain('Private');
+  });
+
   it('lets the owner grant and revoke one read-only conversation while the panel stays open', async () => {
     let state: SessionSharingState = {
       ...privateState,

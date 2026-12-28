@@ -236,16 +236,14 @@ impl PrAssociationGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox};
+    use crate::test_support::NoopControlPlane;
     use crate::{DaemonDependencies, WorkspaceSecurityMode};
     use lody_app::{LocalProjectRecord, MachineId, PortResult, SessionId, WorkspaceId};
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{
         BackendPort, BackendProfile, ControlPlanePort, DataPlaneSyncPort, LocalProjectGitSummary,
-        LocalProjectId, ManagedArtifactSource, ProjectStorePort, ScmProviderKind, ScmProviderPort,
-        ScmRepoCredential, SequentialIdGenerator, StaticMachineIdentity, StorageLeaseMode,
-        UnavailableAutomationSandbox, UnavailableGithubPollerClient, UnavailablePtyPort,
-        UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, VirtualClock,
+        LocalProjectId, ProjectStorePort, ScmProviderKind, ScmProviderPort, ScmRepoCredential,
+        SequentialIdGenerator, UserId, VirtualClock,
     };
     use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout, SqlitePrPollerStore};
     use lody_worktree::GitWorktreeManager;
@@ -278,34 +276,6 @@ mod tests {
         }
     }
 
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _: &lody_ports::MachineAccessCheck,
-        ) -> PortResult<lody_ports::MachineAccessDecision> {
-            Ok(lody_ports::MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<lody_ports::StreamsSyncToken> {
-            Err(PortError::capability_unavailable("stub"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
     struct StubScm {
         calls: Arc<AtomicUsize>,
         next_error: Arc<Mutex<Option<PortError>>>,
@@ -334,7 +304,7 @@ mod tests {
 
     struct StubBackend {
         profile: BackendProfile,
-        cp: StubControlPlane,
+        cp: NoopControlPlane,
         scm: StubScm,
     }
     impl BackendPort for StubBackend {
@@ -383,36 +353,20 @@ mod tests {
                 },
                 network: lody_ports::BackendNetworkPolicy::default(),
             },
-            cp: StubControlPlane,
+            cp: NoopControlPlane,
             scm: StubScm { calls, next_error },
         });
         let deps = DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: tmp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_owned(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
-            inbox: Arc::new(NoopInbox),
-            history: Arc::new(NoopHistory),
             projects: Arc::new(NoopProjects),
             worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
             backend: Some(backend),
             clock: Arc::new(VirtualClock::new(1_700_000_000_000)),
             ids: Arc::new(SequentialIdGenerator::new(1)),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
             automation_store: auto_store,
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: poller_store,
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            storage_lease: None,
+            ..crate::test_support::noop_deps(mid.clone())
         };
         let rt = DaemonRuntime::new(deps)
             .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
@@ -667,39 +621,24 @@ mod tests {
                 },
                 network: lody_ports::BackendNetworkPolicy::default(),
             },
-            cp: StubControlPlane,
+            cp: NoopControlPlane,
             scm: StubScm {
                 calls: Arc::clone(&assoc_calls),
                 next_error: err,
             },
         });
         let deps = DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: tmp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_owned(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
-            inbox: Arc::new(NoopInbox),
-            history: Arc::new(NoopHistory),
             projects: Arc::new(NoopProjects),
             worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
             backend: Some(backend),
             clock: Arc::new(VirtualClock::new(1_700_000_000_000)),
             ids: Arc::new(SequentialIdGenerator::new(1)),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
             automation_store: auto_store,
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: poller_store,
             github_poller: Arc::new(CountingDiscoveryClient(Arc::clone(&gh_calls))),
-            storage_lease: None,
+            ..crate::test_support::noop_deps(mid.clone())
         };
         let rt = DaemonRuntime::new(deps)
             .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);

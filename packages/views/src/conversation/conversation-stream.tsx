@@ -163,6 +163,7 @@ const styles = stylex.create({
     minWidth: 0,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    fontVariantNumeric: 'tabular-nums',
   },
   chevron: {
     width: '14px',
@@ -335,6 +336,7 @@ const styles = stylex.create({
     gap: space[2],
     minHeight: '28px',
     fontSize: '11px',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   footerActions: {
@@ -380,6 +382,7 @@ const styles = stylex.create({
     gap: space[2],
     marginBottom: space[1.5],
     fontSize: '11px',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
 });

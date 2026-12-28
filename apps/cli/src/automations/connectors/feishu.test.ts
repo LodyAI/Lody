@@ -1,20 +1,20 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import type { BotConnectionConfig } from '@lody/shared';
-import { FeishuApiClient } from './feishu-api';
+import { FeishuApiClient } from './plugins/feishu/api';
 import {
   buildFeishuCardJson2Payloads,
   extractFeishuReadableMessageText,
   hasFeishuMarkdownFormatting,
   splitFeishuMarkdownChunks,
   splitFeishuTextChunks,
-} from './feishu-format';
-import { FeishuWsClient, type FeishuWsSocketLike } from './feishu-ws';
+} from './plugins/feishu/format';
+import { FeishuWsClient, type FeishuWsSocketLike } from './plugins/feishu/ws';
 import {
   createFeishuConnectorPlugin,
   parseFeishuCardActionEvent,
   parseFeishuInboundMessage,
-} from './feishu';
+} from './plugins/feishu';
 import {
   decodePbbp2Frame,
   encodePbbp2Frame,
@@ -22,7 +22,8 @@ import {
   Pbbp2FrameType,
   Pbbp2HeaderKey,
   Pbbp2MessageType,
-} from './feishu-proto';
+} from './plugins/feishu/proto';
+import { createDeferred } from './connector-test-harness.test-support';
 import type { ConnectorHostContext } from './types';
 
 const DEFAULT_NOW = 1_700_000_000_000;
@@ -31,14 +32,6 @@ const WS_ENDPOINT_URL = 'https://open.feishu.cn/callback/ws/endpoint';
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status });
-
-function createDeferred<T = void>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
 
 function makeFeishuConfig(
   overrides: {
@@ -299,8 +292,8 @@ describe('FeishuApiClient & text chunking', () => {
     expect(await api.getBotInfo()).toEqual({ appName: 'Chief', openId: 'ou_bot_chief_1' });
     expect(mock.getTokenCalls()).toBe(2);
 
-    const replyRes = await api.replyMessage({
-      messageId: 'om_in_1',
+    const replyRes = await api.send({
+      target: { kind: 'reply', chatId: '', messageId: 'om_in_1' },
       text: '已收到，正在处理 PR #42。',
       idempotencyKey: 'out:conn-1:assistant:t1',
     });
@@ -445,35 +438,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     await closeDone;
   });
 
-  it('skips redundant blocking bot/v3/info calls in startConnection when knownRemoteBot is provided', async () => {
-    const mock = makeApiFetch({
-      wsEndpoint: { url: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=1' },
-      fallbackStatus: 500,
-    });
-
-    const plugin = createFeishuConnectorPlugin({
-      createWebSocket: () => {
-        const sock = new FakeWsSocket();
-        queueMicrotask(() => sock.simulateOpen());
-        return sock;
-      },
-    });
-    const handle = await plugin.startConnection!({
-      connectionId: 'conn_fast',
-      config: makeFeishuConfig(),
-      secrets: { appSecret: 'sec_fast' },
-      knownRemoteBot: { name: 'Lody', id: 'ou_bot_lody' },
-      ctx: makePluginCtx(mock.fetchImpl),
-      onInput: async () => {},
-    });
-
-    expect(handle.remoteBotName).toBe('Lody');
-    expect(handle.remoteBotId).toBe('ou_bot_lody');
-    expect(mock.requestedUrls.some((u) => u.includes('/bot/v3/info'))).toBe(false);
-    expect(mock.requestedUrls.some((u) => u.includes('/tenant_access_token/'))).toBe(false);
-    await handle.dispose();
-  });
-
   it('maps every @mention in the same group to one shared group conversation key and separates distinct groups', () => {
     const groupConfig = makeFeishuConfig({ channel: { enableGroupAt: true } });
 
@@ -540,7 +504,9 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       }),
     });
     expect(topicMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng');
-    expect(topicMsg?.ref.threadId).toBe('omt_release_42');
+    expect(topicMsg?.ref.chatType === 'group' ? topicMsg.ref.threadId : undefined).toBe(
+      'omt_release_42'
+    );
     expect(topicMsg?.ref.parentMessageId).toBe('om_quoted_orig');
     expect(topicMsg?.ref.rootMessageId).toBe('om_quoted_root');
 
@@ -676,15 +642,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     expect(await api.getMessage('om_quoted_denied')).toBeUndefined();
     expect(mock.requestedUrls.filter((u) => u.includes('om_quoted_denied'))).toHaveLength(2);
 
-    const chats = await api.listChats();
-    expect(chats).toEqual([
-      { chatId: 'oc_eng', title: '研发群' },
-      { chatId: 'oc_ops', title: '告警群' },
-    ]);
-    expect(await api.listChats()).toEqual(chats);
-    expect(mock.requestedUrls.filter((u) => u.includes('/open-apis/im/v1/chats?'))).toHaveLength(1);
-    expect(await api.getChatName('oc_eng')).toBe('研发群');
-
     expect(
       extractFeishuReadableMessageText({
         messageType: 'file',
@@ -716,8 +673,8 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     const api = makeApiClient(mock.fetchImpl, { appId: 'cli_card_test', appSecret: 'secret-card' });
 
     expect(hasFeishuMarkdownFormatting('已收到，正在处理 PR #42。')).toBe(false);
-    await api.replyMessage({
-      messageId: 'om_in_plain',
+    await api.send({
+      target: { kind: 'reply', chatId: '', messageId: 'om_in_plain' },
       text: '已收到，正在处理 PR #42。',
       idempotencyKey: 'plain-1',
     });
@@ -732,10 +689,9 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       '```',
     ].join('\n');
     expect(hasFeishuMarkdownFormatting(mdReply)).toBe(true);
-    await api.replyMessage({
-      messageId: 'om_in_md',
+    await api.send({
+      target: { kind: 'reply', chatId: '', messageId: 'om_in_md', replyInThread: true },
       text: mdReply,
-      replyInThread: true,
       idempotencyKey: 'md-1',
     });
     expect(mock.sentRequests[1]?.body.msg_type).toBe('interactive');
@@ -753,8 +709,8 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       { tag: 'markdown', content: mdReply },
     ]);
 
-    await api.sendMessage({
-      chatId: 'oc_eng_alerts',
+    await api.send({
+      target: { kind: 'chat', chatId: 'oc_eng_alerts' },
       text: 'fallback plain text',
       card: {
         title: 'GitHub · acme/app',
@@ -815,8 +771,8 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
 
     rejectNextInteractiveWithCode = 230099;
     const beforeFallbackCount = mock.sentRequests.length;
-    await api.sendMessage({
-      chatId: 'oc_eng_alerts',
+    await api.send({
+      target: { kind: 'chat', chatId: 'oc_eng_alerts' },
       text: '**Bold fallback text**',
       idempotencyKey: 'fallback-case',
     });
@@ -829,8 +785,8 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     rejectNextInteractiveWithCode = 230011;
     const beforeNonRecoverableCount = mock.sentRequests.length;
     await expect(
-      api.replyMessage({
-        messageId: 'om_deleted',
+      api.send({
+        target: { kind: 'reply', chatId: '', messageId: 'om_deleted' },
         text: '**Should not retry on deleted message**',
         idempotencyKey: 'deleted-case',
       })

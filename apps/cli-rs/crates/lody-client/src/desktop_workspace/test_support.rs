@@ -34,6 +34,7 @@ pub(super) struct TestAccess {
     user_id: Option<String>,
     readable_sessions: Mutex<HashSet<String>>,
     recheck_denied: Mutex<HashSet<String>>,
+    ephemeral_read_denied: Mutex<bool>,
     writable_workspace: bool,
 }
 
@@ -47,7 +48,23 @@ impl TestAccess {
             user_id: Some(user_id.to_owned()),
             readable_sessions: Mutex::new(readable_sessions),
             recheck_denied: Mutex::new(HashSet::new()),
+            ephemeral_read_denied: Mutex::new(false),
             writable_workspace,
+        }
+    }
+
+    pub(super) fn revoke_ephemeral_read(&self) {
+        *self.ephemeral_read_denied.lock() = true;
+    }
+
+    pub(super) fn authorize_ephemeral_read(&self) -> PortResult<()> {
+        if *self.ephemeral_read_denied.lock() {
+            Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "ephemeral_access_revoked",
+            ))
+        } else {
+            Ok(())
         }
     }
 

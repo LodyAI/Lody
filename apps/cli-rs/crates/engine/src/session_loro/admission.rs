@@ -1,5 +1,5 @@
 use super::{
-    LoroEngineHub, PortResult, WorkspaceId, read_loro_session_history_entries,
+    LoroEngineHub, PortResult, SessionRows, WorkspaceId, read_loro_session_rows,
     read_session_meta_fields, roost_read_raw_entries,
 };
 use lody_ports::{LoroPendingUserTurn, RpcTurnState};
@@ -266,16 +266,19 @@ pub(super) fn dispatchable_history_inputs(
     out
 }
 
-fn read_history(
+fn read_session_rows(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
     meta: &Value,
-) -> PortResult<Vec<Value>> {
+) -> PortResult<SessionRows> {
     if meta["historyBackend"].as_str() == Some("roost") {
-        return roost_read_raw_entries(hub, workspace_id, session_id);
+        return Ok(SessionRows {
+            history: roost_read_raw_entries(hub, workspace_id, session_id)?,
+            queue: Vec::new(),
+        });
     }
-    read_loro_session_history_entries(hub, workspace_id, session_id)
+    read_loro_session_rows(hub, workspace_id, session_id)
 }
 
 pub(crate) fn read_pending_loro_session_turns(
@@ -300,7 +303,7 @@ pub(crate) fn read_pending_loro_session_turns(
     {
         return Ok(Vec::new());
     }
-    let history = read_history(hub, workspace_id, session_id, &meta)?;
+    let history = read_session_rows(hub, workspace_id, session_id, &meta)?.history;
     Ok(dispatchable_history_inputs(
         &history,
         &meta,
@@ -320,7 +323,7 @@ pub(crate) fn rpc_turn_state(
     if gate.retired(id) {
         return Ok(RpcTurnState::Retired);
     }
-    let history = read_history(hub, workspace_id, session_id, &meta)?;
+    let SessionRows { history, queue } = read_session_rows(hub, workspace_id, session_id, &meta)?;
     if completed_input_ids(&history).any(|completed| completed == id) {
         return Ok(RpcTurnState::Retired);
     }
@@ -329,7 +332,16 @@ pub(crate) fn rpc_turn_state(
         .rev()
         .find(|entry| entry["id"].as_str() == Some(id))
     else {
-        return Ok(RpcTurnState::AwaitingHistory);
+        // Mobile createSession writes the first Loro turn to mq. Waiting for history
+        // here blocks the same session drain that must promote the stored message.
+        let queued = queue
+            .iter()
+            .any(|row| row["userTurnId"].as_str().map(str::trim) == Some(id));
+        return Ok(if queued {
+            RpcTurnState::Queued
+        } else {
+            RpcTurnState::AwaitingHistory
+        });
     };
     if gate.ready_status(entry, id).is_some()
         || matches!(

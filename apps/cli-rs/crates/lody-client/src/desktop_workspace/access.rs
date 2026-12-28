@@ -3,22 +3,26 @@
 //! Every other module asks here. Facts come from the control plane (plaintext workspaces) or the
 //! verified ledger (encrypted workspaces), never from the renderer. Missing facts deny.
 
-use super::DesktopWindow;
 use super::visibility::{
     MACHINE_DOC_PREFIX, ResolvedVisibility, SessionMachineRecord, SessionReadGrants,
     SessionVisibilityOptions, SessionVisibilityState, assert_native_write_allowed,
-    is_native_session_doc_id, is_private_session, is_session_editable_to_user,
-    private_session_owner, resolve_session_visibility_state, target_session_doc_id,
+    is_imported_into_workspace, is_native_session_doc_id, is_private_session,
+    is_session_editable_to_user, private_session_owner, resolve_session_visibility_state,
+    target_session_doc_id,
 };
+use super::{DesktopChannel, DesktopEvent, DesktopEventSink, DesktopWindow};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
-use crate::e2ee::DesktopEncryptedMachineSharing;
+use crate::e2ee::{DesktopEncryptedMachineSharing, E2eeStateV2};
 use crate::e2ee_runtime::desktop_sharing_policy_epoch;
 use crate::error::map_client_err;
 use crate::port::{CatalogEvent, ClientEventKind};
-use crate::rooms::{SESSION_DOC_PREFIX, flock_key};
+use crate::rooms::{SESSION_DOC_PREFIX, flock_key, session_doc_id};
 use crate::runtime::LodyClientRuntime;
 use lody_mobile_projection::{FlockRow, doc_fields_from_meta, session_present};
-use lody_ports::{PlatformCapability, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{
+    PlatformCapability, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
+    is_local_workspace_id,
+};
 use loro_repo_client::RepoClient;
 use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockPageCursor, FlockReadBudget, FlockScanQuery, RoomKey, RpcResult, WireValue,
@@ -27,17 +31,17 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const VISIBILITY_CACHE_TTL_MS: u64 = 15_000;
-const LOCAL_WORKSPACE_ID_PREFIX: &str = "lw_";
+const MAX_VISIBILITY_FETCH_ATTEMPTS: usize = 3;
 const META_PREFIX_SCAN_MAX_ROWS: usize = 512;
 const META_PREFIX_SCAN_MAX_BYTES: usize = 262_144;
 
@@ -47,6 +51,42 @@ static PERSIST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(super) enum SessionAccess {
     Read,
     Write,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AccessCheckOptions {
+    /// Require `desktopWorkspace.available` (`runtime.is_workspace_connected(ws)`).
+    pub(super) require_attached: bool,
+    /// Permit non-private, non-imported sessions that have no `machineId` bound yet
+    /// when `userId` is unset or matches the signed-in account.
+    pub(super) allow_unbound_machine_session: bool,
+}
+
+pub(super) const DESKTOP_WINDOW_ACCESS: AccessCheckOptions = AccessCheckOptions {
+    require_attached: true,
+    allow_unbound_machine_session: false,
+};
+
+enum SessionAuthDecision {
+    Allowed,
+    SessionDenied,
+}
+
+/// A chat this window may use. Only [`DesktopWindow::authorize_roost_session`] makes one, so code
+/// that takes it does not check the ids or the access again.
+pub(super) struct AuthorizedSession {
+    workspace_id: WorkspaceId,
+    session_id: SessionId,
+}
+
+impl AuthorizedSession {
+    pub(super) fn workspace_id(&self) -> &WorkspaceId {
+        &self.workspace_id
+    }
+
+    pub(super) fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -65,30 +105,87 @@ struct CachedEncryptedMachine {
     expires_at_ms: u64,
 }
 
+#[derive(Clone)]
+enum PendingVisibilityState {
+    InFlight,
+    Done(Arc<ResolvedVisibility>),
+    TransientErr,
+    PermanentErr,
+    StaleInvalidated,
+}
+
+struct InflightVisibilityEntry {
+    id: u64,
+    tx: watch::Sender<PendingVisibilityState>,
+}
+
 #[derive(Default)]
 struct AccessCacheInner {
     account_id: Option<String>,
+    global_epoch: u64,
+    ws_epochs: HashMap<String, u64>,
     cloud: HashMap<String, CachedCloudVisibility>,
     encrypted_machines: HashMap<(String, String), CachedEncryptedMachine>,
+    next_inflight_id: u64,
+    inflight_visibility: HashMap<(String, String), InflightVisibilityEntry>,
 }
 
-/// Per-window access fact cache and invalidation signal.
-pub(super) struct DesktopAccessState {
+fn access_cache_registry() -> &'static Mutex<HashMap<usize, Weak<SharedDesktopAccessCache>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, Weak<SharedDesktopAccessCache>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Weakly ref-counted per-runtime access fact cache, single-flight visibility fetcher,
+/// and shared event-bus invalidation watcher.
+pub(super) struct SharedDesktopAccessCache {
+    _runtime: Arc<LodyClientRuntime>,
+    key: usize,
+    cancel: CancellationToken,
     cache: Mutex<AccessCacheInner>,
     changes_tx: watch::Sender<u64>,
+    #[cfg(test)]
+    inflight_joins: std::sync::atomic::AtomicUsize,
 }
 
-impl DesktopAccessState {
-    pub(super) fn new() -> Self {
-        let (changes_tx, _rx) = watch::channel(0u64);
-        Self {
-            cache: Mutex::new(AccessCacheInner::default()),
-            changes_tx,
+impl Drop for SharedDesktopAccessCache {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut reg = access_cache_registry().lock();
+        if reg
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            reg.remove(&self.key);
         }
     }
+}
 
-    /// Returns a receiver whose counter increments whenever workspace access changes.
-    pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
+fn acquire_shared_access_cache(runtime: &Arc<LodyClientRuntime>) -> Arc<SharedDesktopAccessCache> {
+    let key = Arc::as_ptr(runtime) as usize;
+    let mut reg = access_cache_registry().lock();
+    if let Some(existing) = reg.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let (changes_tx, _rx) = watch::channel(0u64);
+    let cancel = CancellationToken::new();
+    let shared = Arc::new(SharedDesktopAccessCache {
+        _runtime: Arc::clone(runtime),
+        key,
+        cancel: cancel.clone(),
+        cache: Mutex::new(AccessCacheInner::default()),
+        changes_tx,
+        #[cfg(test)]
+        inflight_joins: std::sync::atomic::AtomicUsize::new(0),
+    });
+    reg.insert(key, Arc::downgrade(&shared));
+    drop(reg);
+    spawn_shared_invalidation_watcher(runtime, Arc::downgrade(&shared), cancel);
+    shared
+}
+
+impl SharedDesktopAccessCache {
+    fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes_tx.subscribe()
     }
 
@@ -100,53 +197,317 @@ impl DesktopAccessState {
 
     /// Drops all cached facts when the signed-in account signs out or switches.
     fn reconcile_account(&self, current_account: Option<&str>) {
-        let changed = {
+        let stale_senders = {
             let mut inner = self.cache.lock();
             if inner.account_id.as_deref() != current_account {
                 inner.account_id = current_account.map(ToOwned::to_owned);
+                inner.global_epoch = inner.global_epoch.saturating_add(1);
+                inner.ws_epochs.clear();
                 inner.cloud.clear();
                 inner.encrypted_machines.clear();
-                true
+                Some(
+                    inner
+                        .inflight_visibility
+                        .drain()
+                        .map(|(_, entry)| entry.tx)
+                        .collect::<Vec<_>>(),
+                )
             } else {
-                false
+                None
             }
         };
-        if changed {
+        if let Some(senders) = stale_senders {
+            for tx in senders {
+                tx.send_replace(PendingVisibilityState::StaleInvalidated);
+            }
             self.notify_change();
         }
     }
 
     pub(super) fn invalidate_workspace(&self, workspace_id: &WorkspaceId) {
-        {
+        let stale_senders = {
             let mut inner = self.cache.lock();
+            let epoch = inner.ws_epochs.entry(workspace_id.0.clone()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
             inner.cloud.remove(&workspace_id.0);
             inner
                 .encrypted_machines
                 .retain(|(ws, _), _| ws != &workspace_id.0);
+            let mut removed = Vec::new();
+            inner.inflight_visibility.retain(|(_, ws), entry| {
+                if ws == &workspace_id.0 {
+                    removed.push(entry.tx.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        for tx in stale_senders {
+            tx.send_replace(PendingVisibilityState::StaleInvalidated);
         }
         self.notify_change();
     }
 
     pub(super) fn invalidate_all(&self) {
-        {
+        let stale_senders = {
             let mut inner = self.cache.lock();
+            inner.global_epoch = inner.global_epoch.saturating_add(1);
+            inner.ws_epochs.clear();
             inner.cloud.clear();
             inner.encrypted_machines.clear();
+            inner
+                .inflight_visibility
+                .drain()
+                .map(|(_, entry)| entry.tx)
+                .collect::<Vec<_>>()
+        };
+        for tx in stale_senders {
+            tx.send_replace(PendingVisibilityState::StaleInvalidated);
         }
         self.notify_change();
     }
 }
 
-/// Watches runtime E2EE and workspace lifecycle events to invalidate cached access facts
-/// and wake open observations.
-pub(super) fn spawn_access_event_watcher(
+struct InflightVisibilityGuard {
+    shared: Arc<SharedDesktopAccessCache>,
+    key: (String, String),
+    id: u64,
+    tx: Option<watch::Sender<PendingVisibilityState>>,
+}
+
+impl InflightVisibilityGuard {
+    fn finish(mut self, result: PendingVisibilityState) {
+        {
+            let mut inner = self.shared.cache.lock();
+            if inner
+                .inflight_visibility
+                .get(&self.key)
+                .is_some_and(|e| e.id == self.id)
+            {
+                inner.inflight_visibility.remove(&self.key);
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            tx.send_replace(result);
+        }
+    }
+}
+
+impl Drop for InflightVisibilityGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut inner = self.shared.cache.lock();
+                if inner
+                    .inflight_visibility
+                    .get(&self.key)
+                    .is_some_and(|e| e.id == self.id)
+                {
+                    inner.inflight_visibility.remove(&self.key);
+                }
+            }
+            tx.send_replace(PendingVisibilityState::StaleInvalidated);
+        }
+    }
+}
+
+/// Per-window handle over the runtime's shared access cache plus per-window tracked
+/// E2EE workspaces for `Lagged` event resync.
+pub(super) struct DesktopAccessState {
+    pub(super) shared: Arc<SharedDesktopAccessCache>,
+    e2ee_workspaces: Mutex<BTreeSet<WorkspaceId>>,
+}
+
+impl DesktopAccessState {
+    pub(super) fn new(runtime: &Arc<LodyClientRuntime>) -> Self {
+        Self {
+            shared: acquire_shared_access_cache(runtime),
+            e2ee_workspaces: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    pub(super) fn track_e2ee_workspace(&self, workspace_id: &WorkspaceId) {
+        if workspace_id.0.trim().is_empty() {
+            return;
+        }
+        self.e2ee_workspaces.lock().insert(workspace_id.clone());
+    }
+
+    pub(super) fn known_e2ee_workspaces(&self) -> Vec<WorkspaceId> {
+        self.e2ee_workspaces.lock().iter().cloned().collect()
+    }
+
+    /// Returns a receiver whose counter increments whenever workspace access changes.
+    pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.shared.subscribe()
+    }
+
+    fn reconcile_account(&self, current_account: Option<&str>) {
+        self.shared.reconcile_account(current_account);
+    }
+
+    #[cfg(test)]
+    pub(super) fn invalidate_workspace(&self, workspace_id: &WorkspaceId) {
+        self.shared.invalidate_workspace(workspace_id);
+    }
+}
+
+fn emit_v1_e2ee_desktop_event(sink: &DesktopEventSink, state: &crate::port::E2eeState) {
+    match state {
+        crate::port::E2eeState::PinRejected {
+            workspace_id,
+            reason,
+        } => {
+            if reason.starts_with(crate::e2ee::E2EE_REASON_REVOKED)
+                || reason.starts_with(crate::e2ee::E2EE_REASON_PENDING_WIPE)
+            {
+                sink(DesktopEvent {
+                    channel: DesktopChannel::E2ee,
+                    payload: json!({
+                        "kind": "accessLost",
+                        "workspaceId": workspace_id.0,
+                    }),
+                });
+            } else if reason.starts_with(crate::e2ee::E2EE_REASON_SEALING_HELD)
+                || reason.starts_with(crate::e2ee::E2EE_REASON_AWAITING_KEYS)
+            {
+                sink(DesktopEvent {
+                    channel: DesktopChannel::E2ee,
+                    payload: json!({
+                        "kind": "sealingHeld",
+                        "workspaceId": workspace_id.0,
+                        "held": true,
+                    }),
+                });
+            }
+        }
+        crate::port::E2eeState::Unlocked { workspace_id, .. } => {
+            sink(DesktopEvent {
+                channel: DesktopChannel::E2ee,
+                payload: json!({
+                    "kind": "sealingHeld",
+                    "workspaceId": workspace_id.0,
+                    "held": false,
+                }),
+            });
+        }
+        crate::port::E2eeState::Locked { .. } => {}
+    }
+}
+
+async fn resync_e2ee_states_on_lag(
     runtime: &Arc<LodyClientRuntime>,
-    access: Arc<DesktopAccessState>,
-    closed: CancellationToken,
+    access: &Arc<DesktopAccessState>,
+    sink: &DesktopEventSink,
+) {
+    let mut candidates: BTreeSet<WorkspaceId> = runtime.attached_workspaces().into_iter().collect();
+    candidates.extend(access.known_e2ee_workspaces());
+    let e2ee = runtime.e2ee_engine();
+    for ws in candidates {
+        match e2ee.state_v2(&ws).await {
+            Ok(Some(
+                E2eeStateV2::PendingWipe { workspace_id, .. }
+                | E2eeStateV2::Wiped { workspace_id, .. },
+            )) => {
+                sink(DesktopEvent {
+                    channel: DesktopChannel::E2ee,
+                    payload: json!({
+                        "kind": "accessLost",
+                        "workspaceId": workspace_id.0,
+                    }),
+                });
+            }
+            Ok(Some(
+                E2eeStateV2::SealingHeld { workspace_id, .. }
+                | E2eeStateV2::AwaitingKeys { workspace_id, .. },
+            )) => {
+                sink(DesktopEvent {
+                    channel: DesktopChannel::E2ee,
+                    payload: json!({
+                        "kind": "sealingHeld",
+                        "workspaceId": workspace_id.0,
+                        "held": true,
+                    }),
+                });
+            }
+            Ok(Some(E2eeStateV2::Unlocked {
+                workspace_id,
+                can_seal_writes,
+                ..
+            })) => {
+                sink(DesktopEvent {
+                    channel: DesktopChannel::E2ee,
+                    payload: json!({
+                        "kind": "sealingHeld",
+                        "workspaceId": workspace_id.0,
+                        "held": !can_seal_writes,
+                    }),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Watches runtime E2EE and workspace lifecycle events once per runtime to invalidate cached
+/// access facts and wake open observations across all desktop windows.
+fn spawn_shared_invalidation_watcher(
+    runtime: &Arc<LodyClientRuntime>,
+    weak_shared: Weak<SharedDesktopAccessCache>,
+    cancel: CancellationToken,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
+    let mut rx = runtime.event_bus().subscribe();
+    drop(handle.spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                recv = rx.recv() => {
+                    let Some(shared) = weak_shared.upgrade() else {
+                        break;
+                    };
+                    match recv {
+                        Ok(event) => match event.kind {
+                            ClientEventKind::E2ee(state) => {
+                                if let Some(ws) = e2ee_state_workspace(&state) {
+                                    shared.invalidate_workspace(ws);
+                                }
+                            }
+                            ClientEventKind::Catalog(
+                                CatalogEvent::WorkspaceAttached { workspace_id, .. }
+                                | CatalogEvent::WorkspaceDetached { workspace_id },
+                            ) => {
+                                shared.invalidate_workspace(&workspace_id);
+                            }
+                            _ => {}
+                        },
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            shared.invalidate_all();
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    }));
+}
+
+/// Watches runtime E2EE and workspace lifecycle events to track workspaces for lag resync and
+/// push E2EE state changes to this desktop window's sink.
+pub(super) fn spawn_access_event_watcher(
+    runtime: &Arc<LodyClientRuntime>,
+    access: Arc<DesktopAccessState>,
+    closed: CancellationToken,
+    sink: DesktopEventSink,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let runtime = Arc::clone(runtime);
     let mut rx = runtime.event_bus().subscribe();
     drop(handle.spawn(async move {
         loop {
@@ -157,19 +518,20 @@ pub(super) fn spawn_access_event_watcher(
                         Ok(event) => match event.kind {
                             ClientEventKind::E2ee(state) => {
                                 if let Some(ws) = e2ee_state_workspace(&state) {
-                                    access.invalidate_workspace(ws);
+                                    access.track_e2ee_workspace(ws);
                                 }
+                                emit_v1_e2ee_desktop_event(&sink, &state);
                             }
                             ClientEventKind::Catalog(
                                 CatalogEvent::WorkspaceAttached { workspace_id, .. }
                                 | CatalogEvent::WorkspaceDetached { workspace_id },
                             ) => {
-                                access.invalidate_workspace(&workspace_id);
+                                access.track_e2ee_workspace(&workspace_id);
                             }
                             _ => {}
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            access.invalidate_all();
+                            resync_e2ee_states_on_lag(&runtime, &access, &sink).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -328,7 +690,7 @@ fn is_transient_offline_error(err: &PortError) -> bool {
     ) || err.disposition.is_retryable()
 }
 
-fn denied_error(access: SessionAccess) -> PortError {
+pub(super) fn denied_error(access: SessionAccess) -> PortError {
     PortError::new(
         PortErrorKind::Forbidden,
         match access {
@@ -338,7 +700,7 @@ fn denied_error(access: SessionAccess) -> PortError {
     )
 }
 
-enum WorkspaceAccessMode {
+pub(super) enum WorkspaceAccessMode {
     LocalOnly,
     PlaintextCloud {
         account_id: String,
@@ -439,6 +801,18 @@ async fn read_live_meta_doc(
     Ok(Some(doc_fields_from_meta(&combined, doc_id)))
 }
 
+async fn read_live_meta_doc_or_missing(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+    doc_id: &str,
+) -> PortResult<Option<Map<String, Value>>> {
+    match read_live_meta_doc(repo_client, workspace_id, doc_id).await {
+        Ok(fields) => Ok(fields),
+        Err(err) if err.kind == PortErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 async fn scan_all_meta_sessions_and_machines(
     repo_client: &RepoClient,
     workspace_id: &WorkspaceId,
@@ -493,7 +867,7 @@ impl DesktopWindow {
         if self.runtime.is_workspace_e2ee(workspace_id) {
             return false;
         }
-        workspace_id.0.starts_with(LOCAL_WORKSPACE_ID_PREFIX)
+        is_local_workspace_id(&workspace_id.0)
             || !self
                 .runtime
                 .control_backend()
@@ -502,7 +876,8 @@ impl DesktopWindow {
     }
 
     async fn resolve_signed_in_account(&self) -> Option<String> {
-        let auth = self.runtime.control_backend().auth_and_access();
+        let backend = self.runtime.control_backend();
+        let auth = backend.auth_and_access();
         let account = match auth.current_user_id().await {
             Ok(Some(user)) if !user.0.trim().is_empty() => Some(user.0),
             Ok(_) => None,
@@ -516,7 +891,7 @@ impl DesktopWindow {
         account
     }
 
-    async fn resolve_workspace_access_mode(
+    pub(super) async fn resolve_workspace_access_mode(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceAccessMode> {
@@ -565,67 +940,203 @@ impl DesktopWindow {
         workspace_id: &WorkspaceId,
         account_id: &str,
     ) -> Option<ResolvedVisibility> {
-        let now_ms = self.runtime.clock().now_epoch_ms().as_u64();
-        let cached = {
-            let inner = self.access.cache.lock();
-            inner.cloud.get(&workspace_id.0).cloned()
-        };
-        if let Some(entry) = &cached
-            && entry.account_id == account_id
-            && now_ms < entry.expires_at_ms
-        {
-            return Some(entry.visibility.clone());
+        let inflight_key = (account_id.to_owned(), workspace_id.0.clone());
+        let shared = Arc::clone(&self.access.shared);
+
+        enum VisibilityFetchRole {
+            Cached(ResolvedVisibility),
+            Follow {
+                cached: Option<CachedCloudVisibility>,
+                rx: watch::Receiver<PendingVisibilityState>,
+            },
+            Lead {
+                cached: Option<CachedCloudVisibility>,
+                id: u64,
+                captured_global: u64,
+                captured_ws: u64,
+                tx: watch::Sender<PendingVisibilityState>,
+            },
         }
 
-        let port = self.runtime.control_backend().workspace_visibility()?;
-        match port.fetch_workspace_visibility(workspace_id).await {
-            Ok(facts) => {
-                let visibility =
-                    ResolvedVisibility::from_cloud_facts(account_id, &workspace_id.0, &facts);
-                let changed = {
-                    let mut inner = self.access.cache.lock();
-                    if inner.account_id.as_deref() != Some(account_id) {
+        // Retry when a coalesced leader is dropped or invalidated while in flight; fail closed
+        // after a bounded number of attempts.
+        for _attempt in 0..MAX_VISIBILITY_FETCH_ATTEMPTS {
+            let now_ms = self.runtime.clock().now_epoch_ms().as_u64();
+            let role = {
+                let mut inner = shared.cache.lock();
+                let cached = inner.cloud.get(&workspace_id.0).cloned();
+                if let Some(entry) = &cached
+                    && entry.account_id == account_id
+                    && now_ms < entry.expires_at_ms
+                {
+                    VisibilityFetchRole::Cached(entry.visibility.clone())
+                } else if let Some(inflight) = inner.inflight_visibility.get(&inflight_key) {
+                    #[cfg(test)]
+                    shared.inflight_joins.fetch_add(1, Ordering::SeqCst);
+                    VisibilityFetchRole::Follow {
+                        cached,
+                        rx: inflight.tx.subscribe(),
+                    }
+                } else {
+                    inner.next_inflight_id = inner.next_inflight_id.wrapping_add(1);
+                    let id = inner.next_inflight_id;
+                    let captured_global = inner.global_epoch;
+                    let captured_ws = inner.ws_epochs.get(&workspace_id.0).copied().unwrap_or(0);
+                    let (tx, _rx) = watch::channel(PendingVisibilityState::InFlight);
+                    inner.inflight_visibility.insert(
+                        inflight_key.clone(),
+                        InflightVisibilityEntry { id, tx: tx.clone() },
+                    );
+                    VisibilityFetchRole::Lead {
+                        cached,
+                        id,
+                        captured_global,
+                        captured_ws,
+                        tx,
+                    }
+                }
+            };
+
+            let (cached, id, captured_global, captured_ws, tx) = match role {
+                VisibilityFetchRole::Cached(vis) => return Some(vis),
+                VisibilityFetchRole::Follow { cached, mut rx } => {
+                    match rx
+                        .wait_for(|state| !matches!(state, PendingVisibilityState::InFlight))
+                        .await
+                    {
+                        Ok(guard) => match &*guard {
+                            PendingVisibilityState::Done(vis) => return Some((**vis).clone()),
+                            PendingVisibilityState::TransientErr => {
+                                if let Some(entry) = cached
+                                    && entry.account_id == account_id
+                                {
+                                    return Some(entry.visibility);
+                                }
+                                return self.runtime.scoped_data_dir().and_then(|dir| {
+                                    read_persisted_visibility(&dir, account_id, &workspace_id.0)
+                                });
+                            }
+                            PendingVisibilityState::PermanentErr => return None,
+                            PendingVisibilityState::StaleInvalidated
+                            | PendingVisibilityState::InFlight => continue,
+                        },
+                        Err(_) => continue,
+                    }
+                }
+                VisibilityFetchRole::Lead {
+                    cached,
+                    id,
+                    captured_global,
+                    captured_ws,
+                    tx,
+                } => (cached, id, captured_global, captured_ws, tx),
+            };
+            let guard = InflightVisibilityGuard {
+                shared: Arc::clone(&shared),
+                key: inflight_key.clone(),
+                id,
+                tx: Some(tx),
+            };
+            let backend = self.runtime.control_backend();
+            let Some(port) = backend.workspace_visibility() else {
+                guard.finish(PendingVisibilityState::PermanentErr);
+                return None;
+            };
+            match port.fetch_workspace_visibility(workspace_id).await {
+                Ok(facts) => {
+                    let visibility =
+                        ResolvedVisibility::from_cloud_facts(account_id, &workspace_id.0, &facts);
+                    let (account_ok, fence_ok, changed) = {
+                        let mut inner = shared.cache.lock();
+                        if inner.account_id.as_deref() != Some(account_id) {
+                            (false, false, false)
+                        } else {
+                            let current_ws =
+                                inner.ws_epochs.get(&workspace_id.0).copied().unwrap_or(0);
+                            if inner.global_epoch != captured_global || current_ws != captured_ws {
+                                (true, false, false)
+                            } else {
+                                let prev = inner.cloud.insert(
+                                    workspace_id.0.clone(),
+                                    CachedCloudVisibility {
+                                        account_id: account_id.to_owned(),
+                                        visibility: visibility.clone(),
+                                        expires_at_ms: now_ms
+                                            .saturating_add(VISIBILITY_CACHE_TTL_MS),
+                                    },
+                                );
+                                (
+                                    true,
+                                    true,
+                                    prev.is_some_and(|old| old.visibility != visibility),
+                                )
+                            }
+                        }
+                    };
+                    if !account_ok {
+                        guard.finish(PendingVisibilityState::PermanentErr);
                         return None;
                     }
-                    let prev = inner.cloud.insert(
-                        workspace_id.0.clone(),
-                        CachedCloudVisibility {
-                            account_id: account_id.to_owned(),
-                            visibility: visibility.clone(),
-                            expires_at_ms: now_ms.saturating_add(VISIBILITY_CACHE_TTL_MS),
-                        },
-                    );
-                    prev.is_some_and(|old| old.visibility != visibility)
-                };
-                if changed {
-                    self.access.notify_change();
+                    if !fence_ok {
+                        guard.finish(PendingVisibilityState::StaleInvalidated);
+                        continue;
+                    }
+                    guard.finish(PendingVisibilityState::Done(Arc::new(visibility.clone())));
+                    if changed {
+                        shared.notify_change();
+                    }
+                    if let Some(data_dir) = self.runtime.scoped_data_dir() {
+                        write_persisted_visibility(
+                            &data_dir,
+                            account_id,
+                            &workspace_id.0,
+                            now_ms,
+                            &visibility,
+                        );
+                    }
+                    return Some(visibility);
                 }
-                if let Some(data_dir) = self.runtime.scoped_data_dir() {
-                    write_persisted_visibility(
-                        &data_dir,
-                        account_id,
-                        &workspace_id.0,
-                        now_ms,
-                        &visibility,
-                    );
+                Err(err) if is_transient_offline_error(&err) => {
+                    let fence_ok = {
+                        let inner = shared.cache.lock();
+                        let current_ws = inner.ws_epochs.get(&workspace_id.0).copied().unwrap_or(0);
+                        inner.account_id.as_deref() == Some(account_id)
+                            && inner.global_epoch == captured_global
+                            && current_ws == captured_ws
+                    };
+                    if !fence_ok {
+                        guard.finish(PendingVisibilityState::StaleInvalidated);
+                        continue;
+                    }
+                    guard.finish(PendingVisibilityState::TransientErr);
+                    if let Some(entry) = cached
+                        && entry.account_id == account_id
+                    {
+                        return Some(entry.visibility);
+                    }
+                    return self.runtime.scoped_data_dir().and_then(|dir| {
+                        read_persisted_visibility(&dir, account_id, &workspace_id.0)
+                    });
                 }
-                Some(visibility)
-            }
-            Err(err) if is_transient_offline_error(&err) => {
-                if let Some(entry) = cached
-                    && entry.account_id == account_id
-                {
-                    return Some(entry.visibility);
+                Err(_) => {
+                    let fence_ok = {
+                        let inner = shared.cache.lock();
+                        let current_ws = inner.ws_epochs.get(&workspace_id.0).copied().unwrap_or(0);
+                        inner.account_id.as_deref() == Some(account_id)
+                            && inner.global_epoch == captured_global
+                            && current_ws == captured_ws
+                    };
+                    if !fence_ok {
+                        guard.finish(PendingVisibilityState::StaleInvalidated);
+                        continue;
+                    }
+                    guard.finish(PendingVisibilityState::PermanentErr);
+                    shared.invalidate_workspace(workspace_id);
+                    return None;
                 }
-                self.runtime
-                    .scoped_data_dir()
-                    .and_then(|dir| read_persisted_visibility(&dir, account_id, &workspace_id.0))
-            }
-            Err(_) => {
-                self.access.invalidate_workspace(workspace_id);
-                None
             }
         }
+        None
     }
 
     async fn load_encrypted_machine_sharing(
@@ -639,7 +1150,7 @@ impl DesktopWindow {
         let policy_epoch = desktop_sharing_policy_epoch();
         let key = (workspace_id.0.clone(), machine_id.to_owned());
         let cached = {
-            let inner = self.access.cache.lock();
+            let inner = self.access.shared.cache.lock();
             inner.encrypted_machines.get(&key).cloned()
         };
         if let Some(entry) = &cached
@@ -659,7 +1170,7 @@ impl DesktopWindow {
         {
             Ok(view) => {
                 let changed = {
-                    let mut inner = self.access.cache.lock();
+                    let mut inner = self.access.shared.cache.lock();
                     if inner.account_id.as_deref() != Some(account_id) {
                         return unavailable_sharing_view(machine_id);
                     }
@@ -676,7 +1187,7 @@ impl DesktopWindow {
                     prev.is_some_and(|old| old.view != view)
                 };
                 if changed {
-                    self.access.notify_change();
+                    self.access.shared.notify_change();
                 }
                 view
             }
@@ -702,19 +1213,60 @@ impl DesktopWindow {
         machine_ids: &HashSet<String>,
         machines_in_meta: &HashSet<String>,
     ) -> ResolvedVisibility {
+        self.resolve_encrypted_visibility_checked(
+            workspace_id,
+            account_id,
+            membership_id,
+            ledger_head_hex,
+            machine_ids,
+            machines_in_meta,
+        )
+        .await
+        .0
+    }
+
+    async fn resolve_encrypted_visibility_checked(
+        &self,
+        workspace_id: &WorkspaceId,
+        account_id: &str,
+        membership_id: Option<&str>,
+        ledger_head_hex: Option<&str>,
+        machine_ids: &HashSet<String>,
+        machines_in_meta: &HashSet<String>,
+    ) -> (ResolvedVisibility, bool) {
         let mut views = Vec::with_capacity(machine_ids.len());
+        let mut any_unavailable = false;
         for machine_id in machine_ids {
-            views.push(
-                self.load_encrypted_machine_sharing(
+            let view = self
+                .load_encrypted_machine_sharing(
                     workspace_id,
                     account_id,
                     ledger_head_hex,
                     machine_id,
                 )
-                .await,
-            );
+                .await;
+            any_unavailable |= view.unavailable;
+            views.push(view);
         }
-        ResolvedVisibility::from_encrypted_views(membership_id, machines_in_meta, views.iter())
+        (
+            ResolvedVisibility::from_encrypted_views(membership_id, machines_in_meta, views.iter()),
+            any_unavailable,
+        )
+    }
+
+    /// [`Self::authorize_session`] for one Roost chat, with proof of it for the code that follows.
+    pub(super) async fn authorize_roost_session(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        access: SessionAccess,
+    ) -> PortResult<AuthorizedSession> {
+        self.authorize_session(&workspace_id, &session_doc_id(&session_id), access)
+            .await?;
+        Ok(AuthorizedSession {
+            workspace_id,
+            session_id,
+        })
     }
 
     /// Fails unless the account may use this `session-*` or `preview-comment-*` document.
@@ -724,22 +1276,59 @@ impl DesktopWindow {
         doc_id: &str,
         access: SessionAccess,
     ) -> PortResult<()> {
+        self.authorize_session_with_options(workspace_id, doc_id, access, DESKTOP_WINDOW_ACCESS)
+            .await
+    }
+
+    pub(super) async fn authorize_session_with_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+        access: SessionAccess,
+        opts: AccessCheckOptions,
+    ) -> PortResult<()> {
+        match self
+            .evaluate_session_access_with_options(workspace_id, doc_id, access, opts)
+            .await?
+        {
+            SessionAuthDecision::Allowed => Ok(()),
+            SessionAuthDecision::SessionDenied => Err(denied_error(access)),
+        }
+    }
+
+    async fn evaluate_session_access_with_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+        access: SessionAccess,
+        opts: AccessCheckOptions,
+    ) -> PortResult<SessionAuthDecision> {
         #[cfg(test)]
         if let Some(hook) = &self.test_access {
-            self.require_attached(workspace_id)?;
-            return hook.authorize_session(doc_id, access);
+            if opts.require_attached {
+                self.require_attached(workspace_id)?;
+            }
+            return match hook.authorize_session(doc_id, access) {
+                Ok(()) => Ok(SessionAuthDecision::Allowed),
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    Ok(SessionAuthDecision::SessionDenied)
+                }
+                Err(err) => Err(err),
+            };
         }
-        self.require_attached(workspace_id)?;
+        if opts.require_attached {
+            self.require_attached(workspace_id)?;
+        }
         let Some(session_doc_id) = target_session_doc_id(doc_id) else {
-            return Ok(());
+            return Ok(SessionAuthDecision::Allowed);
         };
         let mode = match self.resolve_workspace_access_mode(workspace_id).await {
             Ok(mode) => mode,
             Err(_) => return Err(denied_error(access)),
         };
 
-        let (account_id, visibility) = match &mode {
-            WorkspaceAccessMode::LocalOnly => return Ok(()),
+        let visibility = match &mode {
+            WorkspaceAccessMode::LocalOnly => return Ok(SessionAuthDecision::Allowed),
             WorkspaceAccessMode::PlaintextCloud {
                 account_id,
                 may_write,
@@ -750,10 +1339,9 @@ impl DesktopWindow {
                 let Some(vis) = self.load_cloud_visibility(workspace_id, account_id).await else {
                     return Err(denied_error(access));
                 };
-                (account_id.as_str(), Some(vis))
+                Some(vis)
             }
             WorkspaceAccessMode::Encrypted {
-                account_id,
                 may_write,
                 upgrade_required,
                 ..
@@ -763,28 +1351,95 @@ impl DesktopWindow {
                 } else if *upgrade_required {
                     return Err(denied_error(access));
                 }
-                (account_id.as_str(), None)
+                None
             }
         };
 
         let repo = self.runtime.repo_client();
-        let Some(fields) = read_live_meta_doc(repo, workspace_id, &session_doc_id).await? else {
-            return Err(denied_error(access));
+        let Some(fields) =
+            read_live_meta_doc_or_missing(repo, workspace_id, &session_doc_id).await?
+        else {
+            return Ok(SessionAuthDecision::SessionDenied);
         };
         let session_id = session_doc_id[SESSION_DOC_PREFIX.len()..].to_owned();
         if is_private_session(&session_id) {
-            return self
+            return match self
                 .authorize_private_session(workspace_id, &mode, &session_id, access)
-                .await;
+                .await
+            {
+                Ok(()) => Ok(SessionAuthDecision::Allowed),
+                Err(_) => Ok(SessionAuthDecision::SessionDenied),
+            };
         }
-        let session = SessionMachineRecord::from_meta_fields(session_id, &fields);
+        match self
+            .authorize_non_private_session_fields(
+                workspace_id,
+                &mode,
+                &session_id,
+                &fields,
+                access,
+                opts,
+                visibility,
+            )
+            .await
+        {
+            Ok(()) => Ok(SessionAuthDecision::Allowed),
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                Ok(SessionAuthDecision::SessionDenied)
+            }
+            Err(err) => Err(err),
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize_non_private_session_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceAccessMode,
+        session_id: &str,
+        fields: &Map<String, Value>,
+        access: SessionAccess,
+        opts: AccessCheckOptions,
+        preloaded_visibility: Option<ResolvedVisibility>,
+    ) -> PortResult<()> {
+        let account_id = match mode {
+            WorkspaceAccessMode::LocalOnly => return Ok(()),
+            WorkspaceAccessMode::PlaintextCloud { account_id, .. }
+            | WorkspaceAccessMode::Encrypted { account_id, .. } => account_id.as_str(),
+        };
+        let session = SessionMachineRecord::from_meta_fields(session_id.to_owned(), fields);
+        let has_machine = session
+            .machine_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if opts.allow_unbound_machine_session && !has_machine {
+            if is_imported_into_workspace(&session, Some(&workspace_id.0), Some(account_id)) {
+                return match access {
+                    SessionAccess::Read => Ok(()),
+                    SessionAccess::Write => Err(denied_error(access)),
+                };
+            }
+            let owner = session
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return match owner {
+                None => Ok(()),
+                Some(uid) if uid == account_id => Ok(()),
+                Some(_) => Err(denied_error(access)),
+            };
+        }
+
+        let repo = self.runtime.repo_client();
         let mut sessions_by_id = HashMap::new();
         if let Some(parent_id) = session.parent_session_id.as_deref()
             && !parent_id.is_empty()
         {
             let parent_doc = format!("{SESSION_DOC_PREFIX}{parent_id}");
-            if let Some(parent_fields) = read_live_meta_doc(repo, workspace_id, &parent_doc).await?
+            if let Some(parent_fields) =
+                read_live_meta_doc_or_missing(repo, workspace_id, &parent_doc).await?
             {
                 sessions_by_id.insert(
                     parent_id.to_owned(),
@@ -793,41 +1448,47 @@ impl DesktopWindow {
             }
         }
 
-        let vis = match visibility {
+        let vis = match preloaded_visibility {
             Some(vis) => vis,
-            None => {
-                let WorkspaceAccessMode::Encrypted {
+            None => match mode {
+                WorkspaceAccessMode::LocalOnly => return Ok(()),
+                WorkspaceAccessMode::PlaintextCloud { .. } => {
+                    let Some(vis) = self.load_cloud_visibility(workspace_id, account_id).await
+                    else {
+                        return Err(denied_error(access));
+                    };
+                    vis
+                }
+                WorkspaceAccessMode::Encrypted {
                     membership_id,
                     ledger_head_hex,
                     ..
-                } = &mode
-                else {
-                    return Err(denied_error(access));
-                };
-                let mut machine_ids = HashSet::new();
-                let mut machines_in_meta = HashSet::new();
-                if let Some(mid) = session.machine_id.as_deref()
-                    && !mid.is_empty()
-                {
-                    machine_ids.insert(mid.to_owned());
-                    let machine_doc = format!("{MACHINE_DOC_PREFIX}{mid}");
-                    if read_live_meta_doc(repo, workspace_id, &machine_doc)
-                        .await?
-                        .is_some()
+                } => {
+                    let mut machine_ids = HashSet::new();
+                    let mut machines_in_meta = HashSet::new();
+                    if let Some(mid) = session.machine_id.as_deref()
+                        && !mid.is_empty()
                     {
-                        machines_in_meta.insert(mid.to_owned());
+                        machine_ids.insert(mid.to_owned());
+                        let machine_doc = format!("{MACHINE_DOC_PREFIX}{mid}");
+                        if read_live_meta_doc_or_missing(repo, workspace_id, &machine_doc)
+                            .await?
+                            .is_some()
+                        {
+                            machines_in_meta.insert(mid.to_owned());
+                        }
                     }
+                    self.resolve_encrypted_visibility(
+                        workspace_id,
+                        account_id,
+                        membership_id.as_deref(),
+                        ledger_head_hex.as_deref(),
+                        &machine_ids,
+                        &machines_in_meta,
+                    )
+                    .await
                 }
-                self.resolve_encrypted_visibility(
-                    workspace_id,
-                    account_id,
-                    membership_id.as_deref(),
-                    ledger_head_hex.as_deref(),
-                    &machine_ids,
-                    &machines_in_meta,
-                )
-                .await
-            }
+            },
         };
 
         match access {
@@ -901,25 +1562,58 @@ impl DesktopWindow {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<HashSet<String>> {
-        #[cfg(test)]
-        if let Some(hook) = &self.test_access {
-            self.require_attached(workspace_id)?;
-            return Ok(hook.readable_session_ids());
-        }
-        self.require_attached(workspace_id)?;
-        let (sessions_by_id, machines_in_meta) =
-            scan_all_meta_sessions_and_machines(self.runtime.repo_client(), workspace_id).await?;
-        let sessions: Vec<SessionMachineRecord> = sessions_by_id.values().cloned().collect();
-        self.filter_readable_sessions(workspace_id, &sessions, &sessions_by_id, &machines_in_meta)
+        self.readable_session_ids_with_options(workspace_id, DESKTOP_WINDOW_ACCESS)
             .await
     }
 
-    async fn filter_readable_sessions(
+    pub(super) async fn readable_session_ids_with_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        opts: AccessCheckOptions,
+    ) -> PortResult<HashSet<String>> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            if opts.require_attached {
+                self.require_attached(workspace_id)?;
+            }
+            return Ok(hook.readable_session_ids());
+        }
+        if opts.require_attached {
+            self.require_attached(workspace_id)?;
+        } else {
+            drop(
+                self.runtime
+                    .open_namespace(workspace_id)
+                    .await
+                    .map_err(|_| denied_error(SessionAccess::Read))?,
+            );
+        }
+        let (sessions_by_id, machines_in_meta) =
+            match scan_all_meta_sessions_and_machines(self.runtime.repo_client(), workspace_id)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) if err.kind == PortErrorKind::NotFound => return Ok(HashSet::new()),
+                Err(err) => return Err(err),
+            };
+        let sessions: Vec<SessionMachineRecord> = sessions_by_id.values().cloned().collect();
+        self.filter_readable_sessions_with_options(
+            workspace_id,
+            &sessions,
+            &sessions_by_id,
+            &machines_in_meta,
+            opts,
+        )
+        .await
+    }
+
+    async fn filter_readable_sessions_with_options(
         &self,
         workspace_id: &WorkspaceId,
         sessions: &[SessionMachineRecord],
         sessions_by_id: &HashMap<String, SessionMachineRecord>,
         machines_in_meta: &HashSet<String>,
+        opts: AccessCheckOptions,
     ) -> PortResult<HashSet<String>> {
         if sessions.is_empty() {
             return Ok(HashSet::new());
@@ -927,6 +1621,32 @@ impl DesktopWindow {
         let Ok(mode) = self.resolve_workspace_access_mode(workspace_id).await else {
             return Ok(HashSet::new());
         };
+        self.filter_readable_sessions_for_mode(
+            workspace_id,
+            mode,
+            sessions,
+            sessions_by_id,
+            machines_in_meta,
+            opts,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn filter_readable_sessions_for_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: WorkspaceAccessMode,
+        sessions: &[SessionMachineRecord],
+        sessions_by_id: &HashMap<String, SessionMachineRecord>,
+        machines_in_meta: &HashSet<String>,
+        opts: AccessCheckOptions,
+        fail_on_unavailable: bool,
+    ) -> PortResult<HashSet<String>> {
+        if sessions.is_empty() {
+            return Ok(HashSet::new());
+        }
         let member = mode.membership_id().map(ToOwned::to_owned);
         let (account_id, vis) = match mode {
             WorkspaceAccessMode::LocalOnly => {
@@ -941,6 +1661,12 @@ impl DesktopWindow {
             }
             WorkspaceAccessMode::PlaintextCloud { account_id, .. } => {
                 let Some(vis) = self.load_cloud_visibility(workspace_id, &account_id).await else {
+                    if fail_on_unavailable {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "cloud_visibility_unavailable",
+                        ));
+                    }
                     return Ok(HashSet::new());
                 };
                 (account_id, vis)
@@ -953,6 +1679,12 @@ impl DesktopWindow {
                 ..
             } => {
                 if upgrade_required {
+                    if fail_on_unavailable {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "e2ee_upgrade_required",
+                        ));
+                    }
                     return Ok(HashSet::new());
                 }
                 let mut machine_ids = HashSet::new();
@@ -967,8 +1699,8 @@ impl DesktopWindow {
                         machine_ids.insert(mid.to_owned());
                     }
                 }
-                let vis = self
-                    .resolve_encrypted_visibility(
+                let (vis, any_unavailable) = self
+                    .resolve_encrypted_visibility_checked(
                         workspace_id,
                         &account_id,
                         membership_id.as_deref(),
@@ -977,6 +1709,12 @@ impl DesktopWindow {
                         machines_in_meta,
                     )
                     .await;
+                if fail_on_unavailable && any_unavailable {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "e2ee_sharing_unavailable",
+                    ));
+                }
                 (account_id, vis)
             }
         };
@@ -988,6 +1726,25 @@ impl DesktopWindow {
             };
             if is_private_session(id) {
                 if member.is_some() && private_session_owner(id) == member.as_deref() {
+                    allowed.insert(id.to_owned());
+                }
+                continue;
+            }
+            let has_machine = session
+                .machine_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if opts.allow_unbound_machine_session && !has_machine {
+                let owner = session
+                    .user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if is_imported_into_workspace(session, Some(&workspace_id.0), Some(&account_id))
+                    || owner.is_none()
+                    || owner == Some(account_id.as_str())
+                {
                     allowed.insert(id.to_owned());
                 }
                 continue;

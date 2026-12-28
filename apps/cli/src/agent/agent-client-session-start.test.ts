@@ -72,8 +72,9 @@ import {
 } from '@/bot/bot-catalog';
 import {
   WORKSPACE_BOT_VERSION,
+  getBotStateFlockDocId,
+  writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
-  writeWorkspaceBotWorkItemToFlock,
   type BotId,
   type WorkspaceBot,
 } from '@lody/shared';
@@ -1005,6 +1006,98 @@ describe('AgentClient session startup', () => {
     });
   });
 
+  it('re-mounts built-in Lody HTTP MCP on Antigravity session/load and uses SEA entrypoint on stdio fallback', async () => {
+    const seaSymbol = Symbol.for('lody.sea.context');
+    const previousSea = Reflect.get(globalThis, seaSymbol);
+    const previousArgv1 = process.argv[1];
+    try {
+      connectionMocks.initialize.mockResolvedValue({
+        agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } },
+      });
+      connectionMocks.loadSession.mockResolvedValue({});
+
+      const httpClient = new AgentClient({
+        logger: createLogger(),
+        sessionId: 'session-agy-http' as SessionId,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-1' as MachineId,
+        terminalManager: {} as never,
+        agentConfig: { cliType: 'builtin', agentType: 'antigravity' },
+        mcpHttpEndpointOverride: () => ({
+          url: 'http://127.0.0.1:47300/mcp',
+          token: 'synthetic-token',
+        }),
+        onUpdateMessage: vi.fn(),
+        onRequestPermission: vi.fn(),
+      });
+      await httpClient.startSession({} as never, '/workdir', 'agy-conv-1' as never);
+      expect(connectionMocks.loadSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: 'agy-conv-1',
+          cwd: '/workdir',
+          mcpServers: [
+            expect.objectContaining({
+              type: 'http',
+              name: 'lody',
+              url: 'http://127.0.0.1:47300/mcp',
+            }),
+          ],
+        })
+      );
+
+      Reflect.set(globalThis, seaSymbol, {
+        metadata: {
+          format: 1,
+          product: 'lody-oss',
+          distribution: 'lody-cli',
+          version: '1.0.0',
+          channel: 'stable',
+          platform: 'darwin-arm64',
+          serviceProtocol: 1,
+          payloadSha256: 'a'.repeat(64),
+          node: { sha256: 'b'.repeat(64), size: 1024, version: '26.13.0' },
+        },
+        nodePath: '/sea/runtime/node',
+        releaseDir: '/sea/release',
+        capsulePath: '/sea/capsule',
+      });
+      process.argv[1] = 'start';
+
+      const stdioFallbackClient = new AgentClient({
+        logger: createLogger(),
+        sessionId: 'session-agy-stdio' as SessionId,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-1' as MachineId,
+        terminalManager: {} as never,
+        agentConfig: { cliType: 'builtin', agentType: 'antigravity' },
+        mcpHttpEndpointOverride: () => null,
+        onUpdateMessage: vi.fn(),
+        onRequestPermission: vi.fn(),
+      });
+      await stdioFallbackClient.startSession({} as never, '/workdir', 'agy-conv-1' as never);
+      expect(connectionMocks.loadSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: 'agy-conv-1',
+          cwd: '/workdir',
+          mcpServers: [
+            expect.objectContaining({
+              name: 'lody',
+              command: '/sea/runtime/node',
+              args: [join('/sea/release', 'index.js'), '__internal', 'lody-mcp-server'],
+            }),
+          ],
+        })
+      );
+    } finally {
+      process.argv[1] = previousArgv1;
+      if (previousSea === undefined) {
+        Reflect.deleteProperty(globalThis, seaSymbol);
+      } else {
+        Reflect.set(globalThis, seaSymbol, previousSea);
+      }
+    }
+  });
+
   it('delivers the coordinator system prompt on every session establishment', async () => {
     connectionMocks.initialize.mockResolvedValue({
       agentCapabilities: {
@@ -1119,7 +1212,10 @@ describe('AgentClient session startup', () => {
     expect(triggerBootstrap.systemPrompt).toContain('<untrusted_external_events>');
     expect(triggerBootstrap.systemPrompt).not.toContain('lody_bot_react');
 
-    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, releaseBotId, {
+    const releaseBotFlockHandle = await repo.openFlockDoc(
+      getBotStateFlockDocId(wsId, releaseBotId)
+    );
+    writeBotWorkItemToBotFlock(releaseBotFlockHandle.flock, {
       id: 'owner-private-wi',
       title: 'Owner private release checklist',
       stage: 'working',
@@ -1431,6 +1527,70 @@ describe('AgentClient session startup', () => {
     client.adoptPreparedSession(prepared);
     await client.closeDetachedSession('acp-session-1' as never);
     expect(connectionMocks.closeSession).toHaveBeenCalledWith({ sessionId: 'acp-session-1' });
+  });
+
+  it('retries session/new once without initial model/config on -32602 and skips retry on auth error', async () => {
+    const client = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'session-fallback' as SessionId,
+      terminalManager: {} as never,
+      modelId: 'retired-model',
+      configOptionValues: { reasoning_effort: 'high' },
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    connectionMocks.newSession
+      .mockRejectedValueOnce(
+        Object.assign(new Error('Invalid params: unknown model'), { code: -32602 })
+      )
+      .mockResolvedValueOnce({
+        sessionId: 'default-model-session',
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'agent-default-model',
+            options: [{ value: 'agent-default-model', name: 'Default Model' }],
+          },
+        ],
+      });
+
+    await client.startSession({} as never, '/workdir');
+    expect(connectionMocks.newSession).toHaveBeenCalledTimes(2);
+    expect(connectionMocks.newSession.mock.calls[0]?.[0]).toMatchObject({
+      _meta: {
+        lody: {
+          sessionConfig: {
+            version: 1,
+            modelId: 'retired-model',
+            configOptionValues: { reasoning_effort: 'high' },
+          },
+        },
+      },
+    });
+    expect(connectionMocks.newSession.mock.calls[1]?.[0]).toEqual({
+      cwd: '/workdir',
+      mcpServers: [],
+    });
+    expect(client.currentModel?.modelId).toBe('agent-default-model');
+
+    connectionMocks.newSession.mockReset();
+    connectionMocks.newSession.mockRejectedValueOnce({
+      code: -32000,
+      message: 'Authentication required',
+    });
+    const authClient = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'session-no-fallback' as SessionId,
+      terminalManager: {} as never,
+      modelId: 'retired-model',
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    await expect(authClient.startSession({} as never, '/workdir')).rejects.toThrow();
+    expect(connectionMocks.newSession).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -3,7 +3,6 @@ use super::{
     CUSTODY_SUBDIR_NAME, E2eeMachineLifecycleController, atomic_write_private_file,
     identity_directory,
 };
-use crate::cloud_link::E2eeStreamsTarget;
 use lody_core::e2ee::private_session::{Keyring, MachineBranch, PairScope, Policy};
 use lody_ports::{
     PortError, PortResult, PrivateFrame, PrivateFrameError, PrivateRoomKeys, WorkspaceId,
@@ -22,22 +21,7 @@ pub(crate) struct Rooms {
 fn pending() -> PortError {
     PortError::retryable("private session keys pending", None)
 }
-fn session(target: &E2eeStreamsTarget) -> Option<&str> {
-    match target {
-        E2eeStreamsTarget::Roost { session_id } => Some(session_id.as_str()),
-        E2eeStreamsTarget::Doc { doc_id } => doc_id.strip_prefix("session-"),
-        _ => None,
-    }
-    .filter(|s| s.starts_with("ps1_"))
-}
 impl Rooms {
-    pub(crate) fn keys(&self, target: &E2eeStreamsTarget) -> &Keyring {
-        if matches!(target, E2eeStreamsTarget::Doc { .. }) {
-            &self.control
-        } else {
-            &self.history
-        }
-    }
     fn new(
         branch: Arc<MachineBranch>,
         id: &str,
@@ -56,32 +40,7 @@ impl Rooms {
     }
 }
 impl E2eeMachineLifecycleController {
-    pub(crate) fn private_room(
-        &self,
-        ws: &str,
-        target: &E2eeStreamsTarget,
-    ) -> PortResult<Arc<Rooms>> {
-        let id = session(target).ok_or_else(pending)?;
-        let slot = self
-            .workspaces
-            .read()
-            .get(ws)
-            .cloned()
-            .ok_or_else(pending)?;
-        let g = slot.lock();
-        if g.mount_state.is_fail_closed() {
-            return Err(pending());
-        }
-        g.private_rooms.get(id).cloned().ok_or_else(pending)
-    }
-    pub(super) async fn ensure_private_room(
-        &self,
-        ws: &str,
-        target: &E2eeStreamsTarget,
-    ) -> PortResult<()> {
-        let Some(id) = session(target) else {
-            return Ok(());
-        };
+    pub(super) async fn ensure_private_room(&self, ws: &str, id: &str) -> PortResult<()> {
         let slot = self
             .workspaces
             .read()
@@ -247,7 +206,7 @@ impl E2eeMachineLifecycleController {
     }
 }
 
-/// The desktop's daemon syncs through the shared engine, which borrows this machine's keys here.
+/// The engine borrows this machine's keys here to sync private sessions.
 impl PrivateRoomKeys for E2eeMachineLifecycleController {
     fn seal(
         &self,
@@ -280,10 +239,7 @@ impl PrivateRoomKeys for E2eeMachineLifecycleController {
             if self.has_private_room(&workspace_id.0, session_id) {
                 return self.refresh_private_rooms(&workspace_id.0).await;
             }
-            let target = E2eeStreamsTarget::Roost {
-                session_id: session_id.to_owned(),
-            };
-            self.ensure_private_room(&workspace_id.0, &target).await
+            self.ensure_private_room(&workspace_id.0, session_id).await
         })
     }
 }

@@ -157,4 +157,59 @@ describe('Sorbet store mirror', () => {
     expect(document.writeSorbetStoreMirror).toHaveBeenCalledOnce();
     loop.stop();
   });
+
+  it('queues a trailing refresh when a caller arrives after an in-flight store read has started', async () => {
+    let releaseFirstRead!: () => void;
+    let markFirstReadStarted!: () => void;
+    const firstReadStarted = new Promise<void>((resolve) => {
+      markFirstReadStarted = resolve;
+    });
+    const firstReadGate = new Promise<void>((resolve) => {
+      releaseFirstRead = resolve;
+    });
+    let currentCredentialProvider = 'anthropic-v1';
+
+    openSorbetControl.mockImplementation(async () => {
+      const snapshot = currentCredentialProvider;
+      if (snapshot === 'anthropic-v1') {
+        markFirstReadStarted();
+        await firstReadGate;
+      }
+      return control({
+        credentials: {
+          list: vi.fn(async () => [{ providerId: snapshot, type: 'oauth' }]),
+        },
+      });
+    });
+
+    const published: Array<string | undefined> = [];
+    const document = {
+      writeSorbetStoreMirror: vi.fn(
+        async (_mid: MachineId, data: { credentials: Array<{ providerId: string }> }) => {
+          published.push(data.credentials[0]?.providerId);
+          return true;
+        }
+      ),
+    };
+    const loop = startSorbetStoreMirrorLoop({ document, machineId, dataDirectory });
+
+    const firstRefresh = loop.refresh();
+    await firstReadStarted;
+
+    // Mutate underlying store state while the first read is already in flight, then request refresh().
+    currentCredentialProvider = 'openai-v2';
+    let trailingSettled = false;
+    const trailingRefresh = loop.refresh().then(() => {
+      trailingSettled = true;
+    });
+
+    releaseFirstRead();
+    await firstRefresh;
+    await trailingRefresh;
+
+    expect(trailingSettled).toBe(true);
+    expect(openSorbetControl).toHaveBeenCalledTimes(2);
+    expect(published).toEqual(['anthropic-v1', 'openai-v2']);
+    loop.stop();
+  });
 });

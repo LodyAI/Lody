@@ -9,6 +9,7 @@ import {
   useLocation,
   useNavigate,
   useRouter,
+  useRouterState,
 } from '@tanstack/react-router';
 import { machineRpcKeys } from '@/lib/query-client';
 import { usePostHog } from '@/lib/posthog-context';
@@ -32,7 +33,11 @@ import { isMissingEmail } from '@lody/shared';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { ConvexProvider, useAuthClient } from '../providers/convex-provider';
 import type { RouterContext } from '../router';
-import { persistAuthToken, signOutWithoutRedirect } from '../lib/auth';
+import {
+  persistAuthToken,
+  signOutWithoutRedirect,
+  subscribeLocalAuthStateCleared,
+} from '../lib/auth';
 import { setLoginHintCookie } from '../lib/login-hint-cookie';
 import i18next from 'i18next';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
@@ -97,8 +102,17 @@ import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import { AuthenticatedConvexProvider } from '../providers/authenticated-convex-provider';
 import { InterfaceFontController } from '@/components/interface-font-controller';
-import { PlatformContext } from '@lody/platform/react';
+import { PlatformContext, useStoreValue } from '@lody/platform/react';
 import { isLocalAppPlatform, useAppCapability } from '@/lib/app-platform';
+import {
+  AppCompositionContext,
+  readLastLocalWorkspace,
+  localWorkspacesSupported,
+  resolveAppComposition,
+  signInRequestStore,
+  useIsLocalComposition,
+} from '@/lib/app-composition';
+import { readStoredAuthToken } from '@/lib/auth-bootstrap';
 import { getLocalPlatformProvider } from '../providers/local-platform-provider';
 import { LocalPlatformAuthProvider } from '../providers/local-platform-auth-provider';
 import { CloudPlatformProvider } from '../providers/cloud-platform-provider';
@@ -142,44 +156,70 @@ function MachineRpcQueryCacheGuard() {
   return null;
 }
 
+function useAppComposition() {
+  const signInRequested = useStoreValue(signInRequestStore) !== 'none';
+  const [desktopSignedIn, setDesktopSignedIn] = useState(
+    () => typeof window !== 'undefined' && window.__LODY_DESKTOP_SIGNED_IN__ === true
+  );
+  useEffect(() => subscribeLocalAuthStateCleared(() => setDesktopSignedIn(false)), []);
+  // The committed matches, not the pending location: the tree and the page it renders
+  // change in one step.
+  const pathname = useRouterState({
+    select: (state) => state.matches.at(-1)?.pathname ?? state.location.pathname,
+  });
+  if (isLocalAppPlatform()) return 'local';
+  if (!localWorkspacesSupported()) return 'cloud';
+  return resolveAppComposition({
+    pathname,
+    signedIn: readStoredAuthToken() !== null || desktopSignedIn,
+    signInRequested,
+    lastOpenedLocal: readLastLocalWorkspace() !== null,
+  });
+}
+
 function RootComponent() {
   const { authClient, queryClient, createE2eeRuntime, prepareE2eeCreation } =
     useRouter().options.context;
   useLayoutEffect(() => keepAppRootOffBodyTail(), []);
 
-  // Local (open-source) platform: same inner app shell, but the auth/Convex
-  // layers are replaced by static no-op contexts and the platform contract is
-  // provided instead. Cloud builds render unchanged (their PlatformProvider
-  // implementation lands later); the branch is build-time constant.
-  if (isLocalAppPlatform()) {
+  const composition = useAppComposition();
+
+  // Local workspaces: same inner app shell, but the auth/Convex layers are replaced by
+  // static no-op contexts. Opening the other kind of workspace remounts everything below,
+  // so within one tree the platform never changes.
+  if (composition === 'local') {
     return (
-      <QueryClientProvider client={queryClient}>
-        <MachineRpcQueryCacheGuard />
-        <PlatformContext.Provider value={getLocalPlatformProvider()}>
-          <LocalPlatformAuthProvider authClient={authClient}>
-            <RootApp />
-          </LocalPlatformAuthProvider>
-        </PlatformContext.Provider>
-      </QueryClientProvider>
+      <AppCompositionContext.Provider key="local" value="local">
+        <QueryClientProvider client={queryClient}>
+          <MachineRpcQueryCacheGuard />
+          <PlatformContext.Provider value={getLocalPlatformProvider()}>
+            <LocalPlatformAuthProvider authClient={authClient}>
+              <RootApp />
+            </LocalPlatformAuthProvider>
+          </PlatformContext.Provider>
+        </QueryClientProvider>
+      </AppCompositionContext.Provider>
     );
   }
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <MachineRpcQueryCacheGuard />
-      <ConvexProvider authClient={authClient}>
-        <StableSessionProvider>
-          <AuthenticatedConvexProvider>
-            <CloudPlatformProvider
-              createE2eeRuntime={createE2eeRuntime}
-              prepareE2eeCreation={prepareE2eeCreation}
-            >
-              <RootApp />
-            </CloudPlatformProvider>
-          </AuthenticatedConvexProvider>
-        </StableSessionProvider>
-      </ConvexProvider>
-    </QueryClientProvider>
+    <AppCompositionContext.Provider key="cloud" value="cloud">
+      <QueryClientProvider client={queryClient}>
+        <MachineRpcQueryCacheGuard />
+        <ConvexProvider authClient={authClient}>
+          <StableSessionProvider>
+            <AuthenticatedConvexProvider>
+              <CloudPlatformProvider
+                createE2eeRuntime={createE2eeRuntime}
+                prepareE2eeCreation={prepareE2eeCreation}
+              >
+                <RootApp />
+              </CloudPlatformProvider>
+            </AuthenticatedConvexProvider>
+          </StableSessionProvider>
+        </ConvexProvider>
+      </QueryClientProvider>
+    </AppCompositionContext.Provider>
   );
 }
 
@@ -217,6 +257,8 @@ function RootApp() {
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const isNativeApp = isNativeAppShell();
   const telemetryEnabled = useAppCapability('telemetry');
+  const cloudAccount = useAppCapability('cloudAccount');
+  const isLocalComposition = useIsLocalComposition();
   const setUser = useSetAtom(userAtom);
   const setAuthToken = useSetAtom(authTokenAtom);
   const currentUser = useMemo(() => {
@@ -243,24 +285,26 @@ function RootApp() {
   }, [isNativeApp]);
 
   useEffect(() => {
-    if (isPending || isRetrying || error || isOptimistic) {
+    if (!cloudAccount || isPending || isRetrying || error || isOptimistic) {
       return;
     }
     setLoginHintCookie(hasRawUser);
-  }, [error, hasRawUser, isOptimistic, isPending, isRetrying]);
+  }, [cloudAccount, error, hasRawUser, isOptimistic, isPending, isRetrying]);
 
   useEffect(() => {
     if (currentUser) {
       setUser(currentUser);
-      writeAuthBootstrapSnapshot(currentUser);
+      // The signed-in account's copy stays while a local workspace is open.
+      if (cloudAccount) writeAuthBootstrapSnapshot(currentUser);
       return;
     }
     if (!hasLocalToken || loginReplaced) {
       setUser(null);
     }
-  }, [currentUser, hasLocalToken, loginReplaced, setUser]);
+  }, [cloudAccount, currentUser, hasLocalToken, loginReplaced, setUser]);
 
   useEffect(() => {
+    if (!cloudAccount) return;
     const token = session?.session?.token ?? null;
     if (token) {
       setAuthToken(token);
@@ -270,7 +314,7 @@ function RootApp() {
     if (!hasLocalToken || loginReplaced) {
       setAuthToken(null);
     }
-  }, [hasLocalToken, loginReplaced, session?.session?.token, setAuthToken]);
+  }, [cloudAccount, hasLocalToken, loginReplaced, session?.session?.token, setAuthToken]);
 
   return (
     <LodyPostHogProvider>
@@ -307,7 +351,7 @@ function RootApp() {
                       </Suspense>
                     )}
                     <RootOutletBoundary />
-                    {isElectron && isLocalAppPlatform() && <TodayCompanionHost />}
+                    {isElectron && isLocalComposition && <TodayCompanionHost />}
                   </RuntimeProvider>
                 </ErrorBoundary>
                 {telemetryEnabled && !isElectron && <WebCookieConsentBanner />}

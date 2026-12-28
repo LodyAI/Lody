@@ -4,6 +4,7 @@ import {
 } from '@/lib/conversation-outline';
 import { memo } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import type { TurnIndexRow } from '@/lib/conversation-view';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
@@ -34,7 +35,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: '1.375',
     color: 'hsl(var(--muted-foreground) / 0.6)',
   },

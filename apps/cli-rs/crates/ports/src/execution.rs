@@ -234,7 +234,7 @@ pub struct AcpCapabilityRefreshOutcome {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpObservedSessionCapabilities {
     pub modes: Vec<AcpModeSummary>,
@@ -254,6 +254,14 @@ pub struct AcpObservedSessionCapabilities {
 }
 
 impl AcpObservedSessionCapabilities {
+    pub fn catalog_summary(&self) -> crate::data_plane::AcpCatalogSummary {
+        crate::data_plane::AcpCatalogSummary::from_parts(
+            !self.modes.is_empty(),
+            !self.models.is_empty(),
+            &self.config_options,
+        )
+    }
+
     pub fn into_refresh_outcome(self, cfg: &AgentConfigRecord) -> AcpCapabilityRefreshOutcome {
         AcpCapabilityRefreshOutcome {
             config_id: cfg.id.clone(),
@@ -450,10 +458,6 @@ pub trait ArtifactRegistryPort: Send + Sync {
         Err(PortError::capability_unavailable("acpLaunchResolver"))
     }
 
-    fn pi_extensions_supported(&self) -> bool {
-        false
-    }
-
     fn discover_pi_extensions(
         &self,
         _provider_env: Option<&BTreeMap<String, String>>,
@@ -555,6 +559,22 @@ pub struct AcpSessionStartupConfig {
     pub config_option_values: BTreeMap<String, Value>,
     #[serde(skip)]
     pub resolve_additional_directories: Option<AcpAdditionalDirectoriesResolver>,
+}
+
+impl AcpSessionStartupConfig {
+    pub fn requested_model_id(&self) -> Option<&str> {
+        self.model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config_option_values
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -810,6 +830,15 @@ pub enum AcpPromptBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
+}
+
+impl AcpPromptBlock {
+    /// Builds an `Image` block after healing `mime_type` from the Base64 magic prefix.
+    pub fn image_from_base64(data: impl Into<String>, declared_mime: Option<&str>) -> Self {
+        let data = data.into();
+        let mime_type = crate::SessionImageMime::heal_from_base64(&data, declared_mime);
+        Self::Image { data, mime_type }
+    }
 }
 
 pub trait AcpEventSink: Send + Sync {

@@ -4,7 +4,9 @@ use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use async_trait::async_trait;
 use lody_core::GenesisHash;
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use lody_ports::{
+    PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
+};
 use loro_repo_client::NamespaceConfig;
 use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,9 @@ pub const E2EE_REASON_PAIRING: &str = "pairing:";
 pub const E2EE_REASON_AWAITING_APPROVAL: &str = "awaiting_approval:";
 /// Canonical `E2eeState::PinRejected.reason` prefix for missing epoch keys (`awaiting_keys`).
 pub const E2EE_REASON_AWAITING_KEYS: &str = "awaiting_keys:";
+
+/// A scanned code identifies a verified incoming request. Review still requires explicit approval.
+pub const E2EE_PAIRING_SHOWN_BY_NEW_DEVICE: &str = "e2ee_pairing_shown_by_new_device";
 
 /// Typed V2 E2EE state projection carrying `epoch`, `wiped_reason`, and `upgrade_required`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +236,23 @@ pub struct ListedDeviceEntry {
     pub approved_at: Option<u64>,
 }
 
+/// Verified workspace member role read from a trusted local ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedWorkspaceRole {
+    Owner,
+    Admin,
+    Member,
+    Guest,
+}
+
+impl VerifiedWorkspaceRole {
+    /// Returns `true` for roles that may permanently delete any conversation in the workspace
+    /// without requiring access to the computer or project it ran on.
+    pub const fn is_admin(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
+    }
+}
+
 /// Verified desktop E2EE workspace access state from the local verified ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEncryptedWorkspaceState {
@@ -308,10 +330,16 @@ pub trait ClientE2eeEngine: Send + Sync {
     }
 
     /// Returns the effective [`WorkspaceSecurityMode`] for `workspace_id`,
-    /// defaulting to [`WorkspaceSecurityMode::Unknown`] when unpinned.
+    /// defaulting to [`WorkspaceSecurityMode::Unknown`] when unpinned. No server knows a local
+    /// workspace, so nobody could pin one: it is plaintext on this machine.
     fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
-        self.pinned_mode(workspace_id)
-            .unwrap_or(WorkspaceSecurityMode::Unknown)
+        self.pinned_mode(workspace_id).unwrap_or_else(|| {
+            if is_local_workspace_id(&workspace_id.0) {
+                WorkspaceSecurityMode::Plaintext
+            } else {
+                WorkspaceSecurityMode::Unknown
+            }
+        })
     }
 
     /// Asks the backend about a workspace this device has never opened and pins it when it is
@@ -375,6 +403,12 @@ pub trait ClientE2eeEngine: Send + Sync {
     ) -> PortResult<ClientReply> {
         Err(PortError::capability_unavailable("e2ee_engine"))
     }
+
+    /// Releases a single desktop reader lease acquired via `desktop_open`.
+    ///
+    /// Other reader leases on the same workspace stay active; background
+    /// `open_key_round` work is cancelled only when no readers remain.
+    fn release_desktop_reader(&self, _workspace_id: &WorkspaceId, _reader_owner: &str) {}
 
     /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,
     /// `e2eeInviteJoin`, `e2eeMachineOffer`, etc.) on the unified E2EE runtime.
@@ -475,6 +509,16 @@ pub trait ClientE2eeEngine: Send + Sync {
         _machine_id: &str,
     ) -> PortResult<DesktopEncryptedMachineSharing> {
         Err(PortError::capability_unavailable("e2ee_desktop_access"))
+    }
+
+    /// Returns this device's verified workspace role from the encrypted member ledger, or `None`
+    /// when the workspace is not encrypted, is locked, halted (`upgrade_required`), revoked,
+    /// sealing-held, missing current epoch keys, or the ledger cannot be verified.
+    async fn verified_encrypted_member_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> Option<VerifiedWorkspaceRole> {
+        None
     }
 }
 

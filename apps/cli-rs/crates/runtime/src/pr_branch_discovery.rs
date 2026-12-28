@@ -22,6 +22,7 @@ use crate::pr_poller_runner::{
     lifecycle_status_rank, record_poll_failure_cooldown, resolve_ambient_github_token,
 };
 use crate::project_ops;
+use crate::text::non_empty_str;
 use futures_util::stream::{self, StreamExt};
 use lody_app::{PortError, PortErrorKind, PortResult, SessionId, StorageLeaseMode, WorkspaceId};
 use lody_kernel::{
@@ -90,13 +91,6 @@ struct RepoContext {
     branch: String,
 }
 
-fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 fn norm_base(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
 }
@@ -152,31 +146,38 @@ fn extract_remote_from_obj(
 ) -> Option<(String, String, String)> {
     if let Some(rr) = obj.get("remoteRepo").and_then(Value::as_object)
         && let (Some(provider), Some(base_url), Some(repo_path)) = (
-            non_empty_trimmed(rr.get("provider")),
-            non_empty_trimmed(rr.get("baseUrl")),
-            non_empty_trimmed(rr.get("repoPath")),
+            non_empty_str(rr.get("provider")),
+            non_empty_str(rr.get("baseUrl")),
+            non_empty_str(rr.get("repoPath")),
         )
     {
         return Some((
             provider.to_ascii_lowercase(),
             base_url.trim_end_matches('/').to_owned(),
-            repo_path,
+            repo_path.to_owned(),
         ));
     }
     if kind_hint == Some("gitlab") {
         return None;
     }
-    non_empty_trimmed(obj.get("repoFullName"))
-        .or_else(|| non_empty_trimmed(obj.get("githubRepoFullName")))
-        .map(|repo| ("github".to_owned(), "https://github.com".to_owned(), repo))
+    non_empty_str(obj.get("repoFullName"))
+        .or_else(|| non_empty_str(obj.get("githubRepoFullName")))
+        .map(|repo| {
+            (
+                "github".to_owned(),
+                "https://github.com".to_owned(),
+                repo.to_owned(),
+            )
+        })
 }
 
 fn extract_local_project_id(fields: &serde_json::Map<String, Value>) -> Option<String> {
     fields
         .get("project")
         .and_then(Value::as_object)
-        .and_then(|p| non_empty_trimmed(p.get("localProjectId")))
-        .or_else(|| non_empty_trimmed(fields.get("localProjectId")))
+        .and_then(|p| non_empty_str(p.get("localProjectId")))
+        .or_else(|| non_empty_str(fields.get("localProjectId")))
+        .map(ToOwned::to_owned)
 }
 
 /// Extracts the fresh `(provider, base_url, repo_path, branch)` for a session or
@@ -193,14 +194,16 @@ fn extract_fresh_repo_context(
             .and_then(Value::as_object)
             .and_then(|m| m.get(mid))
             .and_then(Value::as_object)?;
-        let branch = non_empty_trimmed(member.get("branch"))?;
+        let branch = non_empty_str(member.get("branch"))?.to_owned();
         let src_obj = member.get("src").and_then(Value::as_object);
-        let src_kind = src_obj.and_then(|s| non_empty_trimmed(s.get("kind")));
-        let (provider, base_url, repo_path) = if src_kind.as_deref() == Some("github") {
-            let repo = src_obj.and_then(|s| non_empty_trimmed(s.get("repoFullName")))?;
+        let src_kind = src_obj.and_then(|s| non_empty_str(s.get("kind")));
+        let (provider, base_url, repo_path) = if src_kind == Some("github") {
+            let repo = src_obj
+                .and_then(|s| non_empty_str(s.get("repoFullName")))?
+                .to_owned();
             ("github".to_owned(), "https://github.com".to_owned(), repo)
         } else {
-            extract_remote_from_obj(member, src_kind.as_deref())?
+            extract_remote_from_obj(member, src_kind)?
         };
         return Some(RepoContext {
             provider,
@@ -209,14 +212,14 @@ fn extract_fresh_repo_context(
             branch,
         });
     }
-    let branch = non_empty_trimmed(fields.get("branchName"))?;
+    let branch = non_empty_str(fields.get("branchName"))?.to_owned();
     let project_obj = fields.get("project").and_then(Value::as_object);
     let project_kind = project_obj
-        .and_then(|p| non_empty_trimmed(p.get("kind")))
-        .or_else(|| non_empty_trimmed(fields.get("projectKind")));
+        .and_then(|p| non_empty_str(p.get("kind")))
+        .or_else(|| non_empty_str(fields.get("projectKind")));
     let remote = project_obj
-        .and_then(|p| extract_remote_from_obj(p, project_kind.as_deref()))
-        .or_else(|| extract_remote_from_obj(fields, project_kind.as_deref()))
+        .and_then(|p| extract_remote_from_obj(p, project_kind))
+        .or_else(|| extract_remote_from_obj(fields, project_kind))
         .or_else(|| local_project_remote.cloned())?;
     Some(RepoContext {
         provider: remote.0,

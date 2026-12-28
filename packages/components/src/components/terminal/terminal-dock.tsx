@@ -10,7 +10,7 @@ import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import * as stylex from '@stylexjs/stylex';
-import { control, space } from '@lody/ui/tokens/scales.stylex';
+import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { cn } from '@lody/views/lib/cn';
@@ -105,7 +105,7 @@ const styles = stylex.create({
       [DARK_SCOPE]: 'color-mix(in srgb, hsl(var(--foreground)) 6.5%, transparent)',
     },
     paddingInline: themeSpace[2],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: themeColors.mutedForeground,
   },
   tabStrip: {

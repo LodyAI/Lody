@@ -119,24 +119,33 @@ class AuthorizationOutputParser {
   constructor(
     private readonly isAuthorizationUrl: (url: URL) => boolean,
     private readonly acceptsAuthorizationCode: boolean,
-    private readonly requireUrlDelimiter = false
+    private readonly requireUrlDelimiter = true
   ) {}
 
-  push(chunk: string): ParsedBuiltinAuthorization | undefined {
-    this.output = `${this.output}${stripVTControlCharacters(chunk)}`.slice(
-      -MAX_AUTHENTICATION_OUTPUT_BUFFER
-    );
+  private emitParsed(requireDelimiter: boolean): ParsedBuiltinAuthorization | undefined {
     const authorization = parseAuthorization(
       this.isAuthorizationUrl,
       this.acceptsAuthorizationCode,
       this.output,
-      this.requireUrlDelimiter
+      requireDelimiter
     );
     if (!authorization) return undefined;
     const fingerprint = JSON.stringify(authorization);
     if (fingerprint === this.lastAuthorization) return undefined;
     this.lastAuthorization = fingerprint;
     return authorization;
+  }
+
+  push(chunk: string): ParsedBuiltinAuthorization | undefined {
+    this.output = `${this.output}${stripVTControlCharacters(chunk)}`.slice(
+      -MAX_AUTHENTICATION_OUTPUT_BUFFER
+    );
+    return this.emitParsed(this.requireUrlDelimiter);
+  }
+
+  /** Flush any trailing URL without a trailing delimiter when the stream closes. */
+  flush(): ParsedBuiltinAuthorization | undefined {
+    return this.emitParsed(false);
   }
 }
 
@@ -146,8 +155,7 @@ export class BuiltinAuthenticationOutputParser extends AuthorizationOutputParser
     super(
       (url) => isTrustedAuthorizationUrl(agentType, url),
       agentType === 'claude' || agentType === 'antigravity',
-      // agy prints a delimited URL, and the renderer opens the first reported link.
-      agentType === 'antigravity'
+      true
     );
   }
 }
@@ -160,6 +168,6 @@ export class BuiltinAuthenticationOutputParser extends AuthorizationOutputParser
  */
 export class AcpAgentAuthorizationOutputParser extends AuthorizationOutputParser {
   constructor() {
-    super(isLikelyAuthorizationUrl, false);
+    super(isLikelyAuthorizationUrl, false, true);
   }
 }

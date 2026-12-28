@@ -120,7 +120,7 @@ export function ProjectDefaultMcpView({
           : null;
 
   return (
-    <>
+    <div {...stylex.props(styles.root)}>
       <p {...stylex.props(styles.note)}>
         {customized
           ? t(
@@ -198,7 +198,7 @@ export function ProjectDefaultMcpView({
         })}
       </CompactSection>
       {manageAction ? <div {...stylex.props(styles.actions)}>{manageAction}</div> : null}
-    </>
+    </div>
   );
 }
 
@@ -270,11 +270,12 @@ export function ProjectDefaultMcpTab({
 }
 
 const styles = stylex.create({
+  root: { display: 'flex', flexDirection: 'column', gap: space[3], minWidth: 0 },
   inline: { display: 'inline-flex', alignItems: 'center', gap: space[2] },
   note: {
     margin: 0,
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   error: { color: colors.destructive },

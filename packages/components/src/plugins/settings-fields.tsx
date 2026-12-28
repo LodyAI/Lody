@@ -1,3 +1,4 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import {
   createContext,
   useContext,
@@ -120,8 +121,6 @@ export function PluginSecretEditorProvider({ children }: { children: ReactNode }
 // Keep password inputs outside the plugin's DOM and React event ancestry.
 function SecretEditorDialog({ request, close }: { request: SecretRequest; close: () => void }) {
   const { t } = useTranslation();
-  const [busy, setBusy] = useState(false),
-    [error, setError] = useState(false);
   useEffect(() => {
     if (request.signal.aborted) {
       close();
@@ -134,36 +133,38 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !busy) close();
+        if (!open) close();
       }}
     >
       <Dialog.Content>
         <Dialog.Title>{request.label}</Dialog.Title>
         <form
           {...stylex.props(styles.dialogForm)}
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault();
             const form = e.currentTarget;
-            setBusy(true);
-            setError(false);
-            try {
-              request.signal.throwIfAborted();
-              await request.save(String(new FormData(form).get('value')));
-              form.reset();
-              close();
-            } catch {
-              setError(true);
-            } finally {
-              setBusy(false);
-            }
+            const value = String(new FormData(form).get('value'));
+            form.reset();
+            close();
+            void runConfirmedAction(
+              t,
+              async () => {
+                // Its plugin page is gone; there is no field left to save.
+                if (request.signal.aborted) return;
+                await request.save(value);
+              },
+              {
+                pendingTitle: t('common.saving'),
+                failureTitle: t('common.saveNamedFailed', { name: request.label }),
+              }
+            );
           }}
         >
           <Field label={request.label}>
             <Input name="value" type="password" autoComplete="new-password" required />
           </Field>
-          {error ? <FormMessage tone="error">{t('settings.plugins.failed')}</FormMessage> : null}
           <div>
-            <Button type="submit" variant="primary" disabled={busy}>
+            <Button type="submit" variant="primary">
               {t('common.save')}
             </Button>
           </div>

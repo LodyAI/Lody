@@ -28,6 +28,31 @@ test('mobile local builds select both Convex interfaces and Worker without shari
   assert.notEqual(overridden.STORAGE_SUFFIX, config.STORAGE_SUFFIX);
 });
 
+test('split self-host keeps machine pairing and attachments on the Worker and isolates Streams data', () => {
+  const stack = {
+    CONVEX_URL: 'https://rpc.test',
+    CONVEX_SITE_URL: 'https://auth.test',
+    CF_WORKER_URL: 'https://worker.test',
+  };
+  const shared = resolveBackendConfig('', stack);
+  const file = 'LODY_MOBILE_STREAMS_URL=https://Streams.test:443/';
+  const split = resolveBackendConfig(file, stack);
+  assert.equal(split.CF_WORKER_URL, stack.CF_WORKER_URL);
+  assert.equal(split.LODY_MOBILE_STREAMS_URL, 'https://streams.test');
+  assert.notEqual(split.STORAGE_SUFFIX, shared.STORAGE_SUFFIX);
+  for (const value of ['', stack.CF_WORKER_URL]) {
+    assert.deepEqual(
+      resolveBackendConfig(file, { ...stack, LODY_MOBILE_STREAMS_URL: value }),
+      shared
+    );
+  }
+  assert.throws(() => resolveBackendConfig(file, {}), /self-host/);
+  assert.throws(
+    () => resolveBackendConfig('', { ...stack, LODY_MOBILE_STREAMS_URL: 'http://streams.test' }),
+    /Invalid LODY_MOBILE_STREAMS_URL/
+  );
+});
+
 test('invalid configured endpoints fail the build instead of silently sending credentials to production', () => {
   for (const value of [
     'http://localhost:3211',

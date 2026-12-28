@@ -6,7 +6,7 @@ use lody_app::{
 };
 use lody_entry::{
     DaemonRunMetadata, DispatchPlan, LocalDaemonOptions, OneShotAction, execute_offline_oneshot,
-    parse_cli_args, serve_local_daemon_with_options,
+    parse_cli_args, serve_local_daemon,
 };
 use lody_ports::MachineId;
 use serde_json::{Value, json};
@@ -51,6 +51,12 @@ impl ApplicationService for PairingService {
                     PortError::new(PortErrorKind::Conflict, "e2ee_binding_conflict")
                         .with_source(std::io::Error::other(SYNTHETIC_SECRET)),
                 );
+            }
+            Some("not-authenticated") => {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "e2ee_not_authenticated",
+                ));
             }
             Some("invalid-response") => {
                 return Ok(json!({
@@ -155,7 +161,7 @@ async fn electron_pairing_contract_over_the_daemons_control_socket() {
         let data = data.clone();
         let shutdown = shutdown.clone();
         async move {
-            serve_local_daemon_with_options(
+            serve_local_daemon(
                 &data,
                 &home,
                 "lody-oss",
@@ -263,6 +269,12 @@ async fn electron_pairing_contract_over_the_daemons_control_socket() {
             pairing_request("prepare", "known-error"),
             503,
             json!({ "ok": false, "error": "e2ee_binding_conflict" }),
+        ),
+        (
+            PAIR_PATH,
+            pairing_request("activate", "not-authenticated"),
+            503,
+            json!({ "ok": false, "error": "e2ee_account_unavailable" }),
         ),
         (
             PAIR_PATH,

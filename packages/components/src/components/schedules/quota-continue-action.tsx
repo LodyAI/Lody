@@ -2,7 +2,7 @@ import { memo, useContext } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { BatteryCharging, Check, Loader2 } from 'lucide-react';
+import { BatteryCharging, Check } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
@@ -96,7 +96,7 @@ function SessionLimitContinueOwner({
     return null;
   return (
     <SessionLimitContinueRow
-      state={continuation.busy ? 'pending' : continuation.recoveryEnabled ? 'enabled' : 'idle'}
+      state={continuation.recoveryEnabled ? 'enabled' : 'idle'}
       onEnable={() => continuation.setTweak('recoverCapacity', true)}
     />
   );
@@ -106,12 +106,12 @@ export function SessionLimitContinueRow({
   state,
   onEnable,
 }: {
-  state: 'idle' | 'pending' | 'enabled';
+  state: 'idle' | 'enabled';
   onEnable: () => void;
 }) {
   const { t } = useTranslation();
   const enabled = state === 'enabled';
-  const Icon = enabled ? Check : state === 'pending' ? Loader2 : BatteryCharging;
+  const Icon = enabled ? Check : BatteryCharging;
   return (
     <div {...stylex.props(styles.row)}>
       <Icon size={14} aria-hidden="true" />
@@ -127,13 +127,7 @@ export function SessionLimitContinueRow({
             )}
       </span>
       {!enabled && (
-        <Button
-          variant="secondary"
-          size="small"
-          shape="pill"
-          disabled={state === 'pending'}
-          onClick={onEnable}
-        >
+        <Button variant="secondary" size="small" shape="pill" onClick={onEnable}>
           {t('sessions.continuation.failureEnable', 'Enable automatic recovery')}
         </Button>
       )}

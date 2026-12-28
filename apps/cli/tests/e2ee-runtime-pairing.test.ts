@@ -69,6 +69,7 @@ import { makeDesktopLocalPairing } from '../../electron/src/main/services/e2ee-l
 import {
   activateAndPromoteCliE2eeWorkspaceLegacy,
   activateCliE2eeWorkspaceLegacy,
+  cliE2eeIdentityDirectory,
   loadCliE2eeMachineBootstrapLegacy,
   openCliE2eePairingRuntimeLegacy,
   openCliE2eeWorkspaceLegacy,
@@ -102,6 +103,7 @@ import {
   materialTransport,
 } from './e2ee-runtime-helpers';
 import { createTestCloudPort } from './test-cloud-port';
+import { describePairedWorkspaceFailure } from '../src/commands/start-auth-recovery';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -122,6 +124,58 @@ vi.mock('@lody/loro-streams-rpc', async (importOriginal) => {
 reuseRuntimeKeyPairs();
 
 describe('machine E2EE local runtime', () => {
+  it('distinguishes Rust-only pairing from missing TS originals without initializing custody', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-bootstrap-'));
+    vi.stubEnv('LODY_DATA_DIR', directory);
+    try {
+      const root = cliE2eeIdentityDirectory('account', 'workspace');
+      await fs.mkdir(root, { recursive: true, mode: 0o700 });
+      const load = (machine = 'machine') =>
+        loadCliE2eeMachineBootstrapLegacy('account/workspace', machine);
+      await expect(load()).rejects.toThrow('e2ee_pairing_required');
+      const genesisHash = '01'.repeat(32);
+      const routing = JSON.stringify({
+        accountId: 'account',
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        genesisHash,
+        deviceId: '02'.repeat(32),
+        deploymentUrl: 'https://localhost',
+        signature: '03'.repeat(96),
+      });
+      await fs.writeFile(join(root, 'remote-bootstrap.json'), routing);
+      await expect(load()).rejects.toThrow('e2ee_pairing_required');
+
+      await fs.writeFile(join(root, 'runtime-state.json'), 'opaque Rust state');
+      await expect(load('other')).rejects.toThrow('e2ee_binding_conflict');
+      const diagnostic = await load().catch(describePairedWorkspaceFailure);
+      expect(diagnostic).toContain('e2ee_incompatible_pairing');
+      expect(diagnostic).toContain('Rust CLI');
+      expect(diagnostic).toContain('start --paired-workspace');
+      expect(diagnostic).not.toContain(root);
+      expect(await readFile(join(root, 'runtime-state.json'), 'utf8')).toBe('opaque Rust state');
+      expect(await readFile(join(root, 'remote-bootstrap.json'), 'utf8')).toBe(routing);
+      await expect(fs.stat(join(root, 'activation.json'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+
+      await fs.writeFile(
+        join(root, 'activation.json'),
+        JSON.stringify({ genesisHash, signingPublicKey: '04'.repeat(32) })
+      );
+      await expect(load()).rejects.toThrow('e2ee_pairing_required');
+      await expect(fs.stat(join(root, 'custody'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await fs.writeFile(join(root, 'activation.json'), 'malformed-private-input');
+      const invalid = await load().catch(describePairedWorkspaceFailure);
+      expect(invalid).toContain('e2ee_bootstrap_failed');
+      expect(invalid).not.toContain('malformed-private-input');
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('refuses archival while another scoped native owner holds the identity lease', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-reset-busy-'));
     vi.stubEnv('LODY_DATA_DIR', directory);

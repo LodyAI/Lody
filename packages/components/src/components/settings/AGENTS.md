@@ -13,9 +13,7 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
 
 - Desktop overlay close is `absolute` on the RIGHT pane only (equal `top`/`right`
   inset); the pane's in-scroll `padding-right` keeps chrome off that column.
-- Scope desktop settings history by open overlay and workspace visit.
-  Reject machine selections from stale visits; resolve automatic selections in
-  place. See [settings links and desktop history](README.md#settings-links-and-desktop-history).
+- Scope history by overlay and workspace visit; follow [Settings history](README.md#settings-links-and-desktop-history).
 - Settings style in StyleX from `surface.ts`/`compact-layout.tsx`. The desktop pane
   header names every page; a page hands it actions and a one-line lead through
   `settings-page-header.tsx`, never its own title. Groups are flat in `settingsFlat`
@@ -39,7 +37,8 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   GitLab switches are device preferences scoped by user, workspace and machine.
   The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
-  a nested project window (header, page tabs) — never inline the editor beside the list.
+  an in-pane drill-down view (`SettingsPageBreadcrumb` and page tabs) — never
+  inline the editor beside the list and never stack a dialog over the Settings modal.
   Mobile keeps the previous stacked list. Local-project deletion reuses
   `useRemoveLocalProject` directly, without a confirmation overlay.
   Follow the parent removal contract.

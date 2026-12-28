@@ -8,10 +8,16 @@ public/docs-search.json
 public/docs-search-*.json
 public/llms.txt
 public/llms-full.txt
+public/zh/llms.txt
+public/ja/llms.txt
+public/ko/llms.txt
+public/docs/
+public/blog/
 public/rss.xml
 public/rss-*.xml
 lib/blog-reading-time.generated.ts
 lib/docs-faq.generated.ts
+lib/page-lastmod.generated.ts
 lib/views-i18n.generated.ts
 
 # Local review recordings / stills — never commit

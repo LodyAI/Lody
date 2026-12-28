@@ -25,6 +25,12 @@ import {
   type WorkspaceBundleControlResponse,
 } from '../workspace-bundle-control';
 import {
+  LOCAL_WORKSPACE_CONTROL_PATH,
+  LocalWorkspaceControlResponseSchema,
+  type LocalWorkspaceControlRequest,
+  type LocalWorkspaceControlResponse,
+} from '../local-workspaces';
+import {
   LOCAL_SESSION_INBOX_DELIVER_PATH,
   SessionInboxDeliverResponseSchema,
   type SessionInboxDeliverRequest,
@@ -251,6 +257,10 @@ export type LocalControlClientService = {
     message: WorkspaceBundleControlRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<WorkspaceBundleControlResponse, IpcError>;
+  localWorkspaceControl: (
+    message: LocalWorkspaceControlRequest,
+    options?: LocalIpcRequestOptions
+  ) => Effect.Effect<LocalWorkspaceControlResponse, IpcError>;
   sessionControl: (
     message: LocalSessionControlRequest,
     options?: LocalSessionControlRequestOptions
@@ -1160,6 +1170,19 @@ function makeControlClient(
           parseJsonBody<WorkspaceBundleControlResponse>(
             WorkspaceBundleControlResponseSchema,
             (status) => `Invalid workspace bundle response (HTTP ${status})`
+          )(response, payload)
+      ),
+    localWorkspaceControl: (message, requestOptions) =>
+      Effect.flatMap(
+        post(
+          LOCAL_WORKSPACE_CONTROL_PATH,
+          message,
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
+        ),
+        ({ response, payload }) =>
+          parseJsonBody<LocalWorkspaceControlResponse>(
+            LocalWorkspaceControlResponseSchema,
+            (status) => `Invalid local workspace response (HTTP ${status})`
           )(response, payload)
       ),
     automationControl: (message, requestOptions) =>

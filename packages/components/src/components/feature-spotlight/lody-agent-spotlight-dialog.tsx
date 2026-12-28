@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
@@ -7,9 +7,10 @@ import {
   Boxes,
   ChevronsUpDown,
   Globe,
-  HardDrive,
   KeyRound,
   MonitorSmartphone,
+  Pause,
+  Play,
   ShieldCheck,
   type LucideIcon,
 } from 'lucide-react';
@@ -97,7 +98,6 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
   const [modelKey, setModelKey] = useState<'opus' | 'gpt'>('opus');
   const [effort, setEffort] = useState<'low' | 'medium' | 'high' | 'xhigh'>('high');
   const [autonomy, setAutonomy] = useState<Autonomy>('ask');
-  const [sandbox, setSandbox] = useState<'read' | 'write' | 'off'>('write');
   const [plugins, setPlugins] = useState({
     codemode: true,
     github: true,
@@ -105,15 +105,21 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
     suggestions: false,
   });
   const [interacted, setInteracted] = useState(false);
+  const [manualPaused, setManualPaused] = useState<boolean | null>(null);
   const [cycle, setCycle] = useState(0);
+  const navScrollerRef = useRef<HTMLDivElement | null>(null);
+  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const autonomyButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const activeDevice = STAGE_DEVICES.find((item) => item.id === deviceId) ?? STAGE_DEVICES[0];
   const tabsSelection = useSlidingSelection(tab);
-  const effectivePaused = paused || interacted;
+  const autoPausedByMotion = Boolean(reducedMotion) && manualPaused !== false;
+  const isUserPaused = manualPaused ?? (interacted || autoPausedByMotion);
+  const effectivePaused = paused || isUserPaused;
   const stageTransition = reducedMotion ? { duration: 0 } : STAGE_TRANSITION;
 
   useEffect(() => {
-    if (effectivePaused || reducedMotion) return undefined;
+    if (effectivePaused) return undefined;
 
     const timers: number[] = [];
     const at = (ms: number, fn: () => void) => {
@@ -139,17 +145,16 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
     at(6800, () => {
       setTab('permissions');
       setAutonomy('ask');
-      setSandbox('write');
     });
     at(7700, () => setAutonomy('smart'));
-    at(8500, () => setSandbox('read'));
+    at(8500, () => setAutonomy('auto'));
 
     at(10200, () => setCycle((value) => value + 1));
 
     return () => {
       for (const id of timers) window.clearTimeout(id);
     };
-  }, [cycle, effectivePaused, reducedMotion]);
+  }, [cycle, effectivePaused]);
 
   const navItems: { id: StageTab; label: string; icon: LucideIcon }[] = [
     { id: 'providers', label: t('harness.nav.providers', 'Providers'), icon: KeyRound },
@@ -164,51 +169,123 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
       ? { provider: ANTHROPIC_PROVIDER, name: 'Claude Opus 4.6' }
       : { provider: OPENAI_PROVIDER, name: 'GPT-5.4' };
 
+  const activeTabIndex = navItems.findIndex((item) => item.id === tab);
+  useEffect(() => {
+    const nav = navScrollerRef.current;
+    const tabEl = activeTabIndex >= 0 ? tabButtonRefs.current[activeTabIndex] : null;
+    if (!nav || !tabEl || nav.scrollWidth <= nav.clientWidth) return;
+    const start = tabEl.offsetLeft;
+    const end = start + tabEl.offsetWidth;
+    if (start < nav.scrollLeft) {
+      nav.scrollLeft = start;
+    } else if (end > nav.scrollLeft + nav.clientWidth) {
+      nav.scrollLeft = end - nav.clientWidth;
+    }
+  }, [activeTabIndex]);
+
+  const handleTabKeyDown = (index: number, event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (index + 1) % navItems.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex = (index - 1 + navItems.length) % navItems.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = navItems.length - 1;
+    }
+    if (nextIndex !== null) {
+      event.preventDefault();
+      const targetTab = navItems[nextIndex];
+      if (targetTab) {
+        setInteracted(true);
+        setTab(targetTab.id);
+        tabButtonRefs.current[nextIndex]?.focus();
+      }
+    }
+  };
+
+  const pauseLabel = isUserPaused
+    ? t('spotlight.lodyAgent.playPreview', 'Play preview')
+    : t('spotlight.lodyAgent.pausePreview', 'Pause preview');
+
   return (
     <div {...stylex.props(styles.sheet)}>
       <header {...stylex.props(styles.header)}>
         <h3 {...stylex.props(styles.headerTitle)}>Lody Agent</h3>
-        <button
-          type="button"
-          {...stylex.props(styles.switcher)}
-          onClick={() => {
-            setInteracted(true);
-            setDeviceId((current) => (current === 'mac' ? 'server' : 'mac'));
-          }}
-        >
-          <span {...stylex.props(styles.switcherGlyph)}>
-            <DeviceGlyph kind={activeDevice.kind} size={14} />
-            <span {...stylex.props(styles.dotCorner)}>
-              <StatusDot status="live" />
+        <div {...stylex.props(styles.headerActions)}>
+          <button
+            type="button"
+            {...stylex.props(styles.pauseBtn)}
+            aria-label={pauseLabel}
+            title={pauseLabel}
+            aria-pressed={isUserPaused}
+            onClick={() => {
+              if (isUserPaused) {
+                setInteracted(false);
+                setManualPaused(false);
+              } else {
+                setManualPaused(true);
+              }
+            }}
+          >
+            {isUserPaused ? <Play size={12} /> : <Pause size={12} />}
+          </button>
+          <button
+            type="button"
+            {...stylex.props(styles.switcher)}
+            onClick={() => {
+              setInteracted(true);
+              setDeviceId((current) => (current === 'mac' ? 'server' : 'mac'));
+            }}
+          >
+            <span {...stylex.props(styles.switcherGlyph)}>
+              <DeviceGlyph kind={activeDevice.kind} size={14} />
+              <span {...stylex.props(styles.dotCorner)}>
+                <StatusDot status="live" />
+              </span>
             </span>
-          </span>
-          <AnimatePresence mode="popLayout" initial={false}>
-            <motion.span
-              key={activeDevice.id}
-              initial={{ opacity: 0, y: 5 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -5 }}
-              transition={stageTransition}
-            >
-              {activeDevice.name}
-            </motion.span>
-          </AnimatePresence>
-          <ChevronsUpDown size={12} {...stylex.props(styles.switcherChev)} />
-        </button>
+            <AnimatePresence mode="popLayout" initial={false}>
+              <motion.span
+                key={activeDevice.id}
+                initial={reducedMotion ? false : { opacity: 0, y: 5 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reducedMotion ? undefined : { opacity: 0, y: -5 }}
+                transition={stageTransition}
+              >
+                {activeDevice.name}
+              </motion.span>
+            </AnimatePresence>
+            <ChevronsUpDown size={12} {...stylex.props(styles.switcherChev)} />
+          </button>
+        </div>
       </header>
 
-      <nav {...stylex.props(styles.nav)} aria-label="Lody Agent">
-        <div {...stylex.props(styles.tabs)} ref={tabsSelection.containerRef}>
+      <div ref={navScrollerRef} {...stylex.props(styles.nav)}>
+        <div
+          {...stylex.props(styles.tabs)}
+          ref={tabsSelection.containerRef}
+          role="tablist"
+          aria-label={t('harness.nav.ariaLabel', 'Lody Agent')}
+        >
           <SelectionIndicator box={tabsSelection.box} animate={tabsSelection.animate} radius={7} />
-          {navItems.map((item) => {
+          {navItems.map((item, index) => {
             const Icon = item.icon;
             const active = tab === item.id;
+            const setSlideRef = tabsSelection.register(item.id);
             return (
               <button
                 key={item.id}
-                ref={tabsSelection.register(item.id)}
+                ref={(node) => {
+                  tabButtonRefs.current[index] = node;
+                  setSlideRef(node);
+                }}
                 type="button"
+                role="tab"
+                aria-selected={active}
+                tabIndex={active ? 0 : -1}
                 {...stylex.props(styles.navItem, active && styles.navItemActive)}
+                onKeyDown={(event) => handleTabKeyDown(index, event)}
                 onClick={() => {
                   setInteracted(true);
                   setTab(item.id);
@@ -220,7 +297,7 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
             );
           })}
         </div>
-      </nav>
+      </div>
 
       <div {...stylex.props(styles.panelHost)}>
         <AnimatePresence initial={false}>
@@ -258,7 +335,8 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                   styles.ruled,
                   openaiPhase === 'connected' && styles.provConnected
                 )}
-                onClick={() => {
+                onClick={(event) => {
+                  if ((event.target as HTMLElement).closest('button')) return;
                   setInteracted(true);
                   setOpenaiPhase((current) => (current === 'connected' ? 'idle' : 'connected'));
                 }}
@@ -271,9 +349,9 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                       {openaiPhase === 'connected' ? (
                         <motion.span
                           {...stylex.props(styles.tagOk)}
-                          initial={{ opacity: 0, scale: 0.94 }}
+                          initial={reducedMotion ? false : { opacity: 0, scale: 0.94 }}
                           animate={{ opacity: 1, scale: 1 }}
-                          exit={{ opacity: 0, scale: 0.94 }}
+                          exit={reducedMotion ? undefined : { opacity: 0, scale: 0.94 }}
                           transition={stageTransition}
                         >
                           <DrawnCheck size={10} />
@@ -284,16 +362,24 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                   </div>
                   <div {...stylex.props(styles.provSub)}>
                     {openaiPhase === 'connected'
-                      ? t('spotlight.lodyAgent.subOpenai', 'ChatGPT subscription')
+                      ? `${t('spotlight.lodyAgent.subOpenai', 'ChatGPT subscription')} · ${t('harness.providers.modelsCountMany', '{{count}} models', { count: 3 })}`
                       : t('spotlight.lodyAgent.oauthOrKey', 'Sign-in or API key')}
                   </div>
                 </div>
-                {openaiPhase === 'connected' ? (
-                  <span {...stylex.props(styles.provCount)}>
-                    {t('harness.providers.modelsCountMany', '{{count}} models', { count: 3 })}
-                  </span>
-                ) : openaiPhase === 'connecting' ? (
+                {openaiPhase === 'connecting' ? (
                   <Spinner size={14} />
+                ) : openaiPhase === 'connected' ? (
+                  <Button
+                    size="small"
+                    variant="ghost"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setInteracted(true);
+                      setOpenaiPhase('idle');
+                    }}
+                  >
+                    {t('harness.providers.disconnect', 'Disconnect')}
+                  </Button>
                 ) : (
                   <Button
                     size="small"
@@ -403,8 +489,8 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                 role="radiogroup"
                 aria-label={t('harness.permissions.autonomy', 'Autonomy')}
               >
-                {(
-                  [
+                {(() => {
+                  const autonomyItems = [
                     {
                       id: 'ask' as const,
                       title: t('harness.permissions.askTitle', 'Ask first'),
@@ -420,70 +506,77 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                       title: t('harness.permissions.autoTitle', 'Full access'),
                       caption: t('spotlight.lodyAgent.autoShort', 'Unrestricted host execution'),
                     },
-                  ] as const
-                ).map((item) => {
-                  const active = autonomy === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      {...stylex.props(styles.autoCard, active && styles.autoCardActive)}
-                      onClick={() => {
+                  ] as const;
+
+                  const handleAutonomyKeyDown = (
+                    index: number,
+                    event: ReactKeyboardEvent<HTMLButtonElement>
+                  ) => {
+                    let nextIndex: number | null = null;
+                    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+                      nextIndex = (index + 1) % autonomyItems.length;
+                    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+                      nextIndex = (index - 1 + autonomyItems.length) % autonomyItems.length;
+                    } else if (event.key === 'Home') {
+                      nextIndex = 0;
+                    } else if (event.key === 'End') {
+                      nextIndex = autonomyItems.length - 1;
+                    }
+                    if (nextIndex !== null) {
+                      event.preventDefault();
+                      const nextItem = autonomyItems[nextIndex];
+                      if (nextItem) {
                         setInteracted(true);
-                        setAutonomy(item.id);
-                      }}
-                    >
-                      {active ? (
-                        <span {...stylex.props(styles.autoRing)} aria-hidden="true" />
-                      ) : null}
-                      <AutonomyBars level={item.id} active={active} />
-                      <b {...stylex.props(styles.autoTitle)}>{item.title}</b>
-                      <span {...stylex.props(styles.autoCaption)}>{item.caption}</span>
-                    </button>
-                  );
-                })}
+                        setAutonomy(nextItem.id);
+                        autonomyButtonRefs.current[nextIndex]?.focus();
+                      }
+                    }
+                  };
+
+                  return autonomyItems.map((item, index) => {
+                    const active = autonomy === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        ref={(node) => {
+                          autonomyButtonRefs.current[index] = node;
+                        }}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        tabIndex={active ? 0 : -1}
+                        {...stylex.props(styles.autoCard, active && styles.autoCardActive)}
+                        onKeyDown={(event) => handleAutonomyKeyDown(index, event)}
+                        onClick={() => {
+                          setInteracted(true);
+                          setAutonomy(item.id);
+                        }}
+                      >
+                        {active ? (
+                          <span {...stylex.props(styles.autoRing)} aria-hidden="true" />
+                        ) : null}
+                        <AutonomyBars level={item.id} active={active} />
+                        <b {...stylex.props(styles.autoTitle)}>{item.title}</b>
+                        <span {...stylex.props(styles.autoCaption)}>{item.caption}</span>
+                      </button>
+                    );
+                  });
+                })()}
               </div>
 
-              <div {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.settingRow)}>
-                  <div {...stylex.props(styles.settingTitle)}>
-                    <HardDrive size={13} {...stylex.props(styles.settingGlyph)} />
-                    <span>{t('harness.permissions.fileAccess', 'File access')}</span>
+              {autonomy !== 'auto' ? (
+                <div {...stylex.props(styles.card)}>
+                  <div {...stylex.props(styles.settingRow)}>
+                    <div {...stylex.props(styles.settingTitle)}>
+                      <Globe size={13} {...stylex.props(styles.settingGlyph)} />
+                      <span>{t('harness.permissions.network', 'Network')}</span>
+                    </div>
+                    <span {...stylex.props(styles.provCount)}>
+                      {t('harness.permissions.networkOpen', 'Open')}
+                    </span>
                   </div>
-                  <Segmented
-                    size="sm"
-                    label={t('harness.permissions.fileAccess', 'File access')}
-                    value={sandbox}
-                    onChange={(next) => {
-                      setInteracted(true);
-                      setSandbox(next);
-                    }}
-                    options={[
-                      {
-                        id: 'read',
-                        label: t('harness.permissions.fileReadOnly', 'Read only'),
-                      },
-                      {
-                        id: 'write',
-                        label: t('harness.permissions.fileReadWrite', 'Read & write'),
-                      },
-                      { id: 'off', label: t('harness.permissions.fileOff', 'Off') },
-                    ]}
-                  />
                 </div>
-
-                <div {...stylex.props(styles.settingRow, styles.ruled)}>
-                  <div {...stylex.props(styles.settingTitle)}>
-                    <Globe size={13} {...stylex.props(styles.settingGlyph)} />
-                    <span>{t('harness.permissions.network', 'Network')}</span>
-                  </div>
-                  <span {...stylex.props(styles.provCount)}>
-                    {t('harness.permissions.networkOpen', 'Open')}
-                  </span>
-                </div>
-              </div>
+              ) : null}
             </motion.div>
           ) : null}
 
@@ -554,6 +647,7 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                 <button
                   key={device.id}
                   type="button"
+                  aria-pressed={device.id === deviceId}
                   {...stylex.props(
                     styles.miniCard,
                     device.id === deviceId && styles.autoCardActive

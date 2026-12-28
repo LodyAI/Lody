@@ -5,7 +5,7 @@ import { encryptedRoostReplicaDbName } from '../lib/roost-replica/db-names';
 import { ClientPluginHostProvider } from '../plugins/client-host-provider';
 import { subscribeAttachmentWorkspaceMode } from '@/lib/attachment-workspace-access';
 import { subscribeE2eeLedgerChanges } from './e2ee-runtime-notifications';
-import { onIpcEvent } from '@/lib/electron-ipc-client';
+import { getElectronIpcBridgeOverride, onIpcEvent } from '@/lib/electron-ipc-client';
 import { desktopWindowId } from '@/lib/desktop-window';
 import {
   e2eeAccessLoss,
@@ -91,7 +91,7 @@ import { reportWorkspaceCloseFailure } from './workspace-close-diagnostics';
 import { resolveCloudPlatformRuntimePolicy } from './cloud-platform-runtime-policy';
 import type { EagerSyncSurface } from './background-sync-coordinator';
 import { resolveEffectiveWorkspaceId } from './resolve-effective-workspace-id';
-import { getLocalWorkspaceSlug, useImplicitLocalWorkspace } from './local-platform-provider';
+import { getLocalWorkspaceSlug, useLocalWorkspace } from './local-platform-provider';
 import { getAppWindowLocation } from '@/lib/app-location';
 import { isTodayWindow, isWarmWindow } from '@/lib/desktop-window';
 import { markTodayWindowBoot } from '@/lib/today/today-window-boot-timeline';
@@ -366,13 +366,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // and transport restarts must preserve unsent drafts.
   }, [setRunConfigDraftAccount, updateChatLandingRunConfigDraft]);
   const telemetryEnabled = platform.capabilities.has('telemetry');
-  const implicitLocalWorkspace = useImplicitLocalWorkspace();
+  const localWorkspace = useLocalWorkspace(routeWorkspaceSlug);
   // Start the local Repo and metadata sync while the spare still has no route.
   // A matching claim keeps these effect keys unchanged and retains the runtime.
   const workspaceSlug =
     routeWorkspaceSlug ??
-    (isLocalPlatform && isWarmWindow() && implicitLocalWorkspace
-      ? getLocalWorkspaceSlug(implicitLocalWorkspace)
+    (isLocalPlatform && isWarmWindow() && localWorkspace
+      ? getLocalWorkspaceSlug(localWorkspace)
       : null);
   const { ready: localAgentRuntimeReady } = resolveCloudPlatformRuntimePolicy({
     electron: isElectronRenderer(),
@@ -482,7 +482,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const knownEncrypted = localEncryptedEvidence || listedEncrypted;
   const effectiveWorkspaceId = isLocalPlatform
     ? workspaceSlug
-      ? ((implicitLocalWorkspace?.id as WorkspaceId | undefined) ?? null)
+      ? ((localWorkspace?.id as WorkspaceId | undefined) ?? null)
       : null
     : requiresAdmission
       ? (workspaceId ??
@@ -1451,8 +1451,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             // encrypted content opens. Never fall back to a workspace-only cache.
             retainEncryptedLocalIdentity(localIdentity);
             removalScope = { ...localIdentity, windowId: desktopWindowId() };
+            const appServerOwnsStreams = getElectronIpcBridgeOverride()?.appServerStreams === true;
             const prefetchedStreamsToken =
-              nativeHasUsableKey && typeof native.contentStreamsToken === 'function'
+              !appServerOwnsStreams &&
+              nativeHasUsableKey &&
+              typeof native.contentStreamsToken === 'function'
                 ? native.contentStreamsToken(effectiveWorkspaceId).catch((error: unknown) => {
                     const lost = e2eeAccessLoss(error);
                     if (lost) handleMemberRemoval(lost);
@@ -1591,6 +1594,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           workspaceSlug,
           workspaceId: effectiveWorkspaceId,
           apiBaseUrl: API_BASE_URL,
+          getWorkspaceRole: () => {
+            const workspacesState = platform.workspaces?.state.get();
+            if (workspacesState?.status !== 'ready') return null;
+            return (
+              workspacesState.workspaces.find((ws) => ws.id === effectiveWorkspaceId)?.role ?? null
+            );
+          },
           ...(!isLocalPlatform &&
           !encryptedAccess &&
           platform.capabilities.has('teamSharing') &&

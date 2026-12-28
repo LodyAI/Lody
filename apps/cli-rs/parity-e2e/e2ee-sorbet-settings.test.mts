@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -71,30 +72,39 @@ test(
             caps.sorbetHostSettingsRemote,
             caps.sorbetPluginsRemote,
           ],
-          [2, 3, 5, 1]
+          [2, 3, 4, 1]
         );
         assert.equal(caps.sorbetRemoteRpc, undefined);
-        const room = {
-          scope: 'flock-doc' as const,
-          flockDocId: `${rig.workspaceId}:mf:${machineId}`,
-        };
-        await dp.join(rig.workspaceId, 'sorbet-setup', room);
-        const flock = new Flock('sorbet-setup');
-        flock.set(['agentConfig', configId], {
-          id: configId,
-          machineId,
-          cliType: 'builtin',
-          agentType: 'sorbet',
-          name: 'Sorbet',
-          env: {},
-        });
-        dp.sendUpdate(rig.workspaceId, 'sorbet-setup', room, {
-          kind: 'flock-json',
-          bundle: flock.exportJson(),
-        });
       } finally {
         await dp.close();
       }
+      await journeyDeps.waitFor(async () => {
+        const saved = await journeyDeps.udsRequest(run, '/machine-rpc', {
+          method: 'POST',
+          control: true,
+          body: {
+            workspaceId: rig.workspaceId,
+            machineId,
+            method: 'machine/agent-config',
+            params: {
+              action: 'save',
+              operationId: randomUUID(),
+              expectedRevision: null,
+              config: {
+                id: configId,
+                machineId,
+                cliType: 'builtin',
+                agentType: 'sorbet',
+                name: 'Sorbet',
+                env: {},
+              },
+            },
+          },
+        });
+        return saved.status === 200 && saved.data?.ok && saved.data.result?.outcome?.ok
+          ? saved.data
+          : null;
+      });
 
       const provider = {
         name: nameCanary,

@@ -15,6 +15,7 @@ import type { Delivery } from '../storage/ledger';
 import { automationIdentity, type AutomationLedger } from '../storage/ledger';
 import { pullRequestCheckpointId } from '../sources/pull-requests';
 import { DELIVERY_EVENT_TYPE } from './delivery';
+import { CompactIdleBoundarySchema } from '../compact-idle-boundary';
 
 export const isQuotaRecoveryReceipt = (receipt: AutomationReceipt): boolean =>
   receipt.event.type === 'provider.quota.exhausted' &&
@@ -90,6 +91,7 @@ export function internalPolicy({ rule, event }: Delivery): AutomationContinuatio
     case 'compact-idle': {
       const { contextTokens, cacheTtlMs, leadTimeMs } = handler.options;
       const context = event.data.context;
+      const idleBoundary = CompactIdleBoundarySchema.safeParse(event.data.idleBoundary);
       if (
         typeof contextTokens !== 'number' ||
         typeof cacheTtlMs !== 'number' ||
@@ -102,7 +104,8 @@ export function internalPolicy({ rule, event }: Delivery): AutomationContinuatio
         Array.isArray(context) ||
         typeof context.used !== 'number' ||
         context.used < contextTokens ||
-        typeof event.data.turnId !== 'string'
+        typeof event.data.turnId !== 'string' ||
+        !idleBoundary.success
       )
         return [];
       // Prefer the agent-reported cache deadline (Sorbet usage metadata) over
@@ -130,6 +133,7 @@ export function internalPolicy({ rule, event }: Delivery): AutomationContinuatio
               sessionId,
               idleTurnId: event.data.turnId,
               expiresAt,
+              idleBoundary: idleBoundary.data,
             },
           },
         },

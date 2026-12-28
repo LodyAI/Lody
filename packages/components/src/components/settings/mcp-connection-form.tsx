@@ -30,7 +30,13 @@ import { CollapsibleSection, Field, FormMessage, Section } from './form-primitiv
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 
 const styles = stylex.create({
-  list: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: space[1.5] },
+  list: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: space[1.5],
+    width: '100%',
+  },
   listRow: { display: 'flex', alignItems: 'center', gap: space[1.5], width: '100%' },
   keyValueRow: {
     display: 'grid',
@@ -44,7 +50,7 @@ const styles = stylex.create({
 
 type KeyValueDraft = { key: string; value: string };
 
-type McpConnectionFormDraft = {
+export type McpConnectionFormDraft = {
   name: string;
   description: string;
   transport: McpTransport;
@@ -199,6 +205,7 @@ export function mcpEditorAccess(
 
 export function McpConnectionForm({
   initialEntry,
+  initialDraft,
   initialDefaultEnabled,
   defaultMachineName,
   defaultDisabled = false,
@@ -213,6 +220,8 @@ export function McpConnectionForm({
   machineFirst = false,
 }: {
   initialEntry?: WorkspaceMcpServerMeta;
+  /** What was typed before a failed save; `initialEntry` stays the saved baseline. */
+  initialDraft?: McpConnectionFormDraft;
   /** Overrides `initialEntry.enabledByDefault` when editing defaults for a specific machine. */
   initialDefaultEnabled?: boolean;
   /** When set, labels the default switch as applying to this machine. */
@@ -221,7 +230,7 @@ export function McpConnectionForm({
   defaultDisabled?: boolean;
   submitting?: boolean;
   error?: string;
-  onSubmit: (value: McpConnectionFormValue) => void | Promise<void>;
+  onSubmit: (value: McpConnectionFormValue, draft: McpConnectionFormDraft) => void | Promise<void>;
   onCancel: () => void;
   className?: string;
   xstyle?: stylex.StyleXStyles;
@@ -255,8 +264,8 @@ export function McpConnectionForm({
           interpolation: { escapeValue: false },
         })
       : undefined;
-  const [draft, setDraft] = useState(() =>
-    createMcpConnectionFormDraft(initialEntry, initialDefaultEnabled)
+  const [draft, setDraft] = useState(
+    () => initialDraft ?? createMcpConnectionFormDraft(initialEntry, initialDefaultEnabled)
   );
   const setTransport = (transport: McpTransport) => {
     setDraft((current) => ({
@@ -286,7 +295,7 @@ export function McpConnectionForm({
       }
       return;
     }
-    void onSubmit(buildMcpConnectionFormValue(draft, initialEntry));
+    void onSubmit(buildMcpConnectionFormValue(draft, initialEntry), draft);
   };
   const isStdio = draft.transport === 'stdio';
   const dirty =
@@ -625,7 +634,7 @@ function StringListEditor({
             placeholder={placeholder}
             autoComplete="off"
             spellCheck={false}
-            className={stylex.props(styles.grow).className}
+            xstyle={styles.grow}
             onChange={(event) =>
               onChange(
                 values.map((item, itemIndex) => (itemIndex === index ? event.target.value : item))

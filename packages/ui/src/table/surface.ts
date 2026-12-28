@@ -314,8 +314,8 @@ export const tableSurface = stylex.create({
    * stated here — the padding stays the Button's own, because two classes
    * claiming one property from two `stylex.create` calls have no settled order.
    */
-  pagerPageSmall: { minWidth: button.heightSmall },
-  pagerPageMedium: { minWidth: button.heightMedium },
+  pagerPageSmall: { minWidth: button.heightSmall, fontVariantNumeric: 'tabular-nums' },
+  pagerPageMedium: { minWidth: button.heightMedium, fontVariantNumeric: 'tabular-nums' },
   /**
    * The pages that are not listed. It is a square the size of the buttons
    * beside it — it reads the button's own height for that, because "as tall as

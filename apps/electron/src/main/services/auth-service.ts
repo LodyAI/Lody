@@ -3,6 +3,7 @@ import { authClient, offlineAuthIdentity } from '../auth'
 import { captureElectronMainException } from '../posthog-error-reporting'
 import { DesktopLogin, DesktopLoginFailure } from './desktop-login'
 import { isLocalPlatform, desktopInstallationProfile } from '../platform'
+import { localWorkspacesAvailable } from '../app-server-cutover-switch'
 import {
   decodeBetterAuthActiveOrganization,
   decodeBetterAuthOrganizations,
@@ -356,6 +357,48 @@ function readResponseErrorStatus(response: unknown): number | null {
 // resolved session and either a clean empty body or an auth-shaped rejection.
 // 5xx/status-0 error bodies are NOT definitive — the server (or the path to
 // it) is broken, which must not be conflated with being logged out.
+const SIGNED_OUT_RESPONSE = {
+  data: null,
+  error: { status: 401, code: 'UNAUTHORIZED', message: 'Not signed in' }
+}
+
+function readStoredSessionCookieState(): 'present' | 'absent' | 'unreadable' {
+  try {
+    return readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) !== null
+      ? 'present'
+      : 'absent'
+  } catch {
+    return 'unreadable'
+  }
+}
+
+/**
+ * Nobody signed in, so there is nothing to ask the server. An app with local workspaces
+ * promises no contact with it before that.
+ */
+function signedOutLocally(options: unknown): boolean {
+  if (!localWorkspacesAvailable() || readBearerTokenFromInput(options)) return false
+  // Unreadable storage is no proof of being signed out.
+  return readStoredSessionCookieState() === 'absent'
+}
+
+/**
+ * Whether Electron main holds a stored cloud auth session at window creation time.
+ * Shares `readStoredSessionCookieState()` with `signedOutLocally()` so a cleared cookie
+ * never contradicts main's signed-out short-circuit; falls back to `offlineAuthIdentity`
+ * only when reading the cookie store throws.
+ */
+export function hasStoredDesktopAuthSession(): boolean {
+  if (isLocalPlatform()) return false
+  const cookieState = readStoredSessionCookieState()
+  if (cookieState !== 'unreadable') return cookieState === 'present'
+  try {
+    return offlineAuthIdentity.exists()
+  } catch {
+    return false
+  }
+}
+
 function isDefinitiveUnauthenticatedResponse(response: unknown): boolean {
   if (hasResolvedSession(response)) {
     return false
@@ -968,6 +1011,10 @@ export class AuthService {
     parsedOptions: SessionQueryOptions | undefined,
     signal: AbortSignal
   ) {
+    if (signedOutLocally(options)) {
+      if (generation === this.authGeneration) this.commitDefinitiveRejection()
+      return { data: null, error: null }
+    }
     const answerRevision = this.sessionAnswerRevision
     const onLateResult = (late: unknown) => {
       let cookie: string | null = null
@@ -1088,6 +1135,7 @@ export class AuthService {
   }
 
   async listOrganizations(options?: unknown) {
+    if (signedOutLocally(options)) return SIGNED_OUT_RESPONSE
     const sessionToken = await this.getSessionToken(options)
     const response = await authClient.organization.list(withAuthorization({}, sessionToken))
     return sanitizeOrganizationsResponse('electron.main.listOrganizations', response)
@@ -1097,6 +1145,7 @@ export class AuthService {
     options?: unknown,
     query?: { organizationId?: string; organizationSlug?: string }
   ) {
+    if (signedOutLocally(options)) return SIGNED_OUT_RESPONSE
     if (query) {
       const token = await this.getSessionToken(options)
       const response = await authClient.organization.getFullOrganization(
@@ -1251,7 +1300,10 @@ export class AuthService {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        const response = await authClient.crossDomain.oneTimeToken.verify({ token })
+        const response = await authClient.$fetch('/cross-domain/one-time-token/verify', {
+          method: 'POST',
+          body: { token }
+        })
         const sessionToken = readSessionTokenFromResponse(response)
         if (sessionToken) {
           console.info('[Auth] One-time token verified, hydrating session with bearer token')

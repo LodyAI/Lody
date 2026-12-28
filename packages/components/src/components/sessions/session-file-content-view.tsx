@@ -264,8 +264,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   toolbarActions: {
@@ -372,7 +372,7 @@ const styles = stylex.create({
     borderTopColor: 'hsl(var(--border) / 0.5)',
     backgroundColor: 'hsl(var(--background))',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -423,7 +423,7 @@ const styles = stylex.create({
     backgroundColor: 'rgb(245 158 11 / 0.1)',
     paddingBlock: '4px',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: {
       default: '#92400e',
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':

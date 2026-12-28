@@ -71,7 +71,6 @@ import {
   type AgentConfigSubmitPayload,
 } from '@/components/settings/agent-config-dialog';
 import { useAgentEditor } from '@/components/settings/use-agent-editor';
-import { machineAgentErrorMessage } from '@/lib/machine-agent-control';
 import { labelForAgent } from '@/components/settings/provider-row';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { ProviderSetupRow } from '@/components/settings/provider-setup-row';
@@ -641,9 +640,7 @@ export function ProvidersScreenView({
 
         <Button
           type="button"
-          variant={
-            lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'
-          }
+          variant={configs.length + setups.length > 0 || lodyAgentEnabled ? 'secondary' : 'primary'}
           size="large"
           disabled={noLocalMachine}
           onClick={() => onAdd()}
@@ -775,6 +772,7 @@ function AgentShowcase({
             type="button"
             variant="ghost"
             shape="pill"
+            disabled={disabled}
             aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
@@ -859,6 +857,13 @@ export function ProvidersScreen({
     (_machine: MachineViewMeta, mode: AgentConfigDialogMode) => setDialogMode(mode),
     []
   );
+  const dialogModeRef = useRef(dialogMode);
+  dialogModeRef.current = dialogMode;
+  const reopenDialog = (mode: AgentConfigDialogMode) => {
+    if (dialogModeRef.current) return false;
+    setDialogMode(mode);
+    return true;
+  };
   const { openEditor, reviewDialog } = useAgentEditor(showEditDialog);
 
   const [testStatuses, setTestStatuses] = useState<Record<string, ProviderTestStatus>>({});
@@ -867,7 +872,6 @@ export function ProvidersScreen({
   const testRunsRef = useRef(createProviderTestRunRegistry());
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<AgentConfigMeta | null>(null);
-  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     const availableIds = new Set([
@@ -1263,16 +1267,10 @@ export function ProvidersScreen({
           duration_ms: analytics.durationSince(startedAtMs),
           retryable: true,
         });
-        toast.error(
-          dialogMode.kind === 'create'
-            ? t('agents.createConfigError', 'Failed to create configuration')
-            : t('agents.updateConfigError', 'Failed to update configuration'),
-          { description: machineAgentErrorMessage(error, t) }
-        );
         throw error;
       }
     },
-    [analytics, clearFailureReason, dialogMode, invalidateTestRun, localMachineId, t, submitConfig]
+    [analytics, clearFailureReason, dialogMode, invalidateTestRun, localMachineId, submitConfig]
   );
 
   const handleRetrySetup = useCallback(
@@ -1344,13 +1342,13 @@ export function ProvidersScreen({
 
   const handleConfirmDelete = async () => {
     if (!pendingDelete) return;
+    setPendingDelete(null);
     const startedAtMs = analytics.now();
     analytics.capture('onboarding/operation_started', {
       step: 'providers',
       operation: 'agent_config_delete',
     });
     try {
-      setDeleting(true);
       invalidateTestRun(pendingDelete.id);
       await deleteConfig(pendingDelete.id);
       clearFailureReason(pendingDelete.id);
@@ -1358,7 +1356,6 @@ export function ProvidersScreen({
         const { [pendingDelete.id]: _, ...rest } = prev;
         return rest;
       });
-      setPendingDelete(null);
       analytics.capture('onboarding/operation_succeeded', {
         step: 'providers',
         operation: 'agent_config_delete',
@@ -1376,8 +1373,6 @@ export function ProvidersScreen({
       toast.error(t('agents.deleteConfigError', 'Failed to delete configuration'), {
         description: error instanceof Error ? error.message : String(error),
       });
-    } finally {
-      setDeleting(false);
     }
   };
 
@@ -1463,6 +1458,7 @@ export function ProvidersScreen({
           mode={dialogMode}
           machine={localMachine}
           onSubmit={handleDialogSubmit}
+          onReopen={reopenDialog}
           onRefreshCapabilities={refreshCapabilities}
           onScanPiExtensions={
             runtime
@@ -1494,17 +1490,13 @@ export function ProvidersScreen({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={deleting}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
-              disabled={deleting}
               onClick={() => {
                 void handleConfirmDelete();
               }}
               variant="destructive"
             >
-              {deleting && <Spinner size="small" />}
               {t('common.delete', 'Delete')}
             </Button>
           </AlertDialog.Footer>

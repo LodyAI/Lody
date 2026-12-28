@@ -1,5 +1,5 @@
 import { localeCode, localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
-import { SITE_URL, absolutePageUrl, isBlogGuideSource, mdxSlug } from './site-url.mjs';
+import { SITE_URL, absolutePageUrl, isBlogGuideSource, mdxSlug, pageHref } from './site-url.mjs';
 import { blogReadingMinutes } from './blog-reading-time.generated';
 
 export type BlogLocale = SiteLocale;
@@ -14,7 +14,6 @@ type BlogFrontmatter = {
   imageAlt?: string;
   tag?: string;
   featured?: boolean;
-  aiWritten?: boolean;
   draft?: boolean;
 };
 
@@ -86,7 +85,6 @@ export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntr
         description: entry.description,
         tag: entry.tag,
         featured: entry.featured,
-        aiWritten: entry.aiWritten,
         draft: entry.draft,
         locale,
         slug,
@@ -94,7 +92,7 @@ export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntr
         image: normalizeImagePath(entry.image),
         imageAlt: entry.imageAlt,
         readingMinutes: blogReadingMinutes[locale]?.[slug],
-        url: localizeSitePath(`/blog/${slug}`, locale),
+        url: pageHref(localizeSitePath(`/blog/${slug}`, locale)),
         docPath: entry.info.path,
       };
     })

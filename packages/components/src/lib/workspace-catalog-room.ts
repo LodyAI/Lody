@@ -1,9 +1,5 @@
 import {
   applyWorkspaceFlockRowEvents,
-  getAllWorkspaceBotConnections,
-  getAllWorkspaceBotRequests,
-  getAllWorkspaceBotTriggers,
-  getAllWorkspaceBotWorkItems,
   getProjectMcpDefaults,
   getWorkspaceFlockDocId,
   getWorkspaceMemberGitIdentities,
@@ -15,10 +11,6 @@ import {
   listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
-  type BotCollabRequestDoc,
-  type BotConnectionDoc,
-  type BotTriggerDoc,
-  type BotWorkItemDoc,
   type MemberGitIdentityPreference,
   type MemoryRepoDoc,
   type PinSection,
@@ -34,26 +26,23 @@ import type { WorkspaceRuntime } from '@/atoms/runtime';
 /**
  * The workspace document's catalogs, as one snapshot.
  *
- * MCP servers, Agent Roles and Project groups are separate row families of the SAME Flock
- * document, so they are read through one room rather than one room each: a
- * second room would open the same document, join the same Loro room, and keep a
- * second copy of the same row map for a list of a few dozen entries.
+ * MCP servers, Agent Roles, Project groups, Pin sections, slim Bots, and
+ * Memory repo metadata are low-churn row families of `{workspaceId}:wf:workspace`,
+ * so they are read through one shared room rather than one room each.
+ *
+ * Heavy or high-churn Bot data lives outside `{workspaceId}:wf:workspace`:
+ * - WorkItems -> lazy per-Bot Flock (`bot-flock-rooms.ts`)
+ * - Collab requests -> dedicated `{workspaceId}:br` Flock (`bot-flock-rooms.ts`)
+ * - Custom Bot avatars -> lazy `{workspaceId}:ba` Flock (`bot-flock-rooms.ts`)
+ * - Triggers & connections -> host SQLite via `session/bot-triggers` daemon RPC
  */
 export type WorkspaceCatalogSnapshot = {
   servers: WorkspaceMcpServerMeta[];
   roles: AgentRole[];
-  /** First-class Bots in this workspace (primary and specialist). */
+  /** First-class Bots in this workspace (primary and specialist, without inline avatar blobs). */
   bots: WorkspaceBot[];
   /** First-party Lody Memory repositories in this workspace. */
   memoryRepos: MemoryRepoDoc[];
-  /** Bot-owned WorkItems keyed by `botId -> workItemId`. */
-  botWorkItemsByBotId: Readonly<Record<string, Readonly<Record<string, BotWorkItemDoc>>>>;
-  /** Bot-owned trigger projections keyed by `botId -> triggerId`. */
-  botTriggersByBotId: Readonly<Record<string, Readonly<Record<string, BotTriggerDoc>>>>;
-  /** Bot-owned persistent connector connection projections keyed by `botId -> connectionId`. */
-  botConnectionsByBotId: Readonly<Record<string, Readonly<Record<string, BotConnectionDoc>>>>;
-  /** Cross-member Bot collaboration requests keyed by `toBotId -> requestId`. */
-  botRequestsByBotId: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>;
   /** Multi-repository Project groups, sorted by name. */
   projects: WorkspaceProject[];
   /** User pin sections in display order. */
@@ -82,10 +71,6 @@ export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   roles: Object.freeze([]) as unknown as AgentRole[],
   bots: Object.freeze([]) as unknown as WorkspaceBot[],
   memoryRepos: Object.freeze([]) as unknown as MemoryRepoDoc[],
-  botWorkItemsByBotId: Object.freeze({}),
-  botTriggersByBotId: Object.freeze({}),
-  botConnectionsByBotId: Object.freeze({}),
-  botRequestsByBotId: Object.freeze({}),
   projects: Object.freeze([]) as unknown as WorkspaceProject[],
   pinSections: Object.freeze([]) as unknown as PinSection[],
   projectMcpDefaults: Object.freeze({}),
@@ -118,57 +103,37 @@ const ROOMS = new WeakMap<WorkspaceRuntime, SharedCatalogRoom>();
 /**
  * Synchronously peeks an already-opened workspace catalog snapshot so freshly
  * mounted composers/landings do not wait an extra effect commit before submit
- * controls become ready.
+ * can resolve default MCP servers and project preferences.
  */
 export function peekWorkspaceCatalog(
-  runtime: WorkspaceRuntime | null | undefined
-): WorkspaceCatalogSnapshot | undefined {
-  if (!runtime) return undefined;
-  return ROOMS.get(runtime)?.snapshot;
+  runtime: WorkspaceRuntime | null
+): WorkspaceCatalogSnapshot | null {
+  if (!runtime) return null;
+  return ROOMS.get(runtime)?.snapshot ?? null;
 }
 
-/**
- * Keep the previous array when a family's contents did not move.
- *
- * The two families share a document, so every Role write re-lists the MCP
- * servers as well. Handing out a fresh `servers` identity for that would
- * invalidate the MCP selection memos on an edit they have nothing to do with
- * (and vice versa). Rows are identity-stable across
- * `applyWorkspaceFlockRowEvents`, so element identity is the whole comparison.
- */
+const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
 const reuseUnchanged = <T>(previous: T[], next: T[]): T[] =>
-  previous.length === next.length && previous.every((item, index) => item === next[index])
+  previous.length === next.length && previous.every((entry, i) => sameJson(entry, next[i]))
     ? previous
     : next;
 
-/** The same, for the project-default family: keyed rows, identity-stable values. */
 const reuseUnchangedRecord = <T>(
   previous: Readonly<Record<string, T>>,
   next: Record<string, T>
 ): Readonly<Record<string, T>> => {
-  const previousKeys = Object.keys(previous);
-  return previousKeys.length === Object.keys(next).length &&
-    previousKeys.every((key) => previous[key] === next[key])
-    ? previous
-    : next;
-};
-
-/** The same, for nested per-Bot maps (`botId -> itemId -> value`). */
-const reuseUnchangedNestedRecord = <T>(
-  previous: Readonly<Record<string, Readonly<Record<string, T>>>>,
-  next: Record<string, Record<string, T>>
-): Readonly<Record<string, Readonly<Record<string, T>>>> => {
+  const prevKeys = Object.keys(previous);
   const nextKeys = Object.keys(next);
-  let allSame = nextKeys.length === Object.keys(previous).length;
-  const stabilized: Record<string, Readonly<Record<string, T>>> = {};
-  for (const outerKey of nextKeys) {
-    const prevInner = previous[outerKey];
-    const nextInner = next[outerKey]!;
-    const reused = prevInner ? reuseUnchangedRecord(prevInner, nextInner) : nextInner;
-    stabilized[outerKey] = reused;
-    if (reused !== prevInner) allSame = false;
+  if (
+    prevKeys.length === nextKeys.length &&
+    nextKeys.every(
+      (key) => Object.prototype.hasOwnProperty.call(previous, key) && sameJson(previous[key], next[key])
+    )
+  ) {
+    return previous;
   }
-  return allSame ? previous : stabilized;
+  return next;
 };
 
 function emit(room: SharedCatalogRoom, snapshot: WorkspaceCatalogSnapshot): void {
@@ -186,22 +151,6 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   const roles = reuseUnchanged(previous.roles, listWorkspaceAgentRoles(rows));
   const bots = reuseUnchanged(previous.bots, listWorkspaceBots(rows));
   const memoryRepos = reuseUnchanged(previous.memoryRepos, listWorkspaceMemoryRepos(rows));
-  const botWorkItemsByBotId = reuseUnchangedNestedRecord(
-    previous.botWorkItemsByBotId,
-    getAllWorkspaceBotWorkItems(rows)
-  );
-  const botTriggersByBotId = reuseUnchangedNestedRecord(
-    previous.botTriggersByBotId,
-    getAllWorkspaceBotTriggers(rows)
-  );
-  const botConnectionsByBotId = reuseUnchangedNestedRecord(
-    previous.botConnectionsByBotId,
-    getAllWorkspaceBotConnections(rows)
-  );
-  const botRequestsByBotId = reuseUnchangedNestedRecord(
-    previous.botRequestsByBotId,
-    getAllWorkspaceBotRequests(rows)
-  );
   const projects = reuseUnchanged(previous.projects, listWorkspaceProjects(rows));
   const pinSections = reuseUnchanged(previous.pinSections, listWorkspacePinSections(rows));
   const projectMcpDefaults = reuseUnchangedRecord(
@@ -217,10 +166,6 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     roles === previous.roles &&
     bots === previous.bots &&
     memoryRepos === previous.memoryRepos &&
-    botWorkItemsByBotId === previous.botWorkItemsByBotId &&
-    botTriggersByBotId === previous.botTriggersByBotId &&
-    botConnectionsByBotId === previous.botConnectionsByBotId &&
-    botRequestsByBotId === previous.botRequestsByBotId &&
     projects === previous.projects &&
     pinSections === previous.pinSections &&
     projectMcpDefaults === previous.projectMcpDefaults &&
@@ -235,10 +180,6 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     roles,
     bots,
     memoryRepos,
-    botWorkItemsByBotId,
-    botTriggersByBotId,
-    botConnectionsByBotId,
-    botRequestsByBotId,
     projects,
     pinSections,
     projectMcpDefaults,

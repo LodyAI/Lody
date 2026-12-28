@@ -107,8 +107,11 @@ before main can terminate. Quit diagnostics name phases, never credentials or ca
   electron-updater's `DebUpdater`: its `spawnSync` freezes the main process for
   the whole polkit prompt, which no JS-side timeout can interrupt. Spawn
   asynchronously, quit only after a zero exit, and treat a signalled installer
-  as a failure rather than the success `spawnSync` reports. AppImage needs no
-  privileged helper and stays on electron-updater.
+  as a failure rather than the success `spawnSync` reports. On success, arm
+  `relaunch-intent.ts` with the active channel's installed `/opt/<productName>/<executableName>`
+  binary when executable (falling back to default relaunch only if absent) so
+  updates started outside `/opt/` launch the newly installed build. AppImage
+  needs no privileged helper and stays on electron-updater.
 - A downloaded package outlives a failed check or install. While
   `downloadedFile` is set, `recordError` keeps `phase: 'downloaded'`; dropping
   to `error` hides the sidebar banner and the About install button, which are
@@ -160,3 +163,5 @@ Content frames at most four epochs ahead or from an unknown current-epoch author
 `e2ee-iroh.mts` lives with its workspace entry and follows [these rules](../../../../../packages/iroh-native/AGENTS.md).
 
 Machine sharing (`packages/e2ee-machine-sharing`) passive inspection uses existing entries only (never `openWorkspace`/`readMachineSharing`); counts are diagnostic. Policy errors stay scoped; invalidate sharing before exposing changed heads/counts while unchanged ingest keeps freshness; narrow methods keep secrets in main ([policy](../../../../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md)).
+
+[Device replacement](../../../../../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#desktop-host) requires verified revocation, matching account/genesis/membership and verified admission. Drain before switching custody and approval atomically.

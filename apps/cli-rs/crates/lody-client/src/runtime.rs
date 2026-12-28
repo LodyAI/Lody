@@ -9,7 +9,7 @@ use crate::auth::LodyAuthTokenProvider;
 use crate::catalog_sync::{CatalogSyncHub, WorkspaceCatalogCoordinator};
 use crate::commands;
 use crate::doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
-use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine, VerifiedNamespaceEncryption};
+use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine};
 use crate::e2ee_runtime::LoroE2eeRuntimeEngine;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
@@ -18,7 +18,7 @@ use crate::port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, WorkspaceRolePolicy,
 };
-use crate::rooms::lody_workspace_routes;
+use crate::rooms::workspace_remote_config;
 use crate::session_sync::{SessionSyncHub, WorkspaceSessionCoordinator};
 use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerProfile, StreamsSyncUrl};
@@ -28,13 +28,13 @@ use lody_mobile_projection::{
 };
 use lody_ports::{
     ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId,
-    WorkspaceSecurityMode,
+    WorkspaceSecurityMode, is_local_workspace_id,
 };
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, RemoteConfig};
+use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use loro_repo_client::{Namespace, RepoClient};
 use parking_lot::{Mutex, RwLock};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Weak};
 use tokio::sync::broadcast;
 
 /// Canonical remote ID used by `loro-repo-engine` and `lody-client`.
@@ -124,6 +124,15 @@ pub(crate) enum WorkspaceEvictionReason {
     Revoked,
 }
 
+/// Cached plaintext Streams RPC token scoped to one [`LodyClientRuntime`] instance.
+#[derive(Clone)]
+pub(crate) struct CachedPlaintextRpcToken {
+    pub(crate) token: zeroize::Zeroizing<String>,
+    pub(crate) gateway_base_url: String,
+    pub(crate) bucket_id: String,
+    pub(crate) expires_at_ms: u64,
+}
+
 /// Shared handles for idempotent, reentrancy-safe workspace eviction (`REQ-SYNC-07`).
 #[derive(Clone)]
 struct WorkspaceEvictionHandles {
@@ -133,6 +142,7 @@ struct WorkspaceEvictionHandles {
     session_sync: Arc<SessionSyncHub>,
     state: Arc<Mutex<RuntimePhase>>,
     plain_reads: Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
+    plaintext_rpc_tokens: Arc<Mutex<BTreeMap<WorkspaceId, CachedPlaintextRpcToken>>>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
 }
 
@@ -188,6 +198,7 @@ impl WorkspaceEvictionHandles {
             }
         }
         let _removed_policy = self.role_policies.write().remove(workspace_id);
+        let _removed_plain_rpc_token = self.plaintext_rpc_tokens.lock().remove(workspace_id);
 
         if reason == WorkspaceEvictionReason::Revoked
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -235,9 +246,10 @@ impl WorkspaceEvictionHandles {
 pub struct LodyClientRuntime {
     pub(crate) plain_reads:
         Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
+    pub(crate) plaintext_rpc_tokens: Arc<Mutex<BTreeMap<WorkspaceId, CachedPlaintextRpcToken>>>,
     pub(crate) mobile_cursor_key: std::sync::OnceLock<zeroize::Zeroizing<[u8; 32]>>,
     repo_client: Arc<RepoClient>,
-    control_backend: Arc<dyn LodyControlBackend>,
+    control_backend: RwLock<Arc<dyn LodyControlBackend>>,
     host_bridge: Arc<dyn ClientHostBridge>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<dyn ClockPort>,
@@ -251,8 +263,9 @@ pub struct LodyClientRuntime {
     state: Arc<Mutex<RuntimePhase>>,
     provider_auth_flows: ProviderAuthFlows,
     local_edits: broadcast::Sender<(WorkspaceId, DataPlaneRoom)>,
-    /// Callers start together; the first one connects the workspace for all of them.
-    connecting: tokio::sync::Mutex<()>,
+    /// Per-workspace locks so concurrent callers for the same workspace share one connect while
+    /// different workspaces connect concurrently.
+    connecting: Mutex<HashMap<WorkspaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 const LOCAL_EDITS_CAPACITY: usize = 256;
@@ -303,6 +316,7 @@ impl LodyClientRuntime {
             Arc::clone(&default_role_policy),
         ));
         let plain_reads = Arc::new(Mutex::new(None));
+        let plaintext_rpc_tokens = Arc::new(Mutex::new(BTreeMap::new()));
         let state = Arc::new(Mutex::new(RuntimePhase::Stopped));
         let eviction = WorkspaceEvictionHandles {
             repo_client: Arc::clone(&repo_client),
@@ -311,6 +325,7 @@ impl LodyClientRuntime {
             session_sync: Arc::clone(&session_sync),
             state: Arc::clone(&state),
             plain_reads: Arc::clone(&plain_reads),
+            plaintext_rpc_tokens: Arc::clone(&plaintext_rpc_tokens),
             role_policies: Arc::clone(&role_policies),
         };
         let bus_for_e2ee_v1 = Arc::clone(&event_bus);
@@ -318,8 +333,10 @@ impl LodyClientRuntime {
         let eviction_v1 = eviction.clone();
         let e2ee_engine_v1 = Arc::clone(&e2ee_engine);
         let session_sync_pre_logout = Arc::clone(&session_sync);
+        let plaintext_tokens_pre_logout = Arc::clone(&plaintext_rpc_tokens);
         e2ee_engine.attach_pre_logout_hook(Arc::new(move || {
             session_sync_pre_logout.halt_all_for_logout();
+            plaintext_tokens_pre_logout.lock().clear();
         }));
         e2ee_engine.attach_event_sink(Arc::new(move |state| {
             match &state {
@@ -375,9 +392,10 @@ impl LodyClientRuntime {
         }));
         let runtime = Self {
             plain_reads,
+            plaintext_rpc_tokens,
             mobile_cursor_key: std::sync::OnceLock::new(),
             repo_client,
-            control_backend,
+            control_backend: RwLock::new(control_backend),
             host_bridge,
             e2ee_engine,
             clock,
@@ -391,7 +409,7 @@ impl LodyClientRuntime {
             state,
             provider_auth_flows: Arc::default(),
             local_edits: broadcast::channel(LOCAL_EDITS_CAPACITY).0,
-            connecting: tokio::sync::Mutex::new(()),
+            connecting: Mutex::new(HashMap::new()),
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
         let clock_for_e2ee = Arc::clone(&runtime.clock);
@@ -478,6 +496,7 @@ impl LodyClientRuntime {
             session_sync: Arc::clone(&self.session_sync),
             state: Arc::clone(&self.state),
             plain_reads: Arc::clone(&self.plain_reads),
+            plaintext_rpc_tokens: Arc::clone(&self.plaintext_rpc_tokens),
             role_policies: Arc::clone(&self.role_policies),
         }
     }
@@ -974,8 +993,8 @@ impl LodyClientRuntime {
         }
     }
 
-    pub(crate) fn control_backend(&self) -> &Arc<dyn LodyControlBackend> {
-        &self.control_backend
+    pub(crate) fn control_backend(&self) -> Arc<dyn LodyControlBackend> {
+        Arc::clone(&self.control_backend.read())
     }
 
     pub(crate) fn host_bridge(&self) -> &Arc<dyn ClientHostBridge> {
@@ -1041,13 +1060,20 @@ impl LodyClientRuntime {
         )
     }
 
+    pub(crate) fn is_local_only_workspace(&self, workspace_id: &WorkspaceId) -> bool {
+        if self.is_workspace_e2ee(workspace_id) {
+            return false;
+        }
+        is_local_workspace_id(&workspace_id.0)
+            || !self
+                .control_backend()
+                .profile()
+                .supports(lody_ports::PlatformCapability::CloudSync)
+    }
+
     pub(crate) async fn resolved_user_id(&self) -> Option<String> {
-        match self
-            .control_backend
-            .auth_and_access()
-            .current_user_id()
-            .await
-        {
+        let backend = self.control_backend();
+        match backend.auth_and_access().current_user_id().await {
             Ok(opt) => opt.map(|u| u.0),
             Err(err) => {
                 drop(err);
@@ -1061,6 +1087,9 @@ impl LodyClientRuntime {
     }
 
     fn remote_configured_for(&self, workspace_id: &WorkspaceId) -> bool {
+        if is_local_workspace_id(&workspace_id.0) {
+            return false;
+        }
         let guard = self.state.lock();
         match &*guard {
             RuntimePhase::Running {
@@ -1247,6 +1276,7 @@ impl LodyClientRuntime {
     pub fn abort_unpublished_start(&self) {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
         self.close_plain_reads();
+        self.plaintext_rpc_tokens.lock().clear();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
@@ -1483,16 +1513,6 @@ impl LodyClientRuntime {
         Ok(ns)
     }
 
-    fn remote_security_config(
-        workspace_id: &WorkspaceId,
-        security_mode: &WorkspaceSecurityMode,
-    ) -> PortResult<(bool, String, Option<String>)> {
-        let verified =
-            VerifiedNamespaceEncryption::from_security_mode(workspace_id, security_mode)?;
-        let (encrypted, bucket, aad_domain) = verified.remote_security_config();
-        Ok((encrypted, bucket.to_string(), aad_domain))
-    }
-
     async fn configure_workspace_remote(
         &self,
         workspace_id: &WorkspaceId,
@@ -1501,8 +1521,6 @@ impl LodyClientRuntime {
         profile: &ServerProfile,
         configured_sync_url: &StreamsSyncUrl,
     ) -> PortResult<bool> {
-        let (encrypted, bucket, aad_domain) =
-            Self::remote_security_config(workspace_id, security_mode)?;
         let host_token = match self
             .host_bridge
             .current_auth_token(&profile.server_id)
@@ -1537,15 +1555,14 @@ impl LodyClientRuntime {
                 Err(err) => return Err(err),
             }
         } else {
+            let backend = self.control_backend();
             match host_token {
-                Some(ref host_tok) => self
-                    .control_backend
+                Some(ref host_tok) => backend
                     .streams_tokens()
                     .mint_streams_sync_token_with_host_auth(workspace_id, host_tok)
                     .await
                     .map(|tok| (tok, Some(host_tok.as_str()))),
-                None => self
-                    .control_backend
+                None => backend
                     .streams_tokens()
                     .mint_streams_sync_token(workspace_id)
                     .await
@@ -1573,19 +1590,12 @@ impl LodyClientRuntime {
                 (configured_sync_url.as_str().to_string(), None)
             }
         };
-        ns.configure_remote(RemoteConfig {
-            remote_id: DEFAULT_REMOTE_ID.to_string(),
-            base_url: sync_url,
-            encrypted,
-            bucket: Some(bucket),
-            space: None,
-            snapshot_zstd: true,
-            paused: false,
+        ns.configure_remote(workspace_remote_config(
+            workspace_id,
+            security_mode,
+            sync_url,
             auth_token,
-            routes: lody_workspace_routes(&workspace_id.0),
-            shard_urls: None,
-            aad_domain,
-        })
+        )?)
         .await
         .map_err(map_client_err)?;
         Ok(true)
@@ -1677,6 +1687,12 @@ impl LodyClientRuntime {
         )
     }
 
+    /// Whether connecting the workspace again could change anything. A local one never has a remote.
+    fn workspace_settled(&self, workspace_id: &WorkspaceId) -> bool {
+        self.workspace_remote_attached(workspace_id)
+            || (is_local_workspace_id(&workspace_id.0) && self.is_workspace_connected(workspace_id))
+    }
+
     /// True once the workspace is open on this device, with or without a reachable remote.
     pub(crate) fn is_workspace_connected(&self, workspace_id: &WorkspaceId) -> bool {
         matches!(
@@ -1686,6 +1702,17 @@ impl LodyClientRuntime {
         )
     }
 
+    fn workspace_connect_lock(&self, workspace_id: &WorkspaceId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.connecting.lock();
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(workspace_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(workspace_id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
     /// Connects the workspace unless its remote already is. Windows and the daemon share the
     /// result, and one that failed to reach the remote is retried by the next caller.
     pub(crate) async fn ensure_workspace_connected(
@@ -1693,11 +1720,12 @@ impl LodyClientRuntime {
         workspace_id: &WorkspaceId,
         known_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<()> {
-        if self.workspace_remote_attached(workspace_id) {
+        if self.workspace_settled(workspace_id) {
             return Ok(());
         }
-        let _connecting = self.connecting.lock().await;
-        if self.workspace_remote_attached(workspace_id) {
+        let lock = self.workspace_connect_lock(workspace_id);
+        let _connecting = lock.lock().await;
+        if self.workspace_settled(workspace_id) {
             return Ok(());
         }
         if known_mode.is_none() {
@@ -1719,7 +1747,11 @@ impl LodyClientRuntime {
         }
         let security_mode = self.enforce_workspace_gate(workspace_id).await?;
         let ns = self.open_namespace(workspace_id).await?;
-        let remote_target = self.state.lock().remote_target();
+        let local = is_local_workspace_id(&workspace_id.0);
+        // Signing in must not give a local workspace a remote.
+        let remote_target = (!local)
+            .then(|| self.state.lock().remote_target())
+            .flatten();
         let mut remote_ready = false;
         if let Some((ref profile, ref sync_url)) = remote_target {
             remote_ready = self
@@ -1750,7 +1782,7 @@ impl LodyClientRuntime {
         let remote_configured = remote_state == WorkspaceRemoteState::Attached;
         self.doc_bridge.set_workspace_remote_degraded(
             workspace_id,
-            remote_state == WorkspaceRemoteState::Degraded,
+            local || remote_state == WorkspaceRemoteState::Degraded,
         );
         let ns = if remote_state != WorkspaceRemoteState::OfflineLocalOnly {
             self.open_namespace(workspace_id).await?
@@ -1856,6 +1888,15 @@ impl LodyClientRuntime {
 
 #[async_trait]
 impl LodyClientPort for LodyClientRuntime {
+    fn open_desktop_window(
+        self: Arc<Self>,
+        sink: crate::desktop_workspace::DesktopEventSink,
+    ) -> Option<Arc<crate::desktop_workspace::DesktopWindow>> {
+        Some(Arc::new(crate::desktop_workspace::DesktopWindow::new(
+            self, sink,
+        )))
+    }
+
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         config.server_profile.validate()?;
         let connectivity = config.connectivity_mode()?;
@@ -1873,6 +1914,7 @@ impl LodyClientPort for LodyClientRuntime {
             workspaces: BTreeMap::new(),
             title_gen_cancels: BTreeMap::new(),
         };
+        self.plaintext_rpc_tokens.lock().clear();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
@@ -1928,7 +1970,9 @@ impl LodyClientPort for LodyClientRuntime {
     async fn stop(&self) -> PortResult<()> {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
         self.close_plain_reads();
+        self.plaintext_rpc_tokens.lock().clear();
         let was_started = prev.is_running();
+        self.plaintext_rpc_tokens.lock().clear();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
@@ -2134,6 +2178,7 @@ fn is_e2ee_control_or_read_action(action: &str) -> bool {
             | "lock"
             | "unlock"
             | "complete_pending_wipe"
+            | "reset_revoked_identity"
             | "security_code"
             | "desktop_prepare_creation"
             | "desktop_record_created"
@@ -2365,35 +2410,33 @@ mod tests {
         }
     }
 
+    /// Domain assumption: encrypted content only ever goes to the encrypted bucket, and a workspace
+    /// whose mode is not known yet does not sync.
     #[test]
-    fn remote_security_config_selects_e2ee_bucket_and_fails_closed_on_unknown() {
+    fn the_workspace_mode_decides_the_bucket() {
         let ws = WorkspaceId("ws-bucket-check".to_string());
         let genesis = "ab".repeat(32);
+        let config = |mode| {
+            crate::rooms::workspace_remote_config(&ws, &mode, "https://streams.test".into(), None)
+        };
 
-        let (plain_enc, plain_bucket, plain_aad) =
-            LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Plaintext)
-                .expect("plaintext config");
-        assert!(!plain_enc);
-        assert_eq!(plain_bucket, "lody");
-        assert_eq!(plain_aad, None);
-
-        let (e2ee_enc, e2ee_bucket, e2ee_aad) = LodyClientRuntime::remote_security_config(
-            &ws,
-            &WorkspaceSecurityMode::Encrypted {
-                genesis_hash: genesis.clone(),
-            },
-        )
-        .expect("encrypted config");
-        assert!(e2ee_enc);
-        assert_eq!(e2ee_bucket, "lody-ec");
+        let plain = config(WorkspaceSecurityMode::Plaintext).expect("plaintext");
+        assert!(!plain.encrypted);
         assert_eq!(
-            e2ee_aad.as_deref(),
-            Some(format!("lody-e2ee:{genesis}")).as_deref()
+            (plain.bucket.as_deref(), plain.aad_domain),
+            (Some("lody"), None)
         );
 
-        let err = LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Unknown)
-            .expect_err("unknown security mode must fail closed");
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        let encrypted = config(WorkspaceSecurityMode::Encrypted {
+            genesis_hash: genesis.clone(),
+        })
+        .expect("encrypted");
+        assert!(encrypted.encrypted);
+        assert_eq!(encrypted.bucket.as_deref(), Some("lody-ec"));
+        assert_eq!(encrypted.aad_domain, Some(format!("lody-e2ee:{genesis}")));
+
+        let unknown = config(WorkspaceSecurityMode::Unknown).expect_err("unknown mode");
+        assert_eq!(unknown.kind, PortErrorKind::Forbidden);
     }
 
     #[test]

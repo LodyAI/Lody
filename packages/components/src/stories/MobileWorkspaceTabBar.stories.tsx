@@ -37,6 +37,12 @@ const phoneFrame = stylex.create({
     position: 'relative',
     translate: '0 0 0',
   },
+  wideFrame: {
+    width: {
+      default: '100%',
+      '@media (min-width: 40rem)': 'min(768px, calc(100vw - 3rem))',
+    },
+  },
 });
 
 const storyViewport = stylex.create({
@@ -139,6 +145,7 @@ function ShellShared<T extends string>({
   scrollable,
   signalScrolling,
   noSelection,
+  wide,
 }: {
   tabs: MobileBottomTabBarTabSpec<T>[];
   theme: 'ios' | 'material';
@@ -146,6 +153,7 @@ function ShellShared<T extends string>({
   scrollable?: boolean;
   signalScrolling?: boolean;
   noSelection?: boolean;
+  wide?: boolean;
 }) {
   const [selected, setSelected] = useState<T | null>(noSelection ? null : tabs[0]!.key);
   const [scrollSignal, setScrollSignal] = useState({ scrollTop: 0, seq: 0 });
@@ -153,7 +161,7 @@ function ShellShared<T extends string>({
 
   return (
     <div {...stylex.props(storyViewport.canvas)}>
-      <div {...stylex.props(phoneFrame.frame)}>
+      <div {...stylex.props(phoneFrame.frame, wide && phoneFrame.wideFrame)}>
         <div
           ref={scrollRef}
           data-testid="dock-scroll"
@@ -242,4 +250,8 @@ export const ScrollWithoutNewChat: Story = {
 
 export const NoSelection: Story = {
   render: () => <ShellShared tabs={homeTabs} theme="ios" scrollable noSelection />,
+};
+
+export const FoldableViewport: Story = {
+  render: () => <ShellShared tabs={homeTabs} theme="ios" scrollable wide />,
 };

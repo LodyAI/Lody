@@ -10,6 +10,15 @@ async function openQuoteStory(page: Page, name = 'inline', globals = '') {
   await expect(input(page)).toBeVisible({ timeout: 30_000 });
 }
 
+/** The composer's draft as copied: quotes in full, as they would be sent. */
+async function copiedDraft(page: Page) {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await input(page).press('ControlOrMeta+a');
+  await input(page).press('ControlOrMeta+c');
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  return copied.replace(/^> ?/gm, '');
+}
+
 async function selectPassage(page: Page, index: number) {
   const paragraph = page.locator(`[data-conversation-turn-id="quote-source-${index}"] p`).first();
   await paragraph.scrollIntoViewIfNeeded();
@@ -237,7 +246,11 @@ for (const navigation of ['ArrowLeft', 'Home', 'pointer'] as const) {
     if (navigation === 'pointer') {
       const chip = (await composer.locator('[data-mention-value]').boundingBox())!;
       await page.mouse.click(chip.x - 2, chip.y + chip.height / 2);
-    } else await composer.press(navigation);
+    } else {
+      // Step over the space that separates the quote from what follows.
+      if (navigation === 'ArrowLeft') await composer.press('ArrowLeft');
+      await composer.press(navigation);
+    }
     const caretBoxHeight = await composer.evaluate(() => {
       const range = getSelection()?.getRangeAt(0);
       const element =
@@ -273,6 +286,7 @@ test('IME input at a line-start quote stays before the snapshot', async ({ page,
   await composer.focus();
   await composer.press('ControlOrMeta+a');
   await composer.press('ArrowRight');
+  await composer.press('ArrowLeft');
   await composer.press('ArrowLeft');
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 });
@@ -408,31 +422,34 @@ test('the quote action flips below a selection at the viewport top edge', async 
   expect(action.y).toBeGreaterThan(selectionBottom);
 });
 
-test('a quote has read-only preview, explicit removal and atomic undo/redo', async ({ page }) => {
+test('a quote jumps to its passage, and undo/redo treats it as one unit', async ({ page }) => {
   await openQuoteStory(page);
   await selectPassage(page, 11);
   await page.getByRole('button', { name: 'Quote', exact: true }).click();
   const quoted = await composerText(input(page));
+  expect(quoted).toMatch(/\]\u2007 $/);
+  // The caret sits after the separating space; step back to the quote itself.
   await input(page).press('End');
+  await input(page).press('ArrowLeft');
   await input(page).press('Backspace');
-  await expect.poll(() => composerText(input(page))).not.toBe(quoted);
+  await expectComposerText(input(page), 'Explain this passage: ');
   await input(page).press('ControlOrMeta+z');
   await expectComposerText(input(page), quoted);
   await input(page).press('ControlOrMeta+Shift+z');
   await expect.poll(() => composerText(input(page))).not.toBe(quoted);
   await input(page).press('ControlOrMeta+z');
-  // A click inside the painted quote opens it, through the editor's chip hit testing.
+  // A click inside the painted quote follows it, through the editor's chip hit testing.
   const chip = page
     .locator('[data-composer-editor] [data-mention-value]')
     .filter({ hasText: 'Passage ' })
     .first();
   const box = (await chip.boundingBox())!;
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await expect(page.getByRole('dialog')).toBeVisible();
-  await expect(page.getByLabel('Original quote', { exact: true })).toHaveAttribute('readonly', '');
-  await page.getByRole('button', { name: 'Remove quote', exact: true }).click();
-  await expect(page.getByRole('dialog')).not.toBeVisible();
-  await expectComposerText(input(page), 'Explain this passage: ');
+  await expect(
+    page.locator('[data-conversation-turn-id="quote-source-11"] [data-quote-source-highlight]')
+  ).toHaveCount(1);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expectComposerText(input(page), quoted);
 });
 
 test('rejected sends preserve the narrow-screen quote draft', async ({ page }) => {
@@ -441,8 +458,11 @@ test('rejected sends preserve the narrow-screen quote draft', async ({ page }) =
   await selectPassage(page, 11);
   await page.getByRole('button', { name: 'Quote', exact: true }).click();
   const draft = await composerText(input(page));
+  const quoted = await highlighted(page);
+  expect(quoted).not.toBe('');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expectComposerText(input(page), draft);
+  expect(await highlighted(page)).toBe(quoted);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
@@ -558,21 +578,12 @@ test('a continuous selection across text rows in one response is quoted in full'
     getSelection()!.setBaseAndExtent(start, 0, end, end.textContent!.length);
   });
   await page.getByRole('button', { name: 'Quote', exact: true }).click();
-  const chip = page
-    .locator('[data-composer-editor] [data-mention-value]')
-    .filter({ hasText: 'Passage ' })
-    .first();
-  const box = (await chip.boundingBox())!;
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  const preview = page.getByLabel('Original quote', { exact: true });
-  const expected = await preview.inputValue();
+  const expected = await copiedDraft(page);
   expect(expected).toContain('Passage 11:');
   expect(expected).toContain('**Critical** [guide](https://example.com/guide)');
   expect(expected).toContain('* First item\n* Second item');
   expect(expected).toContain('```ts\nconst stable = true;\n```');
   expect(expected).toContain('A second rendered passage in the same response.');
-  await page.keyboard.press('Escape');
-  await expect(page.getByRole('dialog')).not.toBeVisible();
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   const bubble = page.locator('[data-user-message-bubble]').last();
   await bubble.getByRole('button').filter({ hasText: 'Passage ' }).click();
@@ -595,7 +606,6 @@ test('a sent quote whose origin is missing opens a read-only snapshot dialog ins
   );
   await expect(bubble).not.toContainText('| Feature | Status |');
 });
-
 
 test('a continuous narration selection across activity rows in one live turn is quoted without the tool chrome', async ({
   page,
@@ -645,14 +655,7 @@ test('a continuous narration selection across activity rows in one live turn is 
     page.getByRole('button', { name: 'Quote passages separately', exact: true })
   ).toHaveCount(0);
   await page.getByRole('button', { name: 'Quote', exact: true }).click();
-  const chip = page
-    .locator('[data-composer-editor] [data-mention-value]')
-    .filter({ hasText: 'While install runs' })
-    .first();
-  const box = (await chip.boundingBox())!;
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  const preview = page.getByLabel('Original quote', { exact: true });
-  const expected = await preview.inputValue();
+  const expected = await copiedDraft(page);
   expect(expected).toContain('While install runs');
   expect(expected).toContain('Rows are rendering now.');
   expect(expected).toContain('Reproduced in the fixture');
@@ -660,7 +663,6 @@ test('a continuous narration selection across activity rows in one live turn is 
   expect(expected).not.toContain('Read settings.ts');
   expect(expected).not.toContain('Measure row geometry');
   expect(expected).not.toContain('measure-rows');
-  await page.keyboard.press('Escape');
 });
 test('a selection across separate message regions explains the boundary without truncating the draft', async ({
   page,
@@ -681,4 +683,183 @@ test('a selection across separate message regions explains the boundary without 
   await expect(action).toBeVisible();
   await action.click();
   await expectComposerText(input(page), draft);
+});
+
+/** Text painted by the draft highlight, joined per message block. */
+const highlighted = (page: Page) =>
+  page.evaluate(() =>
+    Array.from(CSS.highlights.get('lody-quote-draft') ?? [], (range) => range.toString())
+      .join('|')
+      .replace(/\s+/g, ' ')
+  );
+
+/** Drag from the start of one text to the end of another, then press Quote. */
+async function quoteBetween(page: Page, from: string, to = from, occurrence = 0) {
+  const points = await page.evaluate(
+    ([startText, endText, skip]) => {
+      const block = document.querySelector('[data-conversation-turn-id="highlight-59"]')!;
+      const find = (text: string) => {
+        let left = skip as number;
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode as Text;
+          for (let at = node.data.indexOf(text); at >= 0; at = node.data.indexOf(text, at + 1)) {
+            if (left-- > 0) continue;
+            const range = document.createRange();
+            range.setStart(node, at);
+            range.setEnd(node, at + text.length);
+            return Array.from(range.getClientRects());
+          }
+        }
+        throw new Error(`Missing text: ${text}`);
+      };
+      const start = find(startText as string)[0]!;
+      const end = find(endText as string).at(-1)!;
+      return [
+        start.left + 0.5,
+        start.top + start.height / 2,
+        end.right - 0.5,
+        end.top + end.height / 2,
+      ];
+    },
+    [from, to, occurrence] as const
+  );
+  await page.mouse.move(points[0]!, points[1]!);
+  await page.mouse.down();
+  await page.mouse.move(points[2]!, points[3]!, { steps: 8 });
+  await page.mouse.up();
+  await page.getByRole('button', { name: 'Quote', exact: true }).click();
+  await expect(input(page)).toBeFocused();
+}
+
+for (const theme of ['light', 'dark']) {
+  test(`quoted passages stay highlighted until their draft quote is gone in ${theme} mode`, async ({
+    page,
+  }, testInfo) => {
+    await openQuoteStory(page, 'draft-highlights', `&globals=theme:${theme}`);
+    await expect(page.getByText('Open feedback')).toBeVisible();
+
+    const fork = 'Add |Fork to New Session| next to |Fork to New Tab';
+    await quoteBetween(page, 'Add ', 'Fork to New Tab');
+    await expect.poll(() => highlighted(page)).toBe(fork);
+    // Only the selected copy of a repeated sentence.
+    await quoteBetween(page, 'Repeated sentence.', 'Repeated sentence.', 1);
+    expect(await highlighted(page)).toBe(`${fork}|Repeated sentence.`);
+    const before = await page.evaluate(() => {
+      const range = [...CSS.highlights.get('lody-quote-draft')!].at(-1) as Range;
+      return range.startOffset;
+    });
+    expect(before).toBe('Repeated sentence. '.length);
+    // Overlaps the first quote.
+    await quoteBetween(page, 'Fork to New Session');
+    await quoteBetween(page, 'The task stops', 'further output.');
+    const stops = 'The task stops halfway with no further output.';
+    expect(await highlighted(page)).toBe(`${fork}|Repeated sentence.|Fork to New Session|${stops}`);
+    await page.screenshot({ path: testInfo.outputPath(`draft-highlights-before-${theme}.png`) });
+
+    // Chips follow quoting order; remove the first, whose passage the third overlaps.
+    await input(page).press('ControlOrMeta+Home');
+    await input(page).press('Delete');
+    await expect
+      .poll(() => highlighted(page))
+      .toBe(`Repeated sentence.|Fork to New Session|${stops}`);
+    await page.screenshot({ path: testInfo.outputPath(`draft-highlights-after-${theme}.png`) });
+    await input(page).press('ControlOrMeta+z');
+    await expect.poll(() => highlighted(page)).toContain(fork);
+
+    // Across a formula and a code block, without the block's toolbar label.
+    const formula = page.locator('[data-conversation-turn-id="highlight-59"] .katex-display');
+    const formulaLayout = () =>
+      formula.evaluate((node) => {
+        const base = node.querySelector('.base')!.getBoundingClientRect();
+        return [node.getBoundingClientRect().height, base.left, base.width];
+      });
+    const layout = await formulaLayout();
+    await input(page).press('ControlOrMeta+End');
+    await quoteBetween(page, 'A formula', 'const');
+    await expect(formula.locator('[data-quote-draft-formula]')).toHaveCount(1);
+    // Painting the formula as one box moves nothing.
+    expect(await formulaLayout()).toEqual(layout);
+    await expect
+      .poll(async () => (await highlighted(page)).replace(/[|\s]/g, ''))
+      .toMatch(/Aformula,thencode:const$/);
+
+    // Unmounted by virtualization, then found again on return.
+    const viewport = page.locator('.chat-scrollbar');
+    await viewport.hover();
+    await expect
+      .poll(async () => {
+        await page.mouse.wheel(0, -20_000);
+        return page.locator('[data-conversation-turn-id="highlight-59"]').count();
+      })
+      .toBe(0);
+    await expect.poll(() => highlighted(page)).toBe('');
+    await expect
+      .poll(async () => {
+        await page.mouse.wheel(0, 20_000);
+        return highlighted(page);
+      })
+      .toContain(fork);
+
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expectComposerText(input(page), '');
+    await expect.poll(() => highlighted(page)).toBe('');
+  });
+}
+
+test('clicking a draft quote returns to its exact passage and flashes it', async ({
+  page,
+}, testInfo) => {
+  // Shorter than the message, so reaching its first line is not enough.
+  await page.setViewportSize({ width: 1000, height: 420 });
+  await openQuoteStory(page, 'draft-highlights');
+  const message = page.locator('[data-conversation-turn-id="highlight-59"]');
+  const viewport = page.locator('.chat-scrollbar');
+  const chips = input(page).locator('[data-mention-value]');
+  const wheel = async (deltaY: number, done: () => Promise<boolean>) => {
+    await viewport.hover();
+    await expect
+      .poll(async () => {
+        await page.mouse.wheel(0, deltaY);
+        return done();
+      })
+      .toBe(true);
+  };
+  /** The flashed copy: its text, where it starts, and whether it is on screen. */
+  const flashed = () =>
+    page.evaluate(() => {
+      const range = [...(CSS.highlights.get('lody-quote-target') ?? [])][0] as Range | undefined;
+      if (!range) return null;
+      const area = document.querySelector('.chat-scrollbar')!.getBoundingClientRect();
+      const rect = range.getBoundingClientRect();
+      return {
+        text: range.toString(),
+        offset: range.startOffset,
+        // Clear of the faded edges.
+        visible: rect.top >= area.top + 48 && rect.bottom <= area.bottom - 48,
+      };
+    });
+  const inView = (text: string) => async () => {
+    const box = await message.getByText(text).first().boundingBox();
+    const area = (await viewport.boundingBox())!;
+    return box !== null && box.y > area.y + 8 && box.y + box.height < area.y + area.height - 48;
+  };
+
+  await wheel(-40, inView('Repeated sentence.'));
+  await quoteBetween(page, 'Repeated sentence.', 'Repeated sentence.', 1);
+  await wheel(-40, inView('Open feedback'));
+  await quoteBetween(page, 'Open feedback');
+
+  await wheel(-20_000, async () => (await message.count()) === 0);
+  await chips.first().click();
+  const second = { text: 'Repeated sentence.', offset: 'Repeated sentence. '.length };
+  await expect.poll(flashed).toEqual({ ...second, visible: true });
+  await page.screenshot({ path: testInfo.outputPath('draft-quote-jump.png') });
+  // Another passage of the message already on screen, then back.
+  await chips.nth(1).click();
+  await expect.poll(flashed).toEqual({ text: 'Open feedback', offset: 0, visible: true });
+  await chips.first().click();
+  await expect.poll(flashed).toEqual({ ...second, visible: true });
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(chips).toHaveCount(2);
 });

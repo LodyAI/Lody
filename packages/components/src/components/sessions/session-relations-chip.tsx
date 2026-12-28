@@ -14,6 +14,7 @@ import { ScrollArea } from '@lody/ui/scroll-area';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { toast } from '@/lib/toast';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import { CircleStop, GitBranchPlus, MessagesSquare } from 'lucide-react';
@@ -293,11 +294,18 @@ export function SessionRelationsChip({
     inFlight.current = true;
     setPending(true);
     setError(false);
+    setConfirmOpen(false);
     try {
       await onSetCollaborationStopped(next);
-      setConfirmOpen(false);
     } catch {
       setError(true);
+      // The panel may be closed by now; the inline message only helps while it is open.
+      toast.error(
+        t(
+          'sessions.relations.controlFailed',
+          'Could not update the whole tree. Check the connection and update all machines, then retry.'
+        )
+      );
     } finally {
       inFlight.current = false;
       setPending(false);
@@ -339,14 +347,16 @@ export function SessionRelationsChip({
                     {t('sessions.relations.resumeCollaboration', 'Restore collaboration')}
                   </Button>
                 ) : (
-                  <Popover.Root
-                    open={confirmOpen}
-                    onOpenChange={(open) => {
-                      if (!pending) setConfirmOpen(open);
-                    }}
-                  >
+                  <Popover.Root open={confirmOpen} onOpenChange={setConfirmOpen}>
                     <Popover.Trigger
-                      render={<Button size="mini" variant="ghost" xstyle={styles.stop} />}
+                      render={
+                        <Button
+                          size="mini"
+                          variant="ghost"
+                          disabled={pending}
+                          xstyle={styles.stop}
+                        />
+                      }
                     >
                       <CircleStop aria-hidden="true" {...stylex.props(styles.stopIcon)} />
                       {t(
@@ -368,20 +378,11 @@ export function SessionRelationsChip({
                             'Execution stays blocked until you restore collaboration. Offline machines stop after reconnecting.'
                           )}
                         </Popover.Description>
-                        {error ? (
-                          <p role="alert" {...stylex.props(styles.error)}>
-                            {t(
-                              'sessions.relations.controlFailed',
-                              'Could not update the whole tree. Check the connection and update all machines, then retry.'
-                            )}
-                          </p>
-                        ) : null}
                         <div {...stylex.props(styles.actions)}>
                           <Button
                             ref={cancelRef}
                             size="small"
                             variant="secondary"
-                            disabled={pending}
                             onClick={() => setConfirmOpen(false)}
                           >
                             {t('sessions.relations.cancel', 'Cancel')}
@@ -389,7 +390,6 @@ export function SessionRelationsChip({
                           <Button
                             size="small"
                             variant="destructive"
-                            disabled={pending}
                             onClick={() => void apply(true)}
                           >
                             {t('sessions.relations.confirm', 'Confirm')}
@@ -410,7 +410,7 @@ export function SessionRelationsChip({
               )}
             </p>
           ) : null}
-          {error && !confirmOpen ? (
+          {error ? (
             <p role="alert" {...stylex.props(styles.error)}>
               {t(
                 'sessions.relations.controlFailed',

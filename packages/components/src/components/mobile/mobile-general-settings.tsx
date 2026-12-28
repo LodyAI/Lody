@@ -1,18 +1,24 @@
 import { useMemo, useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
+import { ChevronRight } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { useAtom } from 'jotai';
+import { useAtom, useAtomValue } from 'jotai';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import {
+  botModeFeatureEnabledAtom,
+  hiddenSidebarNavItemsAtom,
   iosLiveActivitiesEnabledAtom,
   mobileKeyboardActionAtom,
   prLinkOpenDestinationAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
+  setSidebarNavItemVisibility,
   steerForceInterruptAtom,
+  type CustomizableSidebarNavItem,
   type PrLinkOpenDestination,
 } from '@/atoms';
+import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import {
   MobileSettingsRow,
   MobileSettingsRowGroup,
@@ -39,11 +45,12 @@ import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 import { MobileAppearanceSettings } from './mobile-appearance-settings';
+import { mobileSurface } from './surface';
 
 const styles = stylex.create({
-  queuedBehavior: { width: '100%' },
+  queuedBehavior: { width: '100%', height: themeSpace[9] },
   /** A row's helper copy: one line per reason. */
-  helper: { display: 'flex', flexDirection: 'column', gap: themeSpace[0.5] },
+  helper: { display: 'flex', flexDirection: 'column', gap: themeSpace[1] },
   /** The line that says a thing cannot be done. */
   helperError: { color: themeColors.destructive },
   /** The box a spinner sits in, so the row does not resize while it works. */
@@ -58,7 +65,7 @@ const styles = stylex.create({
   rowLabel: {
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
 });
 
@@ -74,6 +81,16 @@ export function MobileGeneralSettings() {
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
   const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const schedulesAllowed = useWorkspaceFeature('schedules');
+  const [hiddenSidebarNavItems, setHiddenSidebarNavItems] = useAtom(hiddenSidebarNavItemsAtom);
+  const hiddenSidebarNavSet = useMemo(
+    () => new Set(hiddenSidebarNavItems),
+    [hiddenSidebarNavItems]
+  );
+  const toggleSidebarNavItem = (item: CustomizableSidebarNavItem, visible: boolean) => {
+    setHiddenSidebarNavItems(setSidebarNavItemVisibility(hiddenSidebarNavItems, item, visible));
+  };
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const clearCache = useClearCache();
   const isMobile = useIsMobile();
@@ -359,7 +376,53 @@ export function MobileGeneralSettings() {
                   }
                   helper={t('settings.cache.clearCache.description')}
                   onClick={() => clearCache.setDialogOpen(true)}
+                  trailing={
+                    <ChevronRight {...stylex.props(mobileSurface.chevron)} aria-hidden="true" />
+                  }
                 />
+              </MobileSettingsRowGroup>
+            </MobileSettingsSection>
+
+            <MobileSettingsSection title={t('settings.general.sections.sidebar', 'Sidebar')}>
+              <MobileSettingsRowGroup>
+                {botModeEnabled ? (
+                  <MobileSettingsRow label={t('bot.nav', 'Bot')}>
+                    <Switch
+                      id="mobile-sidebar-nav-bot-toggle"
+                      aria-label={t('bot.nav', 'Bot')}
+                      checked={!hiddenSidebarNavSet.has('bot')}
+                      onCheckedChange={(checked) => toggleSidebarNavItem('bot', checked)}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
+                {!isMobile ? (
+                  <MobileSettingsRow label={t('today.nav', 'Today')}>
+                    <Switch
+                      id="mobile-sidebar-nav-today-toggle"
+                      aria-label={t('today.nav', 'Today')}
+                      checked={!hiddenSidebarNavSet.has('today')}
+                      onCheckedChange={(checked) => toggleSidebarNavItem('today', checked)}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
+                <MobileSettingsRow label={t('prs.nav', 'Pull Requests')}>
+                  <Switch
+                    id="mobile-sidebar-nav-prs-toggle"
+                    aria-label={t('prs.nav', 'Pull Requests')}
+                    checked={!hiddenSidebarNavSet.has('prs')}
+                    onCheckedChange={(checked) => toggleSidebarNavItem('prs', checked)}
+                  />
+                </MobileSettingsRow>
+                {schedulesAllowed ? (
+                  <MobileSettingsRow label={t('schedules.title', 'Schedules')}>
+                    <Switch
+                      id="mobile-sidebar-nav-schedules-toggle"
+                      aria-label={t('schedules.title', 'Schedules')}
+                      checked={!hiddenSidebarNavSet.has('schedules')}
+                      onCheckedChange={(checked) => toggleSidebarNavItem('schedules', checked)}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
 

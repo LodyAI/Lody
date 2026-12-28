@@ -1,0 +1,553 @@
+import {
+  isPlainRecord,
+  normalizeBoundedText,
+  normalizeNonNegativeTimestamp,
+} from './bot-normalize';
+import {
+  normalizeBotCollabRequestDoc,
+  normalizeBotCollabRequestId,
+  type BotCollabRequestDoc,
+} from './bot-requests';
+import {
+  normalizeBotWorkItemDoc,
+  normalizeWorkItemId,
+  type BotWorkItemDoc,
+} from './bot-work-items';
+import type { BotId, WorkspaceId } from './ids';
+import {
+  isValidLoroStreamsResourceId,
+  isValidLoroStreamsSpaceId,
+} from './loro-streams-routing';
+import { BOT_AVATAR_REV_MAX_CHARS, BOT_AVATAR_URL_MAX_CHARS } from './workspace-bot';
+
+/**
+ * Dedicated lazy Flock documents for Bot operational state, collaboration
+ * requests, and custom Bot avatars.
+ *
+ * Separating these from `{workspaceId}:wf:workspace` keeps the always-synced
+ * workspace catalog small (~8–20 KB) and quiet:
+ * - `{workspaceId}:bot:{botKey}`: owner-private per-Bot operational state
+ *   (WorkItems), opened only while viewing a Bot's task/observability view or
+ *   executing a turn/trigger/channel for that Bot.
+ * - `{workspaceId}:br`: cross-member Bot collaboration requests, gated on Bot
+ *   mode and isolated from MCP/Role/Project/Bot catalog churn.
+ * - `{workspaceId}:ba`: custom Bot avatar blobs (`data:image/...`), opened in
+ *   the UI only when at least one active Bot declares an `avatarRev` (never
+ *   opened by CLI daemons or mobile clients).
+ *
+ * Every stream ID begins with `{workspaceId}:` to satisfy the Loro Streams
+ * UserSpace contract (`.agents/docs/loro-streams-user-space.md`).
+ */
+
+export const BOT_STATE_FLOCK_STREAM_SEGMENT = 'bot';
+export const BOT_REQUESTS_FLOCK_STREAM_SEGMENT = 'br';
+export const BOT_AVATARS_FLOCK_STREAM_SEGMENT = 'ba';
+
+const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const BASE64URL_LOOKUP = (() => {
+  const table = new Int16Array(128).fill(-1);
+  for (let i = 0; i < BASE64URL_ALPHABET.length; i += 1) {
+    table[BASE64URL_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+const BOT_FLOCK_KEY_PATTERN = /^[A-Za-z0-9_-]{1,320}$/;
+
+/**
+ * Deterministically encodes a `BotId` (which contains `:` delimiters) into a
+ * single URL-safe base64url path segment with zero delimiter collisions.
+ */
+export const encodeBotFlockKey = (botId: BotId): string => {
+  const bytes = UTF8_ENCODER.encode(botId.trim());
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1]! : 0;
+    const b2 = has2 ? bytes[i + 2]! : 0;
+    out += BASE64URL_ALPHABET[b0 >> 2];
+    out += BASE64URL_ALPHABET[((b0 & 3) << 4) | (b1 >> 4)];
+    if (has1) out += BASE64URL_ALPHABET[((b1 & 15) << 2) | (b2 >> 6)];
+    if (has2) out += BASE64URL_ALPHABET[b2 & 63];
+  }
+  return out;
+};
+
+/** Reverses `encodeBotFlockKey`, rejecting non-canonical or invalid UTF-8 keys. */
+export const decodeBotFlockKey = (key: string): BotId | null => {
+  if (!BOT_FLOCK_KEY_PATTERN.test(key) || key.length % 4 === 1) return null;
+  const byteLength = Math.floor((key.length * 3) / 4);
+  const bytes = new Uint8Array(byteLength);
+  let outIndex = 0;
+  for (let i = 0; i < key.length; i += 4) {
+    const c0 = key.charCodeAt(i);
+    const c1 = key.charCodeAt(i + 1);
+    const v0 = c0 < 128 ? BASE64URL_LOOKUP[c0]! : -1;
+    const v1 = c1 < 128 ? BASE64URL_LOOKUP[c1]! : -1;
+    if (v0 < 0 || v1 < 0) return null;
+    bytes[outIndex++] = (v0 << 2) | (v1 >> 4);
+    if (i + 2 < key.length) {
+      const c2 = key.charCodeAt(i + 2);
+      const v2 = c2 < 128 ? BASE64URL_LOOKUP[c2]! : -1;
+      if (v2 < 0) return null;
+      bytes[outIndex++] = ((v1 & 15) << 4) | (v2 >> 2);
+      if (i + 3 < key.length) {
+        const c3 = key.charCodeAt(i + 3);
+        const v3 = c3 < 128 ? BASE64URL_LOOKUP[c3]! : -1;
+        if (v3 < 0) return null;
+        bytes[outIndex++] = ((v2 & 3) << 6) | v3;
+      }
+    }
+  }
+  try {
+    const decoded = UTF8_DECODER.decode(bytes).trim() as BotId;
+    if (!decoded || encodeBotFlockKey(decoded) !== key) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+};
+
+export const getBotStateFlockDocId = (workspaceId: WorkspaceId, botId: BotId): string =>
+  `${workspaceId}:${BOT_STATE_FLOCK_STREAM_SEGMENT}:${encodeBotFlockKey(botId)}`;
+
+export const parseBotStateFlockDocId = (
+  flockDocId: string
+): { readonly workspaceId: WorkspaceId; readonly botId: BotId } | null => {
+  if (!isValidLoroStreamsResourceId(flockDocId)) return null;
+  const firstSep = flockDocId.indexOf(':');
+  if (firstSep <= 0) return null;
+  const workspaceId = flockDocId.slice(0, firstSep);
+  if (!isValidLoroStreamsSpaceId(workspaceId)) return null;
+  const rest = flockDocId.slice(firstSep + 1);
+  const prefix = `${BOT_STATE_FLOCK_STREAM_SEGMENT}:`;
+  if (!rest.startsWith(prefix)) return null;
+  const key = rest.slice(prefix.length);
+  if (!key || key.includes(':')) return null;
+  const botId = decodeBotFlockKey(key);
+  if (!botId) return null;
+  return { workspaceId: workspaceId as WorkspaceId, botId };
+};
+
+export const getBotRequestsFlockDocId = (workspaceId: WorkspaceId): string =>
+  `${workspaceId}:${BOT_REQUESTS_FLOCK_STREAM_SEGMENT}`;
+
+export const isBotRequestsFlockDocId = (workspaceId: string, flockDocId: string): boolean =>
+  flockDocId === getBotRequestsFlockDocId(workspaceId as WorkspaceId);
+
+export const getBotAvatarsFlockDocId = (workspaceId: WorkspaceId): string =>
+  `${workspaceId}:${BOT_AVATARS_FLOCK_STREAM_SEGMENT}`;
+
+export const isBotAvatarsFlockDocId = (workspaceId: string, flockDocId: string): boolean =>
+  flockDocId === getBotAvatarsFlockDocId(workspaceId as WorkspaceId);
+
+/** Whether `flockDocId` is one of the workspace's dedicated Bot Flock rooms (`:bot:*`, `:br`, `:ba`). */
+export const isBotWorkspaceFlockDocId = (workspaceId: string, flockDocId: string): boolean => {
+  if (
+    isBotRequestsFlockDocId(workspaceId, flockDocId) ||
+    isBotAvatarsFlockDocId(workspaceId, flockDocId)
+  ) {
+    return true;
+  }
+  const parsed = parseBotStateFlockDocId(flockDocId);
+  return parsed !== null && parsed.workspaceId === workspaceId;
+};
+
+export type BotFlockScanRow = {
+  readonly key: readonly unknown[];
+  readonly value?: unknown;
+};
+
+export type BotFlockReadable = {
+  scan(options?: { readonly prefix?: readonly unknown[] }): Iterable<BotFlockScanRow>;
+};
+
+export type BotFlockWritable<TKey extends readonly string[] = readonly string[]> =
+  BotFlockReadable & {
+    set(key: TKey, value: unknown, timestamp?: number): void;
+    delete(key: TKey, timestamp?: number): void;
+    commit(): void;
+  };
+
+const jsonEqual = (left: unknown, right: unknown): boolean =>
+  left === right || (left !== undefined && right !== undefined && JSON.stringify(left) === JSON.stringify(right));
+
+const readExactRow = (
+  flock: BotFlockReadable,
+  key: readonly string[]
+): BotFlockScanRow | undefined => {
+  for (const candidate of flock.scan({ prefix: key })) {
+    if (
+      candidate.key.length === key.length &&
+      candidate.key.every((segment, index) => segment === key[index])
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
+};
+
+// ---------------------------------------------------------------------------
+// 1. Per-Bot State Flock (`{workspaceId}:bot:{botKey}`) — WorkItems
+// ---------------------------------------------------------------------------
+
+export type BotStateWorkItemKey = ['workItem', string];
+
+export const botStateFlockKeys = {
+  workItem: (workItemId: string): BotStateWorkItemKey => ['workItem', workItemId],
+} as const;
+
+const parseBotWorkItemRow = (
+  key: readonly unknown[],
+  value: unknown
+): { readonly key: BotStateWorkItemKey; readonly value: BotWorkItemDoc } | undefined => {
+  if (key.length !== 2 || key[0] !== 'workItem' || typeof key[1] !== 'string') return undefined;
+  const workItemId = normalizeWorkItemId(key[1]);
+  if (!workItemId) return undefined;
+  const doc = normalizeBotWorkItemDoc(value, workItemId);
+  if (!doc || doc.id !== workItemId) return undefined;
+  return { key: botStateFlockKeys.workItem(workItemId), value: doc };
+};
+
+export const readBotWorkItemsFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotWorkItemDoc> => {
+  const out: Record<string, BotWorkItemDoc> = {};
+  for (const candidate of flock.scan({ prefix: ['workItem'] })) {
+    const parsed = parseBotWorkItemRow(candidate.key, candidate.value);
+    if (parsed) out[parsed.value.id] = parsed.value;
+  }
+  return out;
+};
+
+export const writeBotWorkItemToBotFlock = (
+  flock: BotFlockWritable<BotStateWorkItemKey>,
+  workItem: BotWorkItemDoc
+): boolean => {
+  const normalized = normalizeBotWorkItemDoc(workItem, workItem.id);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.workItem(normalized.id);
+  const existing = readExactRow(flock, key);
+  const prevParsed = existing ? parseBotWorkItemRow(existing.key, existing.value) : undefined;
+  if (prevParsed && jsonEqual(prevParsed.value, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotWorkItemFromBotFlock = (
+  flock: BotFlockWritable<BotStateWorkItemKey>,
+  workItemId: string
+): boolean => {
+  const normalizedId = normalizeWorkItemId(workItemId);
+  if (!normalizedId) return false;
+  const key = botStateFlockKeys.workItem(normalizedId);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const applyBotWorkItemFlockEvents = (
+  previous: Readonly<Record<string, BotWorkItemDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotWorkItemDoc>> => {
+  let next: Record<string, BotWorkItemDoc> | null = null;
+  const mutable = (): Record<string, BotWorkItemDoc> => {
+    next ??= { ...previous };
+    return next;
+  };
+  for (const event of events) {
+    if (event.key.length !== 2 || event.key[0] !== 'workItem' || typeof event.key[1] !== 'string') {
+      continue;
+    }
+    const workItemId = normalizeWorkItemId(event.key[1]);
+    if (!workItemId) continue;
+    const current = next ?? previous;
+    const parsed = event.value === undefined ? undefined : parseBotWorkItemRow(event.key, event.value);
+    if (!parsed) {
+      if (Object.prototype.hasOwnProperty.call(current, workItemId)) {
+        delete mutable()[workItemId];
+      }
+      continue;
+    }
+    if (!jsonEqual(current[workItemId], parsed.value)) {
+      mutable()[workItemId] = parsed.value;
+    }
+  }
+  return next ?? previous;
+};
+
+// ---------------------------------------------------------------------------
+// 2. Workspace Bot Collaboration Requests Flock (`{workspaceId}:br`)
+// ---------------------------------------------------------------------------
+
+export type BotRequestsFlockKey = ['request', BotId, string];
+
+export const botRequestsFlockKeys = {
+  request: (toBotId: BotId, requestId: string): BotRequestsFlockKey => [
+    'request',
+    toBotId,
+    requestId,
+  ],
+} as const;
+
+const parseBotRequestRow = (
+  key: readonly unknown[],
+  value: unknown
+): { readonly key: BotRequestsFlockKey; readonly value: BotCollabRequestDoc } | undefined => {
+  if (
+    key.length !== 3 ||
+    key[0] !== 'request' ||
+    typeof key[1] !== 'string' ||
+    typeof key[2] !== 'string'
+  ) {
+    return undefined;
+  }
+  const botId = key[1].trim() as BotId;
+  const requestId = normalizeBotCollabRequestId(key[2]);
+  if (!botId || !requestId) return undefined;
+  const doc = normalizeBotCollabRequestDoc(value, requestId);
+  if (!doc || doc.id !== requestId || doc.toBotId !== botId) return undefined;
+  return { key: botRequestsFlockKeys.request(botId, requestId), value: doc };
+};
+
+export const readAllBotRequestsFromFlock = (flock: BotFlockReadable): BotCollabRequestDoc[] => {
+  const out: BotCollabRequestDoc[] = [];
+  for (const candidate of flock.scan({ prefix: ['request'] })) {
+    const parsed = parseBotRequestRow(candidate.key, candidate.value);
+    if (parsed) out.push(parsed.value);
+  }
+  return out;
+};
+
+export const readAllBotRequestsByBotFromFlock = (
+  flock: BotFlockReadable
+): Record<string, Record<string, BotCollabRequestDoc>> => {
+  const byBot: Record<string, Record<string, BotCollabRequestDoc>> = {};
+  for (const candidate of flock.scan({ prefix: ['request'] })) {
+    const parsed = parseBotRequestRow(candidate.key, candidate.value);
+    if (!parsed) continue;
+    (byBot[parsed.value.toBotId] ??= {})[parsed.value.id] = parsed.value;
+  }
+  return byBot;
+};
+
+export const readBotRequestsForBotFromFlock = (
+  flock: BotFlockReadable,
+  botId: BotId
+): Record<string, BotCollabRequestDoc> => {
+  const out: Record<string, BotCollabRequestDoc> = {};
+  for (const candidate of flock.scan({ prefix: ['request', botId] })) {
+    const parsed = parseBotRequestRow(candidate.key, candidate.value);
+    if (parsed && parsed.value.toBotId === botId) {
+      out[parsed.value.id] = parsed.value;
+    }
+  }
+  return out;
+};
+
+export const readBotRequestFromFlock = (
+  flock: BotFlockReadable,
+  botId: BotId,
+  requestId: string
+): BotCollabRequestDoc | undefined => {
+  const normalizedId = normalizeBotCollabRequestId(requestId);
+  if (!normalizedId) return undefined;
+  const existing = readExactRow(flock, botRequestsFlockKeys.request(botId, normalizedId));
+  return existing ? parseBotRequestRow(existing.key, existing.value)?.value : undefined;
+};
+
+export const writeBotRequestToFlock = (
+  flock: BotFlockWritable<BotRequestsFlockKey>,
+  request: BotCollabRequestDoc
+): boolean => {
+  const normalized = normalizeBotCollabRequestDoc(request, request.id);
+  if (!normalized) return false;
+  const key = botRequestsFlockKeys.request(normalized.toBotId, normalized.id);
+  const existing = readExactRow(flock, key);
+  const prevParsed = existing ? parseBotRequestRow(existing.key, existing.value) : undefined;
+  if (prevParsed && jsonEqual(prevParsed.value, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotRequestFromFlock = (
+  flock: BotFlockWritable<BotRequestsFlockKey>,
+  botId: BotId,
+  requestId: string
+): boolean => {
+  const normalizedId = normalizeBotCollabRequestId(requestId);
+  if (!normalizedId) return false;
+  const key = botRequestsFlockKeys.request(botId, normalizedId);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const applyBotRequestsFlockEvents = (
+  previous: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>> => {
+  let next: Record<string, Record<string, BotCollabRequestDoc>> | null = null;
+  const cloneBotMap = (botId: string): Record<string, BotCollabRequestDoc> => {
+    next ??= { ...(previous as Record<string, Record<string, BotCollabRequestDoc>>) };
+    if (next[botId] === previous[botId]) {
+      next[botId] = { ...(previous[botId] ?? {}) };
+    } else if (!next[botId]) {
+      next[botId] = {};
+    }
+    return next[botId]!;
+  };
+  for (const event of events) {
+    if (
+      event.key.length !== 3 ||
+      event.key[0] !== 'request' ||
+      typeof event.key[1] !== 'string' ||
+      typeof event.key[2] !== 'string'
+    ) {
+      continue;
+    }
+    const botId = event.key[1].trim() as BotId;
+    const requestId = normalizeBotCollabRequestId(event.key[2]);
+    if (!botId || !requestId) continue;
+    const currentByBot = next ?? previous;
+    const currentMap = currentByBot[botId];
+    const parsed =
+      event.value === undefined ? undefined : parseBotRequestRow(event.key, event.value);
+    if (!parsed) {
+      if (currentMap && Object.prototype.hasOwnProperty.call(currentMap, requestId)) {
+        const botMap = cloneBotMap(botId);
+        delete botMap[requestId];
+        if (Object.keys(botMap).length === 0) {
+          delete next![botId];
+        }
+      }
+      continue;
+    }
+    if (!jsonEqual(currentMap?.[requestId], parsed.value)) {
+      cloneBotMap(botId)[requestId] = parsed.value;
+    }
+  }
+  return next ?? previous;
+};
+
+// ---------------------------------------------------------------------------
+// 3. Workspace Bot Avatars Flock (`{workspaceId}:ba`)
+// ---------------------------------------------------------------------------
+
+export const BOT_AVATAR_ROW_VERSION = 1 as const;
+
+export type BotAvatarRow = {
+  readonly v: 1;
+  readonly rev: string;
+  readonly dataUrl: string;
+  readonly updatedAt: number;
+};
+
+export type BotAvatarsFlockKey = ['avatar', BotId];
+
+export const botAvatarsFlockKeys = {
+  avatar: (botId: BotId): BotAvatarsFlockKey => ['avatar', botId],
+} as const;
+
+export const normalizeBotAvatarRow = (raw: unknown): BotAvatarRow | undefined => {
+  if (!isPlainRecord(raw)) return undefined;
+  if (raw.v !== BOT_AVATAR_ROW_VERSION) return undefined;
+  const rev = normalizeBoundedText(raw.rev, BOT_AVATAR_REV_MAX_CHARS);
+  const rawUrl = typeof raw.dataUrl === 'string' ? raw.dataUrl.trim() : '';
+  if (!rev || !rawUrl.startsWith('data:image/') || rawUrl.length > BOT_AVATAR_URL_MAX_CHARS) {
+    return undefined;
+  }
+  const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, 0);
+  return {
+    v: BOT_AVATAR_ROW_VERSION,
+    rev,
+    dataUrl: rawUrl,
+    updatedAt,
+  };
+};
+
+const parseBotAvatarEntry = (
+  key: readonly unknown[],
+  value: unknown
+): { readonly botId: BotId; readonly value: BotAvatarRow } | undefined => {
+  if (key.length !== 2 || key[0] !== 'avatar' || typeof key[1] !== 'string') return undefined;
+  const botId = key[1].trim() as BotId;
+  if (!botId) return undefined;
+  const row = normalizeBotAvatarRow(value);
+  return row ? { botId, value: row } : undefined;
+};
+
+export const readBotAvatarsFromFlock = (flock: BotFlockReadable): Record<string, BotAvatarRow> => {
+  const out: Record<string, BotAvatarRow> = {};
+  for (const candidate of flock.scan({ prefix: ['avatar'] })) {
+    const parsed = parseBotAvatarEntry(candidate.key, candidate.value);
+    if (parsed) out[parsed.botId] = parsed.value;
+  }
+  return out;
+};
+
+export const writeBotAvatarToFlock = (
+  flock: BotFlockWritable<BotAvatarsFlockKey>,
+  botId: BotId,
+  row: BotAvatarRow
+): boolean => {
+  const normalized = normalizeBotAvatarRow(row);
+  if (!normalized) return false;
+  const key = botAvatarsFlockKeys.avatar(botId);
+  const existing = readExactRow(flock, key);
+  const prevParsed = existing ? parseBotAvatarEntry(existing.key, existing.value) : undefined;
+  if (prevParsed && jsonEqual(prevParsed.value, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotAvatarFromFlock = (
+  flock: BotFlockWritable<BotAvatarsFlockKey>,
+  botId: BotId
+): boolean => {
+  const key = botAvatarsFlockKeys.avatar(botId);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const applyBotAvatarsFlockEvents = (
+  previous: Readonly<Record<string, BotAvatarRow>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotAvatarRow>> => {
+  let next: Record<string, BotAvatarRow> | null = null;
+  const mutable = (): Record<string, BotAvatarRow> => {
+    next ??= { ...previous };
+    return next;
+  };
+  for (const event of events) {
+    if (event.key.length !== 2 || event.key[0] !== 'avatar' || typeof event.key[1] !== 'string') {
+      continue;
+    }
+    const botId = event.key[1].trim() as BotId;
+    if (!botId) continue;
+    const current = next ?? previous;
+    const parsed =
+      event.value === undefined ? undefined : parseBotAvatarEntry(event.key, event.value);
+    if (!parsed) {
+      if (Object.prototype.hasOwnProperty.call(current, botId)) {
+        delete mutable()[botId];
+      }
+      continue;
+    }
+    if (!jsonEqual(current[botId], parsed.value)) {
+      mutable()[botId] = parsed.value;
+    }
+  }
+  return next ?? previous;
+};

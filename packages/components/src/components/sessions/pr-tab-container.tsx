@@ -53,6 +53,13 @@ export interface PrTabContainerProps {
   prNumber: number;
   headCommitSha?: string | null;
   leadingSlot?: React.ReactNode;
+  headerActionsSlot?: React.ReactNode;
+  /** Apply Electron top-bar drag region and Windows caption padding to the header. */
+  windowTopChrome?: boolean;
+  /** Reserve left titlebar clearance for macOS traffic lights when occupying the window's top-left corner. */
+  macOSTitlebarInset?: boolean;
+  /** Invoked after the user switches to "Always open in browser" from the failure panel. */
+  onAfterPreferExternalBrowser?: () => void;
   className?: string;
   /**
    * Whether this tab is on screen. It stays mounted while the side panel is
@@ -117,6 +124,10 @@ function PrTabShell(props: PrTabShellProps) {
     repoFullName,
     prNumber,
     leadingSlot,
+    headerActionsSlot,
+    windowTopChrome,
+    macOSTitlebarInset,
+    onAfterPreferExternalBrowser,
     className,
     sessionId,
     actionSessionId,
@@ -336,7 +347,8 @@ function PrTabShell(props: PrTabShellProps) {
       )
     );
     void openExternalUrl(externalPrUrl);
-  }, [externalPrUrl, setPrLinkOpenDestination, t]);
+    onAfterPreferExternalBrowser?.();
+  }, [externalPrUrl, onAfterPreferExternalBrowser, setPrLinkOpenDestination, t]);
 
   const handleOpenLinkSettings = useCallback(() => {
     openSettings('preferences');
@@ -361,6 +373,9 @@ function PrTabShell(props: PrTabShellProps) {
       isPostingComment={isPostingComment}
       checksPermissionError={githubDetails?.checksPermissionError ?? false}
       leadingSlot={leadingSlot}
+      headerActionsSlot={headerActionsSlot}
+      windowTopChrome={windowTopChrome}
+      macOSTitlebarInset={macOSTitlebarInset}
       mergeMethod={mergeMethod}
       isMerging={isMerging}
       isUpdatingMergeQueue={githubDetails?.isUpdatingMergeQueue ?? false}
@@ -476,9 +491,35 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     baseUrl,
     repoPath: repoFullName,
     mrNumber: prNumber,
-    enabled: true,
+    enabled: Boolean(machineId),
     visible,
   });
+  const missingMachineError = useMemo(
+    () =>
+      machineId
+        ? null
+        : new Error(
+            t(
+              'sessions.prTab.gitlabMachineUnavailable',
+              'No online machine with GitLab integration is available to load this merge request.'
+            )
+          ),
+    [machineId, t]
+  );
+  const resolvedDetails: UseGitLabMrDetailsResult = useMemo(
+    () =>
+      missingMachineError
+        ? {
+            ...details,
+            canWrite: false,
+            canApprove: false,
+            state: 'error',
+            data: null,
+            error: missingMachineError,
+          }
+        : details,
+    [details, missingMachineError]
+  );
   const {
     approvedByViewer,
     approve,
@@ -487,8 +528,8 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     resolveDiscussion,
     canWrite,
     canApprove,
-  } = details;
-  const pullRequest = details.data?.pullRequest ?? null;
+  } = resolvedDetails;
+  const pullRequest = resolvedDetails.data?.pullRequest ?? null;
   const [changeSelection, setChangeSelection] = useScopedChangeSelection(
     `${baseUrl ?? ''}|${repoFullName}|${prNumber}|${pullRequest?.headSha ?? ''}`
   );
@@ -560,7 +601,7 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     <PrTabShell
       {...props}
       provider="gitlab"
-      details={details}
+      details={resolvedDetails}
       prDiff={prDiff}
       changeSelection={changeSelection}
       onChangeSelection={setChangeSelection}

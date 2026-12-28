@@ -1,46 +1,180 @@
 import { z } from 'zod';
 import { escapeJsonForXmlTag, formatJsonTagEnvelope, parseJsonTagEnvelope } from './bot-envelope';
-import { isPlainRecord, normalizeNonNegativeTimestamp } from './bot-normalize';
+import { isPlainRecord } from './bot-normalize';
 import {
   BotConnectionConfigSchema,
   BotConnectionSecretInputSchema,
   BotConnectionUpsertPayloadSchema,
   ConnectorPluginIdSchema,
-  type ConnectorCapability,
+  type ChannelConnectorPluginManifest,
+  type ConnectorPluginManifest,
   type ConnectorPluginId,
 } from './bot-connectors';
 import { ScheduleTriggerSchema, type ScheduleTrigger } from './schedule-trigger-schema';
 
-type ConnectorPluginCategory = 'builtin' | 'code' | 'project' | 'communication' | 'mail';
-export type ConnectorDeliveryMode = 'poll' | 'push' | 'hybrid';
+export const FEISHU_CONNECTOR_MANIFEST: ChannelConnectorPluginManifest = {
+  id: 'feishu',
+  category: 'communication',
+  deliveryMode: 'push',
+  capabilities: ['channel', 'trigger'],
+  status: 'available',
+  authKind: 'secret',
+  titleKey: 'bot.triggers.plugins.feishu.title',
+  defaultTitle: 'Feishu / Lark',
+  descriptionKey: 'bot.triggers.plugins.feishu.description',
+  defaultDescription:
+    'Chat with your Bot directly in Feishu / Lark DMs and groups over a local WebSocket long-connection.',
+  channelUi: {
+    accountFieldLabel: 'App ID',
+    connectSubtitle: 'Connect this Bot to Feishu / Lark via a local WebSocket long-connection.',
+    connectSubtitleKey: 'bot.triggers.feishu.connectSubtitle',
+    defaultEnableGroupAt: true,
+    defaultGroupSessionScope: 'per_chat',
+    supportsThreads: true,
+    configFields: [
+      {
+        key: 'domain',
+        kind: 'select',
+        label: 'Platform Region',
+        labelKey: 'bot.triggers.feishu.regionLabel',
+        required: true,
+        defaultValue: 'feishu',
+        options: [
+          {
+            value: 'feishu',
+            label: 'Feishu (open.feishu.cn)',
+            labelKey: 'bot.triggers.feishu.regionFeishu',
+          },
+          {
+            value: 'lark',
+            label: 'Lark (open.larksuite.com)',
+            labelKey: 'bot.triggers.feishu.regionLark',
+          },
+        ],
+      },
+      {
+        key: 'appId',
+        kind: 'text',
+        label: 'App ID',
+        placeholder: 'cli_xxxxxxxxxxxxx',
+        required: true,
+      },
+    ],
+    secretFields: [
+      {
+        key: 'appSecret',
+        label: 'App Secret',
+        placeholder: '••••••••••••••••',
+        required: true,
+      },
+    ],
+    setupTitle: 'Feishu Open Platform Checklist',
+    setupTitleKey: 'bot.triggers.feishu.setupTitle',
+    setupSteps: [
+      {
+        text: 'Create a self-built app, enable Bot capability, and grant permissions:',
+        textKey: 'bot.triggers.feishu.setupStep1',
+        codes: [
+          'im:message.p2p_msg:readonly',
+          'im:message.group_at_msg:readonly',
+          'im:message:readonly',
+          'im:message:send_as_bot',
+          'im:message.reactions:write_only',
+          'im:resource',
+        ],
+      },
+      {
+        text: 'Under Events & Callbacks, choose WebSocket long-connection (no public IP needed) and subscribe to:',
+        textKey: 'bot.triggers.feishu.setupStep2',
+        codes: ['im.message.receive_v1', 'card.action.trigger'],
+      },
+      {
+        text: 'Publish an app version, then click Test & Connect below.',
+        textKey: 'bot.triggers.feishu.setupStep3',
+      },
+    ],
+  },
+};
 
-export interface ConnectorPluginManifest {
-  readonly id: ConnectorPluginId;
-  readonly category: ConnectorPluginCategory;
-  readonly deliveryMode: ConnectorDeliveryMode;
-  readonly capabilities: readonly ConnectorCapability[];
-  readonly status: 'available' | 'coming_soon';
-  readonly authKind: 'none' | 'github' | 'oauth' | 'secret';
-  readonly titleKey: string;
-  readonly defaultTitle: string;
-  readonly descriptionKey: string;
-  readonly defaultDescription: string;
-}
+export const DISCORD_CONNECTOR_MANIFEST: ChannelConnectorPluginManifest = {
+  id: 'discord',
+  category: 'communication',
+  deliveryMode: 'push',
+  capabilities: ['channel', 'trigger'],
+  status: 'available',
+  authKind: 'secret',
+  titleKey: 'bot.triggers.plugins.discord.title',
+  defaultTitle: 'Discord',
+  descriptionKey: 'bot.triggers.plugins.discord.description',
+  defaultDescription:
+    'Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.',
+  channelUi: {
+    accountFieldLabel: 'Application ID',
+    connectSubtitle: 'Connect this Bot to Discord via a local Gateway WebSocket connection.',
+    connectSubtitleKey: 'bot.triggers.discord.connectSubtitle',
+    defaultEnableGroupAt: true,
+    defaultGroupSessionScope: 'per_thread',
+    supportsThreads: true,
+    configFields: [
+      {
+        key: 'applicationId',
+        kind: 'text',
+        label: 'Application ID (Optional)',
+        labelKey: 'bot.triggers.discord.applicationIdLabel',
+        placeholder: 'Auto-detected from Bot Token',
+        hint: 'Leave blank to auto-detect from your Bot Token during connection test.',
+        hintKey: 'bot.triggers.discord.applicationIdHint',
+        required: false,
+      },
+      {
+        key: 'enableMessageContentIntent',
+        kind: 'boolean',
+        label: 'Request Message Content Intent',
+        labelKey: 'bot.triggers.discord.messageContentIntentLabel',
+        hint: 'Optional. DMs and @mentions already include text without it; enable only after toggling Message Content Intent on in the Discord Developer Portal.',
+        hintKey: 'bot.triggers.discord.messageContentIntentHint',
+        defaultValue: false,
+      },
+    ],
+    secretFields: [
+      {
+        key: 'botToken',
+        label: 'Bot Token',
+        placeholder: '••••••••••••••••',
+        required: true,
+      },
+    ],
+    setupTitle: 'Discord Developer Portal Checklist',
+    setupTitleKey: 'bot.triggers.discord.setupTitle',
+    setupSteps: [
+      {
+        text: 'Create an Application, open Bot, and copy the Bot Token (no public webhook URL needed).',
+        textKey: 'bot.triggers.discord.setupStep1',
+      },
+      {
+        text: 'Invite the bot with scope bot and minimal permissions:',
+        textKey: 'bot.triggers.discord.setupStep2',
+        codes: [
+          'VIEW_CHANNEL',
+          'SEND_MESSAGES',
+          'SEND_MESSAGES_IN_THREADS',
+          'READ_MESSAGE_HISTORY',
+          'EMBED_LINKS',
+          'ATTACH_FILES',
+          'ADD_REACTIONS',
+        ],
+      },
+      {
+        text: 'Paste the Bot Token below and click Test & Connect, then DM the bot to get your 6-digit pairing code.',
+        textKey: 'bot.triggers.discord.setupStep3',
+      },
+    ],
+  },
+};
 
 export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
-  {
-    id: 'feishu',
-    category: 'communication',
-    deliveryMode: 'push',
-    capabilities: ['channel', 'trigger'],
-    status: 'available',
-    authKind: 'secret',
-    titleKey: 'bot.triggers.plugins.feishu.title',
-    defaultTitle: 'Feishu / Lark',
-    descriptionKey: 'bot.triggers.plugins.feishu.description',
-    defaultDescription:
-      'Chat with your Bot directly in Feishu DMs over a local WebSocket long-connection.',
-  },
+  FEISHU_CONNECTOR_MANIFEST,
+  DISCORD_CONNECTOR_MANIFEST,
   {
     id: 'schedule',
     category: 'builtin',
@@ -250,26 +384,30 @@ export function resolveEffectivePrimaryChatDelivery(policy: {
   return policy.primaryChatDelivery ?? 'fallback_on_failure';
 }
 
-export interface BotTriggerDoc {
-  id: string;
-  pluginId: ConnectorPluginId;
-  scheduleId?: string;
-  title: string;
-  enabled: boolean;
-  summary?: string;
-  config?: ConnectorTriggerConfig;
-  instruction: string;
-  policyMode: BotTriggerPolicyMode;
-  allowedRoleIds?: string[];
-  maxChildrenPerRun?: number;
-  deliveryTargets?: BotTriggerDeliveryTarget[];
-  primaryChatDelivery?: BotTriggerPrimaryChatDelivery;
-  lastCheckAt?: number;
-  lastTriggeredAt?: number;
-  lastError?: string;
-  createdAt: number;
-  updatedAt: number;
-}
+export const BotTriggerDocSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    pluginId: ConnectorPluginIdSchema,
+    scheduleId: z.string().trim().min(1).max(128).optional(),
+    title: z.string().max(160),
+    enabled: z.boolean(),
+    summary: z.string().max(1024).optional(),
+    config: ConnectorTriggerConfigSchema.optional(),
+    instruction: z.string().max(8192),
+    policyMode: BotTriggerPolicyModeSchema,
+    allowedRoleIds: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+    maxChildrenPerRun: z.number().int().min(1).max(10).optional(),
+    deliveryTargets: z.array(BotTriggerDeliveryTargetSchema).max(8).optional(),
+    primaryChatDelivery: BotTriggerPrimaryChatDeliverySchema.optional(),
+    lastCheckAt: z.number().finite().nonnegative().optional(),
+    lastTriggeredAt: z.number().finite().nonnegative().optional(),
+    lastError: z.string().max(1000).optional(),
+    createdAt: z.number().finite().nonnegative(),
+    updatedAt: z.number().finite().nonnegative(),
+  })
+  .strict();
+
+export type BotTriggerDoc = z.infer<typeof BotTriggerDocSchema>;
 
 export function schedulePolicyTriggerId(scheduleId: string): string {
   return `sched:${scheduleId}`;
@@ -306,70 +444,6 @@ export function formatConnectorTriggerSummary(config: ConnectorTriggerConfig): s
       return `${repoSummary} · ${config.events.join(', ')}${labelsSuffix}`;
     }
   }
-}
-
-export function normalizeBotTriggerDoc(
-  raw: unknown,
-  fallbackId?: string
-): BotTriggerDoc | undefined {
-  if (!isPlainRecord(raw)) return undefined;
-  const id =
-    typeof raw.id === 'string' && raw.id.trim()
-      ? raw.id.trim()
-      : typeof fallbackId === 'string' && fallbackId.trim()
-        ? fallbackId.trim()
-        : '';
-  const pluginParsed = ConnectorPluginIdSchema.safeParse(raw.pluginId);
-  if (!id || !pluginParsed.success) return undefined;
-  const policyParsed = BotTriggerPolicyModeSchema.safeParse(raw.policyMode);
-  const primaryChatDeliveryParsed = BotTriggerPrimaryChatDeliverySchema.safeParse(
-    raw.primaryChatDelivery
-  );
-  const deliveryTargets: BotTriggerDeliveryTarget[] = [];
-  if (Array.isArray(raw.deliveryTargets)) {
-    for (const candidate of raw.deliveryTargets) {
-      const parsedTarget = BotTriggerDeliveryTargetSchema.safeParse(candidate);
-      if (parsedTarget.success) {
-        deliveryTargets.push(parsedTarget.data);
-      }
-    }
-  }
-  const configParsed =
-    raw.config !== undefined ? ConnectorTriggerConfigSchema.safeParse(raw.config) : undefined;
-  const lastCheckAt = normalizeNonNegativeTimestamp(raw.lastCheckAt);
-  const lastTriggeredAt = normalizeNonNegativeTimestamp(raw.lastTriggeredAt);
-  return {
-    id,
-    pluginId: pluginParsed.data,
-    ...(typeof raw.scheduleId === 'string' && raw.scheduleId.trim()
-      ? { scheduleId: raw.scheduleId.trim() }
-      : {}),
-    title: typeof raw.title === 'string' ? raw.title : id,
-    enabled: raw.enabled !== false,
-    ...(typeof raw.summary === 'string' && raw.summary ? { summary: raw.summary } : {}),
-    ...(configParsed?.success ? { config: configParsed.data } : {}),
-    instruction: typeof raw.instruction === 'string' ? raw.instruction : '',
-    policyMode: policyParsed.success ? policyParsed.data : 'summarize_and_notify',
-    ...(Array.isArray(raw.allowedRoleIds)
-      ? {
-          allowedRoleIds: raw.allowedRoleIds.filter(
-            (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0
-          ),
-        }
-      : {}),
-    ...(typeof raw.maxChildrenPerRun === 'number' && Number.isFinite(raw.maxChildrenPerRun)
-      ? { maxChildrenPerRun: raw.maxChildrenPerRun }
-      : {}),
-    ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
-    ...(deliveryTargets.length > 0 && primaryChatDeliveryParsed.success
-      ? { primaryChatDelivery: primaryChatDeliveryParsed.data }
-      : {}),
-    ...(lastCheckAt !== undefined ? { lastCheckAt } : {}),
-    ...(lastTriggeredAt !== undefined ? { lastTriggeredAt } : {}),
-    ...(typeof raw.lastError === 'string' && raw.lastError ? { lastError: raw.lastError } : {}),
-    createdAt: normalizeNonNegativeTimestamp(raw.createdAt, 0),
-    updatedAt: normalizeNonNegativeTimestamp(raw.updatedAt, 0),
-  };
 }
 
 const NormalizedTriggerEventSchema = z

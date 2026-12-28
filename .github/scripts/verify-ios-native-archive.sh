@@ -13,6 +13,9 @@ fi
 : "${MOBILE_VERSION_NAME:?MOBILE_VERSION_NAME is required}"
 : "${MOBILE_BUILD_NUMBER:?MOBILE_BUILD_NUMBER is required}"
 
+# The Rust SDK links statically. A valid extension layout alone cannot prove it shipped.
+bash apps/mobile/ios/.github/scripts/verify-rust-link.sh "$(dirname "$archive_path")/Lody-arm64.map"
+
 actual_bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${app}/Info.plist")"
 if [[ "${actual_bundle_id}" != "${IOS_BUNDLE_ID}" ]]; then
   echo "Expected CFBundleIdentifier=${IOS_BUNDLE_ID}, got ${actual_bundle_id}"

@@ -18,6 +18,17 @@ export type E2eeContentToken = {
   expiresIn: number;
   expiresAt: number;
 };
+export type E2eeContentStreamGcTokenRequest = E2eeDeviceAccess & {
+  rejectedToken?: string;
+};
+export type E2eeContentStreamGcToken = {
+  token: string;
+  bucketId: string;
+  gatewayBaseUrl: string;
+  shardHostSuffix?: string;
+  expiresIn: number;
+  expiresAt: number;
+};
 export type E2eeMailboxSlot = { genesis: string; epoch: number; recipient: string };
 export type E2eeMailboxStatus = E2eeMailboxSlot & {
   revision: number;

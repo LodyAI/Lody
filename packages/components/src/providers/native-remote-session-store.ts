@@ -793,7 +793,7 @@ export async function createNativeRemoteSessionStore(options: {
         console.warn(`[${sessionId}] Remote Session write failed`, error);
       });
     },
-    commitState: (updater) => control.update(updater as never),
+    commitState: (updater, options) => control.update(updater as never, options),
     subscribe: (listener) => control.subscribe(() => listener(getState())),
     history,
     sessionData,

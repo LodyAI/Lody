@@ -31,7 +31,6 @@ const blogSchema = z.object({
   imageAlt: z.string().optional(),
   tag: z.string().optional(),
   featured: z.boolean().optional(),
-  aiWritten: z.boolean().optional(),
   draft: z.boolean().optional(),
 });
 

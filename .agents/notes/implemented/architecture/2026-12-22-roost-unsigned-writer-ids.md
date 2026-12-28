@@ -34,7 +34,7 @@ upgraded before Roost becomes the default.
   from the start: joining at the tail would leave skipped turns missing inside cached
   history. It saves each page, so a crash resumes. A 404 stays an error when the old cursor
   proves the stream existed. The Rust daemon keeps its own cursor for plaintext workspaces
-  and [renames its key](../../../../apps/cli-rs/crates/backend/src/roost_transport.rs) instead.
+  and [renames its key](https://github.com/LodyAI/Lody/blob/9073507c01/apps/cli-rs/crates/backend/src/roost_transport.rs) instead.
 
 ## Alternatives
 
@@ -68,7 +68,7 @@ upgraded before Roost becomes the default.
   [daemon sync](../../../../apps/cli/src/session/roost-streams-sync.test.ts),
   [remote reader](../../../../apps/cli/src/session/roost-remote-read-sync.test.ts) and
   [web replica](../../../../packages/components/tests/roost-history-replica.test.ts) and
-  [Rust daemon](../../../../apps/cli-rs/crates/backend/tests/assumptions/roost_transport/wire_v2_upgrade.rs).
+  [Rust daemon](https://github.com/LodyAI/Lody/blob/9073507c01/apps/cli-rs/crates/backend/tests/assumptions/roost_transport/wire_v2_upgrade.rs).
 - [Rust daemon suite](../../../../apps/cli-rs/crates/engine/tests/support/roost_tests.rs):
   the machine owner equals the v1 public key computed independently.
 

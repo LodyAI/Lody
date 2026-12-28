@@ -310,24 +310,22 @@ async fn preflight_send_turn(
     //    Even when `tracked_synced == true`, read `:s:<sid>` directly from local SQLite rather than
     //    potentially lagging async-observer `tracked_doc` so removed `mq` items / new receipts are
     //    never missed (`INV-6`).
-    let (tracked_synced, tracked_doc, tracked_roost) = session_coord
+    let (tracked_synced, tracked_roost) = session_coord
         .session_remote_synced_snapshot(sid)
-        .unwrap_or((false, None, Vec::new()));
-    let session_root = if tracked_synced {
-        match read_session_doc_root(&session_doc(ns, sid), ReadMode::LocalOnly).await {
-            Ok((_, root)) => root,
-            Err(_) => tracked_doc.unwrap_or(Value::Null),
-        }
+        .unwrap_or_default();
+    let local = if tracked_synced {
+        read_session_doc_root(&session_doc(ns, sid), ReadMode::LocalOnly).await
     } else {
-        match read_session_doc_root_strict(runtime, ns, ws, sid).await {
-            Ok((_, root)) => root,
-            Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
-            Err(err) => {
-                return Err(SendTurnPreflightAbort::NotSentOrUnknown {
-                    reason: sync_readiness_reason(err),
-                    use_minted_id: true,
-                });
-            }
+        read_session_doc_root_strict(runtime, ns, ws, sid).await
+    };
+    let session_root = match local {
+        Ok((_, root)) => root,
+        Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
+        Err(err) => {
+            return Err(SendTurnPreflightAbort::NotSentOrUnknown {
+                reason: sync_readiness_reason(err),
+                use_minted_id: true,
+            });
         }
     };
     if is_roost && encrypted {
@@ -1498,6 +1496,9 @@ async fn handle_create_session_inner(
     };
     let sid = SessionId(sid_raw.clone());
     let doc_id = session_doc_id(&sid);
+    if is_doc_soft_deleted(&meta_rows, &doc_id) {
+        return create_rejected("createSession", None);
+    }
     if session_present(&meta_rows, &doc_id) {
         return encode_result(
             "createSession",
@@ -2061,6 +2062,9 @@ async fn handle_create_session_inner(
                 Err(err) => return reject_meta(&err),
             };
         let latest_rows = map_to_flock_rows(&latest_scan.rows);
+        if is_doc_soft_deleted(&latest_rows, &doc_id) {
+            return create_rejected("createSession", None);
+        }
         if session_present(&latest_rows, &doc_id) {
             return create_unknown(Some(created));
         }
@@ -2359,9 +2363,9 @@ pub(super) async fn handle_control_turn(
         }
         Err(err) => return Err(err),
     };
-    let (tracked_synced, _tracked_doc, tracked_roost) = session_coord
+    let (tracked_synced, tracked_roost) = session_coord
         .session_remote_synced_snapshot(&sid)
-        .unwrap_or((false, None, Vec::new()));
+        .unwrap_or_default();
 
     let mut roost_opts = session_coord.roost_projection_options_for(&sid);
     let effective_roost = match hydrate_roost_turns_if_cold(

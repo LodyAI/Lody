@@ -604,28 +604,7 @@ impl CloudCoordinator {
             });
         }
 
-        let meta_url = link
-            .auth
-            .current()
-            .map(|snap| self.meta_url_for_workspace(&snap.gateway_base_url, workspace_id))
-            .unwrap_or_default();
-        let meta_entry =
-            self.register_room_entry(workspace_id, DataPlaneRoom::Meta, meta_url, true, false);
-        meta_entry.dirty.store(true, Ordering::SeqCst);
-        let meta_push_res = {
-            let _guard = meta_entry.lock.lock().await;
-            self.push_room_delta_locked(workspace_id, &DataPlaneRoom::Meta, &meta_entry, link)
-                .await
-        };
-        if let Err(err) = meta_push_res {
-            self.maybe_schedule_room_push_retry(
-                workspace_id,
-                &DataPlaneRoom::Meta,
-                &meta_entry,
-                link,
-                &err,
-            );
-        }
+        self.flush_room(workspace_id, DataPlaneRoom::Meta).await;
         self.ctx
             .local_push_sink
             .notify_room_updated(workspace_id, DataPlaneRoom::Meta);

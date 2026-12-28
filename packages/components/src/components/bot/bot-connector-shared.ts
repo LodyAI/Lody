@@ -4,13 +4,13 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { TFunction } from 'i18next';
 
-export const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
-export const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 40%)`;
-export const SUCCESS_SOFT = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
-export const WARNING_SOFT = `color-mix(in oklab, transparent, ${colors.warning} 15%)`;
-export const DANGER_SOFT = `color-mix(in oklab, transparent, ${colors.destructive} 14%)`;
-export const SUBTLE_FILL = `color-mix(in oklab, transparent, ${colors.label} 4.5%)`;
-export const SUBTLE_HOVER = `color-mix(in oklab, transparent, ${colors.label} 8%)`;
+const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
+const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 40%)`;
+const SUCCESS_SOFT = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
+const WARNING_SOFT = `color-mix(in oklab, transparent, ${colors.warning} 15%)`;
+const DANGER_SOFT = `color-mix(in oklab, transparent, ${colors.destructive} 14%)`;
+const SUBTLE_FILL = `color-mix(in oklab, transparent, ${colors.label} 4.5%)`;
+const SUBTLE_HOVER = `color-mix(in oklab, transparent, ${colors.label} 8%)`;
 
 export const connectorStyles = stylex.create({
   bodyScroll: {
@@ -39,9 +39,10 @@ export const connectorStyles = stylex.create({
     color: colors.label,
   },
   fieldHint: {
-    fontSize: 11,
+    fontSize: text.captionSize,
     lineHeight: '1.45',
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   chipRow: {
     display: 'flex',
@@ -60,7 +61,7 @@ export const connectorStyles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     cursor: 'pointer',
   },
   selectChipActive: {
@@ -84,14 +85,16 @@ export const connectorStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: 5,
-    height: 20,
+    minHeight: 20,
+    paddingBlock: '2px',
     paddingInline: 7,
     borderRadius: radius.full,
     backgroundColor: SUBTLE_FILL,
     color: colors.secondaryLabel,
-    fontSize: 11,
-    lineHeight: '1',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
     flexShrink: 0,
   },
@@ -233,11 +236,11 @@ export function resolveConnectionStatus(
     return { label: t('bot.triggers.status.connected', 'Connected'), tone: 'success' };
   }
   if (runtimeStatus?.state === 'connecting') {
-    return { label: t('bot.triggers.feishu.stateConnecting', 'Connecting…'), tone: 'warning' };
+    return { label: t('bot.triggers.channel.stateConnecting', 'Connecting…'), tone: 'warning' };
   }
   if (runtimeStatus?.state === 'reconnecting') {
     return {
-      label: t('bot.triggers.feishu.stateReconnecting', 'Reconnecting…'),
+      label: t('bot.triggers.channel.stateReconnecting', 'Reconnecting…'),
       tone: 'warning',
       ...(effectiveError ? { detail: effectiveError } : {}),
     };
@@ -250,9 +253,13 @@ export function resolveConnectionStatus(
     };
   }
   return {
-    label: t('bot.triggers.feishu.stateDisconnected', 'Disconnected'),
+    label: t('bot.triggers.channel.stateDisconnected', 'Disconnected'),
     tone: 'muted',
   };
+}
+
+export function resolveManifestText(t: TFunction, fallback: string, key?: string): string {
+  return key ? t(key, fallback) : fallback;
 }
 
 export async function runWithSaving<T>(

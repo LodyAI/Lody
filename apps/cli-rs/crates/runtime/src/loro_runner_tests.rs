@@ -1,7 +1,4 @@
 use crate::loro_session_runner::LoroSessionRunner;
-use crate::test_support::{
-    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
 use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};
 use lody_kernel::{
@@ -10,11 +7,8 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, DataPlaneDelta, DataPlaneRoom,
-    DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial, LocalProjectId,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionId,
-    SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+    DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, LocalProjectId, PortError, PortErrorKind,
+    PortResult, SessionId, SessionMetaSnapshot, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -197,43 +191,6 @@ impl DataPlaneSyncPort for MetaCaptureDataPlane {
     }
 }
 
-struct StubEngine;
-impl EnginePort for StubEngine {
-    fn is_connected(&self) -> bool {
-        true
-    }
-    fn read_workspace_security_mode(&self, _: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
-        Ok(WorkspaceSecurityMode::Plaintext)
-    }
-    fn read_session_meta(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<SessionMetaSnapshot>> {
-        Ok(None)
-    }
-    fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-        Ok(())
-    }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
-    fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner() {
     let mid = MachineId("m_unit".to_string());
@@ -245,32 +202,7 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
 
     let runner = LoroSessionRunner::new(
@@ -321,6 +253,7 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
                         mcp_selection_digest: "mcp".to_string(),
                         owner_user_id: "u_host".to_string(),
                         advertises_session_activity: true,
+                        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                     },
                 },
             )
@@ -543,32 +476,9 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
 
     let dp = Arc::new(MetaCaptureDataPlane::default());
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: data_dir.clone(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: gated_wt as Arc<dyn WorktreePort>,
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
 
     let sink = LoroHistorySink {
@@ -688,32 +598,7 @@ async fn recover_local_pre_acp_steer_propagates_promotion_failures_and_is_idempo
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -1046,34 +931,12 @@ fn setup_handoff_runner_with_dp(
     ));
     let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid_a.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid_a.clone())),
         default_cwd: data_dir.to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: repo,
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
         acp: Arc::new(HandoffAcpLauncher {
             state: Arc::clone(&acp_state),
         }),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid_a.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -1138,6 +1001,189 @@ async fn wait_meta_handled(
     })
     .await
     .expect("timed out waiting for handled turn");
+}
+
+#[tokio::test]
+async fn a_disappearing_mq_draft_never_falls_back_to_the_rpc_copy() -> PortResult<()> {
+    use lody_ports::LoroSessionDocMutation;
+
+    let temp = tempfile::tempdir().unwrap();
+    let sid = "s_mq_removed";
+    let (hub, runner, acp, _prompts, _term, _sync, _meta, ws) =
+        setup_handoff_runner(temp.path(), &MachineId("owner".into()), sid);
+    // This single-thread drain starts at the first await, with a zero history wait.
+    // The initial RPC or a retry can be the only observation of the remote draft.
+    let offer = |id| runner.offer_rpc_turn(&ws, sid, make_rpc_turn(id, "stale"));
+    let mutate = |mutation| hub.mutate_loro_session_doc(&ws, sid, false, &mutation);
+    assert_eq!(offer("rpc-first")?, "accepted");
+    for (id, expected) in [("mq-first", "accepted"), ("rpc-first", "duplicate")] {
+        mutate(LoroSessionDocMutation::EnqueueMqMessage {
+            item: json!({"userTurnId": id, "task": "original", "userId": "u_host"}),
+        })?;
+        assert_eq!(offer(id)?, expected);
+        assert_eq!(
+            mutate(LoroSessionDocMutation::WithdrawMqMessage {
+                operation_id: String::new(),
+                turn_id: id.into(),
+            })?
+            .as_deref(),
+            Some("withdrawn")
+        );
+    }
+    let mut active = runner.slot_for(&ws, sid).lock().drain_active_tx.subscribe();
+    tokio::time::timeout(Duration::from_secs(3), active.wait_for(|running| !*running))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(acp.prompts.lock().is_empty());
+    assert!(hub.read_loro_session_history_entries(&ws, sid)?.is_empty());
+    for id in ["mq-first", "rpc-first"] {
+        assert_eq!(offer(id)?, "already-terminal");
+    }
+    runner.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn natural_completion_observes_remote_queue_removal_before_promoting_the_next_turn() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lody_ports::AcpInboundEvent;
+
+    for roost in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "s_remote_queue";
+        let (hub, runner, acp, mut prompts, _term, _sync, mut meta, ws) =
+            setup_handoff_runner(temp.path(), &MachineId("owner".into()), sid);
+        if roost {
+            hub.update_loro_session_meta_fields(
+                &ws,
+                sid,
+                &BTreeMap::from([("historyBackend".into(), json!("roost"))]),
+            )
+            .unwrap();
+        }
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        };
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("first", "slow"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), prompts.wait_for(|&n| n >= 1))
+            .await
+            .unwrap()
+            .unwrap();
+        let agent = acp.next_sink();
+        agent.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "streaming".into(),
+        });
+
+        // Only the inserts have crossed the wire. The browser keeps both
+        // drafts until the owner commits a withdrawal.
+        let web = loro::LoroDoc::new();
+        let mq = web.get_movable_list("mq");
+        for id in ["drop", "keep"] {
+            let row = mq.push_container(loro::LoroMap::new()).unwrap();
+            row.insert("userTurnId", id).unwrap();
+            row.insert("userId", "u_host").unwrap();
+            row.insert("task", id).unwrap();
+        }
+        web.commit();
+        hub.import_room_delta(
+            &ws,
+            &room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(web.export(loro::ExportMode::Snapshot).unwrap()),
+            },
+        )
+        .unwrap();
+        runner.handle_room_changed(ws.clone(), room.clone()).await;
+        assert_eq!(
+            hub.read_loro_session_control(&ws, sid)
+                .unwrap()
+                .queued_count,
+            2
+        );
+        let rows = hub.read_loro_session_mq_entries(&ws, sid).unwrap();
+        // Both RPCs arrive behind the held prompt. Neither copy may outlive its draft.
+        let offer = |id: &str| {
+            runner
+                .offer_rpc_turn(&ws, sid, make_rpc_turn(id, "stale"))
+                .unwrap()
+        };
+        for id in ["drop", "keep"] {
+            assert_eq!(offer(id), "accepted");
+            assert_eq!(offer(id), "duplicate");
+        }
+        let withdraw = |index: usize, user: &str| {
+            let principal = lody_app::VerifiedPrincipal::EncryptedMember {
+                profile_id: lody_ports::ProfileId("test".into()),
+                account_id: lody_app::UserId(user.into()),
+                execution_user_id: lody_app::UserId("u_host".into()),
+                device_pubkey_hex: "00".repeat(32),
+            };
+            crate::app_service::session_edit::withdraw_user_draft(
+                &runner,
+                &principal,
+                &ws,
+                json!({
+                    "sessionId": sid, "userId": user,
+                    "queueItemId": rows[index]["_queueCid"],
+                    "userTurnId": rows[index]["userTurnId"]
+                }),
+            )
+            .unwrap()
+        };
+        assert_eq!(withdraw(0, "other")["outcome"], "not_owner");
+        assert_eq!(withdraw(0, "u_host")["outcome"], "withdrawn");
+        assert_eq!(offer("drop"), "already-terminal");
+        assert_eq!(
+            hub.read_loro_session_mq_entries(&ws, sid).unwrap(),
+            [rows[1].clone()]
+        );
+        let finish = || {
+            agent.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".into(),
+            })
+        };
+        finish();
+        tokio::time::timeout(Duration::from_secs(3), prompts.wait_for(|&n| n >= 2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(withdraw(1, "u_host")["outcome"], "already_started");
+        assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        agent.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "kept reply".into(),
+        });
+        finish();
+        wait_meta_handled(&hub, &ws, sid, "keep", &mut meta).await;
+        let mut active = runner.slot_for(&ws, sid).lock().drain_active_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), active.wait_for(|running| !*running))
+            .await
+            .unwrap()
+            .unwrap();
+        let check_history = |engine: &lody_engine::LoroEngineHub| {
+            let history = engine.read_history_entries(&ws, sid, roost).unwrap();
+            assert!(!history.iter().any(|row| row["id"] == "drop"));
+            let mut kept = history.iter().filter(|row| row["id"] == "keep");
+            assert_eq!(kept.next().unwrap()["status"], "handled", "{history:?}");
+            assert!(kept.next().is_none(), "{history:?}");
+            assert!(
+                !engine
+                    .read_loro_session_control(&ws, sid)
+                    .unwrap()
+                    .has_queued_drafts
+            );
+        };
+        check_history(&hub);
+        assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        runner.shutdown().await;
+        drop(runner);
+        drop(hub);
+        let reopened =
+            lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("owner".into())).unwrap();
+        check_history(&reopened);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1476,6 +1522,7 @@ async fn handoff_foreign_retire_does_not_reschedule_while_b_owns_and_reschedules
 
 struct GatedForeignMetaDp {
     inner: Arc<lody_engine::LoroEngineHub>,
+    withdraw_before_promotion: Mutex<Option<String>>,
     foreign_machine_id: String,
     foreign_entered_count: std::sync::atomic::AtomicUsize,
     foreign_entered_tx: tokio::sync::watch::Sender<usize>,
@@ -1499,6 +1546,7 @@ impl GatedForeignMetaDp {
         let (override_tx, override_rx) = tokio::sync::watch::channel(0usize);
         let dp = Arc::new(Self {
             inner,
+            withdraw_before_promotion: Mutex::new(None),
             foreign_machine_id,
             foreign_entered_count: std::sync::atomic::AtomicUsize::new(0),
             foreign_entered_tx: tx,
@@ -1587,6 +1635,14 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         self.inner.list_machine_sessions_needing_dispatch(ws, mid)
     }
 
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner.scan_machine_session_lifecycle(ws, mid)
+    }
+
     fn list_machine_mcp_servers(&self, ws: &WorkspaceId, mid: &str) -> PortResult<Vec<Value>> {
         self.inner.list_machine_mcp_servers(ws, mid)
     }
@@ -1606,6 +1662,10 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         turn_id: &str,
     ) -> PortResult<lody_ports::RpcTurnState> {
         self.inner.rpc_turn_state(ws, sid, turn_id)
+    }
+
+    fn read_loro_session_mq_entries(&self, ws: &WorkspaceId, sid: &str) -> PortResult<Vec<Value>> {
+        self.inner.read_loro_session_mq_entries(ws, sid)
     }
 
     fn read_loro_session_control(
@@ -1632,6 +1692,22 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         is_roost: bool,
         mutation: &lody_ports::LoroSessionDocMutation,
     ) -> PortResult<Option<String>> {
+        use lody_ports::LoroSessionDocMutation;
+        if matches!(
+            mutation,
+            LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
+        ) && let Some(turn_id) = self.withdraw_before_promotion.lock().take()
+        {
+            self.inner.mutate_loro_session_doc(
+                ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::WithdrawMqMessage {
+                    operation_id: String::new(),
+                    turn_id,
+                },
+            )?;
+        }
         self.inner
             .mutate_loro_session_doc(ws, sid, is_roost, mutation)
     }
@@ -1729,6 +1805,69 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         self.inner
             .repair_user_turn_status_if_matches(ws, sid, request)
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_does_not_promote_the_next_draft_when_the_offered_head_is_withdrawn() -> PortResult<()>
+{
+    let temp = tempfile::tempdir().unwrap();
+    let sid = "stop-withdraw";
+    let mut gate = None;
+    let (hub, runner, acp, mut prompts, _term, _sync, _meta, ws) =
+        setup_handoff_runner_with_dp(temp.path(), &MachineId("owner".into()), sid, |hub| {
+            let (dp, _, _) = GatedForeignMetaDp::new(Arc::clone(hub), "other".into());
+            gate = Some(Arc::clone(&dp));
+            dp
+        });
+    runner.offer_rpc_turn(&ws, sid, make_rpc_turn("running", "first"))?;
+    let bound = Duration::from_secs(3);
+    tokio::time::timeout(bound, prompts.wait_for(|&n| n == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    for id in ["A", "B"] {
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+                item: json!({"userTurnId": id, "task": id, "userId": "u_host"}),
+            },
+        )?;
+    }
+    assert_eq!(
+        runner.offer_rpc_turn(&ws, sid, make_rpc_turn("A", "stale"))?,
+        "accepted"
+    );
+    // Withdraw A after the runner requests promotion but before the engine acquires the lock.
+    *gate.unwrap().withdraw_before_promotion.lock() = Some("A".into());
+    let mut active = runner.slot_for(&ws, sid).lock().drain_active_tx.subscribe();
+    let stop = runner
+        .apply_cancel_event_targeted(&ws, sid, None, true, None, false)
+        .await;
+    assert!(stop.applied && stop.paused_inbox);
+    acp.next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".into(),
+        });
+    tokio::time::timeout(bound, async {
+        tokio::select! {
+            result = active.wait_for(|running| !*running) => { result.unwrap(); }
+            _ = prompts.changed() => panic!("unexpected prompt after Stop: {:?}", acp.prompts.lock()),
+        }
+    }).await.unwrap();
+    let mq = hub.read_loro_session_mq_entries(&ws, sid)?;
+    assert_eq!(mq.len(), 1);
+    assert_eq!(mq[0]["userTurnId"], "B");
+    let history = hub.read_loro_session_history_entries(&ws, sid)?;
+    assert!(
+        !history
+            .iter()
+            .any(|row| row["id"] == "A" || row["id"] == "B")
+    );
+    assert_eq!(*acp.prompts.lock(), ["first"]);
+    runner.shutdown().await;
+    Ok(())
 }
 
 async fn run_stale_foreign_meta_read_case(sid: &str, inject_unavailable_rechecks: bool) {
@@ -1995,7 +2134,7 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
             &self,
             _: &WorkspaceId,
             mid: &str,
-        ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+        ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
             let call_num = self.scan_calls.fetch_add(1, Ordering::SeqCst) + 1;
             if call_num == 1 {
                 self.scan_entered_tx.send_replace(call_num);
@@ -2039,10 +2178,10 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
             }
             self.scan_done_tx.send_replace(call_num);
             assert_eq!(mid, self.mid);
-            Ok(Some(lody_ports::MachineSessionLifecycleScan {
+            Ok(lody_ports::MachineSessionLifecycleScan {
                 active: Vec::new(),
                 tombstoned,
-            }))
+            })
         }
         fn roost_read_raw_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
             Ok(Vec::new())
@@ -2085,32 +2224,9 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: Arc::clone(&wt) as Arc<dyn WorktreePort>,
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -2195,25 +2311,11 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -2309,32 +2411,9 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
     });
     let runtime = crate::DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::test_support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -2428,7 +2507,7 @@ async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_w
             &self,
             _: &WorkspaceId,
             _: &str,
-        ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+        ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
             let call = self.scan_calls.fetch_add(1, Ordering::SeqCst) + 1;
             self.scan_attempted_tx.send_replace(call);
             Err(PortError::new(
@@ -2467,32 +2546,9 @@ async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_w
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: Arc::clone(&wt) as Arc<dyn WorktreePort>,
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -2632,32 +2688,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -2688,6 +2719,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
             events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_builtin_grok: true,
+            reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
             github_credential_lease: None,
             _mcp_relay_leases: Vec::new(),
             credential_owner_user_id: None,
@@ -2727,6 +2759,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
                         mcp_selection_digest: "mcp".to_string(),
                         owner_user_id: "u_host".to_string(),
                         advertises_session_activity: false,
+                        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                     },
                 },
             )
@@ -3008,32 +3041,10 @@ async fn native_work_delays_success_notification_until_settled_interrupted_or_su
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
         backend: Some(backend),
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -3113,6 +3124,7 @@ async fn native_work_delays_success_notification_until_settled_interrupted_or_su
                                 mcp_selection_digest: "mcp".to_string(),
                                 owner_user_id: "u-1".to_string(),
                                 advertises_session_activity: true,
+                                reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                             },
                         },
                     )

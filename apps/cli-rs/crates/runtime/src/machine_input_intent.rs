@@ -358,17 +358,10 @@ fn read_user_turn_entry_sync(
                 .map(|b| b == "roost")
         })
         .unwrap_or(false);
-    if is_roost {
-        data_plane
-            .roost_read_raw_entries(workspace_id, session_id)
-            .ok()
-            .and_then(find_in)
-    } else {
-        data_plane
-            .read_loro_session_history_entries(workspace_id, session_id)
-            .ok()
-            .and_then(find_in)
-    }
+    data_plane
+        .read_history_entries(workspace_id, session_id, is_roost)
+        .ok()
+        .and_then(find_in)
 }
 
 async fn authorize_device_for_targets(

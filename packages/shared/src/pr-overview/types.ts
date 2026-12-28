@@ -127,8 +127,9 @@ export type PrOverviewRepoOption = {
 
 export type PrOverviewStateFilter = 'open' | 'merged' | 'closed' | 'all';
 export type PrOverviewAttentionFilter = 'all' | 'settled_unmerged' | 'needs_action';
-export type PrOverviewGroupMode = 'repo' | 'flat';
+export type PrOverviewGroupMode = 'time' | 'repo' | 'flat';
 export type PrOverviewSortMode = 'attention' | 'updated';
+export type PrOverviewRecencyGroupId = 'today' | 'yesterday' | 'this_week' | 'earlier';
 
 export type PrOverviewFilter = {
   repoKey?: string | null;
@@ -146,5 +147,10 @@ export type PrOverviewGroup = {
   remoteRepo: RemoteRepoRef;
   openCount: number;
   attentionCount: number;
+  items: PrOverviewItem[];
+};
+
+export type PrOverviewRecencyGroup = {
+  id: PrOverviewRecencyGroupId;
   items: PrOverviewItem[];
 };

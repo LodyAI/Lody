@@ -518,6 +518,156 @@ describe('an unreadable machine store', () => {
     expect(loggedOut).toEqual(['anthropic']);
   });
 
+  it('exposes credentialsFetching and modelsFetching while store queries are in flight', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    const credsDeferred = Promise.withResolvers<unknown>();
+    const modelsDeferred = Promise.withResolvers<unknown>();
+    getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetCredentials: async (
+        id: string,
+        request: { method: string; params?: { configId?: string } }
+      ) => {
+        if (request.method === 'sorbet/credentials-list' && request.params?.configId) {
+          return credsDeferred.promise;
+        }
+        return runtime.requestLocalSorbetCredentials(id, request);
+      },
+      requestLocalSorbetProviders: async (id: string, request: { method: string }) => {
+        if (request.method === 'sorbet/models-list') {
+          return modelsDeferred.promise;
+        }
+        return runtime.requestLocalSorbetProviders(id, request);
+      },
+    } as never);
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <SorbetBridge>
+            <SorbetProbe out={observed} />
+            <span>surface</span>
+          </SorbetBridge>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && !observed.state?.credentialsFetching; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(observed.state?.credentialsFetching).toBe(true);
+    expect(observed.state?.modelsFetching).toBe(true);
+
+    await act(async () => {
+      credsDeferred.resolve({
+        type: 'sorbet/credentials-list',
+        credentials: [{ providerId: 'openai-codex', type: 'oauth' }],
+      });
+      await credsDeferred.promise;
+      for (let turn = 0; turn < 10 && observed.state?.credentialsFetching; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(observed.state?.status).toBe('ready');
+    expect(observed.state?.credentialsFetching).toBe(false);
+    expect(observed.state?.modelsFetching).toBe(true);
+
+    await act(async () => {
+      modelsDeferred.resolve({ type: 'sorbet/models-list', models: [] });
+      await modelsDeferred.promise;
+      for (let turn = 0; turn < 10 && observed.state?.modelsFetching; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(observed.state?.modelsFetching).toBe(false);
+  });
+
+  it('keeps disconnect pending until the post-logout store re-read settles on success and failure', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    let logoutAttempt = 0;
+    let credentialsRereadDeferred: ReturnType<typeof Promise.withResolvers<unknown>> | null = null;
+    getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetCredentials: async (
+        id: string,
+        request: { method: string; params?: { configId?: string; providerId?: string } }
+      ) => {
+        if (request.method === 'sorbet/credentials-logout') {
+          logoutAttempt += 1;
+          credentialsRereadDeferred = Promise.withResolvers<unknown>();
+          if (logoutAttempt === 2) {
+            throw new Error('logout boom');
+          }
+          return { type: 'sorbet/credentials-logout' };
+        }
+        if (
+          request.method === 'sorbet/credentials-list' &&
+          request.params?.configId &&
+          credentialsRereadDeferred
+        ) {
+          return credentialsRereadDeferred.promise;
+        }
+        return runtime.requestLocalSorbetCredentials(id, request);
+      },
+    } as never);
+
+    await render(
+      <SorbetBridge>
+        <SorbetProbe out={observed} />
+        <span>surface</span>
+      </SorbetBridge>
+    );
+
+    // Success case: stays pending until the post-logout credentials re-read finishes.
+    let settled = false;
+    let successPromise!: Promise<void>;
+    await act(async () => {
+      successPromise = observed.actions!.disconnect('anthropic').finally(() => {
+        settled = true;
+      });
+      for (let turn = 0; turn < 10; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(settled).toBe(false);
+    await act(async () => {
+      credentialsRereadDeferred?.resolve({ type: 'sorbet/credentials-list', credentials: [] });
+      await successPromise;
+    });
+    expect(settled).toBe(true);
+
+    // Failure case: waits for reconciliation re-read, then rethrows the original logout error.
+    let caught: unknown = null;
+    let failureSettled = false;
+    let failurePromise!: Promise<void>;
+    await act(async () => {
+      failurePromise = observed
+        .actions!.disconnect('anthropic')
+        .catch((error: unknown) => {
+          caught = error;
+        })
+        .finally(() => {
+          failureSettled = true;
+        });
+      for (let turn = 0; turn < 10; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(failureSettled).toBe(false);
+    await act(async () => {
+      credentialsRereadDeferred?.resolve({ type: 'sorbet/credentials-list', credentials: [] });
+      await failurePromise;
+    });
+    expect(failureSettled).toBe(true);
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe('logout boom');
+  });
+
   it('does not ask for a provider before a model list it could not read', async () => {
     await render(
       <SorbetBridge>
@@ -1770,14 +1920,17 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
         if (request.method === 'sorbet/host-settings-update') {
           return Promise.resolve({
             type: 'sorbet/host-settings-update',
-            settings: { sandboxMode: 'disabled' },
+            settings: {
+              sandboxMode: 'workspace-write',
+              network: { mode: 'allowlist', allowLocalBinding: true },
+            },
           });
         }
         reads += 1;
         if (reads > 1) return new Promise(() => {});
         return Promise.resolve({
           type: 'sorbet/host-settings-get',
-          settings: { sandboxMode: 'workspace-write' },
+          settings: { sandboxMode: 'workspace-write', network: { mode: 'open' } },
         });
       },
     } as never);
@@ -1799,22 +1952,26 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
         await Promise.resolve();
       });
     }
-    expect(observed.host?.settings?.sandboxMode).toBe('workspace-write');
+    expect(observed.host?.settings?.network?.mode).toBe('open');
+    expect(container.querySelector('[role="radiogroup"][aria-label="File access"]')).toBeNull();
 
-    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]');
-    expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Read & write');
+    const network = container.querySelector('[role="radiogroup"][aria-label="Network"]');
+    expect(network?.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
 
-    const off = Array.from(fileAccess?.querySelectorAll('[role="radio"]') ?? []).find(
-      (button) => button.textContent?.trim() === 'Off'
+    const allowlist = Array.from(network?.querySelectorAll('[role="radio"]') ?? []).find(
+      (button) => button.textContent?.trim() === 'Allowlist'
     );
-    await act(async () => off?.click());
+    await act(async () => allowlist?.click());
 
     const writes = requests.filter((request) => request.method === 'sorbet/host-settings-update');
     expect(writes).toEqual([
-      { method: 'sorbet/host-settings-update', params: { patch: { sandboxMode: 'disabled' } } },
+      {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { network: { mode: 'allowlist', allowLocalBinding: true } } },
+      },
     ]);
-    expect(observed.host?.settings?.sandboxMode).toBe('disabled');
-    expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Off');
+    expect(observed.host?.settings?.network?.mode).toBe('allowlist');
+    expect(network?.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
   });
 
   it('keeps painted providers visible across SorbetBridge remounts while revalidating', async () => {
@@ -1865,7 +2022,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(observed.state?.authenticationStatus).toBe('ready');
     expect(container.textContent).toContain('Anthropic');
     expect(container.textContent).toContain('Acme Gateway');
-    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(container.querySelector('[role="status"][aria-busy="true"]')).toBeNull();
 
     releaseCatalog?.();
   });
@@ -2027,7 +2184,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
     expect(observed.state?.status).toBe('ready');
     expect(container.contains(gatewayRowBefore!)).toBe(true);
-    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(container.querySelector('[role="status"][aria-busy="true"]')).toBeNull();
 
     await act(async () => {
       releaseRefresh();
@@ -2097,51 +2254,54 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     }
     storeCalls.length = 0;
 
-    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
     const network = container.querySelector('[role="radiogroup"][aria-label="Network"]')!;
     const radio = (group: Element, label: string) =>
       Array.from(group.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
         (btn) => btn.textContent?.trim() === label
       )!;
 
-    // Click 1: Read only — updates UI immediately before the RPC resolves.
-    await act(async () => {
-      radio(fileAccess, 'Read only').click();
-    });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
-    expect(wireWrites).toHaveLength(1);
-    expect(wireWrites[0]?.patch).toEqual({ sandboxMode: 'workspace-read' });
-
-    // Click 2 while Click 1 is still in flight: Allowlist — NOT dropped, reflects
-    // immediately on UI, and waits in the FIFO scope queue before hitting the wire.
+    // Click 1: Allowlist — updates UI immediately before the RPC resolves.
     await act(async () => {
       radio(network, 'Allowlist').click();
     });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
     expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
     expect(wireWrites).toHaveLength(1);
-
-    // Click 1 resolves — UI must NOT flicker Network back to 'Open' while Click 2 is queued.
-    await act(async () => {
-      wireWrites[0]?.resolve({ sandboxMode: 'workspace-read', network: { mode: 'open' } });
-      await Promise.resolve();
-      await Promise.resolve();
+    expect(wireWrites[0]?.patch).toEqual({
+      network: { mode: 'allowlist', allowLocalBinding: true },
     });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
-    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
-    expect(wireWrites).toHaveLength(2);
-    expect(wireWrites[1]?.patch).toMatchObject({ network: { mode: 'allowlist' } });
 
-    // Click 2 resolves — settled truth matches both changes, zero store RPC storms.
+    // Click 2 while Click 1 is still in flight: Open — NOT dropped, reflects
+    // immediately on UI, and waits in the FIFO scope queue before hitting the wire.
     await act(async () => {
-      wireWrites[1]?.resolve({
-        sandboxMode: 'workspace-read',
+      radio(network, 'Open').click();
+    });
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
+    expect(wireWrites).toHaveLength(1);
+
+    // Click 1 resolves — UI must NOT flicker Network back to 'Allowlist' while Click 2 is queued.
+    await act(async () => {
+      wireWrites[0]?.resolve({
+        sandboxMode: 'workspace-write',
         network: { mode: 'allowlist', allowLocalBinding: true },
       });
       await Promise.resolve();
+      await Promise.resolve();
     });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
-    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
+    expect(wireWrites).toHaveLength(2);
+    expect(wireWrites[1]?.patch).toEqual({
+      network: { mode: 'open', allowLocalBinding: true },
+    });
+
+    // Click 2 resolves — settled truth matches the latest change, zero store RPC storms.
+    await act(async () => {
+      wireWrites[1]?.resolve({
+        sandboxMode: 'workspace-write',
+        network: { mode: 'open', allowLocalBinding: true },
+      });
+      await Promise.resolve();
+    });
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
     expect(storeCalls).toEqual([]);
   });
 
@@ -2166,7 +2326,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
           hostReads += 1;
           return Promise.resolve({
             type: 'sorbet/host-settings-get',
-            settings: { sandboxMode: 'workspace-write' },
+            settings: { sandboxMode: 'workspace-write', network: { mode: 'open' } },
           });
         }
         return new Promise((_resolve, reject) => {
@@ -2195,15 +2355,15 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     storeCalls.length = 0;
     expect(hostReads).toBe(1);
 
-    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
-    const off = Array.from(fileAccess.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent?.trim() === 'Off'
-    )!;
+    const network = container.querySelector('[role="radiogroup"][aria-label="Network"]')!;
+    const allowlist = Array.from(
+      network.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+    ).find((btn) => btn.textContent?.trim() === 'Allowlist')!;
 
     await act(async () => {
-      off.click();
+      allowlist.click();
     });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Off');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
 
     await act(async () => {
       rejectWrite(new Error('Daemon busy'));
@@ -2211,7 +2371,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       await Promise.resolve();
     });
 
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read & write');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
     expect(container.textContent).toContain('Could not save this setting.');
     expect(hostReads).toBe(2);
     expect(storeCalls).toEqual([]);
@@ -2642,6 +2802,248 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(container.textContent).toContain(
       'Update Lody on MyMac to scan and configure external Lody Agent and Pi plugins.'
     );
+  });
+
+  it('commits confirmed plugin toggles without snap-back flicker, serializes rapid clicks, and rolls back failed writes', async () => {
+    let piUserDiscovery = true;
+    let helperEnabled = false;
+    let scanCalls = 0;
+    const pendingScans: Array<() => void> = [];
+    const pendingWrites: Array<{
+      method: 'sorbet/plugins-config-update' | 'sorbet/plugins-entry-configure';
+      params: Record<string, unknown>;
+      resolve: (config: Record<string, unknown>) => void;
+      reject: (error: Error) => void;
+    }> = [];
+
+    const buildScan = () => ({
+      type: 'sorbet/plugins-scan' as const,
+      scan: {
+        dataDirectory: '/home/user/.lody/sorbet',
+        config: {
+          discovery: { piUser: piUserDiscovery, piWorkspace: true },
+          entries: { 'pi:user:helper': { enabled: helperEnabled } },
+        },
+        sources: [
+          {
+            id: 'primary',
+            kind: 'primary' as const,
+            ecosystem: 'sorbet' as const,
+            entryPrefix: 'directory:',
+            path: '/home/user/.lody/sorbet/plugins',
+            canonicalPath: '/home/user/.lody/sorbet/plugins',
+            enabled: true,
+            exists: true,
+          },
+          {
+            id: 'pi-user',
+            kind: 'pi-user' as const,
+            ecosystem: 'pi' as const,
+            entryPrefix: 'pi:user:',
+            path: '/home/user/.pi/agent/extensions',
+            canonicalPath: '/home/user/.pi/agent/extensions',
+            enabled: piUserDiscovery,
+            exists: true,
+          },
+        ],
+        entries: [
+          {
+            entryId: 'pi:user:helper',
+            sourceId: 'pi-user',
+            ecosystem: 'pi' as const,
+            format: 'pi-single-file' as const,
+            name: 'smx-agent-status.js',
+            version: '0.0.0',
+            path: '/home/user/.pi/agent/extensions/smx-agent-status.js',
+            entrypoints: ['smx-agent-status.js'],
+            skillDirectories: [],
+            hasLocalNodeModules: false,
+            configuredEnabled: helperEnabled,
+            effectiveEnabled: piUserDiscovery && helperEnabled,
+            status: 'ready' as const,
+            diagnostics: [],
+          },
+        ],
+        diagnostics: [],
+      },
+    });
+
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 4,
+        sorbetPlugins: 1,
+      },
+    });
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-plugins-no-flicker',
+      requestLocalSorbetPlugins: (
+        _id: string,
+        request: { method: string; params: Record<string, unknown> }
+      ) => {
+        if (request.method === 'sorbet/plugins-scan') {
+          scanCalls += 1;
+          if (scanCalls === 1) {
+            return Promise.resolve(buildScan());
+          }
+          return new Promise((resolve) => {
+            pendingScans.push(() => resolve(buildScan()));
+          });
+        }
+        return new Promise((resolve, reject) => {
+          pendingWrites.push({
+            method: request.method as
+              | 'sorbet/plugins-config-update'
+              | 'sorbet/plugins-entry-configure',
+            params: request.params,
+            resolve: (config) => resolve({ type: request.method, config }),
+            reject,
+          });
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <PluginsPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (
+      let turn = 0;
+      turn < 10 && !container.textContent?.includes('smx-agent-status.js');
+      turn += 1
+    ) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    const getEntrySwitch = () =>
+      container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label="Enable smx-agent-status.js"]'
+      )!;
+    const getPiUserSwitch = () =>
+      container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label="Discover Pi user extensions"]'
+      )!;
+
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(scanCalls).toBe(1);
+
+    // 1. Toggle plugin entry ON: flips on frame 0 and stays ON after write resolves
+    // without snapping back to OFF or triggering a redundant full rescan.
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(getEntrySwitch().disabled).toBe(false);
+    expect(pendingWrites).toHaveLength(1);
+
+    await act(async () => {
+      helperEnabled = true;
+      pendingWrites[0]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(scanCalls).toBe(1);
+
+    // 2. Rapid consecutive toggles (OFF then ON) serialize FIFO without dropping clicks or flickering.
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(2);
+
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    // Second write waits behind the first in the FIFO scope queue.
+    expect(pendingWrites).toHaveLength(2);
+
+    // First write resolves (enabled: false) — UI must stay ON while second write runs.
+    await act(async () => {
+      helperEnabled = false;
+      pendingWrites[1]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: false } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(pendingWrites).toHaveLength(3);
+
+    await act(async () => {
+      helperEnabled = true;
+      pendingWrites[2]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+
+    // 3. Toggle discovery setting OFF: stays OFF after config-update resolves even while
+    // the background rescan is still in flight (no snap-back flicker).
+    await act(async () => {
+      getPiUserSwitch().click();
+    });
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(4);
+
+    await act(async () => {
+      piUserDiscovery = false;
+      pendingWrites[3]?.resolve({
+        discovery: { piUser: false, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Background rescan is still pending, yet the switch MUST NOT snap back to true.
+    expect(pendingScans).toHaveLength(1);
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+
+    await act(async () => {
+      pendingScans.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+
+    // 4. Failed write reverts cleanly and triggers a single revalidation scan.
+    const scansBeforeError = scanCalls;
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(5);
+
+    await act(async () => {
+      pendingWrites[4]?.reject(new Error('Disk busy'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).toContain('Could not update smx-agent-status.js.');
+    expect(scanCalls).toBe(scansBeforeError + 1);
   });
 
   it('requests v2 plugin compatibility metadata and renders degraded Pi surfaces without Sorbet codename leaks', async () => {

@@ -51,7 +51,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   parent children stay out of `sessionListAtom`. Read
   [session provenance rules](sessions/AGENTS.md#opener-provenance) before changing ownership.
 - Opener and unrelated top-level rows retain flat-list alignment. In the leading slot,
-  an opener shows disclosure, a child ├/└, nothing else — the ⋯ menu reveals in the
+  an opener shows disclosure, a child │/└, nothing else — the ⋯ menu reveals in the
   end slot before Archive, in reserved columns with no fill of its own.
   Draw nesting regardless of hover or working/unread/waiting status. Children alone widen the slot 14px→26px, a 12px title indent that never
   shifts the background. Keep geometry in `session-row-leading-slot.tsx`; context-menu
@@ -74,8 +74,8 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 - Never hide a Session through nesting: missing, cross-section, cycling, or
   deeper-than-one-level openers render top-level. In Workspace mode,
   `placeWorkspaceSessionsWithOpeners` first moves a Session whose opener renders in
-  another group into that group. Partition each conversation by its own section before
-  nesting. Only default pins show a pin icon and Unpin. `MAX_VISIBLE_SESSIONS` /
+  another group into that group. A row its parent places
+  (`followsParent`) offers no Later, Pin or section; dragging it only mentions it. Only default pins show a pin icon and Unpin. `MAX_VISIBLE_SESSIONS` /
   `UPDATED_BUCKET_PREVIEW_MAX` count top-level rows. Every list passes `rootRank` for
   latest-activity sorting; rank an opener by its freshest opened Session.
 - Collapse state uses `sidebarCollapsedOpenedBySessionsAtom`, default expanded. Keep

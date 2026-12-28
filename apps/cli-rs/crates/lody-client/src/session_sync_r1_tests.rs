@@ -1,4 +1,5 @@
 use super::*;
+use crate::session_sync_recovery::merge_latest_roost_turns_into;
 use std::sync::atomic::AtomicUsize;
 
 use crate::rooms::DEFAULT_REMOTE_ID;
@@ -74,6 +75,7 @@ async fn halt_for_logout_preserves_workspace_cancel_and_recovery_waiter_never_dr
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     },
                 },
@@ -260,6 +262,7 @@ async fn sticky_receive_halted_not_cleared_on_local_fallback_or_blocked_rooms_an
                                 sealed_outbox: 0,
                                 blocked_rooms: blocked,
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -603,6 +606,7 @@ async fn post_e2ee_refresh_paused_remote_stays_retrying_and_does_not_clear_custo
                                 },
                             ],
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }
                     } else {
                         RemoteStatus {
@@ -615,6 +619,7 @@ async fn post_e2ee_refresh_paused_remote_stays_retrying_and_does_not_clear_custo
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: Some("paused_after_refresh".to_string()),
+                            upload_failures: Vec::new(),
                         }
                     };
                     ServerMessage::Ok {
@@ -910,6 +915,7 @@ async fn local_refresh_preserves_remote_sync_health_and_does_not_steal_dirty_pul
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     },
                 },
@@ -1015,6 +1021,7 @@ async fn local_refresh_preserves_remote_sync_health_and_does_not_steal_dirty_pul
         sealed_outbox: 0,
         blocked_rooms: Vec::new(),
         last_error: None,
+        upload_failures: Vec::new(),
     }];
     let ready =
         coord.collect_sessions_to_recover_on_remote_status(&healthy_statuses, &mut armed, 1);
@@ -1196,6 +1203,7 @@ async fn p1_1_unsynced_syncing_local_refresh_never_promotes_and_forbidden_sets_r
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     },
                 },
@@ -1485,6 +1493,7 @@ async fn p1_2_multi_session_sticky_halt_gates_sibling_local_offline_refresh_and_
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     },
                 },

@@ -20,6 +20,7 @@ export const DEFAULT_BOT_NAME = 'Lody';
 const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
+export const BOT_AVATAR_REV_MAX_CHARS = 64;
 const BOT_LIST_MAX_ITEMS = 64;
 
 type BotKind = 'primary' | 'specialist';
@@ -65,7 +66,12 @@ export type WorkspaceBot = {
   readonly visibility: BotVisibility;
   readonly name: string;
   readonly description?: string;
-  readonly avatarUrl?: string;
+  /**
+   * Short revision token pointing to this Bot's custom avatar blob in the lazy
+   * `{workspaceId}:ba` Flock (`['avatar', botId]`). Inline base64 data URLs
+   * never enter Workspace Flock; cleared automatically when `isArchived` is true.
+   */
+  readonly avatarRev?: string;
   /** Current active underlying session hosting this Bot's conversation stream. */
   readonly activeSessionId: SessionId;
   /** Host execution machine and optional agent configuration for this Bot. */
@@ -316,9 +322,10 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
         : 'workspace';
   const name = normalizeBoundedText(raw.name, BOT_NAME_MAX_CHARS) || DEFAULT_BOT_NAME;
   const description = normalizeBoundedText(raw.description, BOT_DESCRIPTION_MAX_CHARS);
-  const rawAvatarUrl = typeof raw.avatarUrl === 'string' ? raw.avatarUrl.trim() : '';
-  const avatarUrl =
-    rawAvatarUrl && rawAvatarUrl.length <= BOT_AVATAR_URL_MAX_CHARS ? rawAvatarUrl : undefined;
+  const isArchived = raw.isArchived === true ? true : undefined;
+  const avatarRev = isArchived
+    ? undefined
+    : normalizeBoundedText(raw.avatarRev, BOT_AVATAR_REV_MAX_CHARS);
   const agentConfigId =
     typeof raw.agentConfigId === 'string' && raw.agentConfigId.trim()
       ? (raw.agentConfigId.trim() as AgentConfigId)
@@ -329,7 +336,6 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
   const memory = parsedMemory?.success ? parsedMemory.data : undefined;
   const mcpServerIds = normalizeMcpServerIdSelection(raw.mcpServerIds);
   const skillNames = normalizeStringList(raw.skillNames);
-  const isArchived = raw.isArchived === true ? true : undefined;
   const createdAt = normalizeNonNegativeTimestamp(raw.createdAt, 0);
   const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, createdAt);
   const revision = normalizeRevision(raw.revision);
@@ -342,7 +348,7 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
     visibility,
     name,
     ...(description ? { description } : {}),
-    ...(avatarUrl ? { avatarUrl } : {}),
+    ...(avatarRev ? { avatarRev } : {}),
     activeSessionId: activeSessionId as SessionId,
     machineId: machineId as MachineId,
     ...(agentConfigId ? { agentConfigId } : {}),
@@ -641,15 +647,21 @@ export const findWorkspaceBotBySessionId = (
 };
 
 /** Projects a `WorkspaceBot` into a `BotProfile` for UI and system-prompt consumers. */
-export const toBotProfile = (bot: WorkspaceBot): BotProfile => ({
-  botId: bot.id,
-  botKind: bot.kind,
-  name: bot.name,
-  ...(bot.description ? { description: bot.description } : {}),
-  ...(bot.memory ? { memory: bot.memory } : {}),
-  ...(bot.runConfig ? { runConfig: bot.runConfig } : {}),
-  ...(bot.avatarUrl ? { avatarUrl: bot.avatarUrl } : {}),
-  visibility: bot.visibility,
-  ...(bot.mcpServerIds ? { mcpServerIds: bot.mcpServerIds } : {}),
-  ...(bot.skillNames ? { skillNames: bot.skillNames } : {}),
-});
+export const toBotProfile = (bot: WorkspaceBot, avatarUrl?: string | null): BotProfile => {
+  const resolvedAvatarUrl =
+    !bot.isArchived && typeof avatarUrl === 'string' && avatarUrl.trim()
+      ? avatarUrl.trim()
+      : undefined;
+  return {
+    botId: bot.id,
+    botKind: bot.kind,
+    name: bot.name,
+    ...(bot.description ? { description: bot.description } : {}),
+    ...(bot.memory ? { memory: bot.memory } : {}),
+    ...(bot.runConfig ? { runConfig: bot.runConfig } : {}),
+    ...(resolvedAvatarUrl ? { avatarUrl: resolvedAvatarUrl } : {}),
+    visibility: bot.visibility,
+    ...(bot.mcpServerIds ? { mcpServerIds: bot.mcpServerIds } : {}),
+    ...(bot.skillNames ? { skillNames: bot.skillNames } : {}),
+  };
+};

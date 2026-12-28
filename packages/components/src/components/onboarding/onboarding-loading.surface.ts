@@ -74,12 +74,14 @@ export const onboardingLoadingSurface = stylex.create({
     lineHeight: themeLineHeight.xl,
     fontWeight: themeFontWeight.semibold,
     letterSpacing: '-0.025em',
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   /** The sentence under the headline. */
   subtitle: {
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   /** The list of startup stages. */

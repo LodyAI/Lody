@@ -17,10 +17,10 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
+fn local_host_caller(st: &ServerState, workspace_id: &WorkspaceId) -> VerifiedPrincipal {
     VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: Some(UserId(st.current_local_user_id())),
+        account_id: Some(UserId(st.user_id_in(&workspace_id.0))),
     }
 }
 
@@ -105,7 +105,7 @@ pub(crate) async fn handle_schedule_control(
         .filter(|s| !s.trim().is_empty())
         .map(|s| SessionId(s.to_string()));
     let workspace_id = WorkspaceId(ws_str.to_string());
-    let caller = local_host_caller(&st);
+    let caller = local_host_caller(&st, &workspace_id);
     let service = Arc::clone(&st.service);
 
     match action {
@@ -410,8 +410,8 @@ pub(crate) async fn handle_automation_control(
     let Some(command_val) = payload.get("command") else {
         return control_err(StatusCode::BAD_REQUEST, "command is required");
     };
-    let caller = local_host_caller(&st);
     let workspace_id = WorkspaceId(ws_str.to_string());
+    let caller = local_host_caller(&st, &workspace_id);
     match crate::mcp_http::dispatch_automation_command(
         Arc::clone(&st.service),
         caller,
@@ -461,7 +461,7 @@ pub(crate) async fn handle_workspace_bundle(
     };
     let workspace_id = WorkspaceId(ws_str.to_string());
 
-    let actor_user_id = st.current_local_user_id();
+    let actor_user_id = st.user_id_in(&workspace_id.0);
     if matches!(operation, "export" | "import") {
         match bundle_port.verify_bundle_role(&workspace_id, &actor_user_id, operation) {
             Ok(true) => {}

@@ -217,23 +217,6 @@ impl EncryptedAttachmentManifest {
             )
         })
     }
-
-    /// Verifies that a stored attachment reference matches its kind and first part ID
-    /// (`assertEncryptedAttachmentReference`).
-    pub fn assert_reference(
-        &self,
-        kind: EncryptedAttachmentKind,
-        object_id: &str,
-    ) -> PortResult<()> {
-        let _key = self.validate()?;
-        if self.kind != kind || self.parts.first().map(String::as_str) != Some(object_id) {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "encrypted attachment reference mismatch",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Constructs the 12-byte big-endian chunk-index AES-GCM IV (`[0; 8] || index.to_be_bytes()`).

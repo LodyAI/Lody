@@ -32,14 +32,14 @@ const png = vi.hoisted(() => ({
   saved: [] as { fileName: string; content: string }[],
   copied: [] as string[],
   cancelSave: false,
-  onCapture: null as (() => void) | null,
+  onCapture: null as ((element: HTMLElement) => void) | null,
 }));
 vi.mock('@zumer/snapdom', () => ({
   snapdom: {
     toBlob: async (element: HTMLElement) => {
       const content = element.textContent ?? '';
       png.captured.push(content);
-      png.onCapture?.();
+      png.onCapture?.(element);
       return new NodeBlob([content], { type: 'image/png' });
     },
   },
@@ -402,7 +402,7 @@ it('does not save the actual PNG after runtime retirement precedes its UI public
 });
 
 it.each([false, true])(
-  'guards PNG width, keeps the selection when a save is cancelled, then saves and copies in one action (mobile: %s)',
+  'reflows the preview and captures the chosen canvas width, keeps the selection when a save is cancelled, then saves and copies in one action (mobile: %s)',
   async (mobile) => {
     vi.stubGlobal(
       'ResizeObserver',
@@ -452,11 +452,20 @@ it.each([false, true])(
       )
     );
     container.append(outside);
-    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(640);
-    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(900);
-    const width = document.querySelector<HTMLInputElement>('input[aria-label="PNG width"]')!;
-    expect(width).not.toBeNull();
-    const enterWidth = async (value: string) => {
+    const width = document.querySelector<HTMLInputElement>(
+      'input[type="range"][aria-label="Canvas width"]'
+    )!;
+    expect(width.value).toBe(mobile ? '360' : '560');
+    const preview = [...document.querySelectorAll<HTMLElement>('div')].find(
+      (node) =>
+        node.style.width === `${width.value}px` &&
+        node.textContent?.includes('selected-copy-sentinel')
+    )!;
+    const captures: string[] = [];
+    png.onCapture = (element) => {
+      if (element.contains(preview)) captures.push(preview.style.width);
+    };
+    for (const value of ['320', '800']) {
       await act(async () => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
           width,
@@ -464,16 +473,9 @@ it.each([false, true])(
         );
         width.dispatchEvent(new Event('input', { bubbles: true }));
       });
-    };
-    await enterWidth('0');
-    expect(width.getAttribute('aria-invalid')).toBe('true');
-    for (const label of ['Copy image', 'Export PNG']) {
-      expect(
-        [...document.querySelectorAll('button')].find((b) => b.textContent === label)?.disabled
-      ).toBe(true);
+      expect(preview.style.width).toBe(`${value}px`);
+      expect(width.getAttribute('aria-valuetext')).toBe(`${value} px`);
     }
-    await enterWidth('1080');
-    expect(width.getAttribute('aria-invalid')).not.toBe('true');
     png.cancelSave = true;
     await answer('Export PNG');
     expect(png.captured).toHaveLength(1);
@@ -481,7 +483,7 @@ it.each([false, true])(
     expect(completed).toEqual([]);
     expect(document.body.textContent).toContain('selected-copy-sentinel');
     png.cancelSave = false;
-    expect(width.value).toBe('1080');
+    expect(width.value).toBe('800');
     await answer('Export PNG');
     expect(completed).toEqual(['saved']);
     expect(png.saved).toHaveLength(1);
@@ -491,6 +493,7 @@ it.each([false, true])(
     await answer('Copy image');
     expect(completed).toEqual(['saved', 'copied']);
     expect(png.copied).toEqual([png.saved[0].content]);
+    expect(captures).toEqual(['800px', '800px', '800px']);
   }
 );
 

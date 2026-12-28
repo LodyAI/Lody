@@ -386,7 +386,7 @@ describe('live agent status', () => {
     expect(shimmering()).toEqual([]);
   });
 
-  it('keeps the scroll-to-latest button actionable while output streams', async () => {
+  it('keeps the scroll-to-latest arrow permanently visible with an outer working ring while output streams', async () => {
     await render(
       liveTurn([{ type: 'text', text: 'Still writing.' }]),
       { label: 'Working' },
@@ -394,12 +394,25 @@ describe('live agent status', () => {
     );
     const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
     expect(button).not.toBeNull();
-    expect(
-      button!.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')
-    ).not.toBeNull();
     expect(button!.querySelector('.lucide-arrow-down')).not.toBeNull();
+    expect(button!.querySelector('[data-scroll-to-latest-working-ring]')).not.toBeNull();
+    expect(button!.querySelector('[data-slot="icon-spinner"]')).toBeNull();
+    expect(button!.getAttribute('aria-label')).toBe('Scroll to latest message (working)');
     await act(async () => button!.click());
     expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
+  });
+
+  it('omits the working ring on the scroll-to-latest button while waiting on permission', async () => {
+    await render(
+      liveTurn([{ type: 'text', text: 'May I run this?' }]),
+      { label: 'Waiting for permission', tone: 'warning', shimmer: false },
+      { scrollAway: true }
+    );
+    const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(button).not.toBeNull();
+    expect(button!.querySelector('.lucide-arrow-down')).not.toBeNull();
+    expect(button!.querySelector('[data-scroll-to-latest-working-ring]')).toBeNull();
+    expect(button!.getAttribute('aria-label')).toBe('Scroll to latest message');
   });
 
   it('exposes the turn configuration while the reply is still streaming', async () => {
@@ -962,6 +975,31 @@ describe('live agent status', () => {
         clientHeight: 600,
         scrollTop: 1800,
         replyRoomHeight: 240,
+        disclosureSpace: true,
+        isSticky: false,
+      })
+    ).toBe(true);
+    // Long conversation with residual sent-message reply room (not disclosure space)
+    // stays hidden when real content ends inside the viewport.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1800,
+        replyRoomHeight: 500,
+        disclosureSpace: false,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Once real content extends >120px below the viewport, residual sent reply room
+    // does not suppress the FAB.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1000,
+        replyRoomHeight: 500,
+        disclosureSpace: false,
         isSticky: false,
       })
     ).toBe(true);

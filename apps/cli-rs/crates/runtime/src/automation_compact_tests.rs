@@ -1,7 +1,4 @@
-use crate::test_support::{
-    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
-use crate::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
+use crate::{DaemonDependencies, DaemonRuntime};
 use lody_app::{MachineId, WorkspaceId};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
@@ -9,10 +6,7 @@ use lody_ports::{
     AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState,
     AutomationRegistrationInput, AutomationRunExit, AutomationRunInput, AutomationStorePort,
     AutomationWaitCompletion, AutomationWaitRecord, AutomationWorkspaceScope, DataPlaneSyncPort,
-    EnginePort, ManagedArtifactSource, PortResult, SessionId, SessionMetaSnapshot,
-    SessionRunStatus, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, UserId,
+    EnginePort, PortResult, SessionId, SessionMetaSnapshot, SessionRunStatus, UserId,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -244,32 +238,10 @@ fn build_test_runtime(
     store: Arc<CompactTestStore>,
 ) -> DaemonRuntime {
     let deps = DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine,
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
         automation_store: store,
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     };
     DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
 }
@@ -504,32 +476,11 @@ fn on_turn_settled_schedules_compact_only_above_threshold_with_prompt_cache_dead
         .unwrap();
 
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine,
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
         automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
         clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
 
     let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));

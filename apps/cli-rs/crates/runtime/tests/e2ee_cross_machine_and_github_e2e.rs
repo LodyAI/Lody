@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
 use async_trait::async_trait;
 use lody_app::{
     AppCommand, AppResponse, ApplicationService, LocalE2eeControlPort, McpChatRequest,
@@ -168,9 +170,6 @@ struct TestOpInbox {
 }
 
 impl InboxStorePort for TestOpInbox {
-    fn store_name(&self) -> &'static str {
-        "test-op-inbox"
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         let key = (
             input.workspace_id.clone(),
@@ -950,32 +949,20 @@ fn build_test_runtime(
 ) -> DaemonRuntime {
     DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.to_path_buf(),
             shell_command: ("sh".into(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(StubHistory::default()),
             inbox,
             projects: Arc::new(StubProjectStore),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(LocalTurnDiffStore::new(dir)),
             artifacts: Arc::new(StubArtifacts),
             acp,
-            pty: Arc::new(UnavailablePtyPort),
             worktree,
             backend: Some(backend),
             clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
             ids: Arc::new(SequentialIdGenerator::new(1)),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(20),
     )

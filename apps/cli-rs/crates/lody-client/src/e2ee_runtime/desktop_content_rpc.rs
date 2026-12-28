@@ -50,7 +50,7 @@ const FORK_RESOLUTION_DOMAIN: &[u8] = b"lody-e2ee/fork-resolution/v1\0";
 const FEATURE_PAGE_BYTES: usize = 196_608;
 const FEATURE_MAX_PAGES: usize = 128;
 const MAX_RPC_FRAME_BYTES: usize = 1024 * 1024;
-const MAX_FEATURE_RESULT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FEATURE_RESULT_BYTES: usize = 16 * 1024 * 1024;
 const CLOCK_SKEW_TOLERANCE_MS: u64 = 10 * 60_000;
 
 #[derive(Clone, Debug)]
@@ -464,6 +464,10 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_upgrade-required",
             ));
         }
+        self.load_retained_ledger_view(gid).await
+    }
+
+    pub(super) async fn load_retained_ledger_view(&self, gid: [u8; 32]) -> PortResult<LedgerView> {
         let scope = self.custody_scope(gid);
         let stored = self
             .store
@@ -517,14 +521,55 @@ impl LoroE2eeRuntimeEngine {
         let cloud = self.require_cloud_rpc()?;
         let rejected_token = optional_str(payload, "rejectedToken").map(ToOwned::to_owned);
         let rpc_only = payload.get("rpcOnly").and_then(Value::as_bool);
-        cloud
+        let credential_hex = custody.credential_hex;
+        let reply = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeContentStreamsToken {
                 workspace_id: workspace_id.0.clone(),
-                credential: custody.credential_hex,
+                credential: credential_hex.clone(),
                 rejected_token,
                 rpc_only,
             })
-            .await
+            .await?;
+        if reply.get("bucketId").and_then(Value::as_str)
+            != Some(crate::rooms::LODY_E2EE_STREAMS_BUCKET_ID)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invalid encrypted content bucket",
+            ));
+        }
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let expires_at_epoch_ms = reply
+            .get("expiresAt")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                reply
+                    .get("expiresIn")
+                    .and_then(Value::as_u64)
+                    .filter(|&secs| secs > 0)
+                    .map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)))
+            })
+            .unwrap_or(0);
+        let grant = lody_ports::StreamsSyncToken {
+            token: reply
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            sync_url: reply
+                .get("gatewayBaseUrl")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            expires_at_epoch_ms,
+        };
+        if !super::is_usable_content_grant(&grant, credential_hex.as_str(), now_ms) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invalid encrypted content grant",
+            ));
+        }
+        Ok(reply)
     }
 
     pub(super) async fn handle_desktop_seal(

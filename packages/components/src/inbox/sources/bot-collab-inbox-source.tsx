@@ -24,8 +24,11 @@ import {
 } from '@/components/bot/bot-collab-shared';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
-import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import {
+  resolveBotAvatarUrl,
+  useAllWorkspaceBotCollabRequests,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useInboxActions, useRegisterInboxSource } from '../inbox-context';
 import type { InboxAction, InboxItem } from '../types';
@@ -115,8 +118,8 @@ export function BotCollabInboxSource() {
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const metaReady = useAtomValue(docMetaCacheReadyAtom);
   const { allActiveSessions } = useVisibleSessionMetas();
-  const { botRequestsByBotId } = useWorkspaceCatalog();
-  const { allBots, bots, primaryBot } = useWorkspaceBotsCatalog();
+  const botRequestsByBotId = useAllWorkspaceBotCollabRequests(true);
+  const { allBots, bots, primaryBot, avatarsByBotId } = useWorkspaceBotsCatalog();
   const { dismissedIds: dismissedCollabIds } = useBotCollabDismissed(primaryBot?.id);
   const { members } = useWorkspaceMembers();
   const { currentUserId } = useMySessionScope();
@@ -288,6 +291,7 @@ export function BotCollabInboxSource() {
                   ? t('bot.collab.notifyEyebrow', 'Notice')
                   : t('bot.collab.toastEyebrow', 'Request');
 
+            const ownedBotAvatar = resolveBotAvatarUrl(ownedBot, avatarsByBotId);
             out.push({
               id: itemId,
               sourceId: 'bot:collab',
@@ -298,8 +302,8 @@ export function BotCollabInboxSource() {
               timestamp: req.updatedAt || req.createdAt,
               visual: {
                 kind: 'avatar',
-                src: ownedBot.avatarUrl || coordinatorIdleAvatarUrl,
-                cover: Boolean(ownedBot.avatarUrl),
+                src: ownedBotAvatar || coordinatorIdleAvatarUrl,
+                cover: Boolean(ownedBotAvatar),
               },
               isCurrentContext: isViewingBot,
               suppressedFromPeek: isViewingBot,
@@ -335,11 +339,12 @@ export function BotCollabInboxSource() {
           req.toOwnerName?.trim() ||
           targetBot?.name ||
           req.toBotName;
-        const avatarUrl = targetBot?.avatarUrl || coordinatorIdleAvatarUrl;
+        const customTargetAvatar = resolveBotAvatarUrl(targetBot, avatarsByBotId);
+        const avatarUrl = customTargetAvatar || coordinatorIdleAvatarUrl;
         const visual = {
           kind: 'avatar' as const,
           src: avatarUrl,
-          cover: Boolean(targetBot?.avatarUrl),
+          cover: Boolean(customTargetAvatar),
         };
 
         if (req.status === 'pending' || req.status === 'running' || req.status === 'draft_ready') {
@@ -467,6 +472,7 @@ export function BotCollabInboxSource() {
   }, [
     allActiveSessions,
     allBots,
+    avatarsByBotId,
     botRequestsByBotId,
     bots,
     cancelOutgoingRequest,

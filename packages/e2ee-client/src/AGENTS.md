@@ -39,3 +39,7 @@ stored verified ledger; a revoked one is `revoked`, and an unreadable ledger is 
 Hosts read that ledger locally, so the plan adds no network round trip. Setup and restore
 retry their own `Conflict` a bounded number of times (`retryDisplacedOriginal`); core keeps
 one submission per call.
+
+The requester may mark its own discovery announcement approved only when the host
+reports the opened workspace joined under the exact retained request lookup ID.
+Discovery writes never gate key reception.

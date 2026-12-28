@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import {
   findFreshSessionPresenceState,
   getServerNow,
+  statusViewFollowers,
   type LodyPresenceStateMap,
   type SessionId,
   type SessionMeta,
@@ -15,6 +16,7 @@ import {
 } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
+  buildStatusViewSessionsWithPresence,
   readActiveStatusViewState,
   summarizeVisibleOpenedSubConversations,
 } from '@/atoms/status-view-state';
@@ -133,6 +135,16 @@ function useConfirmedSessionAction<Args extends unknown[]>(
       const hasPending = !runtime || runtime.pendingSends?.hasPendingCreation(sessionId);
       const presenceStates = store.get(lodyPresenceStatesAtom);
       const presenceNowMs = store.get(lodyPresenceNowMsAtom);
+      // Sub-conversations that follow the target need no question about Focus.
+      const withoutCarried = (metas: readonly SessionMeta[]) => {
+        const { carried } = statusViewFollowers(
+          buildStatusViewSessionsWithPresence(metas, presenceStates, presenceNowMs, {
+            keepArchivedId: sessionId,
+          }),
+          getServerNow()
+        );
+        return metas.filter((meta) => meta.id === sessionId || !carried.has(meta.id));
+      };
       const isVisiblePartitionAction = action === 'settle' || action === 'snooze';
       const visibleState =
         !hasPending && isVisiblePartitionAction
@@ -156,10 +168,11 @@ function useConfirmedSessionAction<Args extends unknown[]>(
               targets,
               presenceStates,
               presenceNowMs,
+              action,
             })
         : targets
           ? summarizeOpenedSubConversations(
-              targets,
+              action === 'focus' ? withoutCarried(targets) : targets,
               isSessionWorking(presenceStates, presenceNowMs)
             )
           : NO_SUB_CONVERSATIONS;

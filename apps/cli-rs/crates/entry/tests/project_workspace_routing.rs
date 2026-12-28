@@ -749,3 +749,284 @@ fn automation_control_error_shape_and_session_inbox_deliver_contract() {
 
     daemon.stop();
 }
+
+#[test]
+fn ts_catalog_without_content_mode_routes_plaintext_cloud_and_gates_e2ee() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let machine = TestMachine {
+        binary: lody_binary(),
+        data: sandbox.path().join("d"),
+        home: sandbox.path().join("h"),
+    };
+    fs::create_dir(&machine.data).unwrap();
+    fs::create_dir(&machine.home).unwrap();
+    let proj_a = sandbox.path().join("proj-a");
+    let proj_b = sandbox.path().join("proj-b");
+    fs::create_dir(&proj_a).unwrap();
+    fs::create_dir(&proj_b).unwrap();
+
+    let ws_a = "js73gw0fg93wm54pytd0fpx9998mspgd";
+    let ws_b = "js77c9tv90gy1e2qsbznsaaks98msf66";
+    let ws_marker = "ws-e2ee-marker";
+    let ws_bound = "legacy-ws-probe";
+
+    let bound_dir = machine.data.join("e2ee/acc-hash").join(ws_bound);
+    fs::create_dir_all(&bound_dir).unwrap();
+    fs::write(bound_dir.join("binding.json"), "{}").unwrap();
+    fs::write(machine.data.join("e2ee/controller-index.json"), "{}").unwrap();
+
+    let catalog = machine.data.join("workspace-catalog.json");
+    let write_catalog = |include_b: bool| {
+        let mut rows = vec![
+            json!({
+                "workspaceId": ws_a,
+                "name": "TS Cloud A",
+                "slug": "ts-cloud-a",
+                "role": "owner",
+                "state": "active",
+                "cachedAt": 1798226240000i64
+            }),
+            json!({
+                "workspaceId": ws_marker,
+                "name": "E2EE Marker",
+                "slug": "e2ee-marker",
+                "role": "owner",
+                "state": "active",
+                "genesisHash": "aa".repeat(32)
+            }),
+            json!({
+                "workspaceId": ws_bound,
+                "name": "Bound E2EE",
+                "slug": "bound-e2ee",
+                "role": "owner",
+                "state": "active"
+            }),
+        ];
+        if include_b {
+            rows.push(json!({
+                "workspaceId": ws_b,
+                "name": "TS Cloud B",
+                "slug": "ts-cloud-b",
+                "role": "owner",
+                "state": "active",
+                "cachedAt": 1798226240000i64
+            }));
+        }
+        fs::write(
+            &catalog,
+            json!({
+                "version": 1,
+                "identity": { "userId": "user-ts-upgrade" },
+                "machine": { "machineId": "m-ts-upgrade", "machineName": "Mac" },
+                "workspaces": rows,
+                "sessions": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+
+    // 1. Single TS cloud workspace omitting contentMode works offline, while E2EE rows stay gated.
+    write_catalog(false);
+    let added = cli_json(
+        machine
+            .lody()
+            .args(["project", "add"])
+            .arg(&proj_a)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(added["result"]["workspaceIds"], json!([ws_a]));
+    let proj_a_id = added["result"]["localProjectId"].clone();
+
+    let offline = cli_json(
+        machine
+            .lody()
+            .args(["project", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let offline_rows = offline["projects"].as_array().unwrap();
+    assert_eq!(offline_rows.len(), 1);
+    assert_eq!(offline_rows[0]["workspaceId"], ws_a);
+    assert_eq!(offline_rows[0]["project_id"], proj_a_id);
+
+    for gated in [ws_marker, ws_bound] {
+        let out = machine
+            .lody()
+            .args(["project", "list", "--workspace", gated, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "gated workspace {gated} must fail closed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 2. Live daemon routes `lody project list` and `/project-control` to the TS cloud workspace.
+    let daemon = machine.start_daemon();
+    let expected_a = json!([{
+        "workspaceId": ws_a,
+        "workspaceName": "TS Cloud A",
+        "projects": [{
+            "localProjectId": proj_a_id,
+            "name": "proj-a",
+            "rootPath": proj_a.canonicalize().unwrap(),
+        }]
+    }]);
+    let cli_live = cli_json(
+        machine
+            .lody()
+            .args(["project", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(cli_live["result"]["workspaces"], expected_a);
+
+    let by_slug = project_control(
+        &daemon,
+        json!({"type": "local-project/list", "workspace": "ts-cloud-a"}),
+    );
+    assert_eq!(by_slug["ok"], true, "{by_slug}");
+    assert_eq!(by_slug["result"]["workspaces"], expected_a);
+
+    let added_b_live = project_control(
+        &daemon,
+        json!({"type": "local-project/add", "workspace": "ts-cloud-a", "rootPath": &proj_b}),
+    );
+    assert_eq!(added_b_live["ok"], true, "{added_b_live}");
+    assert_eq!(added_b_live["result"]["workspaceIds"], json!([ws_a]));
+
+    for gated in [ws_marker, ws_bound] {
+        let refused = project_control(
+            &daemon,
+            json!({"type": "local-project/list", "workspace": gated}),
+        );
+        assert_eq!(refused["ok"], false, "{gated}: {refused}");
+    }
+
+    // 3. Two TS cloud workspaces omitting contentMode trigger workspace_required, slug routing,
+    //    and --all-workspaces listing without admitting E2EE rows.
+    write_catalog(true);
+    let refused = project_control(&daemon, json!({"type": "local-project/list"}));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"], "workspace_required", "{refused}");
+    assert_eq!(
+        refused["data"]["candidates"],
+        json!([
+            {"id": ws_a, "slug": "ts-cloud-a", "name": "TS Cloud A"},
+            {"id": ws_b, "slug": "ts-cloud-b", "name": "TS Cloud B"},
+        ]),
+        "{refused}"
+    );
+
+    let slug_b = project_control(
+        &daemon,
+        json!({"type": "local-project/list", "workspace": "ts-cloud-b"}),
+    );
+    assert_eq!(slug_b["ok"], true, "{slug_b}");
+    assert_eq!(slug_b["result"]["workspaces"][0]["workspaceId"], ws_b);
+
+    let listed_all = project_control(
+        &daemon,
+        json!({"type": "local-project/list", "allWorkspaces": true}),
+    );
+    assert_eq!(listed_all["ok"], true, "{listed_all}");
+    let listed_ids: Vec<_> = listed_all["result"]["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["workspaceId"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, vec![ws_a, ws_b]);
+
+    // 4. A cloud ID spoofing slug="local" with binding.json stays gated both offline and live,
+    //    and under .e2ee-invalid an explicit plaintext cloud row stays reachable while omitted
+    //    contentMode cloud rows are rejected.
+    let ws_spoof = "ws-spoof-local";
+    let ws_explicit = "ws-explicit-plain";
+    let spoof_dir = machine.data.join("e2ee/acc-hash").join(ws_spoof);
+    fs::create_dir_all(&spoof_dir).unwrap();
+    fs::write(spoof_dir.join("binding.json"), "{}").unwrap();
+    fs::write(
+        &catalog,
+        json!({
+            "version": 1,
+            "identity": { "userId": "user-ts-upgrade" },
+            "machine": { "machineId": "m-ts-upgrade", "machineName": "Mac" },
+            "workspaces": [
+                {
+                    "workspaceId": ws_a,
+                    "name": "TS Cloud A",
+                    "slug": "ts-cloud-a",
+                    "role": "owner",
+                    "state": "active"
+                },
+                {
+                    "workspaceId": ws_explicit,
+                    "name": "Explicit Plain",
+                    "slug": "explicit-plain",
+                    "role": "owner",
+                    "contentMode": "plaintext",
+                    "state": "active"
+                },
+                {
+                    "workspaceId": ws_spoof,
+                    "name": "Spoof Local",
+                    "slug": "local",
+                    "role": "owner",
+                    "state": "active"
+                }
+            ],
+            "sessions": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        machine.data.join("workspace-catalog.json.e2ee-invalid"),
+        "{}",
+    )
+    .unwrap();
+
+    let live_explicit = project_control(
+        &daemon,
+        json!({"type": "local-project/list", "workspace": ws_explicit}),
+    );
+    assert_eq!(live_explicit["ok"], true, "{live_explicit}");
+    assert_eq!(
+        live_explicit["result"]["workspaces"][0]["workspaceId"],
+        ws_explicit
+    );
+    for gated in [ws_a, ws_spoof] {
+        let refused = project_control(
+            &daemon,
+            json!({"type": "local-project/list", "workspace": gated}),
+        );
+        assert_eq!(refused["ok"], false, "{gated}: {refused}");
+    }
+
+    daemon.stop();
+
+    for gated in [ws_a, ws_spoof] {
+        let out = machine
+            .lody()
+            .args(["project", "list", "--workspace", gated, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "offline {gated} must fail closed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let offline_explicit = cli_json(
+        machine
+            .lody()
+            .args(["project", "list", "--workspace", ws_explicit, "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(offline_explicit["projects"], json!([]));
+}

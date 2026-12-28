@@ -114,8 +114,13 @@ export function AcpSessionSelect({
   const isMenuEnabled = !disabled && options.length > 1;
   // Icon-only triggers hide the selected label, so the tooltip and the
   // accessible name carry it instead ("Permission mode: Plan").
-  const withSelectedLabel = (name: string | undefined) =>
-    iconOnly && label ? (name ? `${name}: ${label}` : label) : name;
+  const selectedLabel = selectedOption?.label ?? '';
+  const withSelectedLabel = (name: string | undefined) => {
+    if (!iconOnly || !selectedLabel) return name;
+    if (!name) return selectedLabel;
+    if (name === selectedLabel || name.endsWith(`: ${selectedLabel}`)) return name;
+    return `${name}: ${selectedLabel}`;
+  };
 
   const trigger = (
     <Button

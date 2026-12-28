@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { toastManager } from '../src/lib/toast';
 import { createStore, Provider } from 'jotai';
 import {
   OFFICIAL_MCP_TEMPLATES,
@@ -762,7 +763,34 @@ it('puts what an official service needs first: the token, or sign-in', async () 
       'https://github.com/github/github-mcp-server'
     );
     expect(githubText).not.toContain('Manual credentials');
-    await close(github);
+    // Saving closes the form at once; a failure brings it back as it was typed.
+    const upload = Promise.withResolvers<void>();
+    catalog.upsert.mockImplementationOnce(() => upload.promise);
+    const nameInput = github.querySelector<HTMLInputElement>('input[id$="-name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        nameInput,
+        'GitHub work'
+      );
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const addToast = vi.spyOn(toastManager, 'add');
+    await act(async () =>
+      github
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    );
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => upload.reject(new Error('storage unavailable')));
+    const failure = addToast.mock.lastCall?.[0];
+    addToast.mockRestore();
+    await act(async () => failure?.actionProps?.onClick?.({} as never));
+    const reopened = document.querySelector('[role="dialog"]')!;
+    expect(reopened.textContent).toContain('storage unavailable');
+    expect(reopened.querySelector<HTMLInputElement>('input[id$="-name"]')?.value).toBe(
+      'GitHub work'
+    );
+    await close(reopened);
 
     const linear = await open('linear');
     const text = linear.textContent ?? '';
@@ -1433,5 +1461,81 @@ it('McpConnectionForm expands collapsed Shared configuration and focuses name on
   } finally {
     await act(async () => root.unmount());
     container.remove();
+  }
+});
+
+it('hides the header Add server button while the MCP list is empty so the CTA appears once', async () => {
+  await initI18n('en');
+  catalog.servers = [];
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const pane = document.createElement('div');
+  const actions = document.createElement('div');
+  const container = document.createElement('div');
+  pane.append(actions, container);
+  document.body.append(pane);
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <SettingsPaneHeaderProvider value={{ actions, lead: null, pane }}>
+              <McpSetting />
+            </SettingsPaneHeaderProvider>
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+
+    const headerButtons = [...actions.querySelectorAll('button')].filter(
+      (btn) => btn.textContent?.trim() === 'Add server'
+    );
+    const bodyButtons = [...container.querySelectorAll('button')].filter(
+      (btn) => btn.textContent?.trim() === 'Add server'
+    );
+    expect(headerButtons).toHaveLength(0);
+    expect(bodyButtons).toHaveLength(1);
+
+    catalog.servers = [
+      {
+        id: 'srv-1' as McpServerId,
+        name: 'Files',
+        transport: 'stdio',
+        connection: { transport: 'stdio', command: 'synthetic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <SettingsPaneHeaderProvider value={{ actions, lead: null, pane }}>
+              <McpSetting />
+            </SettingsPaneHeaderProvider>
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+
+    expect(
+      [...actions.querySelectorAll('button')].filter(
+        (btn) => btn.textContent?.trim() === 'Add server'
+      )
+    ).toHaveLength(1);
+  } finally {
+    await act(async () => root.unmount());
+    pane.remove();
+    vi.unstubAllGlobals();
   }
 });

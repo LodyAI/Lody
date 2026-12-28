@@ -94,6 +94,9 @@ import {
   saveConversationQuoteDraft,
 } from '@/lib/conversation-quote-draft';
 import { formatMessageQuoteExcerpt } from '@/components/ai-gui/message-quote-markdown';
+import { useDraftQuoteHighlights } from '@/components/ai-gui/quote-draft-highlight';
+import type { QuoteSourceNavigator } from '@/components/ai-gui/quote-source-context';
+import type { QuoteSource } from '@/lib/quote-source';
 import { useSessionMentionSource } from '@/hooks/use-session-mention-source';
 import * as stylex from '@stylexjs/stylex';
 import { composerActionButtonTheme } from '../chat/composer-action-button.stylex';
@@ -237,11 +240,11 @@ import {
   arePastedTextDraftsEqual,
   createPastedTextFile,
   getPastedTextCharacterCount,
-  getPastedTextDraftsAfterInsertion,
   insertPastedTextDraft,
   isPastedTextTooLarge,
   normalizePastedTextDraft,
   shouldCapturePastedTextDraft,
+  toPastedTextMentionMeta,
   type PastedTextDraft,
 } from '@/lib/pasted-text-draft';
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
@@ -390,8 +393,8 @@ const styles = stylex.create({
     borderBottomWidth: '0.5px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 10%, transparent)',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: textScale.footnoteSize,
+    lineHeight: textScale.footnoteLeading,
     color: colors.secondaryLabel,
   },
   queueEditGlyph: { flexShrink: 0, color: colors.accent },
@@ -507,19 +510,14 @@ function QueueEditBanner({
             type="button"
             variant="ghost"
             size={mobile ? 'medium' : 'small'}
-            disabled={disabled || !edit.position}
+            disabled={disabled || deleting || !edit.position}
             aria-haspopup="dialog"
             onClick={() => setConfirming(true)}
           >
             <Trash2 size={14} aria-hidden="true" />
             {t('common.delete', 'Delete')}
           </Button>
-          <AlertDialog.Root
-            open={confirming}
-            onOpenChange={(open) => {
-              if (!deleting) setConfirming(open);
-            }}
-          >
+          <AlertDialog.Root open={confirming} onOpenChange={setConfirming}>
             <AlertDialog.Content width={400}>
               <AlertDialog.Header>
                 <AlertDialog.Title>
@@ -535,20 +533,18 @@ function QueueEditBanner({
                 </AlertDialog.Description>
               </AlertDialog.Header>
               <AlertDialog.Footer>
-                <AlertDialog.Cancel disabled={deleting}>
-                  {t('common.cancel', 'Cancel')}
-                </AlertDialog.Cancel>
+                <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
                 <Button
                   type="button"
                   variant="destructive"
-                  disabled={disabled || deleting || !edit.position}
+                  disabled={disabled || !edit.position}
                   onClick={async () => {
+                    setConfirming(false);
                     setDeleting(true);
                     try {
                       await onDelete();
                     } finally {
                       setDeleting(false);
-                      setConfirming(false);
                     }
                   }}
                 >
@@ -821,6 +817,9 @@ export type SessionComposerQueueEdit = {
 };
 
 export interface SessionChatInputAreaProps {
+  /** The conversation this composer quotes from; its draft's quotes are highlighted there. */
+  quoteRoot?: HTMLElement | null;
+  onNavigateToQuote?: QuoteSourceNavigator;
   /**
    * Set while a queued message is edited here: Send saves the edit, and the
    * cancel button or Escape ends it without changing the queue.
@@ -888,8 +887,12 @@ export interface SessionChatInputAreaProps {
   hideTopSpacer?: boolean;
   firstTurnPromptPrefix?: string;
   onModeChange?: (value: string) => void;
-  onModelChange: (value: string) => void;
-  onConfigOptionChange?: (configId: string, value: AcpConfigOptionValue) => void;
+  onModelChange: (value: string, options?: { preserveUnlisted?: boolean }) => void;
+  onConfigOptionChange?: (
+    configId: string,
+    value: AcpConfigOptionValue,
+    options?: { preserveUnlisted?: boolean }
+  ) => void;
   onSendMessage: (
     inputBlocks: SessionInputBlock[],
     agentRole: SessionTurnAgentRoleSelection,
@@ -967,7 +970,7 @@ export type SessionSendMessageOptions = {
 
 export type SessionChatInputAreaHandle = {
   /** Insert a quote at the saved composer caret and return focus to the composer. */
-  addMessageQuote: (text: string) => boolean;
+  addMessageQuote: (text: string, source?: QuoteSource) => boolean;
   addDocumentSelection: (selection: DocumentSelection) => boolean;
   setInputText: (text: string) => void;
   focusInput: () => void;
@@ -1010,11 +1013,14 @@ export type SessionChatInputAreaHandle = {
 
 const EMPTY_MODE_OPTIONS: AcpSessionSelectOption[] = [];
 const NOOP_MODE_CHANGE = () => {};
+const NO_PASTED_TEXT_DRAFTS: PastedTextDraft[] = [];
 
 export const SessionChatInputArea = memo(
   forwardRef<SessionChatInputAreaHandle, SessionChatInputAreaProps>(function SessionChatInputArea(
     {
       session,
+      quoteRoot,
+      onNavigateToQuote,
       queueEdit = null,
       onQueueEditCancel,
       onQueueEditDelete,
@@ -1391,6 +1397,8 @@ export const SessionChatInputArea = memo(
     // its actual state stays intact until the durable writer accepts it. A
     // rejected send simply reveals the preserved draft again.
     const { submissionPending, beginSubmission } = useComposerSubmission(session.id, textareaRef);
+    const visiblePastedTextDrafts = submissionPending ? NO_PASTED_TEXT_DRAFTS : pastedTextDrafts;
+    useDraftQuoteHighlights(isVisible ? quoteRoot : null, visiblePastedTextDrafts);
     const expandPromptMentionsRef = useRef<
       (args: MentionPromptExpansionArgs) => ExpandedMentionPrompt
     >(({ text }) => ({ text }));
@@ -1983,6 +1991,7 @@ export const SessionChatInputArea = memo(
           label: string;
           append?: boolean;
           kind?: 'message_quote';
+          source?: QuoteSource;
         }
       ) => {
         if (isArchived) {
@@ -1996,16 +2005,17 @@ export const SessionChatInputArea = memo(
           return false;
         }
 
-        let currentValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
+        const rawValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
         // A quote is spliced against the input's own value, so it takes no
         // separator that the textarea would not also receive.
-        if (
+        const appendPrefix =
           options?.append &&
           options.kind !== 'message_quote' &&
-          currentValue &&
-          !currentValue.endsWith('\n\n')
-        )
-          currentValue += '\n\n';
+          rawValue &&
+          !rawValue.endsWith('\n\n')
+            ? '\n\n'
+            : '';
+        const currentValue = appendPrefix ? `${rawValue}${appendPrefix}` : rawValue;
         const selectionStart = options?.append
           ? currentValue.length
           : options?.kind === 'message_quote'
@@ -2029,6 +2039,7 @@ export const SessionChatInputArea = memo(
               : null;
         const result = insertPastedTextDraft({
           currentValue,
+          drafts: getSessionPastedTextDrafts(session.id),
           pastedText: normalizedText,
           displayText: wrapPastedTextChipLabel(
             options?.label ??
@@ -2039,6 +2050,7 @@ export const SessionChatInputArea = memo(
           selectionStart,
           selectionEnd,
           kind: options?.kind,
+          source: options?.source,
         });
 
         if (!result) {
@@ -2049,30 +2061,27 @@ export const SessionChatInputArea = memo(
           result.draft.start,
           Math.min(selectionEnd ?? result.draft.start, currentValue.length)
         );
-
-        const beforeInsertion = getSessionPastedTextDrafts(session.id);
-        if (options?.kind === 'message_quote') {
-          if (
-            !mentionActionsRef.current?.insertExternalMention({
-              text: result.draft.displayText,
-              id: result.draft.id,
-              at: result.draft.start,
-            })
-          )
-            return false;
-          quoteCaretRef.current = {
-            sessionId: session.id,
-            position: result.draft.end,
-          };
-        } else setUserInput(result.nextValue);
-        updatePastedTextDraftsForSession(session.id, (prev) =>
-          getPastedTextDraftsAfterInsertion({
-            drafts: options?.kind === 'message_quote' ? beforeInsertion : prev,
-            draft: result.draft,
-            editStart: result.draft.start,
-            editEnd,
+        const insertedInEditor = Boolean(
+          mentionActionsRef.current?.insertExternalMention({
+            text: result.draft.displayText,
+            id: result.draft.id,
+            at: appendPrefix ? rawValue.length : result.draft.start,
+            replaceEnd: appendPrefix ? rawValue.length : editEnd,
+            prefix: appendPrefix || undefined,
+            suffix: result.suffix || undefined,
+            meta: toPastedTextMentionMeta(result.draft),
           })
         );
+        if (options?.kind === 'message_quote') {
+          if (!insertedInEditor) return false;
+          quoteCaretRef.current = {
+            sessionId: session.id,
+            position: result.caret,
+          };
+        } else if (!insertedInEditor) {
+          setUserInput(result.nextValue);
+          updatePastedTextDraftsForSession(session.id, () => result.nextDrafts);
+        }
 
         requestAnimationFrame(() => {
           if (
@@ -2082,7 +2091,7 @@ export const SessionChatInputArea = memo(
           )
             return;
           textareaRef.current.focus({ preventScroll: true });
-          setComposerSelection(textareaRef.current, result.draft.end, result.draft.end);
+          setComposerSelection(textareaRef.current, result.caret, result.caret);
         });
 
         return true;
@@ -2469,7 +2478,7 @@ export const SessionChatInputArea = memo(
         beginQueueEdit,
         finishQueueEdit,
         restorePendingSendDraft,
-        addMessageQuote: (text) => {
+        addMessageQuote: (text, source) => {
           if (isArchived || submissionPending || !text.trim()) return false;
           if (!machineSupportsMessageQuotes(quoteMachineRef.current)) {
             toast.error(
@@ -2484,6 +2493,7 @@ export const SessionChatInputArea = memo(
           return insertLargePastedTextAtSelection(text, {
             kind: 'message_quote',
             label: t('composer.messageQuoteInlineLabel', '[{{text}}]', { text: excerpt }),
+            source,
           });
         },
         addDocumentSelection,
@@ -2907,7 +2917,13 @@ export const SessionChatInputArea = memo(
             // person wants next time too. A Role's values belong to the Role,
             // and a Bot's values live on `WorkspaceBot.runConfig` rather than
             // personal `localStorage` start defaults.
-            if (!scheduledAt && !editing && !role && activeAgentConfigId && !isBotSession(session)) {
+            if (
+              !scheduledAt &&
+              !editing &&
+              !role &&
+              activeAgentConfigId &&
+              !isBotSession(session)
+            ) {
               const sent = agentRoleRunConfigRef.current;
               learnAgentStartDefaults(activeAgentConfigId, {
                 modeId: sent.modeId,
@@ -3239,7 +3255,6 @@ export const SessionChatInputArea = memo(
       durableRoleReady: durableAgentRoleReady,
       machineId: session.machineId,
       agentConfigId: activeAgentConfigId,
-      modelOptions,
       selectedModelId,
       onModelChange,
       modeOptions,
@@ -3818,7 +3833,8 @@ export const SessionChatInputArea = memo(
         onVisualAnnotationReferenceRemove={
           submissionPending || isArchived ? undefined : removeVisualAnnotationReference
         }
-        pastedTextDrafts={submissionPending ? [] : pastedTextDrafts}
+        pastedTextDrafts={visiblePastedTextDrafts}
+        onNavigateToQuote={onNavigateToQuote}
         onPastedTextDraftsChange={submissionPending ? undefined : handlePastedTextDraftsChange}
         onMentionRangesChange={handleMentionRangesChange}
         mentionActionsRef={mentionActionsRef}

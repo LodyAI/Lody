@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { toastManager } from '../src/lib/toast';
 import {
   postHogPrivacy,
   installWorkspaceTelemetryScope,
@@ -889,11 +890,6 @@ describe('automatic pairing product flow', () => {
     const phase = () => testId('e2ee-lost-access-confirm')?.getAttribute('data-lost-access-phase');
     await tick(LOST_ACCESS_SLOW_MS);
     expect(text() + document.body.textContent).toContain('e2ee.lostAccess.slow');
-    // An unanswered request cannot be dismissed while its result is pending.
-    await act(async () =>
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    );
-    expect(testId('e2ee-lost-access-confirm')).not.toBeNull();
     await tick(LOST_ACCESS_BOUND_MS - LOST_ACCESS_SLOW_MS);
     // Still listed after the bound: unknown, never failed or deleted.
     expect(phase()).toBe('unknown');
@@ -927,6 +923,30 @@ describe('automatic pairing product flow', () => {
     await act(async () => second.settle!.reject(new TypeError('Failed to fetch')));
     expect(testId('e2ee-lost-access-removed')).not.toBeNull();
     expect(second.submits).toHaveLength(2);
+  });
+
+  it('lets a pending deletion be closed and still reports how it ended', async () => {
+    const port = removalPort(async () => true);
+    await renderWaiting(waitingRuntime([]), {
+      workspaceName: 'Alpha',
+      accountRole: 'owner',
+      removal: port.removal,
+      onBackToWorkspaces: () => {},
+      onRemoved: () => {},
+    });
+    await click('e2ee.lostAccess.entry');
+    await act(async () => (testId('e2ee-lost-access-delete') as HTMLButtonElement).click());
+    await typeName('Alpha');
+    await act(async () => (testId('e2ee-lost-access-submit') as HTMLButtonElement).click());
+    await act(async () =>
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    );
+    expect(testId('e2ee-lost-access-confirm')).toBeNull();
+    const reported = vi.spyOn(toastManager, 'add');
+    await act(async () => port.settle!.resolve());
+    expect(reported.mock.lastCall?.[0].title).toContain('e2ee.lostAccess.deleted');
+    expect(port.refreshes).toBe(1);
+    reported.mockRestore();
   });
 
   it('discards a late recovery result after switching account runtime and workspace', async () => {
@@ -1455,6 +1475,93 @@ describe('automatic pairing product flow', () => {
     expect(note).not.toBeNull();
     expect(note!.textContent).toContain('e2ee.accountPair.approve.unavailable');
     expect(list!.compareDocumentPosition(note!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('resets pairing inbox requests and open approval dialog when accountKey changes without remounting children', async () => {
+    const { useEffect } = await import('react');
+    const { useE2eeDeviceRequests } = await import('../src/components/pages/e2ee-device-requests');
+    let childMounts = 0;
+    let childUnmounts = 0;
+    let observedCount = -1;
+    function ChildConsumer() {
+      const ui = useE2eeDeviceRequests();
+      observedCount = ui?.count ?? -1;
+      useEffect(() => {
+        childMounts += 1;
+        return () => {
+          childUnmounts += 1;
+        };
+      }, []);
+      return <span data-testid="inbox-count">{ui?.count ?? -1}</span>;
+    }
+
+    const reviewA = {
+      id: 'req-account-a',
+      workspaceId: 'w-a',
+      workspaceName: 'Vault A',
+      deviceName: 'Alice Laptop',
+      expiresAt: Date.now() + 600_000,
+      phase: 'waiting' as const,
+    };
+    let resolveLatePollA!: (rows: (typeof reviewA)[]) => void;
+    let pollCallsA = 0;
+    // Partial runtime fixture exercising only the automatic-pairing inbox surface.
+    const runtimeA = {
+      pendingAutomaticPairing: vi.fn(async () => {
+        pollCallsA += 1;
+        if (pollCallsA === 1) return [reviewA];
+        return new Promise<(typeof reviewA)[]>((resolve) => {
+          resolveLatePollA = resolve;
+        });
+      }),
+      subscribeAutomaticPairing: (onChange: () => void) => {
+        triggerPollA = onChange;
+        return () => {};
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    let triggerPollA: (() => void) | undefined;
+    // Partial runtime fixture for the switched-to account with no pending requests.
+    const runtimeB = {
+      pendingAutomaticPairing: vi.fn(async () => []),
+    } as unknown as E2eeWorkspaceRuntime;
+
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingInbox accountKey="user-a" runtime={runtimeA}>
+          <ChildConsumer />
+        </E2eeAutomaticPairingInbox>
+      )
+    );
+    expect(childMounts).toBe(1);
+    expect(childUnmounts).toBe(0);
+    expect(observedCount).toBe(1);
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).not.toBeNull();
+
+    // Start a second poll for user-a that will resolve only after switching to user-b.
+    await act(async () => {
+      triggerPollA?.();
+    });
+
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingInbox accountKey="user-b" runtime={runtimeB}>
+          <ChildConsumer />
+        </E2eeAutomaticPairingInbox>
+      )
+    );
+    expect(childMounts).toBe(1);
+    expect(childUnmounts).toBe(0);
+    expect(observedCount).toBe(0);
+    expect(container.querySelector('[data-testid="inbox-count"]')?.textContent).toBe('0');
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).toBeNull();
+
+    // Late poll from user-a must not leak into user-b.
+    await act(async () => {
+      resolveLatePollA?.([reviewA]);
+      await Promise.resolve();
+    });
+    expect(observedCount).toBe(0);
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).toBeNull();
   });
 
   it('falls back to execCommand copy and shows manual copy hint when every clipboard path fails', async () => {

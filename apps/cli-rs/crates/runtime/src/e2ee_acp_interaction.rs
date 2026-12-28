@@ -12,7 +12,7 @@ use lody_app::{
 use lody_core::e2ee::rpc_secret::{
     RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2,
     e2ee_acp_interaction_input_context, e2ee_acp_interaction_response_context,
-    encrypt_rpc_secret_v2_with_max_chars,
+    encrypt_rpc_secret_v2,
 };
 use lody_ports::{ClockPort, MachineId};
 use parking_lot::Mutex;
@@ -22,11 +22,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 const MAX_SESSIONS: usize = 32;
-const MAX_PROGRESS_ITEMS: usize = 32;
-const MAX_PROGRESS_BYTES: usize = 256 * 1024;
-const MAX_CONTENT_BYTES: usize = 64 * 1024;
+/// Beyond this many queued items, the oldest display-only one is dropped.
+const PROGRESS_BACKLOG: usize = 32;
 const MAX_MERGED_OUTPUT_CHARS: usize = 8192;
-const MAX_SEALED_RESPONSE_CHARS: usize = 128 * 1024;
 const SESSION_LIFETIME_MS: u64 = 300_000;
 
 fn now_monotonic_ms() -> u64 {
@@ -52,11 +50,10 @@ impl SessionState {
     }
 }
 
+/// An item gets its cursor when it is first sent, so dropping a queued one leaves no gap.
 struct ProgressItem {
-    cursor: u64,
+    cursor: Option<u64>,
     value: Value,
-    bytes: usize,
-    pinned: bool,
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {
@@ -105,6 +102,34 @@ fn try_merge_progress(prior: &Value, current: &Value) -> Option<Value> {
     None
 }
 
+/// Output and download snapshots only inform; sign-in links and prompts must always arrive.
+fn is_display_only(value: &Value) -> bool {
+    matches!(
+        value.get("status").and_then(Value::as_str),
+        Some("output" | "runtime-download")
+    ) || value.get("type").and_then(Value::as_str) == Some("machine/acp-binary-progress")
+}
+
+fn queue_progress(queue: &mut VecDeque<ProgressItem>, value: Value) {
+    if let Some(prev) = queue.back_mut().filter(|item| item.cursor.is_none())
+        && let Some(merged) = try_merge_progress(&prev.value, &value)
+    {
+        prev.value = merged;
+        return;
+    }
+    if queue.len() >= PROGRESS_BACKLOG
+        && let Some(stale) = queue
+            .iter()
+            .position(|item| item.cursor.is_none() && is_display_only(&item.value))
+    {
+        queue.remove(stale);
+    }
+    queue.push_back(ProgressItem {
+        cursor: None,
+        value,
+    });
+}
+
 struct InteractionSession {
     requester_device: String,
     kind: String,
@@ -117,7 +142,6 @@ struct InteractionSession {
     activated: bool,
     recipient: Option<RpcSecretRecipientV2>,
     progress: VecDeque<ProgressItem>,
-    progress_bytes: usize,
     next_cursor: u64,
     delivered_cursor: u64,
     acknowledged_cursor: u64,
@@ -130,7 +154,6 @@ impl InteractionSession {
     fn stop(&mut self, next: SessionState) {
         self.state = next;
         self.progress.clear();
-        self.progress_bytes = 0;
         self.result = None;
         if let Some(mut r) = self.recipient.take() {
             r.dispose();
@@ -288,7 +311,6 @@ impl E2eeAcpInteractionStore {
                         activated: false,
                         recipient: Some(recipient),
                         progress: VecDeque::new(),
-                        progress_bytes: 0,
                         next_cursor: 1,
                         delivered_cursor: 0,
                         acknowledged_cursor: 0,
@@ -335,80 +357,10 @@ impl E2eeAcpInteractionStore {
                 let session_bg = Arc::clone(&session);
                 std::thread::spawn(move || {
                     let on_progress_val = |val: Value| {
-                        let overflow_cancel = {
-                            let mut g = session_bg.lock();
-                            g.ensure_live();
-                            if g.state != SessionState::Running {
-                                return;
-                            }
-                            let bytes =
-                                serde_json::to_vec(&val).map_or(MAX_CONTENT_BYTES + 1, |b| b.len());
-                            if bytes > MAX_CONTENT_BYTES {
-                                let queued = std::mem::take(&mut g.progress);
-                                let queued_bytes = g.progress_bytes;
-                                g.stop(SessionState::Cancelled);
-                                g.progress = queued;
-                                g.progress_bytes = queued_bytes;
-                                true
-                            } else {
-                                let total_bytes = g.progress_bytes;
-                                let merged_update = g.progress.back_mut().and_then(|prev| {
-                                    if prev.pinned {
-                                        return None;
-                                    }
-                                    let merged = try_merge_progress(&prev.value, &val)?;
-                                    let encoded = serde_json::to_vec(&merged).ok()?;
-                                    if encoded.len() > MAX_CONTENT_BYTES {
-                                        return None;
-                                    }
-                                    let next_total = total_bytes
-                                        .saturating_sub(prev.bytes)
-                                        .saturating_add(encoded.len());
-                                    if next_total > MAX_PROGRESS_BYTES {
-                                        return None;
-                                    }
-                                    prev.value = merged;
-                                    prev.bytes = encoded.len();
-                                    Some(next_total)
-                                });
-                                if let Some(next_total) = merged_update {
-                                    g.progress_bytes = next_total;
-                                    return;
-                                }
-                                if g.progress.len() >= MAX_PROGRESS_ITEMS
-                                    || g.progress_bytes.saturating_add(bytes) > MAX_PROGRESS_BYTES
-                                {
-                                    let queued = std::mem::take(&mut g.progress);
-                                    let queued_bytes = g.progress_bytes;
-                                    g.stop(SessionState::Cancelled);
-                                    g.progress = queued;
-                                    g.progress_bytes = queued_bytes;
-                                    true
-                                } else {
-                                    let cursor = g.next_cursor;
-                                    g.next_cursor += 1;
-                                    g.progress_bytes += bytes;
-                                    g.progress.push_back(ProgressItem {
-                                        cursor,
-                                        value: val,
-                                        bytes,
-                                        pinned: false,
-                                    });
-                                    false
-                                }
-                            }
-                        };
-                        if overflow_cancel && kind == "authenticate" {
-                            let cancel_req = AcpAuthenticateRequest {
-                                workspace_id: ws.clone(),
-                                request_id: req_id.clone(),
-                                action: AcpAuthenticateAction::Cancel {
-                                    authentication_request_id: req_id.clone(),
-                                },
-                            };
-                            if svc.authenticate_acp(&caller, &cancel_req, &|_| {}).is_err() {
-                                // Best-effort cancellation on progress queue overflow.
-                            }
+                        let mut g = session_bg.lock();
+                        g.ensure_live();
+                        if g.state == SessionState::Running {
+                            queue_progress(&mut g.progress, val);
                         }
                     };
 
@@ -461,16 +413,10 @@ impl E2eeAcpInteractionStore {
                     let mut g = session_bg.lock();
                     g.ensure_live();
                     if g.state == SessionState::Running {
-                        let ok_size = serde_json::to_vec(&final_response)
-                            .is_ok_and(|b| b.len() <= MAX_CONTENT_BYTES);
-                        if ok_size {
-                            g.result = Some(final_response);
-                            g.state = SessionState::Completed;
-                            if let Some(mut r) = g.recipient.take() {
-                                r.dispose();
-                            }
-                        } else {
-                            g.stop(SessionState::Cancelled);
+                        g.result = Some(final_response);
+                        g.state = SessionState::Completed;
+                        if let Some(mut r) = g.recipient.take() {
+                            r.dispose();
                         }
                     }
                 });
@@ -491,10 +437,13 @@ impl E2eeAcpInteractionStore {
                     }
                     if ack > g.acknowledged_cursor {
                         g.acknowledged_cursor = ack;
-                        while g.progress.front().is_some_and(|p| p.cursor <= ack) {
-                            if let Some(removed) = g.progress.pop_front() {
-                                g.progress_bytes = g.progress_bytes.saturating_sub(removed.bytes);
-                            }
+                        while g
+                            .progress
+                            .front()
+                            .and_then(|p| p.cursor)
+                            .is_some_and(|cursor| cursor <= ack)
+                        {
+                            g.progress.pop_front();
                         }
                     }
                 }
@@ -548,9 +497,6 @@ impl E2eeAcpInteractionStore {
                         ));
                     };
                     let decrypted = recipient.decrypt(&input_envelope, &aad_ctx)?;
-                    if decrypted.len() > MAX_CONTENT_BYTES {
-                        return Err(invalid("e2ee_acp_invalid_input"));
-                    }
                     g.submitted_interactions.insert(interaction_id.clone());
                     decrypted
                 };
@@ -668,10 +614,17 @@ impl E2eeAcpInteractionStore {
     ) -> PortResult<Value> {
         let mut g = session.lock();
         g.ensure_live();
+        let fresh_cursor = g.next_cursor;
         let next_progress = g.progress.front_mut().map(|p| {
-            p.pinned = true;
-            (p.cursor, p.value.clone())
+            let cursor = *p.cursor.get_or_insert(fresh_cursor);
+            (cursor, p.value.clone())
         });
+        if next_progress
+            .as_ref()
+            .is_some_and(|(cursor, _)| *cursor == fresh_cursor)
+        {
+            g.next_cursor += 1;
+        }
         let effective_state = if next_progress.is_some() {
             SessionState::Running
         } else {
@@ -708,12 +661,7 @@ impl E2eeAcpInteractionStore {
             )?;
             let plaintext = serde_json::to_string(&payload)
                 .map_err(|_| PortError::new(PortErrorKind::Internal, "encode interaction reply"))?;
-            let sealed = encrypt_rpc_secret_v2_with_max_chars(
-                &g.response_key,
-                &plaintext,
-                &ctx,
-                MAX_SEALED_RESPONSE_CHARS,
-            )?;
+            let sealed = encrypt_rpc_secret_v2(&g.response_key, &plaintext, &ctx)?;
             out["responseEnvelope"] = serde_json::to_value(sealed).unwrap_or(Value::Null);
         }
         Ok(out)
@@ -959,5 +907,30 @@ mod tests {
         });
         let merged_bin = try_merge_progress(&bin1, &bin2).expect("binary-progress replaces");
         assert_eq!(merged_bin["percent"], 90.0);
+    }
+
+    #[test]
+    fn progress_overflow_drops_only_queued_display_items() {
+        let output = |n: usize| {
+            let stream = if n.is_multiple_of(2) {
+                "stderr"
+            } else {
+                "stdout"
+            };
+            json!({ "status": "output", "stream": stream, "output": n.to_string() })
+        };
+        let sign_in =
+            json!({ "status": "authorization", "authorizationUrl": "https://example.test" });
+        let mut queue = VecDeque::new();
+        queue_progress(&mut queue, json!({ "status": "output", "output": "sent" }));
+        queue[0].cursor = Some(1);
+        queue_progress(&mut queue, sign_in.clone());
+        for n in 0..100 {
+            queue_progress(&mut queue, output(n));
+        }
+        assert_eq!(queue.len(), PROGRESS_BACKLOG);
+        assert_eq!(queue[0].cursor, Some(1));
+        assert_eq!(queue[1].value, sign_in);
+        assert_eq!(queue.back().map(|item| &item.value), Some(&output(99)));
     }
 }

@@ -19,33 +19,31 @@
 //! 4. Real-daemon `:meta`-vs-`:mf:` non-monotonic capability downgrade (`REQ-WRITE-12`) and
 //!    legacy `ClientCommand::Session` Roost rejection (`REQ-CONS-10`).
 
+mod support;
+
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2, VerifiedNamespaceEncryption};
-use lody_client::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
+use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
+use lody_client::host_bridge::{RemoteFeatureRpcReply, RemoteMachineRpcPort};
 use lody_client::{
     ClientCommand, ClientEventKind, ClientStartConfig, LodyClientPort, LodyClientRuntime,
     WorkspaceRolePolicy,
 };
-use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-};
+use lody_core::ServerProfile;
 use lody_mobile_projection::roost_history::RawRoostTurn;
 use lody_ports::{
-    MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
-    SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+    MachineId, PortError, PortErrorKind, PortResult, SessionId, VirtualClock, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp,
-    RoomKey, RoostBatchWrite, RoostIndexEntry, RoostQuery, WirePatternSeg, WireValue,
-    WritePrecondition, decode_json_body,
+    ClientEnvelope, ClientRequest, FlockOp, RoomKey, RoostBatchWrite, RoostIndexEntry, RoostQuery,
+    WireValue, WritePrecondition, decode_json_body,
 };
 use loro_repo_client::{
     ClientOptions, FramedStreamTransport, Namespace, NamespaceConfig, ReadMode, RepoClient,
@@ -53,9 +51,12 @@ use loro_repo_client::{
 };
 use loro_repo_engine::RepoEngine;
 use serde_json::{Value, json};
+use support::{
+    RpcHostBridge as TestHostBridge, TestBackend, encrypted_ns_config, flock_key, machine_flock_id,
+    make_temp_dir, schedule_registry_flock_id, session_doc_base as session_doc, session_doc_id,
+    session_roost_id, wire_val, workspace_flock_id,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn run_test<F: std::future::Future<Output = ()> + Send + 'static>(fut: F) {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
@@ -72,143 +73,12 @@ fn run_test<F: std::future::Future<Output = ()> + Send + 'static>(fut: F) {
     });
 }
 
-fn make_temp_dir(label: &str) -> std::path::PathBuf {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("lody-pr2-stage2-{label}-{pid}-{seq}"));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn wire_val(value: &Value) -> WireValue {
-    serde_json::from_value(value.clone()).expect("encode WireValue")
-}
-
-fn flock_key(parts: &[&str]) -> FlockKey {
-    parts.iter().map(|s| wire_val(&json!(s))).collect()
-}
-
-fn session_doc_id(sid: &SessionId) -> String {
-    format!("session-{}", sid.0)
-}
-
-fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
-    format!("{}:sh:{}", ws.0, sid.0)
-}
-
-fn machine_flock_id(ws: &WorkspaceId, mid: &str) -> String {
-    format!("{}:mf:{mid}", ws.0)
-}
-
-fn workspace_flock_id(ws: &WorkspaceId) -> String {
-    format!("{}:wf:workspace", ws.0)
-}
-
-fn schedule_registry_flock_id(ws: &WorkspaceId) -> String {
-    format!("{}:sr", ws.0)
-}
-
 fn schedule_doc_id(schedule_id: &str) -> String {
     format!("schedule-{schedule_id}")
 }
 
-fn encrypted_ns_config(ws: &WorkspaceId) -> NamespaceConfig {
-    VerifiedNamespaceEncryption::from_security_mode(
-        ws,
-        &WorkspaceSecurityMode::Encrypted {
-            genesis_hash: "aa".repeat(32),
-        },
-    )
-    .expect("encrypted namespace config")
-    .into_namespace_config(None)
-}
-
-fn session_doc(ns: &Namespace, sid: &SessionId) -> loro_repo_client::DocHandle {
-    let schema = DocSchema {
-        roots: BTreeMap::from([
-            ("session".to_string(), DocRootContainerKind::Map),
-            ("history".to_string(), DocRootContainerKind::List),
-            ("mq".to_string(), DocRootContainerKind::MovableList),
-            ("meta".to_string(), DocRootContainerKind::Map),
-            ("control".to_string(), DocRootContainerKind::Map),
-            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
-        ]),
-        rules: Vec::new(),
-        default_object: Some(DocNodeKind::Map),
-        default_array: Some(DocNodeKind::List),
-        default_string: Some(DocNodeKind::Value),
-        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
-    };
-    let roots = schema.roots.clone();
-    ns.doc(session_doc_id(sid), Some(schema))
-        .with_root_containers(roots)
-}
-
 fn patch_doc_ops(ops: Value) -> loro_repo_client::loro_repo_types::WirePatch {
     serde_json::from_value(ops).expect("encode WirePatch")
-}
-
-struct TestBackend {
-    profile: ServerProfile,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for TestBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
-#[async_trait]
-impl StreamsTokenPort for TestBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("offline"))
-    }
-
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        self.mint_streams_sync_token(workspace_id).await
-    }
-}
-
-impl LodyControlBackend for TestBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
 }
 
 struct StubRpcPort {
@@ -287,20 +157,6 @@ impl RemoteMachineRpcPort for StubRpcPort {
             result,
             responder_device_id: "dev-machine".to_string(),
         })
-    }
-}
-
-struct TestHostBridge {
-    rpc: Arc<StubRpcPort>,
-}
-
-#[async_trait]
-impl ClientHostBridge for TestHostBridge {
-    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-        Ok(Some("tok-test".to_string()))
-    }
-    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
-        Some(self.rpc.as_ref())
     }
 }
 
@@ -460,25 +316,7 @@ fn guest_sealing_held_state(ws: &WorkspaceId) -> E2eeStateV2 {
 }
 
 fn test_profile() -> ServerProfile {
-    ServerProfile {
-        server_id: ServerId::official_cloud(),
-        server_origin: "https://api.lody.ai".to_string(),
-        discovery: WellKnownDiscoveryDoc {
-            schema_version: 1,
-            instance_id: "inst-stage2-test".to_string(),
-            control_api_url: "https://api.lody.ai/api".to_string(),
-            auth_issuer_url: "https://api.lody.ai".to_string(),
-            site_origin: None,
-            auth_methods: Vec::new(),
-            streams_sync_url: None,
-            blob_service_url: None,
-            artifact_mirror_url: None,
-            preview_tunnel_url: None,
-            iroh_relays: None,
-            capabilities: BackendCapabilities::local_only(),
-        },
-        network: BackendNetworkPolicy::default(),
-    }
+    support::test_profile("inst-stage2-test", None)
 }
 
 async fn start_real_engine_runtime(

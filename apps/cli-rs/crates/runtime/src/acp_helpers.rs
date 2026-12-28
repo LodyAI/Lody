@@ -362,19 +362,24 @@ pub(crate) fn build_acp_capability_cache_entry(
     Value::Object(entry)
 }
 
-pub(crate) fn has_empty_model_select_option_json(config_options: Option<&Value>) -> bool {
-    config_options
-        .and_then(Value::as_array)
-        .is_some_and(|opts| {
-            opts.iter().any(|opt| {
-                opt.get("category").and_then(Value::as_str) == Some("model")
-                    && opt.get("type").and_then(Value::as_str) == Some("select")
-                    && opt
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty)
-            })
-        })
+/// Reads a machine's persisted `acpCapability` row from Machine Flock, returning `None`
+/// if `config_id` is empty, the row is missing, or the read fails.
+pub(crate) fn read_cached_acp_capability(
+    data_plane: &dyn DataPlaneSyncPort,
+    machine_id: &str,
+    workspace_id: &WorkspaceId,
+    config_id: &str,
+) -> Option<Value> {
+    if config_id.trim().is_empty() {
+        return None;
+    }
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{machine_id}", workspace_id.0),
+    };
+    data_plane
+        .flock_get_value(workspace_id, &mf_room, &["acpCapability", config_id])
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]
@@ -404,7 +409,9 @@ pub(crate) fn acp_capability_cache_entry_needs_refresh_for_source(
     if !obj.get("acknowledgedSteer").is_some_and(Value::is_boolean) {
         return true;
     }
-    if has_empty_model_select_option_json(obj.get("configOptions")) {
+    if let Some(prev) = existing
+        && lody_ports::AcpCatalogSummary::from_json(prev).has_empty_model_select()
+    {
         return true;
     }
     if let Some(expected) = expected_source_version
@@ -453,13 +460,7 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         return false;
     }
     let mid = &deps.machine_id.0;
-    let mf_room = DataPlaneRoom::FlockDoc {
-        flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
-    };
-    let existing = data_plane
-        .flock_get_value(workspace_id, &mf_room, &["acpCapability", &cfg.id])
-        .ok()
-        .flatten();
+    let existing = read_cached_acp_capability(data_plane, mid, workspace_id, &cfg.id);
     if !acp_capability_cache_entry_needs_refresh_for_source(
         existing.as_ref(),
         cfg,
@@ -470,6 +471,12 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
 
     let outcome = observed.into_refresh_outcome(cfg);
     let mut entry = build_acp_capability_cache_entry(&outcome, deps.clock.now_epoch_ms().as_u64());
+    if let Some(prev) = existing.as_ref()
+        && prev.get("sourceVersion") == entry.get("sourceVersion")
+        && lody_ports::is_degraded_acp_capability_regression(&entry, prev)
+    {
+        return false;
+    }
     if let (Some(entry_obj), Some(existing_obj)) = (
         entry.as_object_mut(),
         existing.as_ref().and_then(Value::as_object),
@@ -668,11 +675,12 @@ pub(crate) fn run_authenticate_acp(
         let noop = |_prog: lody_ports::AcpBinaryProgress| {};
         match runtime.run_acp_capability_refresh(&refresh_req, &noop) {
             Ok(probe) => {
-                let empty_models = probe.config_options.iter().any(|o| {
-                    o.category.as_deref() == Some("model")
-                        && o.option_type == "select"
-                        && o.options.is_empty()
-                });
+                let empty_models = lody_ports::AcpCatalogSummary::from_parts(
+                    !probe.modes.is_empty(),
+                    !probe.models.is_empty(),
+                    &probe.config_options,
+                )
+                .has_empty_model_select();
                 let refreshed = probe.success && !probe.auth_required && !empty_models;
                 outcome.auth_required = Some(probe.auth_required);
                 if !probe.auth_methods.is_empty() {

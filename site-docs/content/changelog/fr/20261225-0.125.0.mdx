@@ -1,0 +1,32 @@
+---
+title: '20261225-0.125.0'
+version: 0.125.0
+date: 2026-12-25
+description: Ajoute une Vue d'ensemble des Pull Requests multiplateforme avec vue détaillée scindée, des sous-conversations regroupées par parent et le fork par texte, l'envoi planifié et la palette de commandes améliorés, GenUI étendu et compression d'images, des réponses instantanées dans les boîtes de dialogue et des correctifs de stabilité.
+---
+
+Version 0.125.0
+
+### ✨ Nouveautés
+
+- **Vue d'ensemble des Pull Requests et vue détaillée scindée (Desktop et Mobile)** :
+  - Ajout d'une vue d'ensemble des Pull Requests avec vue détaillée scindée redimensionnable sur desktop, conversations liées, liste locale des PR/MR par machine, URL d'environnement de MR GitLab, navigation personnalisable dans la barre latérale, préférence de destination d'ouverture des liens de PR et repli local sur la CLI `gh`.
+  - Lancement de la Vue d'ensemble des Pull Requests native sur iOS et Android.
+- **Organisation des sessions et fork** : Regroupement des sous-conversations sous leur parent dans la barre latérale, ajout de **Déplacer vers la section** dans chaque menu de session et de **Nouvelle discussion** sur les lignes de dépôt de la barre latérale, ajout du fork de conversation basé sur le texte, regroupement des sous-conversations par statut dans le panneau de droite et maintien de l'ouverture des fenêtres de panneau latéral détachées lors des changements de route de l'espace de travail.
+- **Envoi planifié, palette de commandes et améliorations de flux de travail** : Ajout d'un curseur de délai et d'intervalles répétitifs aux envois planifiés, refonte de la mise en page initiale de la palette de commandes et de la restauration du focus, mise en avant des éléments fréquemment choisis dans le Slash Hub, ajout de **Ouvrir dans le navigateur Lody** au menu contextuel des liens du chat et d'une barre d'URL interactive dans l'état vide de l'aperçu navigateur, affichage du TPS moyen en sortie dans les détails du tour et ajout d'un bouton persistant **Redémarrer pour mettre à jour** en pied de barre latérale.
+- **Expressivité GenUI et gestion des images** : Extension des composants GenUI et des capacités interactives en bac à sable, ajout d'une compression automatique prudente lors de l'envoi d'images et ajout d'un curseur de largeur de canevas lors du partage d'images de chat.
+
+### 🛠️ Améliorations
+
+- **Réponses instantanées des boîtes de dialogue et notifications d'annulation** : Fermeture immédiate des boîtes de dialogue et feuilles confirmées sur desktop et mobile sans attendre de réponse distante, ajout d'une notification Annuler de 5 secondes pour les actions Finaliser et Archiver, et changement instantané d'onglet de session.
+- **Récupération automatique des worktrees** : Récupération automatique des Git worktrees propres issus de conversations finalisées depuis longtemps pour libérer l'espace disque local.
+- **Finitions de l'éditeur, de la navigation et de l'affichage** : Unification de l'historique annuler/rétablir de l'éditeur et du copier/coller natif de sélection Markdown, ajout d'un flux unifié Diff/Fichier sans écrasement des onglets dans le panneau de droite, affinage du contraste des diffs en mode sombre, changement de thème sans scintillement, alignement des raccourcis clavier et libellés d'onglets du terminal intégré, mise en silence des notifications push mobiles lorsque le desktop est ouvert et réutilisation des fenêtres de conversation visibles lors du clic sur une notification desktop.
+- **Mise à niveau du format de synchronisation multiplateforme** : Mise à niveau du format de synchronisation des conversations et de l'isolation des sessions mobiles (il est recommandé de mettre à jour ensemble desktop, CLI et clients iOS/Android pour une compatibilité complète de synchronisation).
+
+### 🐛 Correctifs
+
+- Correction de la fermeture des discussions latérales qui déclenchait leur suppression, renforcement des permissions de suppression définitive et conservation des conversations contenant des messages envoyés lors de la fermeture de leur onglet.
+- Correction des sessions finalisées qui continuaient d'apparaître sur le tableau Now, de l'envoi par la touche Entrée lorsque le Slash Hub est ouvert, des cases à cocher en double sur les lignes de tâches Today et des poignées de dépôt mal alignées sur les jours vides de Today.
+- Correction du non-rendu des images renvoyées par les outils, du glisser-déposer de conversations aux titres longs, de l'ouverture de fichiers ordinaires avec leur application par défaut et des interactions du navigateur intégré / panneaux détachés.
+- Correction de la perte de contexte de worktree GitLab, du découpage de l'état des commandes Codex sur plusieurs lignes, des demandes d'autorisation en attente non annulées à l'arrêt d'un tour, des sessions ACP non prêtes avant l'envoi du prompt et des flashs d'erreur transitoires lors de l'acceptation d'invitations ou de la reconnexion.
+- Correction des messages d'erreur trompeurs pour les options d'autorisation invalides dans les tâches planifiées.

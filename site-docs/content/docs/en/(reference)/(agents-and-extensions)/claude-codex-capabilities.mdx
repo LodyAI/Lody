@@ -5,7 +5,7 @@ description: Live mid-turn steering, AskUserQuestion cards, Fast and Ultrafast m
 
 # Advanced Session Capabilities
 
-Lody detects each runtime's capabilities when a session initializes and surfaces advanced controls directly in the conversation UI. These flagship features are led by **Claude Code** and **Codex**, and many are also supported by other built-in providers such as Kimi Code, DeepSeek Harness, Grok, Pi, Dimcode, and MiniMax Code—see [ACP Feature Support](/docs/acp-feature-support) for the full provider-by-provider breakdown.
+Lody detects each runtime's capabilities when a session initializes and surfaces advanced controls directly in the conversation UI. These features are led by **Claude Code** and **Codex**, and many are also supported by other built-in providers such as Kimi Code, DeepSeek Harness, Grok, Pi, Dimcode, and MiniMax Code—see [ACP Feature Support](/docs/acp-feature-support) for the full provider-by-provider breakdown.
 
 <Callout type="idea" title="Capability missing after an upgrade?">
 Open **Settings → AI Providers** and click **Refresh** on that configuration, or run `lody agent-config refresh-capabilities <idOrName>` on the owning machine.
@@ -18,7 +18,7 @@ When an agent is mid-turn and heading down the wrong path—or you remember an e
 - **Automatic steering:** set **Settings → Preferences → Queued message behavior** to **Steer** so messages you send while the agent is busy steer the active turn automatically.
 - **On-demand steering:** if your default is **Queue**, click **Steer** on the first queued message to redirect the active turn immediately.
 - **Pending confirmation:** Lody keeps a steer marked **Pending** until the provider confirms it has committed the instruction, then streams the updated direction into the same turn.
-- **When steering is unavailable or settings differ:** enable **Force interrupt and send when steering isn't supported** in **Settings → Preferences** to fall back to interrupting automatically on providers that do not declare live steering. Even on steering-capable providers, if your queued message changes the model, mode, or config options, Lody leaves it pending so you can use **Interrupt & send** without losing those overrides.
+- **When steering is unavailable or settings differ:** enable **Force interrupt and send when steering isn't supported** in **Settings → Preferences** to fall back to interrupting automatically on providers that do not declare live steering. Even on steering-capable providers, if your queued message changes the model, mode, or config options, Lody leaves it pending so you can use **Send now** without losing those overrides.
 - **Background tasks preserved:** steering the main turn in Claude Code does not automatically cancel running background tasks—Claude Code decides whether they still fit the new direction.
 
 ## AskUserQuestion

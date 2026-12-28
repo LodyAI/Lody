@@ -15,7 +15,7 @@ use serde_json::json;
 use super::roost_ops::map_roost_read_error;
 use super::roost_write::{AtomicRoostWriteResult, ROOST_UPLOAD_ACK_TIMEOUT_MS};
 use crate::e2ee::E2eeStateV2;
-use crate::error::{is_streams_http_403_client_err, map_client_err};
+use crate::error::{is_streams_http_403_client_err, map_client_err, push_rooms};
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{DEFAULT_REMOTE_ID, session_roost_id};
 use crate::roost_index_client::{
@@ -678,7 +678,7 @@ async fn confirm_room_upload_bounded_inner(
         let allow_e2ee_refresh = encrypted && attempt == 0;
         let sync_res = tokio::time::timeout(
             Duration::from_millis(timeout_ms.max(1)),
-            ns.sync_rooms(target_rooms.to_vec(), Some(DEFAULT_REMOTE_ID), false),
+            push_rooms(ns, target_rooms, Some(DEFAULT_REMOTE_ID)),
         )
         .await;
 

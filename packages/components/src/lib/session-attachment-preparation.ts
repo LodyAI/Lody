@@ -15,9 +15,9 @@ import {
   type SessionInputBlock,
 } from '@lody/shared';
 import { formatAttachmentWorkspaceAccessError } from './attachment-workspace-access';
-import { compressSessionImage } from './session-image-compression';
+import { compressSessionImage, type CanonicalSessionImageFile } from './session-image-compression';
 import { prepareSessionFile } from './session-file-preparation';
-import { uploadSessionImage, validateSessionImageFile } from './session-image-upload';
+import { uploadSessionImage } from './session-image-upload';
 import { throwIfSendAborted, type SessionSendResources } from './session-send-resources';
 import { preparedDraftInput } from './session-attachment-draft';
 import type { PendingSessionSend } from './session-pending-sends';
@@ -49,7 +49,7 @@ export function finalizePreparedSend(record: DraftAttachmentSend): PreparedSend 
 }
 
 type ResolvedAttachmentPayload =
-  | { kind: 'image'; file: File; localSourcePath?: string }
+  | { kind: 'image'; file: CanonicalSessionImageFile; localSourcePath?: string }
   | { kind: 'file'; file: File; localSourcePath?: string };
 
 async function resolveAttachmentPayload(
@@ -174,10 +174,6 @@ export async function prepareDraftAttachments(args: {
         if (resolved.kind === 'image' && !attachment.localImageId) {
           attachment.localImageId = crypto.randomUUID();
           args.update(attachments);
-        }
-        if (resolved.kind === 'image') {
-          const validationError = validateSessionImageFile(resolved.file);
-          if (validationError) throw new Error(validationError);
         }
         const localDraft = toElectronLocalDraft(resolved, attachment.localImageId);
         ready = await args.resources

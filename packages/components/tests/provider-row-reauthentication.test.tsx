@@ -214,6 +214,8 @@ describe('ProviderRow model option refresh', () => {
     ['builtin', 'empty', 'select'],
     ['builtin', 'timeout', 'select'],
     ['custom', 'timeout', 'select'],
+    ['custom', 'builtin-only', 'select'],
+    ['builtin', 'builtin-only', 'select'],
     ['registry', 'timeout', 'models'],
     ['builtin', 'timeout', 'empty select'],
     ['builtin', 'timeout', 'none'],
@@ -255,6 +257,11 @@ describe('ProviderRow model option refresh', () => {
               }
               onEdit={vi.fn()}
               onRefresh={async () => {
+                if (failure === 'builtin-only') {
+                  throw new Error(
+                    'request_failed: Could not run the built-in provider. Check the saved configuration, runtime and sign-in method.'
+                  );
+                }
                 if (failure === 'timeout') throw new Error('Refresh timed out, please try again');
                 if (failure === 'sign-in') return { success: false, authRequired: true };
                 return {
@@ -279,6 +286,7 @@ describe('ProviderRow model option refresh', () => {
       expect(message).toContain(`Failed to refresh ${agentType}`);
       expect(message).toContain(
         {
+          'builtin-only': cliType === 'custom' ? 'TypeScript CLI' : 'Check the saved configuration',
           'sign-in': 'Sign in to this provider on the selected machine',
           empty: 'no usable models',
           timeout: 'Refresh timed out, please try again',

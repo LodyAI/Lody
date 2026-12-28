@@ -92,6 +92,7 @@ export const tileStyles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: text.captionSize,
     lineHeight: text.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   track: {
@@ -105,8 +106,10 @@ export const tileStyles = stylex.create({
     height: '100%',
     backgroundColor: colors.accent,
     transformOrigin: 'left',
+  },
+  fillAnimated: {
     animationName: growAcross,
-    animationDuration: { default: '0s', [MOTION]: '500ms' },
+    animationDuration: { default: '0s', [MOTION]: '240ms' },
     animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
     animationFillMode: 'backwards',
   },
@@ -242,6 +245,14 @@ export function prefersReducedMotion(): boolean {
   );
 }
 
+export function canAnimateElement(element: Element | null): element is HTMLElement {
+  return (
+    element instanceof HTMLElement &&
+    typeof element.animate === 'function' &&
+    !prefersReducedMotion()
+  );
+}
+
 /**
  * Counts a number up from zero the first time it is shown, and again when real data
  * arrives after zeros (the metadata loads after the page). Live changes after that move
@@ -314,10 +325,12 @@ function UsageMeter({
   window,
   index,
   formatReset,
+  animate = true,
 }: {
   window: AgentRateLimitWindow;
   index: number;
   formatReset: (resetsAtEpochSeconds: number | null) => string | null;
+  animate?: boolean;
 }) {
   const { t } = useTranslation();
   const used = t('sessions.usage.usedPercent', '{{percent}}% used', {
@@ -337,7 +350,7 @@ function UsageMeter({
       <div role="img" aria-label={`${name}: ${used}`} {...stylex.props(tileStyles.track)}>
         <i
           data-usage-fill={0}
-          {...stylex.props(tileStyles.fill)}
+          {...stylex.props(tileStyles.fill, animate && tileStyles.fillAnimated)}
           style={{ width: `${Math.round(window.usedPercent)}%` }}
         />
       </div>
@@ -435,9 +448,11 @@ export function UsageTiles({
   onUsageSourceChange,
   agentIcon,
   nowMs,
+  animate = true,
 }: UsageProps & {
   agentIcon?: AgentIconRenderer;
   nowMs: number;
+  animate?: boolean;
 }) {
   const { t } = useTranslation();
   const formatReset = useFormatReset(nowMs);
@@ -462,11 +477,16 @@ export function UsageTiles({
       </div>
       {usage.otherWindow ? (
         <div {...stylex.props(tileStyles.meters)}>
-          <UsageMeter window={usage.window} index={0} formatReset={formatReset} />
-          <UsageMeter window={usage.otherWindow} index={1} formatReset={formatReset} />
+          <UsageMeter window={usage.window} index={0} formatReset={formatReset} animate={animate} />
+          <UsageMeter
+            window={usage.otherWindow}
+            index={1}
+            formatReset={formatReset}
+            animate={animate}
+          />
         </div>
       ) : (
-        <UsageMeter window={usage.window} index={0} formatReset={formatReset} />
+        <UsageMeter window={usage.window} index={0} formatReset={formatReset} animate={animate} />
       )}
     </Tile>
   );

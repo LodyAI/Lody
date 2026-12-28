@@ -63,6 +63,20 @@ pub trait AuthAndAccessPort: Send + Sync {
     /// Returns the authenticated account user ID when signed in.
     async fn current_user_id(&self) -> PortResult<Option<UserId>>;
 
+    /// Queries the caller's live role in an ordinary (plaintext cloud) workspace, bound to
+    /// `expected_user_id` and `workspace_id`. Never returns a cached role.
+    ///
+    /// - `Ok(Some(role))`: verified role string from the control plane / Better Auth.
+    /// - `Ok(None)`: role is unknown, malformed, or unavailable for this login type.
+    /// - `Err(err)`: transient/offline/auth failure (callers must not treat as `session_delete_denied`).
+    async fn fetch_ordinary_workspace_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Returns a locally known or cached account user ID without issuing network I/O.
     /// Defaults to `None` when the adapter does not maintain a local cache.
     fn cached_user_id(&self) -> Option<UserId> {

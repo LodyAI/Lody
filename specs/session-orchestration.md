@@ -450,11 +450,14 @@ explicit requester Operation cancellation keep their existing behavior.
   (`Waiting`) and unseen failed turns (`hasFailedTurn`) still surface. Standalone
   creates (`_lodyStandaloneCreate: true`) and human-authored turns advance
   `unreadMessageAt` normally.
-- **Explicit settle (`lody_session_manage(action: "settle")`)**: Orchestrating
-  Agents can settle one or up to 20 finished sub-conversations (defaulting to the
-  calling session when omitted) by writing `settledAt = max(serverNow, lastMessageAt)`
-  and clearing `snoozedUntil`. When settling a locally running
-  session, the daemon also stamps `settledAt` at turn completion so the final
-  activity timestamp does not bounce it back into Focus. MCP help does not prompt Agents to settle
-  completed sub-conversations, so users can review them in Focus
+- **Explicit settle (`lody_session_manage(action: "settle")`)**: Agents may
+  settle one or up to 20 conversations (defaulting to the calling session when
+  omitted) only when the user explicitly asks, writing
+  `settledAt = max(serverNow, lastMessageAt)` and clearing `snoozedUntil`. When
+  settling a locally running session, the daemon also stamps `settledAt` at turn
+  completion so the final activity timestamp does not bounce it back into Focus.
+  MCP server instructions, tool summaries, and help across the Node.js daemon,
+  CLI-rs daemon, and Rust engine (`lody-app-server`) explicitly instruct Agents
+  not to automatically settle completed sub-conversations, so users can review
+  them in Focus
   ([decision note](../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

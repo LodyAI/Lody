@@ -1996,3 +1996,262 @@ async fn a_workspace_new_to_this_device_opens_only_when_the_backend_says_it_is_p
     assert_eq!(device.pinned_mode(&secret), None);
     drop(std::fs::remove_dir_all(dir));
 }
+
+#[tokio::test]
+async fn desktop_recovery_unlock_paths_install_at_rest_key_before_keyring_apply() {
+    struct SpyKeyringSync {
+        inner: Arc<loro_e2ee::DirectKeyringSync>,
+        ring: Arc<crate::AtRestKeyRing>,
+        observed: SyncMutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl loro_e2ee::KeyringSync for SpyKeyringSync {
+        async fn apply(
+            &self,
+            namespace: &str,
+            state: &loro_e2ee::NamespaceKeyringState,
+        ) -> Result<(), loro_e2ee::KeyringError> {
+            self.observed.lock().push((
+                namespace.to_string(),
+                self.ring.key_for(namespace).is_some(),
+            ));
+            self.inner.apply(namespace, state).await
+        }
+
+        async fn clear(&self, namespace: &str) -> Result<(), loro_e2ee::KeyringError> {
+            self.inner.clear(namespace).await
+        }
+    }
+
+    struct ToggleFailKekPort {
+        inner: TestKekPort,
+        fail_unwrap: AtomicBool,
+    }
+
+    #[async_trait]
+    impl KekCustodyPort for ToggleFailKekPort {
+        async fn load_kek(&self, ns: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+            self.inner.load_kek(ns, key_id).await
+        }
+        async fn store_kek(&self, ns: &str, key_id: &str, wrapped_kek: &[u8]) -> PortResult<()> {
+            self.inner.store_kek(ns, key_id, wrapped_kek).await
+        }
+        async fn delete_kek(&self, ns: &str, key_id: &str) -> PortResult<()> {
+            self.inner.delete_kek(ns, key_id).await
+        }
+        async fn wrap_kek(
+            &self,
+            ns: &str,
+            key_id: &str,
+            plaintext_kek: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            self.inner.wrap_kek(ns, key_id, plaintext_kek).await
+        }
+        async fn unwrap_kek(
+            &self,
+            ns: &str,
+            key_id: &str,
+            wrapped_kek: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            if self.fail_unwrap.load(Ordering::SeqCst) {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "simulated wrong kek",
+                ));
+            }
+            self.inner.unwrap_kek(ns, key_id, wrapped_kek).await
+        }
+    }
+
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let cloud = Arc::new(SharedRecoveryCloud::default());
+    let dir = make_temp_dir("at-rest-order");
+    let store: Arc<dyn E2eeStore> =
+        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite")).expect("open sqlite"));
+    let dialog = Arc::new(StubFileDialog::default());
+    let passkey = Arc::new(StubPasskeyPort::default());
+    let kek = Arc::new(ToggleFailKekPort {
+        inner: TestKekPort::default(),
+        fail_unwrap: AtomicBool::new(false),
+    });
+    struct ToggleHostBridge {
+        kek: Arc<ToggleFailKekPort>,
+        dialog: Arc<StubFileDialog>,
+        passkey: Arc<StubPasskeyPort>,
+    }
+    #[async_trait]
+    impl ClientHostBridge for ToggleHostBridge {
+        async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+            Ok(Some("tok".to_string()))
+        }
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(self.kek.as_ref())
+        }
+        fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
+            Some(self.dialog.as_ref())
+        }
+        fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {
+            Some(self.passkey.as_ref())
+        }
+    }
+    let host: Arc<dyn ClientHostBridge> = Arc::new(ToggleHostBridge {
+        kek: Arc::clone(&kek),
+        dialog: Arc::clone(&dialog),
+        passkey: Arc::clone(&passkey),
+    });
+    let control: Arc<dyn LodyControlBackend> = Arc::new(TestControlBackend {
+        profile: test_profile(),
+        account_id: SyncMutex::new(Some(account.to_string())),
+    });
+    let ring = crate::AtRestKeyRing::new();
+    let spy = Arc::new(SpyKeyringSync {
+        inner: Arc::new(loro_e2ee::DirectKeyringSync::new()),
+        ring: Arc::clone(&ring),
+        observed: SyncMutex::new(Vec::new()),
+    });
+    let dev = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            spawn_noop_repo_client(),
+            control,
+            host,
+            store,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_at_rest_key_ring(Arc::clone(&ring))
+        .with_keyring_sync(Arc::clone(&spy) as Arc<dyn loro_e2ee::KeyringSync>)
+        .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
+        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    dev.pins
+        .load_and_bind(&dir, "selfhost-recovery-test")
+        .expect("bind pins");
+
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let ws1 = WorkspaceId("ws-order-1".to_string());
+    create_workspace_on(&dev, &cloud, account, &ws1.0, "Order 1", "req_order_000001").await;
+
+    let file1 = dir.join("order-1.lodyrecovery");
+    dialog.push_save(Some(file1.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_create_recovery_vault",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("create vault 1");
+
+    let assert_key_present_during_apply = |label: &str, ws: &WorkspaceId| {
+        let obs: Vec<bool> = spy
+            .observed
+            .lock()
+            .iter()
+            .filter(|(ns, _)| ns == &ws.0)
+            .map(|(_, present)| *present)
+            .collect();
+        assert!(
+            !obs.is_empty(),
+            "{label}: expected KeyringSync::apply for {}",
+            ws.0
+        );
+        assert!(
+            obs.iter().all(|present| *present),
+            "{label}: at-rest key must be installed before KeyringSync::apply: {obs:?}"
+        );
+    };
+
+    // 1. desktop_seal_one_workspace: wrong KEK fails closed without installing key or calling apply.
+    exec_json(&dev, &ws1, "lock", json!({}))
+        .await
+        .expect("lock");
+    assert!(ring.key_for(&ws1.0).is_none());
+    spy.observed.lock().clear();
+    kek.fail_unwrap.store(true, Ordering::SeqCst);
+    dialog.push_open(Some(file1.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &ws1,
+        "desktop_setup_workspace_recovery",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect_err("wrong KEK must fail desktop_setup_workspace_recovery");
+    assert!(ring.key_for(&ws1.0).is_none());
+    assert!(
+        spy.observed.lock().iter().all(|(ns, _)| ns != &ws1.0),
+        "wrong KEK must not invoke KeyringSync::apply"
+    );
+    kek.fail_unwrap.store(false, Ordering::SeqCst);
+
+    // 2. desktop_seal_one_workspace with valid KEK.
+    dialog.push_open(Some(file1.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &ws1,
+        "desktop_setup_workspace_recovery",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("setup ws1 recovery");
+    assert_key_present_during_apply("desktop_seal_one_workspace", &ws1);
+
+    // 3. desktop_finish_replacement (via desktop_replace_recovery_vault) on locked workspace.
+    exec_json(&dev, &ws1, "lock", json!({}))
+        .await
+        .expect("lock");
+    assert!(ring.key_for(&ws1.0).is_none());
+    spy.observed.lock().clear();
+    let file2 = dir.join("order-2.lodyrecovery");
+    dialog.push_save(Some(file2.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_replace_recovery_vault",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("replace recovery vault");
+    assert_key_present_during_apply("desktop_finish_replacement", &ws1);
+
+    // 4. handle_desktop_abandon_recovery_replacement on locked workspace.
+    let file3 = dir.join("order-3.lodyrecovery");
+    dialog.push_save(Some(file3.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_begin_recovery_replacement",
+        json!({}),
+    )
+    .await
+    .expect("begin replacement 3");
+    cloud.fail_stage_epoch.store(true, Ordering::SeqCst);
+    dialog.push_open(Some(file3.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_continue_recovery_replacement",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect_err("simulated failure midway through replacement 3");
+    cloud.fail_stage_epoch.store(false, Ordering::SeqCst);
+
+    exec_json(&dev, &ws1, "lock", json!({}))
+        .await
+        .expect("lock");
+    assert!(ring.key_for(&ws1.0).is_none());
+    spy.observed.lock().clear();
+    exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_abandon_recovery_replacement",
+        json!({}),
+    )
+    .await
+    .expect("abandon replacement 3");
+    assert_key_present_during_apply("handle_desktop_abandon_recovery_replacement", &ws1);
+
+    drop(std::fs::remove_dir_all(&dir));
+}

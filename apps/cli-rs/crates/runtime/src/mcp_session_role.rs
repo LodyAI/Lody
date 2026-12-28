@@ -9,7 +9,7 @@ use lody_ports::{DataPlaneSyncPort, PortError, PortResult, UserId, WorkspaceId};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{canonicalize_json, err_struct};
+use super::err_struct;
 
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedMcpRole {
@@ -18,26 +18,6 @@ pub(super) struct ResolvedMcpRole {
     pub(super) snapshot: Value,
     pub(super) prompt_prefix: Option<String>,
     pub(super) target: ParsedRoleTarget,
-}
-
-pub(super) struct McpCreateCanonicalInput<'a> {
-    pub(super) workspace_id: &'a str,
-    pub(super) invoking_session_id: &'a str,
-    pub(super) machine_id: &'a str,
-    pub(super) prompt: &'a str,
-    pub(super) work_context: &'a Value,
-    pub(super) agent_config_id: &'a str,
-    pub(super) resolved_role: Option<&'a ResolvedMcpRole>,
-    pub(super) title: Option<String>,
-    pub(super) standalone: bool,
-    pub(super) parent_conversation_id: &'a Option<Value>,
-    pub(super) use_current_session_as_parent: Option<bool>,
-    pub(super) delivery_mode: Option<String>,
-    pub(super) mode_id: Option<&'a str>,
-    pub(super) model_id: Option<&'a str>,
-    pub(super) config_option_values: &'a Option<Value>,
-    pub(super) mcp_server_ids: &'a Option<Vec<String>>,
-    pub(super) deadline_seconds: &'a Option<Value>,
 }
 
 pub(super) fn compose_agent_turn_prompt(
@@ -52,53 +32,6 @@ pub(super) fn compose_agent_turn_prompt(
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-pub(super) fn build_mcp_session_create_canonical_command(
-    input: &McpCreateCanonicalInput<'_>,
-) -> Value {
-    let mut obj = serde_json::Map::from_iter([
-        ("kind".to_string(), json!("session_create")),
-        ("workspaceId".to_string(), json!(input.workspace_id)),
-        (
-            "requesterSessionId".to_string(),
-            json!(input.invoking_session_id),
-        ),
-        ("machineId".to_string(), json!(input.machine_id)),
-        ("prompt".to_string(), json!(input.prompt)),
-        ("workContext".to_string(), input.work_context.clone()),
-        ("agentConfigId".to_string(), json!(input.agent_config_id)),
-        ("title".to_string(), json!(input.title)),
-        ("standalone".to_string(), json!(input.standalone)),
-        (
-            "parentConversationId".to_string(),
-            json!(input.parent_conversation_id),
-        ),
-        (
-            "useCurrentSessionAsParent".to_string(),
-            json!(input.use_current_session_as_parent),
-        ),
-        ("deliveryMode".to_string(), json!(input.delivery_mode)),
-        ("modeId".to_string(), json!(input.mode_id)),
-        ("modelId".to_string(), json!(input.model_id)),
-        (
-            "configOptionValues".to_string(),
-            json!(input.config_option_values),
-        ),
-        ("mcpServerIds".to_string(), json!(input.mcp_server_ids)),
-        ("deadlineSeconds".to_string(), json!(input.deadline_seconds)),
-    ]);
-    if let Some(role) = input.resolved_role {
-        obj.insert("agentRoleId".to_string(), json!(role.role_id));
-        obj.insert("agentRoleRevision".to_string(), json!(role.revision));
-        obj.insert("agentRoleSnapshot".to_string(), role.snapshot.clone());
-        if let Some(ref prefix) = role.prompt_prefix
-            && !prefix.trim().is_empty()
-        {
-            obj.insert("agentRolePromptPrefix".to_string(), json!(prefix));
-        }
-    }
-    canonicalize_json(&Value::Object(obj))
 }
 
 pub(super) fn resolve_mcp_session_create_role(

@@ -299,6 +299,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     ['e2ee', 'E2eeIpc', { installE2eePowerLifecycle: () => {} }],
     ['image', 'ImageIpc'],
     ['local-projects', 'LocalProjectsIpc'],
+    ['local-workspaces', 'LocalWorkspacesIpc'],
     ['loro', 'LoroIpc'],
     ['machine-rpc', 'MachineRpcIpc'],
     ['notifications', 'NotificationsIpc'],
@@ -1303,9 +1304,9 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       )
       return exports
     }
-    const wire = await import('../../shared/app-server-wire.ts')
+    const wire = await import('@lody/shared/app-server-wire')
     const preloadBridge = await load('../../preload/app-server-bridge.ts', {
-      '../shared/app-server-wire': wire
+      '@lody/shared/app-server-wire': wire
     })
     const bridge = await load('../../preload/ipc-bridge.ts', {
       electron,

@@ -58,8 +58,6 @@ const styles = stylex.create({
     margin: 0,
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
-    letterSpacing: '0.04em',
-    textTransform: 'uppercase',
     color: colors.tertiaryLabel,
   },
   // Wide tracking and a mono face: this is read off the screen and typed into

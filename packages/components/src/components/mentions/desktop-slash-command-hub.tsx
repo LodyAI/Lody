@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import type { AcpCommandSummary, LodyMachinePresenceResources } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
-import { corner, space } from '@lody/ui/tokens/scales.stylex';
+import { corner, space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import {
@@ -33,6 +33,7 @@ import {
   recordSlashHubUsage,
 } from '@/lib/slash-hub-usage';
 import { toast } from '@/lib/toast';
+import { getTextDiff } from '@/ui/mention/mention-input-core';
 import {
   getComposerSelection,
   getComposerText,
@@ -122,8 +123,8 @@ const styles = stylex.create({
     transform: 'translateY(0.5px)',
   },
   subHeadTitle: {
-    fontSize: '12.5px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: themeColors.foregroundStrong,
     display: 'inline-flex',
@@ -135,8 +136,8 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '6px',
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     overflow: 'hidden',
@@ -209,12 +210,12 @@ const styles = stylex.create({
     color: themeColors.foregroundStrong,
   },
   emoji: {
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: '15px',
   },
   name: {
-    fontSize: '13px',
-    lineHeight: '18px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     fontWeight: 400,
     color: `color-mix(in srgb, ${themeColors.foregroundStrong} 82%, transparent)`,
     whiteSpace: 'nowrap',
@@ -225,8 +226,8 @@ const styles = stylex.create({
     fontWeight: 400,
   },
   desc: {
-    fontSize: '12.5px',
-    lineHeight: '18px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.subheadlineLeading,
     fontWeight: 400,
     color: colors.secondaryLabel,
     whiteSpace: 'nowrap',
@@ -265,8 +266,8 @@ const styles = stylex.create({
     gap: '6px',
     height: '18px',
     flexShrink: 0,
-    fontSize: '11.5px',
-    lineHeight: '18px',
+    fontSize: text.captionSize,
+    lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -301,8 +302,8 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: '10px',
     height: '16px',
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     overflow: 'hidden',
@@ -319,8 +320,8 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   mLbl: {
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
   },
   mBar: {
@@ -349,8 +350,8 @@ const styles = stylex.create({
   empty: {
     paddingBlock: space[1.5],
     paddingInline: '8px',
-    fontSize: '12.5px',
-    lineHeight: '18px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
     userSelect: 'none',
   },
@@ -541,6 +542,8 @@ export type DesktopSlashCommandHubProps = {
     replaceStart: number,
     replaceEnd: number
   ) => boolean;
+  /** Route plain text span rewrites through the editor's single undo transaction. */
+  onReplaceRange?: (start: number, end: number, text: string) => boolean;
   disabled?: boolean;
 };
 
@@ -745,6 +748,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
     onInsertAgentRoleMention,
     onInsertCommandMention,
     onInsertPreparedPrompt,
+    onReplaceRange,
     disabled = false,
   },
   forwardedRef
@@ -862,11 +866,23 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const applyRewrite = React.useCallback(
     (nextValue: string, nextCaret: number) => {
+      const currentText = promptElement ? getComposerText(promptElement) : promptValue;
+      const diff = getTextDiff(currentText, nextValue);
+      if (
+        diff &&
+        onReplaceRange?.(diff.start, diff.prevEnd, nextValue.slice(diff.start, diff.nextEnd))
+      ) {
+        setCaret(nextCaret);
+        if (nextCaret !== diff.nextEnd) {
+          pendingCaretRef.current = { value: nextValue, position: nextCaret };
+        }
+        return;
+      }
       pendingCaretRef.current = { value: nextValue, position: nextCaret };
       setCaret(nextCaret);
       onPromptChange(nextValue);
     },
-    [onPromptChange]
+    [onPromptChange, onReplaceRange, promptElement, promptValue]
   );
 
   const enterScope = React.useCallback(
