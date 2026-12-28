@@ -1063,6 +1063,7 @@ type InFlightAcpRefreshEntry = {
   controller: AbortController;
   promise: Promise<MachineAcpCapabilitiesRefreshResponse>;
   settled: boolean;
+  lastProgress?: MachineAcpBinaryProgressMessage;
 };
 
 type InFlightAcpBinaryInstallEntry = {
@@ -11313,10 +11314,13 @@ export class SessionExecutionService {
     if (!entry) {
       const controller = new AbortController();
       const consumers = new Map<object, AcpBinaryProgressSink | undefined>();
+      let lastProgress: MachineAcpBinaryProgressMessage | undefined;
       let nextEntry!: InFlightAcpRefreshEntry;
       const promise = this.executeAcpRefresh(message, {
         signal: controller.signal,
         onAcpBinaryProgress: (progress) => {
+          lastProgress = progress;
+          if (nextEntry) nextEntry.lastProgress = progress;
           for (const sink of consumers.values()) {
             sink?.(progress);
           }
@@ -11332,6 +11336,7 @@ export class SessionExecutionService {
         controller,
         promise,
         settled: false,
+        lastProgress,
       };
       this.inFlightAcpRefresh.set(dedupeKey, nextEntry);
       entry = nextEntry;
@@ -11339,6 +11344,9 @@ export class SessionExecutionService {
 
     const consumer = {};
     entry.consumers.set(consumer, options.onAcpBinaryProgress);
+    if (entry.lastProgress && !options.signal?.aborted) {
+      options.onAcpBinaryProgress?.(entry.lastProgress);
+    }
     return await new Promise<MachineAcpCapabilitiesRefreshResponse>((resolve, reject) => {
       let finished = false;
       const release = (): void => {
@@ -11494,6 +11502,17 @@ export class SessionExecutionService {
             options.onAcpBinaryProgress?.(
               toManagedRuntimeProgressMessage(this.deps.machineId, event)
             );
+          },
+          onNpxRuntimeProgress: (event) => {
+            if (options.signal?.aborted) return;
+            options.onAcpBinaryProgress?.({
+              type: 'machine/acp-binary-progress',
+              machineId: this.deps.machineId,
+              agentType: message.agentType,
+              configId: message.configId,
+              status: event.phase,
+              version: event.version,
+            });
           },
           // Built-in adapters only switch models in-session. A registry or
           // custom agent may persist each switch (registry Cursor rewrites

@@ -256,6 +256,7 @@ export function ProviderRow({
   const {
     refreshing,
     modelProgress,
+    runtimeProgress,
     refresh: handleRefresh,
   } = useProviderRefresh({ config, machine, onRefresh });
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -286,7 +287,12 @@ export function ProviderRow({
     refreshing && !managed ? (machine?.id ?? null) : null,
     config.agentType
   );
-  const binaryProgressText = binaryProgress ? formatBinaryProgressText(t, binaryProgress) : null;
+  const activeRefreshProgress = runtimeProgress ?? binaryProgress;
+  const binaryProgressText = activeRefreshProgress
+    ? activeRefreshProgress.status === 'installed'
+      ? t('settings.agent.dialog.probing', 'Probing…')
+      : formatBinaryProgressText(t, activeRefreshProgress)
+    : null;
 
   const handleDelete = async () => {
     if (!onDelete || deleting) return;

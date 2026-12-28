@@ -89,7 +89,10 @@ import {
 } from './acp-startup-monitor';
 import { withLodyNpmCacheForNpx } from './npx-cache';
 import { resolveDeepSeekHarnessSpawn } from './deepseek-harness-runtime';
-import { runNpxStartupWithRecovery } from './acp-npx-startup-policy';
+import {
+  runNpxStartupWithRecovery,
+  type NpxRuntimeProgressCallback,
+} from './acp-npx-startup-policy';
 import { truncateLogText } from '@/utils/log-format';
 import {
   type AcpLauncher,
@@ -391,6 +394,8 @@ export type StartLocalAcpAgentOptions = {
   onUpdateMessage(message: AcpSessionNotification): void;
   onRequestPermission: AgentClientOptions['onRequestPermission'];
   onManagedRuntimeProgress?: ManagedRuntimeProgressCallback;
+  onNpxRuntimeProgress?: NpxRuntimeProgressCallback;
+  onStartupStage?: CreateAcpClientOptions['onStartupStage'];
   signal?: AbortSignal;
   extraArgs?: string[];
   spawnImpl?: NodeProcessApi['spawn'];
@@ -457,7 +462,7 @@ type LocalAcpProtocolOptions = Omit<
 >;
 type LocalAcpConnectionOptions = Pick<
   CreateAcpClientOptions,
-  'stream' | 'startupAbort' | 'launcher' | 'startupTimeouts'
+  'stream' | 'startupAbort' | 'launcher' | 'startupTimeouts' | 'onStartupStage'
 > & {
   capabilitySourceVersion?: string;
 };
@@ -802,7 +807,11 @@ async function startLocalAcpProtocol<T>(
   let safeOfflineFailure = false;
   const attemptStart = async (
     attemptArgs: readonly string[],
-    startupTimeouts?: AcpStartupTimeoutOptions
+    startupTimeouts?: AcpStartupTimeoutOptions,
+    npxAttemptContext?: {
+      installWasCold?: boolean;
+      packageSpec?: { name: string; version: string };
+    }
   ) => {
     options.signal?.throwIfAborted();
     lastStderrTail = '';
@@ -959,10 +968,29 @@ async function startLocalAcpProtocol<T>(
     try {
       options.signal?.throwIfAborted();
       options.logger.debug('[acp-startup] creating ACP client');
+      let reportedNpxInstalled = false;
+      const onStartupStage: CreateAcpClientOptions['onStartupStage'] = (event) => {
+        if (
+          event.type === 'initialize_end' &&
+          !reportedNpxInstalled &&
+          npxAttemptContext?.installWasCold &&
+          npxAttemptContext.packageSpec &&
+          !options.signal?.aborted
+        ) {
+          reportedNpxInstalled = true;
+          options.onNpxRuntimeProgress?.({
+            phase: 'installed',
+            packageName: npxAttemptContext.packageSpec.name,
+            version: npxAttemptContext.packageSpec.version,
+          });
+        }
+        options.onStartupStage?.(event);
+      };
       const started = await startClient({
         stream,
         launcher,
         startupTimeouts,
+        onStartupStage,
         capabilitySourceVersion: launch.capabilitySourceVersion,
         startupAbort: signalAbort
           ? Promise.race([startupMonitor.abortPromise, signalAbort])
@@ -1043,7 +1071,15 @@ async function startLocalAcpProtocol<T>(
         env: envWithAcpStartup,
         logger: options.logger,
         logPrefix: '[acp-startup]',
-        attempt: ({ args, startupTimeouts }) => attemptStart(args, startupTimeouts),
+        onRuntimeProgress: options.onNpxRuntimeProgress
+          ? (event) => {
+              if (!options.signal?.aborted) {
+                options.onNpxRuntimeProgress?.(event);
+              }
+            }
+          : undefined,
+        attempt: ({ args, startupTimeouts, installWasCold, packageSpec }) =>
+          attemptStart(args, startupTimeouts, { installWasCold, packageSpec }),
         getStderrTail: () => lastStderrTail,
       })
   );

@@ -15,6 +15,7 @@ import { shutdownLocalAcpAgent, startLocalAcpAgent } from '@/agent/acp-runner';
 import { scrubInheritedClaudeAuthEnv, shouldScrubClaudeAuthEnv } from '@/agent/claude-env-conflict';
 import { normalizeAgentProcessEnv } from '@/agent/setting';
 import type { ManagedRuntimeProgressCallback } from '@/agent/managed-agent-runtime';
+import type { NpxRuntimeProgressCallback } from '@/agent/acp-npx-startup-policy';
 import { AcpAuthenticationRequiredError } from '@/agent/agent-client';
 import type { ManagedProfileExecution } from './managed-profile';
 import { verifyCodexApiKeyEndpoint } from './codex-credential-broker';
@@ -39,6 +40,7 @@ export type FetchAcpCapabilitiesOptions = {
   managedProfile?: ManagedProfileExecution;
   verifyCodexCredential?: boolean;
   onManagedRuntimeProgress?: ManagedRuntimeProgressCallback;
+  onNpxRuntimeProgress?: NpxRuntimeProgressCallback;
   signal?: AbortSignal;
   /**
    * Switch the probe session to every advertised model and record the option
@@ -316,6 +318,7 @@ export async function fetchAcpCapabilities(
       env: probeEnv,
       userExplicitEnv: env,
       onManagedRuntimeProgress: options.onManagedRuntimeProgress,
+      onNpxRuntimeProgress: options.onNpxRuntimeProgress,
       signal: options.signal,
       logger,
       terminalManager: noopTerminalManager,

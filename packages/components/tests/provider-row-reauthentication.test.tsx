@@ -425,4 +425,66 @@ describe('ProviderRow model option refresh', () => {
       { modelId: 'fusion-1', modelName: 'Fusion 1', index: 1, total: 169 },
     ]);
   });
+
+  it('shows cold npx runtime download then probing progress on ProviderRow and forwards onBinaryProgress', async () => {
+    let reportBinaryProgress!: (progress: MachineAcpBinaryProgressMessage) => void;
+    let finish!: () => void;
+    const onRefresh = vi.fn(
+      (
+        _config: AgentConfigMeta,
+        options?: { onBinaryProgress?: (progress: MachineAcpBinaryProgressMessage) => void }
+      ) =>
+        new Promise<{ success: boolean }>((resolve) => {
+          reportBinaryProgress = (progress) => options?.onBinaryProgress?.(progress);
+          finish = () => resolve({ success: true });
+        })
+    );
+    await act(async () => {
+      root.render(
+        <>
+          <ProviderRow
+            config={makeConfig({
+              cliType: 'builtin',
+              agentType: 'deepseek',
+              name: 'DeepSeek Harness',
+            })}
+            machine={machine}
+            onEdit={vi.fn()}
+            onRefresh={onRefresh}
+          />
+          <Toast.Provider manager={toastManager} timeout={0} />
+        </>
+      );
+    });
+    await refreshModels();
+
+    const statusText = () =>
+      [...container.querySelectorAll('[role="status"]')].map((node) => node.textContent).join('');
+    await act(async () =>
+      reportBinaryProgress({
+        type: 'machine/acp-binary-progress',
+        machineId,
+        agentType: 'deepseek',
+        configId: 'cfg-1' as AgentConfigId,
+        status: 'downloading',
+        version: '0.3.0-rc.4',
+      })
+    );
+    expect(statusText()).toContain('Downloading');
+
+    await act(async () =>
+      reportBinaryProgress({
+        type: 'machine/acp-binary-progress',
+        machineId,
+        agentType: 'deepseek',
+        configId: 'cfg-1' as AgentConfigId,
+        status: 'installed',
+        version: '0.3.0-rc.4',
+      })
+    );
+    expect(statusText()).toContain('Probing');
+
+    await act(async () => finish());
+    expect(statusText()).toBe('');
+  });
 });

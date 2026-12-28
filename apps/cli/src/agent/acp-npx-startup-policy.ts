@@ -13,6 +13,7 @@ import {
   purgeBrokenNpxInstall,
   purgeLodyNpmCache,
   type NpxCacheIo,
+  type NpxPackageSpec,
 } from './npx-cache';
 
 /**
@@ -24,10 +25,24 @@ import {
 export const COLD_NPX_INIT_TIMEOUT_MS = ACP_COLD_NPX_INIT_TIMEOUT_MS;
 export const DEFAULT_NPX_STARTUP_MAX_ATTEMPTS = ACP_NPX_STARTUP_MAX_ATTEMPTS;
 
+export type NpxRuntimeProgressPhase = 'downloading' | 'installed';
+
+export type NpxRuntimeProgressEvent = {
+  phase: NpxRuntimeProgressPhase;
+  packageName: string;
+  version: string;
+  attempt?: number;
+  maxAttempts?: number;
+};
+
+export type NpxRuntimeProgressCallback = (event: NpxRuntimeProgressEvent) => void;
+
 export type NpxStartupAttemptInput = {
   attempt: number;
   args: readonly string[];
   startupTimeouts?: AcpStartupTimeoutOptions;
+  installWasCold?: boolean;
+  packageSpec?: NpxPackageSpec;
 };
 
 export type RunNpxStartupWithRecoveryOptions<T> = {
@@ -39,6 +54,7 @@ export type RunNpxStartupWithRecoveryOptions<T> = {
   attempt(input: NpxStartupAttemptInput): Promise<T>;
   getStderrTail(): string;
   cleanupFailedAttempt?: () => Promise<void>;
+  onRuntimeProgress?: NpxRuntimeProgressCallback;
   startupTimeouts?: AcpStartupTimeoutOptions;
   coldInitTimeoutMs?: number;
   maxAttempts?: number;
@@ -89,6 +105,22 @@ function isLikelyStaleNpxPackageMetadata(text: string): boolean {
     normalized.includes('no matching version found for') ||
     (normalized.includes('code e404') && normalized.includes('no match found for version'))
   );
+}
+
+const TRANSIENT_NPX_NETWORK_ERROR_RE =
+  /\b(?:ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|EAI_AGAIN|FETCH_ERROR|ERR_SOCKET_CLOSED)\b|socket hang up|network timeout|npm (?:error|ERR!) code E(?:429|502|503|504)\b/i;
+
+/**
+ * Matches transient registry/transport failures during a cold `npx` download
+ * (for example `ECONNRESET` while fetching the DeepSeek Harness package closure).
+ * Retrying with `--prefer-offline` reuses tarballs already written to `_cacache`
+ * without clearing the shared cache.
+ */
+export function isLikelyTransientNpxNetworkError(text: string | null | undefined): boolean {
+  if (!text) {
+    return false;
+  }
+  return TRANSIENT_NPX_NETWORK_ERROR_RE.test(text);
 }
 
 function preferOnlineNpxArgs(args: readonly string[]): readonly string[] {
@@ -154,11 +186,31 @@ export async function runNpxStartupWithRecovery<T>(
         : options.args;
     refreshMetadataOnNextAttempt = false;
 
+    if (installWasCold) {
+      options.onRuntimeProgress?.({
+        phase: 'downloading',
+        packageName: npxSpec.name,
+        version: npxSpec.version,
+        attempt,
+        maxAttempts,
+      });
+    } else if (attempt === 1) {
+      options.onRuntimeProgress?.({
+        phase: 'installed',
+        packageName: npxSpec.name,
+        version:
+          (installState.kind === 'ready' ? installState.resolvedVersion : undefined) ??
+          npxSpec.version,
+      });
+    }
+
     try {
       return await options.attempt({
         attempt,
         args: attemptArgs,
         startupTimeouts,
+        installWasCold,
+        packageSpec: npxSpec,
       });
     } catch (error) {
       const hintText = describeStartupError(error, options.getStderrTail());
@@ -220,6 +272,25 @@ export async function runNpxStartupWithRecovery<T>(
           `${options.logPrefix} ${npxSpec.name}@${npxSpec.version} failed during npx startup; ` +
             `purged ${brokenPurged.length + lodyPurged.length} Lody npm cache dir(s), retrying ` +
             `(attempt ${attempt + 1}/${maxAttempts})`
+        );
+        continue;
+      }
+
+      if (installWasCold && isLikelyTransientNpxNetworkError(hintText)) {
+        const purged = purgeBrokenNpxCache({
+          packageName: npxSpec.name,
+          version: npxSpec.version,
+          hintText,
+          env: options.env,
+          roots,
+          allowedRoots,
+          io: options.npxCacheIo,
+        });
+        await options.cleanupFailedAttempt?.();
+        options.logger.warn(
+          `${options.logPrefix} ${npxSpec.name}@${npxSpec.version} hit a transient npm network error ` +
+            `during cold npx install; purged ${purged.length} partial npx cache dir(s) while ` +
+            `preserving _cacache, retrying (attempt ${attempt + 1}/${maxAttempts})`
         );
         continue;
       }
