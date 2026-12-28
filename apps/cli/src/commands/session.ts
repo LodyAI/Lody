@@ -1458,7 +1458,6 @@ export async function runSessionOperationWithSyncedMetadata(
   operation: Extract<SessionOperation, 'archive' | 'restore' | 'delete'>,
   assertCanManage: (sessionId: SessionId) => Promise<unknown>,
   options?: {
-    confirmSettlementSync?: boolean;
     onBeforePhase?: (phase: 'preflight' | 'write') => Promise<void>;
   }
 ): Promise<SessionId[]> {
@@ -1492,12 +1491,8 @@ export async function runSessionOperationWithSyncedMetadata(
   const daemon = getDaemonWorkspace();
   const host = daemon?.host;
   if (operation === 'archive' && host && daemon.manager === manager) {
-    await settleAfterArchive(
-      manager,
-      targets,
-      daemon.machineId,
-      (id) => Boolean(host.readActiveTurnId(id) || host.hasArchiveWork?.(id)),
-      options?.confirmSettlementSync
+    await settleAfterArchive(manager, targets, daemon.machineId, (id) =>
+      Boolean(host.readActiveTurnId(id) || host.hasArchiveWork?.(id))
     );
   }
   return descendants.map((session) => session.id);
@@ -1509,8 +1504,7 @@ export async function settleAfterArchive(
   manager: LoroDocumentManager,
   archived: readonly [SessionMeta, ...SessionMeta[]],
   machineId: string,
-  hasWork: (id: SessionId) => boolean,
-  confirmSync = false
+  hasWork: (id: SessionId) => boolean
 ): Promise<void> {
   if (!machineId || archived[0].machineId !== machineId) return;
   const { repo } = manager;
@@ -1583,15 +1577,7 @@ export async function settleAfterArchive(
         getLogger('session').debug('Skipped unavailable descendant after archive');
       }
     }
-    if (!wrote) return;
-    await repo.flush();
-    if (confirmSync) {
-      try {
-        await manager.waitUntilMetaSynced({ reason: 'session.archive:settle', timeoutMs: 1500 });
-      } catch {
-        getLogger('session').debug('Descendant completion sync unconfirmed after archive');
-      }
-    }
+    if (wrote) await repo.flush();
   } catch {
     getLogger('session').debug('Could not finish marking descendants completed after archive');
   }
@@ -7614,9 +7600,15 @@ const sessionArchiveCommand = new Command('archive')
           sessionId,
           'archive',
           (targetId) =>
-            assertSessionManagementAccess({ auth, workspace, manager, sessionId: targetId }),
-          { confirmSettlementSync: true }
+            assertSessionManagementAccess({ auth, workspace, manager, sessionId: targetId })
         );
+        await dispatchLocalControl({
+          type: 'session/settle-after-archive',
+          machineId: auth.machineId,
+          userId: auth.userId,
+          workspaceId: workspace.id,
+          sessionId,
+        }).catch(() => getLogger('session').debug('Archive completion unavailable'));
 
         if (options.json) {
           printJson({ ok: true, sessionId, archivedChildSessionIds: childSessionIds });

@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BOT_CARD_DISMISSED_ACTION_ID,
   getSessionRoomId,
+  parseLocalSessionControlRequest,
   getMachineFlockDocId,
   getMachineRoomId,
   getMachineFlockAgentConfigs,
@@ -1833,6 +1834,57 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         { id: ownerUserId, machineId },
       ]);
     });
+  });
+
+  it('routes standalone CLI archive completion only to the owning daemon', async () => {
+    const { AuthClient } = await import('@/lib/auth');
+    const { MessageHandler } = await import('@/lib/message-handler');
+    const { repo } = manager;
+    const room = getSessionRoomId(await manager.createSession(machineId, 'custom', 'claude'));
+    const status = SessionStatusFactory.idle();
+    await repo.upsertDocMeta(room, { openedBySessionId: sessionId, status });
+    const handler = Object.assign(Object.create(MessageHandler.prototype), {
+      ...daemon,
+      logger: createSilentLogger(),
+      workspaceDocument: manager,
+      getAutomationSessionAuthority: () => ({ hasArchiveWork: () => false }),
+    });
+    vi.spyOn(commandRuntime, 'syncCommandTime').mockResolvedValue();
+    vi.spyOn(commandRuntime, 'listWorkspaceCandidates').mockResolvedValue([
+      { id: workspaceId, name: 'ws', slug: null, role: 'owner' },
+    ]);
+    vi.spyOn(commandRuntime, 'withWorkspaceManager').mockImplementation((_a, _w, _n, run) =>
+      run(manager)
+    );
+    vi.spyOn(workspaceApi, 'canRequestMachineForCliToken').mockResolvedValue({ allowed: true });
+    const ipc = vi.spyOn(commandRuntime, 'dispatchLocalControl');
+    ipc.mockRejectedValueOnce(new Error('offline')).mockImplementation(async (request) => {
+      const msg = parseLocalSessionControlRequest(JSON.stringify(request));
+      vi.spyOn(repo, 'flush').mockRejectedValueOnce(new Error('settlement flush failed'));
+      await handler.handleMessage(msg, { source: 'local' });
+      return [];
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    const auth = vi.spyOn(AuthClient.prototype, 'getAuthInfo');
+    const user = { id: ownerUserId, email: 'u@example.org' };
+    const exit = process.exitCode;
+    try {
+      for (const id of [machineId, 'remote', machineId]) {
+        expect((await repo.getDocMeta(room))?.meta.settledAt).toBeUndefined();
+        handler.machineId = id;
+        const machine = { machineId: id, machineName: 'test' };
+        auth.mockReturnValue({ token: 't', user, machine });
+        await sessionCommands.sessionCommand.parseAsync(['archive', sessionId], { from: 'user' });
+        expect(process.exitCode).toBe(0);
+      }
+      expect((await repo.getDocMeta(room))?.meta).toMatchObject({
+        isArchived: false,
+        settledAt: expect.any(Number),
+      });
+    } finally {
+      process.exitCode = exit;
+    }
   });
 
   it.each(['local', 'cloud'] as const)(

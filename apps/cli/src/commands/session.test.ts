@@ -1246,10 +1246,7 @@ describe('session command helpers', () => {
         openedBySessionId: root.id,
         isArchived: root.isArchived,
       });
-      let syncedStamp: unknown;
       const independentSessions = [opened, openedChild, directlyOpened];
-      const { SessionDocument } = await import('@/lib/loro/doc');
-      const { composeTestSessionDoc } = await import('../../tests/session-doc-fixture');
       const repo = await LoroRepo.create({});
       try {
         await repo.upsertDocMeta(getSessionRoomId(root.id), root);
@@ -1266,21 +1263,7 @@ describe('session command helpers', () => {
             for (const session of [child, ...independentSessions])
               await repo.upsertDocMeta(getSessionRoomId(session.id), session);
           },
-          waitUntilMetaSynced: async ({ reason }: { reason: string }) => {
-            if (reason.includes('settle')) {
-              syncedStamp = (await repo.getDocMeta(getSessionRoomId(opened.id)))?.meta.settledAt;
-              throw new Error('settlement sync failed');
-            }
-            return true;
-          },
-          readSessionDocTransiently: async (
-            id: SessionId,
-            read: (doc: unknown) => Promise<unknown>
-          ) => {
-            const doc = new SessionDocument(repo, id, async () => {}, getLogger('test'));
-            composeTestSessionDoc(doc);
-            return read(doc);
-          },
+          waitUntilMetaSynced: async () => true,
           cleanSessionDoc: async (id: SessionId) => {
             cleaned.push(id);
           },
@@ -1312,24 +1295,10 @@ describe('session command helpers', () => {
             if (operation === 'archive') expect(entry?.meta.status).toEqual({ type: 'idle' });
           }
         }
-        if (operation === 'archive') {
-          for (const machineId of ['remote', root.machineId]) {
-            expect((await repo.getDocMeta(getSessionRoomId(opened.id)))?.meta).toEqual(opened);
-            const host = { readActiveTurnId: () => undefined };
-            await runWithDaemonWorkspace({ manager, machineId, host } as never, () =>
-              runSessionOperationWithSyncedMetadata(manager, root.id, operation, async () => {}, {
-                confirmSettlementSync: true,
-              })
-            );
-          }
-          expect(syncedStamp).toEqual(expect.any(Number));
-        }
         for (const session of independentSessions) {
           const entry = await repo.getDocMeta(getSessionRoomId(session.id));
           expect(isLoroRepoDocDeleted(entry)).toBe(false);
-          if (operation === 'archive' && !session.parentSessionId) {
-            expect(entry?.meta).toEqual({ ...session, settledAt: expect.any(Number) });
-          } else expect(entry?.meta).toEqual(session);
+          expect(entry?.meta).toEqual(session);
         }
         expect(cleaned).toEqual(operation === 'delete' ? [child.id, root.id] : []);
       } finally {

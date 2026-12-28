@@ -102,13 +102,9 @@ export type DaemonWorkspaceAccess =
  */
 export type DaemonLocalSessionHost = Pick<
   SessionCommandHost,
-  | 'readActiveTurnId'
-  | 'hasArchiveWork'
-  | 'markTurnSettleOnCompletion'
-  | 'steerSession'
-  | 'dispatchSession'
+  'readActiveTurnId' | 'markTurnSettleOnCompletion' | 'steerSession' | 'dispatchSession'
 > &
-  Partial<Pick<SessionCommandHost, 'cancelSession'>>;
+  Partial<Pick<SessionCommandHost, 'cancelSession' | 'hasArchiveWork'>>;
 
 export interface DaemonWorkspace {
   workspaceId: WorkspaceId;

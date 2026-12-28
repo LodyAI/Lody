@@ -1348,7 +1348,8 @@ export async function dispatchLocalControl(
   const outcome = await Effect.runPromise(
     Effect.result(
       makeLocalControlClientAuto(options).sessionControl(message, {
-        timeoutMs: readLocalControlTimeoutMs(),
+        timeoutMs:
+          message.type === 'session/settle-after-archive' ? 1500 : readLocalControlTimeoutMs(),
       })
     )
   );

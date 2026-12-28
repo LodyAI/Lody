@@ -213,6 +213,7 @@ import {
   getMachineRoomId,
   getSessionIdFromRoomId,
   getSessionRoomId,
+  readSessionOperationTargets,
   type IssuePRMention,
   type SessionImageGroupContent,
   type SessionInputBlock,
@@ -500,6 +501,7 @@ import {
 import { getLodyOperationStorePath, LodyOperationStore } from '@/orchestration/operation-store';
 import {
   createSessionResult,
+  settleAfterArchive,
   sendSessionChatResult,
   type CreateOptions,
   type ResolvedTurnDispatchConfig,
@@ -11029,9 +11031,23 @@ export class MessageHandler {
       case 'session/create':
         await this.handleSessionCreate(message, context);
         break;
-      // case 'session/archive':
-      //   await this.handleSessionTerminate(message);
-      //   break;
+      case 'session/settle-after-archive': {
+        if (
+          context.source !== 'local' ||
+          message.machineId !== this.machineId ||
+          message.workspaceId !== this.workspaceId ||
+          message.userId !== this.userId
+        )
+          return;
+        const manager = this.workspaceDocument;
+        await manager.syncMetaOrThrow({ reason: message.type, timeoutMs: 1500 });
+        const group = await readSessionOperationTargets(manager.repo, message.sessionId, 'archive');
+        if (this.readWorkspaceAccess && this.readWorkspaceAccess().status !== 'authorized') return;
+        await settleAfterArchive(manager, group, this.machineId, (id) =>
+          this.getAutomationSessionAuthority().hasArchiveWork(id)
+        );
+        break;
+      }
       case 'session/cancel':
         await this.handleSessionCancel(message, context);
         break;
