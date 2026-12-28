@@ -1,3 +1,4 @@
+const copy = lody.connectorCopy || {}
 const [enableDm, setEnableDm] = useState(Boolean(CTX.channel.enableDm))
 const [enableGroupAt, setEnableGroupAt] = useState(Boolean(CTX.channel.enableGroupAt))
 const [replyToMessage, setReplyToMessage] = useState(Boolean(CTX.channel.replyToMessage))
@@ -13,13 +14,13 @@ const [selectedIds, setSelectedIds] = useState(
 
 const scopeOptions = CTX.supportsThreads
   ? [
-      { value: 'per_thread', label: 'Per Thread' },
-      { value: 'per_chat', label: 'Per Chat' },
-      { value: 'per_user', label: 'Per User' },
+      { value: 'per_thread', label: copy.scopePerThread || "Per Thread" },
+      { value: 'per_chat', label: copy.scopePerChat || "Per Chat" },
+      { value: 'per_user', label: copy.scopePerUser || "Per User" },
     ]
   : [
-      { value: 'per_chat', label: 'Per Chat' },
-      { value: 'per_user', label: 'Per User' },
+      { value: 'per_chat', label: copy.scopePerChat || "Per Chat" },
+      { value: 'per_user', label: copy.scopePerUser || "Per User" },
     ]
 
 const toggleGroup = (chatId, checked) => {
@@ -32,38 +33,38 @@ const toggleGroup = (chatId, checked) => {
 
 const canApply = Boolean(CTX.connectionId)
 const applyPrompt =
-  `Apply ${CTX.displayName} channel policy for connection ${CTX.connectionId}: ` +
+  `${copy.apply || 'Apply Channel Policy'} (${CTX.displayName}, connectionId=${CTX.connectionId}): ` +
   `enableDm=${enableDm}, enableGroupAt=${enableGroupAt}, replyToMessage=${replyToMessage}, ` +
   `groupSessionScope=${scope}, allowedGroupIds=${JSON.stringify(selectedIds)}.`
 
 <Card
-  title={`Step 3 · Configure ${CTX.displayName} Routing & Isolation`}
-  subtitle="Choose how this Bot handles DMs, group @mentions, conversation isolation, and authorized chats."
+  title={`${copy.policy || 'Step 3 · Configure Routing & Isolation'} · ${CTX.displayName}`}
+  subtitle={copy.policyHint || "Choose how this Bot handles DMs, group @mentions, conversation isolation, and authorized chats."}
 >
   <Column gap={10}>
     {!canApply ? (
-      <Alert tone="info" title="Connection required">
-        Connect your credentials first before applying channel routing settings.
+      <Alert tone="info" title={copy.required || "Connection required"}>
+        {copy.connectFirst || "Connect your credentials first before applying channel routing settings."}
       </Alert>
     ) : null}
 
     <Switch checked={enableDm} onChange={setEnableDm}>
-      Allow Direct Messages (DM)
+      {copy.enableDm || "Allow Direct Messages (DM)"}
     </Switch>
     <Switch checked={enableGroupAt} onChange={setEnableGroupAt}>
-      Respond to @mentions in groups & channels
+      {copy.enableGroupAt || "Respond to @mentions in groups & channels"}
     </Switch>
     <Switch checked={replyToMessage} onChange={setReplyToMessage}>
-      Anchor replies to the triggering message
+      {copy.replyInOriginal || "Anchor replies to the triggering message"}
     </Switch>
 
     {enableGroupAt ? (
       <Column gap={8}>
-        <Text weight="medium">Group conversation scope</Text>
+        <Text weight="medium">{copy.groupSessionScopeLabel || "Group conversation scope"}</Text>
         <SegmentedControl block value={scope} onChange={setScope} options={scopeOptions} />
         {CTX.supportsThreads ? (
           <Text muted size="sm">
-            Per Thread isolates each thread into its own Bot context while inheriting parent-channel allowlists.
+            {copy.threadHint || "Per Thread isolates each thread into its own Bot context while inheriting parent-channel allowlists."}
           </Text>
         ) : null}
       </Column>
@@ -72,7 +73,7 @@ const applyPrompt =
     {enableGroupAt && CTX.knownGroups.length > 0 ? (
       <Box variant="subtle" padding={10} radius="md">
         <Column gap={6}>
-          <Text weight="medium">Allow all members to @mention in:</Text>
+          <Text weight="medium">{copy.allow || "Allow all members to @mention in:"}</Text>
           {CTX.knownGroups.map((group) => (
             <Checkbox
               key={group.chatId}
@@ -100,7 +101,7 @@ const applyPrompt =
           })
         }
       >
-        Open Full Settings
+        {copy.fullSettings || "Open Full Settings"}
       </Button>
       <Button
         variant="primary"
@@ -108,7 +109,7 @@ const applyPrompt =
         disabled={!canApply}
         onClick={() => lody.sendPrompt(applyPrompt)}
       >
-        Apply Channel Policy
+        {copy.apply || "Apply Channel Policy"}
       </Button>
     </Row>
   </Column>

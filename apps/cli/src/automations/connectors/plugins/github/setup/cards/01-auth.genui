@@ -1,3 +1,4 @@
+const copy = lody.connectorCopy || {}
 const [method, setMethod] = useState('gh')
 const statusTone =
   CTX.authStatus === 'connected' || CTX.authStatus === 'local_cli'
@@ -7,18 +8,18 @@ const statusTone =
       : 'neutral'
 const statusLabel =
   CTX.authStatus === 'connected'
-    ? 'Connected (Lody GitHub)'
+    ? `${copy.connected || 'Connected'} (Lody GitHub)`
     : CTX.authStatus === 'local_cli'
-      ? 'Connected (gh CLI)'
-      : 'Needs Authentication'
+      ? `${copy.connected || 'Connected'} (gh CLI)`
+      : copy.needs_auth || 'Needs Authentication'
 
 <Card
-  title="Step 1 · Connect GitHub Authentication"
-  subtitle="Authorize GitHub so this Bot can monitor repositories for Issues, PRs, CI failures, and Releases."
+  title={copy.githubConnect || "Step 1 · Connect GitHub Authentication"}
+  subtitle={copy.githubHint || "Authorize GitHub so this Bot can monitor repositories for Issues, PRs, CI failures, and Releases."}
 >
   <Column gap={10}>
     <Row justify="between" align="center" gap={8}>
-      <Text muted>GitHub status</Text>
+      <Text muted>{copy.githubStatus || "GitHub status"}</Text>
       <Badge tone={statusTone}>{statusLabel}</Badge>
     </Row>
 
@@ -27,23 +28,23 @@ const statusLabel =
       value={method}
       onChange={setMethod}
       options={[
-        { value: 'gh', label: 'Local GitHub CLI (gh)' },
-        { value: 'settings', label: 'Lody GitHub Integration' },
+        { value: 'gh', label: copy.ghCli || "Local GitHub CLI (gh)" },
+        { value: 'settings', label: copy.integration || "Lody GitHub Integration" },
       ]}
     />
 
     {method === 'gh' ? (
       <Box variant="subtle" padding={10} radius="md">
         <Column gap={8}>
-          <Text weight="medium">Sign in via GitHub CLI on this machine</Text>
+          <Text weight="medium">{copy.signIn || "Sign in via GitHub CLI on this machine"}</Text>
           <Text muted size="sm">
-            Run the command below in your terminal, follow the browser prompt, then click Re-check. Do not paste tokens into chat.
+            {copy.signInHint || "Run the command below in your terminal, follow the browser prompt, then click Re-check. Do not paste tokens into chat."}
           </Text>
-          <CodeBlock language="bash" title="Terminal" code="gh auth login" />
+          <CodeBlock language="bash" title={copy.terminal || "Terminal"} code="gh auth login" />
           <Row justify="between" align="center" gap={8}>
-            <Link href="https://cli.github.com/">Install GitHub CLI</Link>
+            <Link href="https://cli.github.com/">{copy.install || "Install GitHub CLI"}</Link>
             <Button variant="secondary" size="mini" onClick={() => lody.copy('gh auth login')}>
-              Copy Command
+              {copy.copyCommand || "Copy Command"}
             </Button>
           </Row>
         </Column>
@@ -51,20 +52,20 @@ const statusLabel =
     ) : (
       <Box variant="subtle" padding={10} radius="md">
         <Column gap={6}>
-          <Text weight="medium">Connect GitHub in Lody Settings</Text>
+          <Text weight="medium">{copy.settings || "Connect GitHub in Lody Settings"}</Text>
           <List marker="number" gap={4}>
             <List:Item>
               <Text>
-                Open <Span weight="semibold">Settings → Integrations → GitHub</Span> in Lody.
+                {copy.settingsPath || "Open Settings → Integrations → GitHub in Lody."}
               </Text>
             </List:Item>
             <List:Item>
               <Text>
-                Authorize access to the organizations and repositories you want this Bot to watch.
+                {copy.grant || "Authorize access to the organizations and repositories you want this Bot to watch."}
               </Text>
             </List:Item>
             <List:Item>
-              <Text>Return here and click Re-check GitHub Connection.</Text>
+              <Text>{copy.return || "Return here and click Re-check GitHub Connection."}</Text>
             </List:Item>
           </List>
         </Column>
@@ -76,16 +77,16 @@ const statusLabel =
       <Button
         variant="ghost"
         size="small"
-        onClick={() => lody.sendPrompt('I ran into an issue authenticating GitHub for this Bot. Can you help troubleshoot?')}
+        onClick={() => lody.sendPrompt(copy.githubHelp || "I ran into an issue authenticating GitHub for this Bot. Can you help troubleshoot?")}
       >
-        Need help
+        {copy.help || "Need help"}
       </Button>
       <Button
         variant="primary"
         size="small"
-        onClick={() => lody.sendPrompt('Please re-check my GitHub connector authentication status and continue to the trigger setup step.')}
+        onClick={() => lody.sendPrompt(copy.recheckPrompt || "Please re-check my GitHub connector authentication status and continue to the trigger setup step.")}
       >
-        Re-check GitHub Connection
+        {copy.recheck || "Re-check GitHub Connection"}
       </Button>
     </Row>
   </Column>

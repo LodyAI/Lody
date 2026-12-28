@@ -1,39 +1,38 @@
+const copy = lody.connectorCopy || {}
 const [appCreated, setAppCreated] = useState(false)
 const [tokenCopied, setTokenCopied] = useState(false)
 const [needMessageContent, setNeedMessageContent] = useState(false)
 
 <Card
-  title="Step 1 · Create Discord Bot & Token"
-  subtitle="Create a Discord application, copy its Bot Token, then paste it into Lody's secure credential dialog."
+  title={copy.discordCreate || "Step 1 · Create Discord Bot & Token"}
+  subtitle={copy.discordCredentials || "Create a Discord application, copy its Bot Token, then paste it into Lody's secure credential dialog."}
 >
   <Column gap={10}>
     {CTX.lastError ? (
-      <Alert tone="warning" title="Previous connection error">
+      <Alert tone="warning" title={copy.previousError || "Previous connection error"}>
         {CTX.lastError}
       </Alert>
     ) : null}
 
     <Row justify="between" align="center" gap={8}>
       <Text weight="medium">Discord Developer Portal</Text>
-      <Link href="https://discord.com/developers/applications">Open Applications Portal</Link>
+      <Link href="https://discord.com/developers/applications">{copy.openApplications || "Open Applications Portal"}</Link>
     </Row>
 
     <List marker="number" gap={6}>
       <List:Item>
         <Text>
-          Click <Span weight="semibold">New Application</Span>, give your Bot a name, then open the{' '}
-          <Span weight="semibold">Bot</Span> tab in the left sidebar.
+          {copy.newApp || "Click New Application, give your Bot a name, then open the Bot tab in the left sidebar."}
         </Text>
       </List:Item>
       <List:Item>
         <Text>
-          Click <Span weight="semibold">Reset Token</Span> and copy the generated Bot Token.
+          {copy.resetToken || "Click Reset Token and copy the generated Bot Token."}
         </Text>
       </List:Item>
       <List:Item>
         <Text>
-          DM and <Code>@mention</Code> work with default intents. Enable{' '}
-          <Span weight="semibold">Message Content Intent</Span> only if you also want unmentioned channel context.
+          {copy.intent || "DM and @mention work with default intents. Enable Message Content Intent only if you also want unmentioned channel context."}
         </Text>
       </List:Item>
     </List>
@@ -41,20 +40,20 @@ const [needMessageContent, setNeedMessageContent] = useState(false)
     <Box variant="subtle" padding={10} radius="md">
       <Column gap={6}>
         <Checkbox checked={appCreated} onChange={setAppCreated}>
-          Application created in Discord Developer Portal
+          {copy.appCreated || "Application created in Discord Developer Portal"}
         </Checkbox>
         <Checkbox checked={tokenCopied} onChange={setTokenCopied}>
-          Bot Token copied (do not paste it into chat)
+          {copy.tokenCopied || "Bot Token copied (do not paste it into chat)"}
         </Checkbox>
         <Switch checked={needMessageContent} onChange={setNeedMessageContent}>
-          I enabled Message Content Intent in Bot settings
+          {copy.intentEnabled || "I enabled Message Content Intent in Bot settings"}
         </Switch>
       </Column>
     </Box>
 
     {needMessageContent ? (
-      <Alert tone="info" title="Remember to match the toggle">
-        Turn on "Enable Message Content Intent" in the credential dialog below so Gateway intents match your Discord portal settings.
+      <Alert tone="info" title={copy.match || "Remember to match the toggle"}>
+        {copy.matchHint || "Turn on \"Enable Message Content Intent\" in the credential dialog below so Gateway intents match your Discord portal settings."}
       </Alert>
     ) : null}
 
@@ -63,9 +62,9 @@ const [needMessageContent, setNeedMessageContent] = useState(false)
       <Button
         variant="ghost"
         size="small"
-        onClick={() => lody.sendPrompt('I ran into a problem while creating the Discord Bot in Developer Portal. Can you help?')}
+        onClick={() => lody.sendPrompt(copy.discordHelp || "I ran into a problem while creating the Discord Bot in Developer Portal. Can you help?")}
       >
-        Need help
+        {copy.help || "Need help"}
       </Button>
       <Button
         variant="primary"
@@ -78,7 +77,7 @@ const [needMessageContent, setNeedMessageContent] = useState(false)
           })
         }
       >
-        Enter Bot Token & Connect
+        {copy.enterToken || "Enter Bot Token & Connect"}
       </Button>
     </Row>
   </Column>

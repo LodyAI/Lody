@@ -24,6 +24,8 @@ import {
   type ConnectorSetupCompletedEvent,
 } from '@/components/bot/connector-setup-dialog';
 import { setElectronIpcBridgeOverride } from '@/lib/electron-ipc-client';
+import en from '../../../locales/en.json';
+import zh from '../../../locales/zh_CN.json';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 interface Mounted {
@@ -72,9 +74,9 @@ async function click(element: HTMLElement): Promise<void> {
   });
 }
 
-async function typeInput(input: HTMLInputElement, value: string): Promise<void> {
+async function typeInput(input: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<void> {
   await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set;
     setter?.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
@@ -283,7 +285,7 @@ describe('SchemaDrivenChannelConnectForm', () => {
     });
   });
 
-  it('compiles all plugin and shared .genui setup cards across connected and unconnected contexts', async () => {
+  it('localizes all preset cards in place across connected and unconnected contexts', async () => {
     const pluginTemplates = import.meta.glob<string>(
       '../../../apps/cli/src/automations/connectors/plugins/*/setup/cards/*.genui',
       { query: '?raw', import: 'default', eager: true }
@@ -450,10 +452,19 @@ describe('SchemaDrivenChannelConnectForm', () => {
 
       for (const ctx of targetVariants) {
         const fullSource = `const CTX = ${JSON.stringify(ctx)};\n${source}`;
+        const i18n = createTestI18n();
+        i18n.addResourceBundle('en', 'translation', en);
+        i18n.addResourceBundle('zh_CN', 'translation', zh);
         mounted = await mount(
-          <GenuiCapabilitiesContext.Provider value={caps}>
-            <GenuiSurface code={fullSource} surfaceId={`test:${filePath}:${String(ctx.connected)}`} />
-          </GenuiCapabilitiesContext.Provider>
+          withTestI18n(
+            <GenuiCapabilitiesContext.Provider value={caps}>
+              <GenuiSurface
+                code={fullSource}
+                surfaceId={`test:${filePath}:${String(ctx.connected)}`}
+              />
+            </GenuiCapabilitiesContext.Provider>,
+            i18n
+          )
         );
         expect(
           mounted.container.querySelector('[data-genui-error]'),
@@ -468,9 +479,32 @@ describe('SchemaDrivenChannelConnectForm', () => {
           expect(applyBtn!.disabled).toBe(!ctx.connectionId);
         }
 
-        if (filePath.endsWith('plugins/discord/setup/cards/01-portal.genui') && ctx.connected) {
+        expect(mounted.container.textContent).toMatch(/Step [123] ·/);
+        const isDiscordPortal = filePath.endsWith('plugins/discord/setup/cards/01-portal.genui');
+        if (isDiscordPortal)
+          await click(mounted.container.querySelector<HTMLElement>('[role="checkbox"]')!);
+        const isTrigger = filePath.endsWith('plugins/github/setup/cards/02-trigger.genui');
+        if (isTrigger && ctx.connected) {
+          await typeInput(mounted.container.querySelector('textarea')!, 'My custom instruction');
+        }
+        await act(async () => {
+          await i18n.changeLanguage('zh_CN');
+        });
+        if (isTrigger) {
+          expect(mounted.container.querySelector('textarea')?.value).toBe(
+            ctx.connected ? 'My custom instruction' : zh['bot.triggers.github.defaultInstruction']
+          );
+        }
+        expect(mounted.container.textContent, filePath).toMatch(/第 [123] 步 ·/);
+        expect(mounted.container.querySelector('[data-genui-error]')).toBeNull();
+        if (isDiscordPortal && ctx.connected) {
+          expect(
+            mounted.container.querySelector('[role="checkbox"]')?.getAttribute('aria-checked')
+          ).toBe('true');
+          expect(mounted.container.textContent).toContain('New Application');
+          expect(mounted.container.textContent).toContain('Reset Token');
           const primaryBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) =>
-            b.textContent?.includes('Enter Bot Token')
+            b.textContent?.includes('输入 Bot Token 并连接')
           );
           expect(primaryBtn).toBeDefined();
           await click(primaryBtn!);
