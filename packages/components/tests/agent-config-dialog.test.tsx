@@ -2779,4 +2779,77 @@ describe('AgentConfigDialog', () => {
     expect(secondSaved[0]?.profileSharedAssets).toBe(true);
     expect(secondSaved[0]?.runtimeOverrides).toBeUndefined();
   });
+
+  it('shows runtime download progress before probing while testing DeepSeek Harness', async () => {
+    let reportBinaryProgress!: (progress: {
+      type: 'machine/acp-binary-progress';
+      machineId: MachineId;
+      agentType: string;
+      status: 'downloading' | 'installed';
+      version?: string;
+    }) => void;
+    let finishProbe!: (response: Awaited<ReturnType<RefreshCapabilities>>) => void;
+    const onRefreshCapabilities: RefreshCapabilities = (args) =>
+      new Promise((resolve) => {
+        reportBinaryProgress = (progress) => args.onBinaryProgress?.(progress);
+        finishProbe = resolve;
+      });
+
+    await renderDialog(
+      {
+        kind: 'edit',
+        config: createBuiltinConfig({
+          id: 'cfg-deepseek' as AgentConfigId,
+          name: 'DeepSeek Harness',
+          agentType: 'deepseek',
+        }),
+      },
+      createMachine('Workstation'),
+      vi.fn(async () => {}),
+      undefined,
+      onRefreshCapabilities
+    );
+
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>(
+          'button[aria-label="Refresh agent capabilities"], button[aria-label="Test agent capabilities"]'
+        )!
+        .click();
+    });
+    expect(document.body.textContent).toContain('Probing');
+
+    await act(async () => {
+      reportBinaryProgress({
+        type: 'machine/acp-binary-progress',
+        machineId,
+        agentType: 'deepseek',
+        status: 'downloading',
+        version: '0.3.0-rc.4',
+      });
+    });
+    expect(document.body.textContent).toContain('Downloading');
+
+    await act(async () => {
+      reportBinaryProgress({
+        type: 'machine/acp-binary-progress',
+        machineId,
+        agentType: 'deepseek',
+        status: 'installed',
+        version: '0.3.0-rc.4',
+      });
+    });
+    expect(document.body.textContent).toContain('Probing');
+
+    await act(async () => {
+      finishProbe({
+        type: 'machine/acp-capabilities-refresh_response',
+        machineId,
+        configId: 'cfg-deepseek' as AgentConfigId,
+        cliType: 'builtin',
+        agentType: 'deepseek',
+        success: true,
+      });
+    });
+  });
 });

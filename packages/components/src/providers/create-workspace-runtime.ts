@@ -1939,6 +1939,37 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     );
   };
 
+  function clearStaleConfigRuntimeProgress(
+    machineId: MachineId,
+    agentType: string,
+    configId: AgentConfigId
+  ): void {
+    const key = getMachineAcpBinaryPendingKey(machineId, agentType);
+    const snapshot = machineAcpBinaryProgressSnapshots.get(key);
+    if (
+      !snapshot ||
+      snapshot.configId !== configId ||
+      (snapshot.status !== 'downloading' &&
+        snapshot.status !== 'verifying' &&
+        snapshot.status !== 'extracting' &&
+        snapshot.status !== 'publishing')
+    ) {
+      return;
+    }
+    machineAcpBinaryProgressSnapshots.delete(key);
+    const listeners = machineAcpBinaryProgressListeners.get(key);
+    if (!listeners) return;
+    for (const listener of Array.from(listeners)) {
+      listener({
+        type: 'machine/acp-binary-progress',
+        machineId,
+        agentType,
+        configId,
+        status: 'not-installed',
+      });
+    }
+  }
+
   function handleMachineAcpBinaryProgress(message: MachineAcpBinaryProgressMessage): void {
     // Model-option reading is progress of one refresh, not runtime install
     // state: only that refresh's caller shows it, through its own `onProgress`.
@@ -3390,6 +3421,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     readonly consumers: Set<{
       readonly onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
     }>;
+    readonly clearActiveConfigProgress: () => void;
   };
   const inFlightAcpCapabilitiesRefreshes = new Map<string, AcpCapabilitiesRefreshInFlightEntry>();
 
@@ -3560,17 +3592,39 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       const consumers = new Set<{
         readonly onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
       }>();
+      let activeConfigProgressAgentType: string | undefined;
+      const clearActiveConfigProgress = () => {
+        if (activeConfigProgressAgentType !== undefined) {
+          const agentType = activeConfigProgressAgentType;
+          activeConfigProgressAgentType = undefined;
+          clearStaleConfigRuntimeProgress(message.machineId, agentType, message.configId);
+        }
+      };
       const createdEntry: AcpCapabilitiesRefreshInFlightEntry = {
         controller,
         consumers,
+        clearActiveConfigProgress,
         promise: executeMachineAcpCapabilitiesRefresh(message, {
           signal: controller.signal,
           onProgress: (progress) => {
+            if (progress.configId === message.configId) {
+              if (
+                progress.status === 'downloading' ||
+                progress.status === 'verifying' ||
+                progress.status === 'extracting' ||
+                progress.status === 'publishing'
+              ) {
+                activeConfigProgressAgentType = progress.agentType;
+              } else if (progress.status !== 'reading-model-options') {
+                activeConfigProgressAgentType = undefined;
+              }
+            }
             for (const consumer of consumers) {
               consumer.onProgress?.(progress);
             }
           },
         }).finally(() => {
+          clearActiveConfigProgress();
           if (inFlightAcpCapabilitiesRefreshes.get(dedupeKey) === createdEntry) {
             inFlightAcpCapabilitiesRefreshes.delete(dedupeKey);
           }
@@ -3589,6 +3643,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         if (inFlightAcpCapabilitiesRefreshes.get(dedupeKey) === activeEntry) {
           inFlightAcpCapabilitiesRefreshes.delete(dedupeKey);
         }
+        activeEntry.clearActiveConfigProgress();
         activeEntry.controller.abort();
       }
     };

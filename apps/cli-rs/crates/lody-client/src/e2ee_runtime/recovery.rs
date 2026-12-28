@@ -752,7 +752,7 @@ async fn handle_export(engine: &LoroE2eeRuntimeEngine, p: E2eeRecoveryParams) ->
         .workspace_id
         .ok_inv("workspaceId is required for recovery export")?;
     let ws = WorkspaceId(ws_id.clone());
-    let custody = engine.unseal_workspace_custody(&ws).await?;
+    let custody = engine.unseal_workspace_custody_uncached(&ws).await?;
     let dev_hex = hex::encode(custody.device_id);
     let rt = engine
         .resolve_runtime_for_command(&ws, Some(custody.scope.group_id))

@@ -12,7 +12,9 @@ import { AcpTimeoutError } from './agent-client';
 import {
   COLD_NPX_INIT_TIMEOUT_MS,
   DEFAULT_NPX_STARTUP_MAX_ATTEMPTS,
+  isLikelyTransientNpxNetworkError,
   runNpxStartupWithRecovery,
+  type NpxRuntimeProgressEvent,
   type NpxStartupAttemptInput,
 } from './acp-npx-startup-policy';
 import {
@@ -677,6 +679,291 @@ describe('runNpxStartupWithRecovery', () => {
       })
     ).rejects.toThrow('[ACP_TIMEOUT]');
 
+    expect(io.removed).toEqual([]);
+  });
+
+  it.each([
+    'npm error code ECONNRESET\nnpm error network read ECONNRESET',
+    'npm error code ETIMEDOUT\nnpm error network request timed out',
+    'npm ERR! network socket hang up',
+    'npm error code E503\nnpm error 503 Service Unavailable',
+  ])(
+    'retries a cold multi-package npx install after transient network failure while preserving _cacache: %#',
+    async (stderrText) => {
+      expect(isLikelyTransientNpxNetworkError(stderrText)).toBe(true);
+      const cache = getLodyNpmCacheDir();
+      const npxRoot = join(cache, '_npx');
+      const cacache = join(cache, '_cacache');
+      const partialDir = join(npxRoot, 'dsh1234');
+      const tarball = join(cacache, 'dsh-tarball');
+      const io = makeIo({
+        dirs: { [npxRoot]: [], [cacache]: [] },
+        files: { [tarball]: 'already downloaded bytes' },
+      });
+      const progress: NpxRuntimeProgressEvent[] = [];
+      const attempts: NpxStartupAttemptInput[] = [];
+      let cleanedUp = false;
+      const dshArgs = [
+        '--prefer-offline',
+        '-y',
+        '--package',
+        '@deepseek-ai/dsh@0.3.0-rc.4',
+        '--package',
+        '@deepseek-ai/cordis@4.0.0',
+        'node',
+        '-e',
+        'void 0',
+      ];
+
+      const result = await runNpxStartupWithRecovery({
+        command: 'npx',
+        args: dshArgs,
+        env: { npm_config_cache: cache },
+        logger,
+        logPrefix: '[test]',
+        npxCacheIo: io,
+        npxCacheRoots: [npxRoot],
+        onRuntimeProgress: (event) => progress.push(event),
+        getStderrTail: () => (attempts.length === 1 ? `${stderrText}\n${partialDir}` : ''),
+        cleanupFailedAttempt: async () => {
+          cleanedUp = true;
+        },
+        attempt: async (input) => {
+          attempts.push(input);
+          if (attempts.length === 1) {
+            throw new Error('ACP connection closed');
+          }
+          expect(cleanedUp).toBe(true);
+          expect(io.existsSync(tarball)).toBe(true);
+          return 'ok';
+        },
+      });
+
+      expect(result).toBe('ok');
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]?.installWasCold).toBe(true);
+      expect(attempts[0]?.startupTimeouts?.initTimeoutMs).toBe(COLD_NPX_INIT_TIMEOUT_MS);
+      expect(attempts[0]?.packageSpec).toEqual({
+        name: '@deepseek-ai/dsh',
+        version: '0.3.0-rc.4',
+      });
+      expect(io.existsSync(cacache)).toBe(true);
+      expect(progress).toEqual([
+        {
+          phase: 'downloading',
+          packageName: '@deepseek-ai/dsh',
+          version: '0.3.0-rc.4',
+          attempt: 1,
+          maxAttempts: DEFAULT_NPX_STARTUP_MAX_ATTEMPTS,
+        },
+        {
+          phase: 'downloading',
+          packageName: '@deepseek-ai/dsh',
+          version: '0.3.0-rc.4',
+          attempt: 2,
+          maxAttempts: DEFAULT_NPX_STARTUP_MAX_ATTEMPTS,
+        },
+      ]);
+    }
+  );
+
+  it('does not retry a cold npx install on offline ENOTFOUND or auth errors', async () => {
+    const io = makeIo({});
+    for (const stderrText of ['npm error code ENOTFOUND', '401 Unauthorized']) {
+      expect(isLikelyTransientNpxNetworkError(stderrText)).toBe(false);
+      let calls = 0;
+      await expect(
+        runNpxStartupWithRecovery({
+          command: 'npx',
+          args: npxArgs('@deepseek-ai/dsh@0.3.0-rc.4'),
+          env: { npm_config_cache: '/cache' },
+          logger,
+          logPrefix: '[test]',
+          npxCacheIo: io,
+          npxCacheRoots: ['/cache/_npx'],
+          getStderrTail: () => stderrText,
+          attempt: async () => {
+            calls += 1;
+            throw new Error('startup failed');
+          },
+        })
+      ).rejects.toThrow('startup failed');
+      expect(calls).toBe(1);
+    }
+  });
+
+  it('reports installed progress immediately when the npx package is already cached', async () => {
+    const root = '/cache/_npx';
+    const io = makeIo(healthyInstall(root, 'aa11', '@deepseek-ai/dsh', '0.3.0-rc.4'));
+    const progress: NpxRuntimeProgressEvent[] = [];
+
+    const result = await runNpxStartupWithRecovery({
+      command: 'npx',
+      args: [
+        '--prefer-offline',
+        '-y',
+        '--package',
+        '@deepseek-ai/dsh@0.3.0-rc.4',
+        'node',
+        '-e',
+        '',
+      ],
+      env: { npm_config_cache: '/cache' },
+      logger,
+      logPrefix: '[test]',
+      npxCacheIo: io,
+      npxCacheRoots: [root],
+      onRuntimeProgress: (event) => progress.push(event),
+      getStderrTail: () => '',
+      attempt: async (input) => {
+        expect(input.installWasCold).toBe(false);
+        return 'warm';
+      },
+    });
+
+    expect(result).toBe('warm');
+    expect(progress).toEqual([
+      {
+        phase: 'installed',
+        packageName: '@deepseek-ai/dsh',
+        version: '0.3.0-rc.4',
+      },
+    ]);
+  });
+
+  it('does not purge or retry a healthy cold npx install when an upstream API ECONNRESET happens after initialize', async () => {
+    const cache = getLodyNpmCacheDir();
+    const npxRoot = join(cache, '_npx');
+    const hashDir = join(npxRoot, 'dsh9999');
+    const packageDir = join(hashDir, 'node_modules', '@deepseek-ai/dsh');
+    const io = makeIo({
+      dirs: { [npxRoot]: [] },
+    });
+    const progress: NpxRuntimeProgressEvent[] = [];
+    let attempts = 0;
+
+    await expect(
+      runNpxStartupWithRecovery({
+        command: 'npx',
+        args: [
+          '--prefer-offline',
+          '-y',
+          '--package',
+          '@deepseek-ai/dsh@0.3.0-rc.4',
+          'node',
+          '-e',
+          '',
+        ],
+        env: { npm_config_cache: cache },
+        logger,
+        logPrefix: '[test]',
+        npxCacheIo: io,
+        npxCacheRoots: [npxRoot],
+        onRuntimeProgress: (event) => progress.push(event),
+        getStderrTail: () => 'upstream API failed: read ECONNRESET',
+        attempt: async ({ markRuntimeReady }) => {
+          attempts += 1;
+          // Simulate npx finishing installation and the ACP agent completing initialize.
+          markRuntimeReady();
+          throw new Error(`session/new failed: read ECONNRESET (in ${packageDir})`);
+        },
+      })
+    ).rejects.toThrow('read ECONNRESET');
+
+    expect(attempts).toBe(1);
+    expect(io.removed).toEqual([]);
+    expect(progress).toEqual([
+      {
+        phase: 'downloading',
+        packageName: '@deepseek-ai/dsh',
+        version: '0.3.0-rc.4',
+        attempt: 1,
+        maxAttempts: DEFAULT_NPX_STARTUP_MAX_ATTEMPTS,
+      },
+      {
+        phase: 'installed',
+        packageName: '@deepseek-ai/dsh',
+        version: '0.3.0-rc.4',
+      },
+    ]);
+  });
+
+  it('bails out immediately without purging or retrying on AbortError even when stderr contains ECONNRESET', async () => {
+    const cache = getLodyNpmCacheDir();
+    const npxRoot = join(cache, '_npx');
+    const partialDir = join(npxRoot, 'dsh1234');
+    const io = makeIo({
+      dirs: { [npxRoot]: ['dsh1234'], [partialDir]: [] },
+    });
+    const controller = new AbortController();
+    let attempts = 0;
+
+    await expect(
+      runNpxStartupWithRecovery({
+        command: 'npx',
+        args: [
+          '--prefer-offline',
+          '-y',
+          '--package',
+          '@deepseek-ai/dsh@0.3.0-rc.4',
+          'node',
+          '-e',
+          '',
+        ],
+        env: { npm_config_cache: cache },
+        logger,
+        logPrefix: '[test]',
+        signal: controller.signal,
+        npxCacheIo: io,
+        npxCacheRoots: [npxRoot],
+        getStderrTail: () => `npm error code ECONNRESET\n${partialDir}`,
+        attempt: async () => {
+          attempts += 1;
+          controller.abort();
+          throw new DOMException('ACP startup was cancelled', 'AbortError');
+        },
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(attempts).toBe(1);
+    expect(io.removed).toEqual([]);
+  });
+
+  it('does not treat a local child write EPIPE crash as a transient npm network error', async () => {
+    expect(isLikelyTransientNpxNetworkError('Error: write EPIPE')).toBe(false);
+    expect(isLikelyTransientNpxNetworkError('npm error code EPIPE')).toBe(true);
+
+    const cache = getLodyNpmCacheDir();
+    const npxRoot = join(cache, '_npx');
+    const io = makeIo({ dirs: { [npxRoot]: [] } });
+    let attempts = 0;
+
+    await expect(
+      runNpxStartupWithRecovery({
+        command: 'npx',
+        args: [
+          '--prefer-offline',
+          '-y',
+          '--package',
+          '@deepseek-ai/dsh@0.3.0-rc.4',
+          'node',
+          '-e',
+          '',
+        ],
+        env: { npm_config_cache: cache },
+        logger,
+        logPrefix: '[test]',
+        npxCacheIo: io,
+        npxCacheRoots: [npxRoot],
+        getStderrTail: () => 'invalid flag --bad',
+        attempt: async () => {
+          attempts += 1;
+          throw new Error('write EPIPE');
+        },
+      })
+    ).rejects.toThrow('write EPIPE');
+
+    expect(attempts).toBe(1);
     expect(io.removed).toEqual([]);
   });
 });

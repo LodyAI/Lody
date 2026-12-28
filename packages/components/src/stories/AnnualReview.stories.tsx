@@ -31,6 +31,7 @@ import {
   IDENTITY,
   NEWCOMER_QUOTES,
   newcomerStory,
+  tokensFor,
   UNNAMED_IDENTITY,
   YEAR_QUOTES,
   yearStory,
@@ -60,21 +61,26 @@ function Page({
   quotes = {},
   identity = IDENTITY,
   jellyfish,
+  usage = true,
   fill = false,
 }: {
   readonly build: () => SinceYouCameStory;
   readonly quotes?: StoryQuotes;
   readonly identity?: StoryIdentity;
   readonly jellyfish?: JellyfishId;
+  /** Off: a workspace whose usage cannot be read. */
+  readonly usage?: boolean;
   /** Take the size of the sheet around it instead of the window. */
   readonly fill?: boolean;
 }) {
   const [story] = useState(() => (jellyfish ? { ...build(), jellyfish } : build()));
+  const [tokens] = useState(() => (usage ? tokensFor(story) : null));
   return (
     <div {...stylex.props(fill ? styles.sheet : styles.window)}>
       <SinceYouCame
         story={story}
         quotes={quotes}
+        tokens={tokens}
         identity={identity}
         dark={useResolvedTheme() === 'dark'}
         noteOwner="storybook"
@@ -128,6 +134,9 @@ function OverTheWorkspacePage() {
 export const OverTheWorkspace: StoryObj = { render: () => <OverTheWorkspacePage /> };
 export const CameThreeWeeksAgo: Story = { args: { build: newcomerStory, quotes: NEWCOMER_QUOTES } };
 export const HereForAYear: Story = { args: { build: yearStory, quotes: YEAR_QUOTES } };
+export const WithoutUsage: Story = {
+  args: { build: yearStory, quotes: YEAR_QUOTES, usage: false },
+};
 export const FirstDay: Story = { args: { build: firstDayStory } };
 
 const invitation = { days: 23, sessions: 41, onOpen: fn(), onDismiss: fn() };
@@ -181,6 +190,7 @@ function EndingPage({
     identity,
     frames: buildDayFrames(story),
     quotes: {},
+    tokens: tokensFor(story),
     hidden,
     locale: i18n.language.replace('_', '-'),
     t,

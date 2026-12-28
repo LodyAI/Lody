@@ -373,8 +373,8 @@ impl DaemonRuntime {
     }
 }
 
-/// Detects which default builtin CLI types (`kimi`, `grok`, `claude`, `codex`) have
-/// local credentials/config on this machine, matching TS `apps/cli/src/commands/start.ts`,
+/// Detects which default builtin CLI types (`kimi`, `grok`, `claude`, `codex`, `deepseek`)
+/// have local credentials/config on this machine, matching TS `apps/cli/src/commands/start.ts`,
 /// `builtin-agent-credentials.ts`, and `packages/shared/src/node/cli-detection.ts`.
 pub fn detect_available_default_builtin_cli_types(
     home_dir: Option<&Path>,
@@ -413,7 +413,36 @@ pub fn detect_available_default_builtin_cli_types(
     {
         available.push("codex".to_string());
     }
+    // deepseek: non-empty DEEPSEEK_API_KEY || (DSH_HOME || home/.dsh)/settings.yaml
+    let has_deepseek_api_key = env
+        .get("DEEPSEEK_API_KEY")
+        .is_some_and(|v| !v.trim().is_empty());
+    let dsh_dir = env
+        .get("DSH_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|configured| expand_dsh_home_path(configured, home_dir))
+        .or_else(|| home_dir.map(|h| h.join(".dsh")));
+    if has_deepseek_api_key || dsh_dir.is_some_and(|dir| dir.join("settings.yaml").is_file()) {
+        available.push("deepseek".to_string());
+    }
     available
+}
+
+fn expand_dsh_home_path(configured: &str, home_dir: Option<&Path>) -> PathBuf {
+    if configured == "~" {
+        return home_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(configured));
+    }
+    if let Some(rest) = configured
+        .strip_prefix("~/")
+        .or_else(|| configured.strip_prefix("~\\"))
+        && let Some(home) = home_dir
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(configured)
 }
 
 fn ensure_default_builtin_agents(

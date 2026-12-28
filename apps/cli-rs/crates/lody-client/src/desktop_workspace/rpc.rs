@@ -1476,7 +1476,7 @@ async fn get_plaintext_token(
     {
         let mut map = runtime.plaintext_rpc_tokens.lock();
         if runtime.plaintext_rpc_token_gen.load(Ordering::Acquire) == gen_before
-            && runtime.is_workspace_attached(ws)
+            && runtime.is_workspace_connected(ws)
         {
             map.insert(ws.clone(), cached.clone());
         }

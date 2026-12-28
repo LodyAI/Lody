@@ -181,6 +181,27 @@ export type SinceYouCameStory = {
   readonly facts: StoryJellyfishFacts;
 };
 
+export type StoryTokenDay = {
+  /** UTC date, `YYYY-MM-DD`. */
+  readonly date: string;
+  readonly tokens: number;
+  readonly costUSD: number;
+  /** How deep its color is, 0 to 1. */
+  readonly heat: number;
+};
+
+/** The person's own tokens, from the workspace's usage. It is not part of the local story. */
+export type StoryTokens = {
+  /** Sunday first. `null` is a day before the first use or after today. */
+  readonly weeks: ReadonlyArray<ReadonlyArray<StoryTokenDay | null>>;
+  readonly tokens: number;
+  readonly costUSD: number;
+  /** Some models in the workspace have no price, so the cost may leave something out. */
+  readonly costIsPartial: boolean;
+  readonly activeDays: number;
+  readonly busiest: { readonly date: string; readonly tokens: number };
+};
+
 /** Whose days these are, as the sidebar shows them. */
 export type StoryWorkspace = { readonly name: string; readonly logo: string | null };
 export type StoryIdentity = {

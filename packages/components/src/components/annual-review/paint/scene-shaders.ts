@@ -10,7 +10,7 @@ float box(vec2 p,vec4 r,float e){return smoothstep(r.x-e,r.x+e,p.x)*smoothstep(r
 `;
 
 /** The painted view from the desk. It is only moved, never repainted. */
-export const WINDOW_FRAGMENT = `${NOISE}uniform sampler2D A,B,C,D,E;uniform vec4 w,view;uniform float boat,soft;
+export const WINDOW_FRAGMENT = `${NOISE}uniform sampler2D A,B,C,D,E;uniform vec4 w,view;uniform float boat,soft,px;
 vec4 four(vec2 u,float b){vec4 c=vec4(0.);if(w.x>0.)c+=texture(A,u,b)*w.x;if(w.y>0.)c+=texture(B,u,b)*w.y;if(w.z>0.)c+=texture(C,u,b)*w.z;if(w.w>0.)c+=texture(D,u,b)*w.w;return c;}
 
 void main(){vec2 v=(vv-.5)*view.zw+view.xy;vec2 raw=v;v=vec2(.055)+abs(v-.055);v=.945-abs(.945-v);vec2 u=v;float night=w.w+w.z*.75;
@@ -50,7 +50,7 @@ void main(){vec2 v=(vv-.5)*view.zw+view.xy;vec2 raw=v;v=vec2(.055)+abs(v-.055);v
  /* Tea. */
  {vec2 d=v-vec2(.4635,.708);float up=clamp(-d.y/.150,0.,1.);float wv=(fb(vec2(d.y*17.+T*.42,T*.16))-.5)*.050*up;float x=(d.x-wv)/(.0045+.013*up);float s=exp(-x*x)*smoothstep(0.,.07,up)*pow(1.-up,1.5)*(.35+.9*fb(vec2(d.x*70.,d.y*26.+T*.75)));
   c.rgb=mix(c.rgb,vec3(.93,.94,.95)*mix(1.,.80,night),clamp(s*.55,0.,.6)*c.a);}
- vec2 g=gl_FragCoord.xy;{float jag=(n(raw*vec2(9.,13.))-.5)*.07+(n(raw*vec2(31.,37.))-.5)*.025,k=max(smoothstep(.175,.055,raw.x+jag),smoothstep(.915,.955,raw.y+jag*.6));if(k>0.){vec2 wu=raw*vec2(.95,.70)+vec2(.42,.06);vec3 wl=mix(texture(E,wu,1.+soft*2.).rgb,texture(E,wu,5.).rgb,.42)*(.95+.25*w.y+.12*w.x-.18*w.w)*mix(vec3(1.),vec3(1.10,.98,.88),smoothstep(.30,.0,distance(raw,vec2(.20,.80))));c.rgb=mix(c.rgb,wl,k);}}float pg=n(g*.42)*.5+n(g*vec2(.19,.27))*.5;c.rgb*=1.+(pg-.5)*.13*(1.-soft*.6);vec2 vg=vv-.5;c.rgb*=1.-dot(vg,vg)*.42;o=vec4(clamp(c.rgb,0.,1.),1.);}`;
+ vec2 g=gl_FragCoord.xy/px;{float jag=(n(raw*vec2(9.,13.))-.5)*.07+(n(raw*vec2(31.,37.))-.5)*.025,k=max(smoothstep(.175,.055,raw.x+jag),smoothstep(.915,.955,raw.y+jag*.6));if(k>0.){vec2 wu=raw*vec2(.95,.70)+vec2(.42,.06);vec3 wl=mix(texture(E,wu,1.+soft*2.).rgb,texture(E,wu,5.).rgb,.42)*(.95+.25*w.y+.12*w.x-.18*w.w)*mix(vec3(1.),vec3(1.10,.98,.88),smoothstep(.30,.0,distance(raw,vec2(.20,.80))));c.rgb=mix(c.rgb,wl,k);}}float pg=n(g*.42)*.5+n(g*vec2(.19,.27))*.5;c.rgb*=1.+(pg-.5)*.13*(1.-soft*.6);vec2 vg=vv-.5;c.rgb*=1.-dot(vg,vg)*.42;o=vec4(clamp(c.rgb,0.,1.),1.);}`;
 
 /** One jellyfish mixed from three paintings: pale, blue and coral. */
 export const JELLYFISH_FRAGMENT = `${NOISE}uniform sampler2D A,B,C;uniform vec3 m;uniform float lean,glow,go;

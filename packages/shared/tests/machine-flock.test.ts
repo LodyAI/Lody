@@ -735,6 +735,26 @@ describe('machine Flock helpers', () => {
 
       expect(optOuts(flock)).toEqual(new Set());
     });
+
+    it('records and retracts the opt-out for DeepSeek Harness configs', () => {
+      const flock = new FakeMachineFlock();
+      const deepseek = (id: string): AgentConfigMeta =>
+        ({
+          id: id as AgentConfigId,
+          machineId,
+          name: 'DeepSeek Harness',
+          cliType: 'builtin',
+          agentType: 'deepseek',
+          env: {},
+        }) as AgentConfigMeta;
+
+      writeAgentConfigToFlock(flock, deepseek('dsh-1'));
+      expect(deleteAgentConfigFromFlock(flock, deepseek('dsh-1'), 1700)).toBe(true);
+      expect(optOuts(flock)).toEqual(new Set(['deepseek']));
+
+      expect(writeAgentConfigToFlock(flock, deepseek('dsh-2'))).toBe(true);
+      expect(optOuts(flock)).toEqual(new Set());
+    });
   });
 });
 

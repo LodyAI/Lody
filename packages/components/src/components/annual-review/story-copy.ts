@@ -9,6 +9,8 @@ import {
   type StoryIdentity,
   type StoryProjects,
   type StoryQuotes,
+  type StoryTokenDay,
+  type StoryTokens,
   type StoryWorkspace,
 } from '@/lib/annual-review';
 import type { DayFrame } from './film/day-frames';
@@ -34,7 +36,8 @@ export type FrameCopy = { readonly label: string; readonly title: string; readon
 
 /**
  * Every sentence on the page. `|` marks where a line may break. With `hidden`
- * on, nothing here names a workspace, a person, a project, a machine or anything that was typed.
+ * on, nothing here names a workspace, a person, a project, a machine or anything that was typed,
+ * and nothing says how many lines or tokens there were or what they cost.
  */
 export type StoryCopy = {
   /** `null` when it may not be named. */
@@ -72,6 +75,14 @@ export type StoryCopy = {
   };
   readonly boats: string;
   readonly painting: { readonly title: string; readonly body: string };
+  /** `null` when this workspace has no usage to read, or the person has used none. */
+  readonly tokens: {
+    readonly title: string;
+    readonly body: string;
+    /** Empty when amounts may not be shown. */
+    readonly facts: readonly EndingFact[];
+    readonly describe: (day: StoryTokenDay) => string;
+  } | null;
   readonly postcard: {
     readonly name: string;
     readonly line: string;
@@ -100,6 +111,7 @@ export type EndingCopy = {
   readonly title: string;
   readonly came: EndingFact;
   readonly lines: EndingFact | null;
+  readonly tokens: EndingFact | null;
   readonly merged: EndingFact | null;
   readonly beside: EndingFact;
   readonly peak: EndingFact | null;
@@ -122,6 +134,7 @@ export type StoryCopyInput = {
   readonly identity: StoryIdentity | null;
   readonly frames: readonly DayFrame[];
   readonly quotes: StoryQuotes;
+  readonly tokens?: StoryTokens | null;
   readonly hidden: boolean;
   readonly locale: string;
   readonly t: TFunction;
@@ -147,6 +160,8 @@ export function createUnits(t: TFunction, format: StoryFormat) {
       t('annualReview.unit.boats', '{{n}} paper boats', { count, n: format.number(count) }),
     lines: (count: number) =>
       t('annualReview.unit.lines', '{{n}} lines', { count, n: format.number(count) }),
+    tokens: (count: number) =>
+      t('annualReview.unit.tokens', '{{n}} tokens', { n: format.amount(count) }),
   };
 }
 
@@ -585,6 +600,7 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
           })
         : t('annualReview.boats.none', 'Folded into a paper boat|and set on the water'),
     painting,
+    tokens: tokensCopy(input, format, units),
     postcard: {
       ...jellyfish,
       title: t('annualReview.postcard.title', 'Beside you all along:|{{name}}', {
@@ -639,8 +655,65 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
   };
 }
 
+function tokensCopy(
+  { story, tokens, hidden, t }: StoryCopyInput,
+  format: StoryFormat,
+  units: ReturnType<typeof createUnits>
+): StoryCopy['tokens'] {
+  if (!tokens) return null;
+  const dayOf = (date: string) => format.dayOfStay(parseDateKey(date).getTime(), story.now);
+  const { busiest } = tokens;
+  return {
+    title: t('annualReview.tokens.title', 'And this is the ink|it took'),
+    body: t(
+      'annualReview.tokens.body',
+      'A drop for every day. The darker it is, the more tokens went into that day.'
+    ),
+    facts: hidden
+      ? []
+      : [
+          {
+            figure: units.tokens(tokens.tokens),
+            label: t('annualReview.tokens.total', 'used by you and your agents'),
+          },
+          ...(tokens.costUSD > 0
+            ? [
+                {
+                  figure: format.dollars(tokens.costUSD),
+                  label: tokens.costIsPartial
+                    ? t(
+                        'annualReview.tokens.partialCost',
+                        'estimated cost, for the models that have a price'
+                      )
+                    : t('annualReview.tokens.cost', 'estimated cost'),
+                },
+              ]
+            : []),
+          {
+            figure: dayOf(busiest.date),
+            label: t('annualReview.tokens.busiest', 'the inkiest day, {{tokens}}', {
+              tokens: units.tokens(busiest.tokens),
+            }),
+          },
+        ],
+    describe: ({ date, tokens: used, costUSD }) => {
+      if (hidden) return dayOf(date);
+      if (used === 0) {
+        return t('annualReview.tokens.rest', '{{date}}, no ink at all', { date: dayOf(date) });
+      }
+      const words = { date: dayOf(date), tokens: units.tokens(used) };
+      return costUSD > 0
+        ? t('annualReview.tokens.dayWithCost', '{{date}}, {{tokens}}, about {{cost}}', {
+            ...words,
+            cost: format.dollars(costUSD),
+          })
+        : t('annualReview.tokens.day', '{{date}}, {{tokens}}', words);
+    },
+  };
+}
+
 function endingCopy(
-  { story, identity, hidden, t }: StoryCopyInput,
+  { story, identity, tokens, hidden, t }: StoryCopyInput,
   format: StoryFormat,
   units: ReturnType<typeof createUnits>,
   usualHour: string
@@ -677,6 +750,14 @@ function endingCopy(
               })
             ),
             label: t('annualReview.ending.lines', 'changed along the way'),
+          },
+    /* Never the cost: this picture is made to be sent on. */
+    tokens:
+      hidden || !tokens
+        ? null
+        : {
+            figure: units.tokens(tokens.tokens),
+            label: t('annualReview.ending.tokens', 'the ink of these days'),
           },
     merged:
       story.mergedPrs === 0

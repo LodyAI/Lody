@@ -5,6 +5,7 @@ import {
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   hasEmptyModelSelectOption,
   type AgentConfigMeta,
+  type MachineAcpBinaryProgressMessage,
   type MachineAcpCapabilitiesRefreshResponse,
   type MachineViewMeta,
 } from '@lody/shared';
@@ -12,10 +13,13 @@ import { toast } from '@/lib/toast';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import type { AcpModelOptionsRefreshProgress } from '@/hooks/use-refresh-machine-acp-capabilities';
 
-/** Refreshes one Provider; `onModelOptionsProgress` names each model whose options are read. */
+/** Refreshes one Provider; callbacks report runtime preparation and per-model option reads. */
 export type ProviderRefreshHandler = (
   config: AgentConfigMeta,
-  options?: { onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void }
+  options?: {
+    onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void;
+    onBinaryProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
+  }
 ) => Promise<
   Pick<MachineAcpCapabilitiesRefreshResponse, 'success' | 'authRequired' | 'error' | 'capability'>
 >;
@@ -92,6 +96,7 @@ export function useProviderRefresh({
   const [running, setRunning] = useState<{
     key: string;
     progress: AcpModelOptionsRefreshProgress | null;
+    runtimeProgress: MachineAcpBinaryProgressMessage | null;
   } | null>(null);
   const inFlight = useRef(new Set<string>());
   const key = config ? providerKey(config) : null;
@@ -102,11 +107,15 @@ export function useProviderRefresh({
     const target = providerKey(config);
     if (inFlight.current.has(target)) return;
     inFlight.current.add(target);
-    setRunning({ key: target, progress: null });
+    setRunning({ key: target, progress: null, runtimeProgress: null });
     try {
       const result = await onRefresh(config, {
         onModelOptionsProgress: (progress) =>
-          setRunning((current) => (current?.key === target ? { key: target, progress } : current)),
+          setRunning((current) => (current?.key === target ? { ...current, progress } : current)),
+        onBinaryProgress: (runtimeProgress) =>
+          setRunning((current) =>
+            current?.key === target ? { ...current, runtimeProgress } : current
+          ),
       });
       if (result.authRequired) {
         throw new Error(
@@ -165,6 +174,7 @@ export function useProviderRefresh({
   return {
     refreshing,
     modelProgress: refreshing ? (running?.progress ?? null) : null,
+    runtimeProgress: refreshing ? (running?.runtimeProgress ?? null) : null,
     refresh,
   };
 }

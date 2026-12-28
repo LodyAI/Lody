@@ -40,6 +40,8 @@ export type WindowFrame = {
   readonly hour: number;
   readonly camera: readonly [x: number, y: number, zoom: number];
   readonly softness: number;
+  /** Size of the paper's grain in canvas pixels, so it looks the same at any sharpness. */
+  readonly grain: number;
 };
 
 export type JellyfishFrame = {
@@ -60,7 +62,10 @@ export function windowView(aspect: number): { readonly width: number; readonly h
     : { width: aspect / WINDOW_ASPECT, height: 1 };
 }
 
-/** Moves the hand-painted window and jellyfish. Owns one context for both. */
+/**
+ * Moves the hand-painted window or the jellyfish. Each has a renderer of its own: whatever is
+ * drawn costs a copy of the whole context, and the window's is many times the jellyfish's.
+ */
 export class SceneRenderer {
   private gl: WebGL2RenderingContext | null;
   private readonly surface = document.createElement('canvas');
@@ -97,6 +102,7 @@ export class SceneRenderer {
         gl.uniform4f(at('w'), ...skyAt(frame.hour));
         gl.uniform4f(at('view'), x, y, view.width / zoom, view.height / zoom);
         gl.uniform1f(at('soft'), frame.softness);
+        gl.uniform1f(at('px'), frame.grain);
         gl.uniform1f(at('boat'), (frame.seconds / 46 + 0.25) % 1);
       });
     };
@@ -144,13 +150,10 @@ export class SceneRenderer {
     const { gl, surface } = this;
     const { width, height } = canvas;
     if (!gl || !width || !height) return;
-    if (surface.width < width) surface.width = width;
-    if (surface.height < height) surface.height = height;
-    const bottom = surface.height - height;
+    if (surface.width !== width) surface.width = width;
+    if (surface.height !== height) surface.height = height;
     gl.useProgram(program.handle);
-    gl.viewport(0, bottom, width, height);
-    gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(0, bottom, width, height);
+    gl.viewport(0, 0, width, height);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     names.forEach((name, index) => {
@@ -162,6 +165,6 @@ export class SceneRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     const context = canvas.getContext('2d');
     context?.clearRect(0, 0, width, height);
-    context?.drawImage(surface, 0, 0, width, height, 0, 0, width, height);
+    context?.drawImage(surface, 0, 0);
   }
 }
