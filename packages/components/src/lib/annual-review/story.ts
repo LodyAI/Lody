@@ -1,4 +1,4 @@
-import { chooseJellyfish } from './jellyfish';
+import { chooseJellyfish, type Habit, type JellyfishTraits } from './jellyfish';
 import { readProjects } from './projects';
 import { dateKeysBetween, storyDateKey, storyDayStart, storyMinute } from './story-day';
 import type {
@@ -26,6 +26,11 @@ const NAMED_PIGMENTS = 3;
 const OTHER_PIGMENT: PigmentIndex = 3;
 const MOST_CUPS = 4;
 const MOST_MOMENTS = 9;
+const CREW = 3;
+/** Lines one session has to change to count as going deep. */
+const DEEP_LINES = 1000;
+/** Fewer sessions than this say nothing about where someone likes to work. */
+const FEW_SESSIONS = 5;
 
 type Row = {
   readonly session: StorySessionInput;
@@ -173,10 +178,62 @@ function buildRoutine(
     sitDown,
     leave,
     busiestHour: busiestHour % 24,
-    helpers: busiestCrew && busiestCrew.length >= 3 ? { most: busiestCrew.length } : null,
+    helpers: busiestCrew && busiestCrew.length >= CREW ? { most: busiestCrew.length } : null,
     afterMidnight: latest
       ? { nights: new Set(late.map((row) => row.day)).size, latestAt: latest.createdAt }
       : null,
+  };
+}
+
+const daysOf = (rows: readonly Row[]): number => new Set(rows.map((row) => row.day)).size;
+
+/** `rows` are the person's own sessions, `everyRow` also what agents and schedules opened. */
+function readTraits(rows: readonly Row[], everyRow: readonly Row[]): JellyfishTraits {
+  const ofDays = (some: readonly Row[], all: readonly Row[] = rows): Habit => {
+    const days = daysOf(some);
+    return { days, share: days / Math.max(1, daysOf(all)) };
+  };
+  const hourOf = (row: Row) => new Date(row.createdAt).getHours();
+
+  /* A crew is called in within one day. */
+  const crews = new Map<string, Row[]>();
+  for (const row of everyRow) {
+    const parent = row.session.parentSessionId ?? row.session.openedBySessionId;
+    if (!parent) continue;
+    const key = `${row.day} ${parent}`;
+    const crew = crews.get(key);
+    if (crew) crew.push(row);
+    else crews.set(key, [row]);
+  }
+
+  const agents = new Map<string, Row[]>();
+  for (const row of everyRow) {
+    /* Two setups of the same agent are one agent. */
+    const agent = row.session.agentType || row.session.cliType;
+    const known = agents.get(agent);
+    if (known) known.push(row);
+    else agents.set(agent, [row]);
+  }
+  const uses = [...agents.values()];
+  const scheduled = everyRow.filter(({ session }) => session.scheduleId);
+
+  return {
+    nights: ofDays(rows.filter((row) => hourOf(row) >= 22 || hourOf(row) < 5)),
+    dawns: ofDays(rows.filter((row) => hourOf(row) >= 5 && hourOf(row) < 9)),
+    branches:
+      rows.length >= FEW_SESSIONS
+        ? ofDays(rows.filter(({ session }) => session.isWorktree))
+        : { days: 0, share: 0 },
+    crews: ofDays([...crews.values()].filter((crew) => crew.length >= CREW).flat()),
+    depths: ofDays(rows.filter(({ session }) => session.lines >= DEEP_LINES)),
+    schedules: { days: daysOf(scheduled), share: scheduled.length / everyRow.length },
+    steadyAgents: uses.filter(
+      (used) => used.length >= 3 && daysOf(used) >= 2 && used.length / everyRow.length >= 0.05
+    ).length,
+    steadyModels: countBy(everyRow, ({ session }) => session.modelId).filter(
+      ([, count]) => count >= 2
+    ).length,
+    topAgentShare: Math.max(...uses.map((used) => used.length)) / everyRow.length,
   };
 }
 
@@ -297,13 +354,8 @@ export function buildSinceYouCameStory(input: BuildStoryInput): SinceYouCameStor
 
   const routine = buildRoutine(rows, everyRow, buckets);
   const total = everyRow.length;
-  const hours = rows.map((row) => new Date(row.createdAt).getHours());
-  const early = rows.filter((_, index) => hours[index]! >= 5 && hours[index]! < 9);
-  const scheduledSessions = everyRow.filter(({ session }) => session.scheduleId).length;
-  const worktreeRate = everyRow.filter(({ session }) => session.isWorktree).length / total;
   const mergedPrs = new Set(everyRow.flatMap(({ session }) => session.mergedPrUrls)).size;
-  const lines = everyRow.reduce((sum, { session }) => sum + session.lines, 0);
-  const mostHelpers = routine.helpers?.most ?? 0;
+  const traits = readTraits(rows, everyRow);
 
   return {
     seed: hashSeed(input.seedKey),
@@ -357,30 +409,13 @@ export function buildSinceYouCameStory(input: BuildStoryInput): SinceYouCameStor
         ).size
     ),
     deepest: findDeepest(rows),
-    jellyfish: chooseJellyfish({
-      sessions: total,
-      delegatedSessions: everyRow.filter(
-        ({ session }) => session.parentSessionId ?? session.openedBySessionId
-      ).length,
-      scheduledSessions,
-      mostHelpers,
-      nightShare: hours.filter((hour) => hour >= 22 || hour < 5).length / rows.length,
-      dawnShare: early.length / rows.length,
-      worktreeRate,
-      companions: companions.length,
-      models: countBy(everyRow, ({ session }) => session.modelId).length,
-      topCompanionShare: companions[0]!.sessions / total,
-      linesPerSession: lines / total,
-      activeDays,
-      longestStreak,
-      mergedPrs,
-    }),
+    jellyfish: chooseJellyfish(traits),
     facts: {
-      mostHelpers,
-      earlyMornings: new Set(early.map((row) => row.day)).size,
-      worktreeTenths: Math.round(worktreeRate * 10),
-      scheduledSessions,
-      companions: companions.length,
+      mostHelpers: routine.helpers?.most ?? 0,
+      lateNights: traits.nights.days,
+      earlyMornings: traits.dawns.days,
+      branchDays: traits.branches.days,
+      scheduledSessions: everyRow.filter(({ session }) => session.scheduleId).length,
     },
   };
 }

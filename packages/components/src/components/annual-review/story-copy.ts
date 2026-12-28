@@ -538,6 +538,13 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
   const usualHour = t('annualReview.ending.hourFigure', '{{hour}}', {
     hour: format.spokenHour(routine.busiestHour),
   });
+  /* The usual hour may well be an afternoon, which a night or a dawn on the card would deny. */
+  const hours =
+    story.jellyfish === 'night-architect'
+      ? units.nights(story.facts.lateNights)
+      : story.jellyfish === 'dawn-walker'
+        ? units.mornings(story.facts.earlyMornings)
+        : usualHour;
   const print: KeepsakeText = {
     workspace,
     days: day,
@@ -559,7 +566,7 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
     facts: [
       units.sessions(story.sessions),
       ...(story.mergedPrs > 0 ? [units.boats(story.mergedPrs)] : []),
-      usualHour,
+      hours,
     ],
   };
   return {
@@ -742,7 +749,7 @@ function jellyfishCopy(
   format: StoryFormat,
   units: ReturnType<typeof createUnits>
 ): JellyfishCopy {
-  const { facts, routine, deepest } = story;
+  const { facts, deepest } = story;
   const kinds: Record<JellyfishId, () => JellyfishCopy> = {
     'night-architect': () => ({
       name: t('annualReview.jellyfish.nightArchitect.name', 'The Night Architect'),
@@ -750,20 +757,11 @@ function jellyfishCopy(
         'annualReview.jellyfish.nightArchitect.line',
         'When the city turns its lights off, yours comes on.'
       ),
-      why: routine.afterMidnight
-        ? t(
-            'annualReview.jellyfish.nightArchitect.why',
-            'It remembers what you said at {{hour}}, and {{nights}} when midnight passed and you were still here. So it always carries a lantern.',
-            {
-              hour: format.spokenHour(routine.busiestHour),
-              nights: units.nights(routine.afterMidnight.nights),
-            }
-          )
-        : t(
-            'annualReview.jellyfish.nightArchitect.whyEvening',
-            'It remembers what you said at {{hour}}, when the windows around you were going dark. So it always carries a lantern.',
-            { hour: format.spokenHour(routine.busiestHour) }
-          ),
+      why: t(
+        'annualReview.jellyfish.nightArchitect.why',
+        'It remembers {{nights}} when the windows around you had gone dark and you were still here. So it always carries a lantern.',
+        { nights: units.nights(facts.lateNights) }
+      ),
     }),
     conductor: () => ({
       name: t('annualReview.jellyfish.conductor.name', 'The Conductor'),
@@ -808,8 +806,8 @@ function jellyfishCopy(
       ),
       why: t(
         'annualReview.jellyfish.branchGardener.why',
-        'It remembers that {{tenths}} times out of ten you gave the work a branch of its own. So it lives in a tree.',
-        { tenths: facts.worktreeTenths }
+        'It remembers {{days}} when you gave the work a branch of its own. So it lives in a tree.',
+        { days: units.days(facts.branchDays) }
       ),
     }),
     'fleet-pilot': () => ({

@@ -149,10 +149,10 @@ export type JellyfishId =
 
 export type StoryJellyfishFacts = {
   readonly mostHelpers: number;
+  readonly lateNights: number;
   readonly earlyMornings: number;
-  readonly worktreeTenths: number;
+  readonly branchDays: number;
   readonly scheduledSessions: number;
-  readonly companions: number;
 };
 
 export type SinceYouCameStory = {

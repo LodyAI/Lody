@@ -1,68 +1,56 @@
 import type { JellyfishId } from './types';
 
+/** One habit: on how many days it showed, and how large a share it is of all there was. */
+export type Habit = { readonly days: number; readonly share: number };
+
 export type JellyfishTraits = {
-  readonly sessions: number;
-  readonly delegatedSessions: number;
-  readonly scheduledSessions: number;
-  readonly mostHelpers: number;
-  readonly nightShare: number;
-  readonly dawnShare: number;
-  readonly worktreeRate: number;
-  readonly companions: number;
-  readonly models: number;
-  readonly topCompanionShare: number;
-  readonly linesPerSession: number;
-  readonly activeDays: number;
-  readonly longestStreak: number;
-  readonly mergedPrs: number;
+  readonly nights: Habit;
+  readonly dawns: Habit;
+  /** Days that began something on a branch of its own. */
+  readonly branches: Habit;
+  /** Days on which one session called in several helpers. */
+  readonly crews: Habit;
+  /** Days with one very large change. */
+  readonly depths: Habit;
+  /** `share` is of sessions: one daily schedule would fill every day. */
+  readonly schedules: Habit;
+  /** Agents and models someone kept going back to, not the ones tried once. */
+  readonly steadyAgents: number;
+  readonly steadyModels: number;
+  readonly topAgentShare: number;
 };
 
-const ramp = (value: number, from: number, slope: number, cap: number): number =>
-  Math.max(0, Math.min(cap, (value - from) * slope));
+/** Once or twice is not a habit. */
+const HABIT_DAYS = 3;
+/** Schedules add up while nobody is there, so they never count for more than a strong habit. */
+const STRONG = 2;
+
+/** 0 below `from`, 1 at `from` and 2 at `strong`, so habits of different kinds can be compared. */
+const rank = (share: number, from: number, strong: number): number =>
+  share >= from ? 1 + (share - from) / (strong - from) : 0;
+
+const habit = ({ days, share }: Habit, from: number, strong: number): number =>
+  days >= HABIT_DAYS ? rank(share, from, strong) : 0;
 
 /**
- * Picks the jellyfish that kept someone company. Everyone qualifies as a
- * lighthouse keeper by turning up; the others need one habit that clearly
- * stands out.
+ * Picks the jellyfish that kept someone company: the habit that stands out the most.
+ * The lighthouse keeper is for whoever has none, and is never won by staying long.
+ *
+ * Nights, dawns, branches and ribbons were set by replaying real starts. Nothing was
+ * recorded to set the other three by, so those are estimates.
  */
 export function chooseJellyfish(t: JellyfishTraits): JellyfishId {
-  const share = (count: number) => (t.sessions > 0 ? count / t.sessions : 0);
-  const automated = share(t.scheduledSessions);
-  const scores: ReadonlyArray<readonly [JellyfishId, number]> = [
-    [
-      'lighthouse-keeper',
-      0.38 +
-        Math.min(0.42, t.activeDays / 280) +
-        Math.min(0.42, t.longestStreak / 40) +
-        (t.mergedPrs >= 5 ? 0.2 : 0),
-    ],
-    [
-      'conductor',
-      t.mostHelpers >= 3
-        ? 0.55 +
-          ramp(t.mostHelpers, 2, 0.25, 0.65) +
-          Math.min(0.65, share(t.delegatedSessions) * 1.9)
-        : 0,
-    ],
-    ['night-architect', t.nightShare >= 0.3 ? 0.55 + ramp(t.nightShare, 0.28, 2.2, 0.85) : 0],
-    ['dawn-walker', t.dawnShare >= 0.28 ? 0.55 + ramp(t.dawnShare, 0.26, 2.2, 0.85) : 0],
-    ['branch-gardener', t.worktreeRate >= 0.38 ? 0.48 + ramp(t.worktreeRate, 0.35, 1.65, 0.82) : 0],
-    ['fleet-pilot', automated >= 0.14 ? 0.55 + ramp(automated, 0.12, 3, 0.92) : 0],
-    [
-      'ribbon-weaver',
-      t.companions >= 3 || (t.companions >= 2 && t.models >= 4)
-        ? 0.46 +
-          ramp(t.companions, 1, 0.13, 0.38) +
-          ramp(t.models, 1, 0.11, 0.38) +
-          Math.min(0.26, (1 - t.topCompanionShare) * 0.6)
-        : 0,
-    ],
-    [
-      'deep-craftsman',
-      t.linesPerSession >= 200 ? 0.5 + ramp(t.linesPerSession, 180, 1 / 360, 0.84) : 0,
-    ],
+  const weaves = t.steadyAgents >= 3 || (t.steadyAgents >= 2 && t.steadyModels >= 4);
+  const ranks: ReadonlyArray<readonly [JellyfishId, number]> = [
+    ['night-architect', habit(t.nights, 0.25, 0.65)],
+    ['dawn-walker', habit(t.dawns, 0.2, 0.35)],
+    ['branch-gardener', habit(t.branches, 0.2, 0.5)],
+    ['ribbon-weaver', weaves ? rank(1 - t.topAgentShare, 0.25, 0.55) : 0],
+    ['conductor', habit(t.crews, 0.1, 0.3)],
+    ['deep-craftsman', habit(t.depths, 0.2, 0.5)],
+    ['fleet-pilot', Math.min(STRONG, habit(t.schedules, 0.15, 0.45))],
   ];
-  let best = scores[0]!;
-  for (const candidate of scores) if (candidate[1] > best[1]) best = candidate;
+  let best: readonly [JellyfishId, number] = ['lighthouse-keeper', 0];
+  for (const candidate of ranks) if (candidate[1] > best[1]) best = candidate;
   return best[0];
 }

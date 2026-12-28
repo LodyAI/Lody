@@ -135,10 +135,75 @@ describe('since you came', () => {
 
     const year = yearStory();
     expect(year.peak.date).toBe('2026-10-14');
-    expect(year.jellyfish).toBe('conductor');
+    expect(year.jellyfish).toBe('ribbon-weaver');
     expect(year.companions).toHaveLength(4);
     expect(year.pigments.names).toHaveLength(3);
     expect(year.pigments.hasOther).toBe(true);
+  });
+});
+
+describe('the jellyfish', () => {
+  const days = (count: number, make: (day: Date, n: number) => readonly StorySessionInput[]) =>
+    Array.from({ length: count }, (_, n) => make(at(3, 2 + n, 0), n)).flat();
+  const hour = (day: Date, hours: number, more: Partial<StorySessionInput> = {}) =>
+    session(new Date(day.getFullYear(), day.getMonth(), day.getDate(), hours), more);
+  const jellyfishOf = (sessions: readonly StorySessionInput[]) =>
+    build(sessions, at(12, 24, 12))!.jellyfish;
+
+  it('is the lighthouse keeper only when no habit stands out, however long someone stayed', () => {
+    const pr = (n: number) => ({ mergedPrUrls: [`https://example.com/pull/${n}`] });
+    expect(jellyfishOf(days(140, (day, n) => [hour(day, 14, pr(n))]))).toBe('lighthouse-keeper');
+    expect(jellyfishOf(days(140, (day, n) => [hour(day, n % 3 ? 23 : 14, pr(n))]))).toBe(
+      'night-architect'
+    );
+  });
+
+  it('takes a habit from the days it came back, not from one full night', () => {
+    const night = Array.from({ length: 30 }, () => hour(at(3, 1, 0), 23));
+    expect(jellyfishOf([...night, ...days(6, (day) => [hour(day, 14)])])).toBe('lighthouse-keeper');
+  });
+
+  it('does not take the hours of agents and schedules for the hours of the person', () => {
+    const story = days(20, (day) => {
+      const mine = hour(day, 14);
+      return [mine, hour(day, 23, { parentSessionId: mine.id }), hour(day, 14), hour(day, 15)];
+    });
+    expect(jellyfishOf(story)).toBe('lighthouse-keeper');
+  });
+
+  it('does not let one schedule that runs all day drown what the person does', () => {
+    const runs = (day: Date) =>
+      Array.from({ length: 12 }, (_, n) => hour(day, 9 + n, { scheduleId: 'hourly' }));
+    expect(jellyfishOf(days(30, (day) => [hour(day, 14), ...runs(day)]))).toBe('fleet-pilot');
+    expect(jellyfishOf(days(30, (day) => [hour(day, 7), ...runs(day)]))).toBe('dawn-walker');
+  });
+
+  it('asks a weaver to keep going back to several agents', () => {
+    const tried = ['codex', 'kimi', 'opencode'].map((agentType, n) =>
+      hour(at(3, 3 + n, 0), 15, { agentType })
+    );
+    expect(jellyfishOf([...days(30, (day) => [hour(day, 14)]), ...tried])).toBe(
+      'lighthouse-keeper'
+    );
+    const agents = ['claude', 'codex', 'kimi'];
+    expect(
+      jellyfishOf(days(30, (day, n) => [hour(day, 14, { agentType: agents[n % agents.length]! })]))
+    ).toBe('ribbon-weaver');
+  });
+
+  it('knows a conductor, a gardener and a craftsman by the days they did it', () => {
+    const crew = (day: Date) => {
+      const mine = hour(day, 14);
+      return [mine, ...[1, 2, 3].map(() => hour(day, 15, { parentSessionId: mine.id }))];
+    };
+    const some = (make: (day: Date) => readonly StorySessionInput[]) =>
+      jellyfishOf(days(30, (day, n) => (n % 2 ? make(day) : [hour(day, 14)])));
+    expect(some(crew)).toBe('conductor');
+    expect(some((day) => [hour(day, 14, { isWorktree: true })])).toBe('branch-gardener');
+    expect(some((day) => [hour(day, 14, { lines: 1400 })])).toBe('deep-craftsman');
+    /* One enormous day is not a habit. */
+    const once = days(30, (day, n) => [hour(day, 14, { lines: n === 4 ? 90_000 : 40 })]);
+    expect(jellyfishOf(once)).toBe('lighthouse-keeper');
   });
 });
 
@@ -454,6 +519,41 @@ describe('the words', () => {
       expect(shown).toContain(secret);
       expect(hidden).not.toContain(secret);
     }
+  });
+
+  it('never tells a night owl of an afternoon, nor of a branch by the share of sessions', () => {
+    const wordsFor = (sessions: readonly StorySessionInput[]) => {
+      const story = build(sessions, at(3, 30, 12))!;
+      const copy = buildStoryCopy({
+        story,
+        identity: null,
+        frames: [],
+        quotes: {},
+        hidden: false,
+        locale: 'en',
+        t,
+      });
+      return { why: copy.postcard.why, facts: copy.keepsake.print.facts };
+    };
+    const twenty = Array.from({ length: 20 }, (_, n) => 2 + n);
+    /* Two sessions every afternoon, and one late at night on half of the days. */
+    const owl = wordsFor(
+      twenty.flatMap((day) => [
+        session(at(3, day, 15)),
+        session(at(3, day, 15, 30)),
+        ...(day % 2 ? [session(at(3, day, 23))] : []),
+      ])
+    );
+    expect(owl.why).toContain('10 nights');
+    expect(owl.why).not.toContain('PM');
+    expect(owl.facts).toEqual(['50 sessions', '10 nights']);
+    const gardener = wordsFor(
+      twenty.flatMap((day) => [
+        ...[1, 2, 3, 4, 5, 6].map((n) => session(at(3, day, 14, n))),
+        ...(day % 2 ? [session(at(3, day, 16), { isWorktree: true })] : []),
+      ])
+    );
+    expect(gardener.why).toContain('10 days');
   });
 
   it('says whose the card is and which year it is of', () => {

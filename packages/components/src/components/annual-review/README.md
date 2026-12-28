@@ -79,6 +79,22 @@ Someone who is shown a picture has to see whose it is without being told.
 - Copy never claims more than the data supports. Each scene has wording for few
   days, no quotes, no projects or no pull requests.
 
+## Which jellyfish
+
+`src/lib/annual-review/jellyfish.ts` picks one of eight by the habit that stands out most.
+
+- A habit is counted by the days it came back, at least three, not by sessions: one full night
+  is not a night owl. Schedules are the exception. They are a share of sessions and are capped,
+  because one that runs daily would fill every day.
+- Every habit is ranked on one scale, 1 where it begins to count and 2 where it is strong.
+- The lighthouse keeper is for whoever has no such habit. Staying long must not win it, or
+  everyone who has been here for months gets the same one.
+- Hours are the person's own. What agents and schedules opened at night does not count.
+- The words may only claim what made the pick. A night owl's usual hour can be three in the
+  afternoon, so nights and dawns are told by how many there were, on the card too.
+- Nights, dawns, branches and ribbons were set by replaying 46,142 starts in 277 workspaces in
+  December 2026. The thresholds of the other three are estimates.
+
 ## The painting
 
 `paint/composition.ts` places each day by its own index and its own data. The first
