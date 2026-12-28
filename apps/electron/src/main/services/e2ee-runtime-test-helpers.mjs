@@ -77,6 +77,7 @@ import { desktopE2eePorts, makeDesktopE2eeCustody } from '../e2ee-custody.mts'
 import { makeDesktopE2eeBootstrap } from './e2ee-bootstrap.mts'
 
 import { makeDesktopE2eeRuntimeHost } from './e2ee-runtime.mts'
+import { makeE2eeCloudClient } from './e2ee-cloud-client.mts'
 
 import { makeDesktopLocalPairing } from './e2ee-local-pairing.mts'
 
@@ -371,12 +372,32 @@ async function managementFailureFixture(t, commandType) {
         const staged = new Map(),
           attempts = [],
           submitted = []
-        const remote = () => ({
+        const indexedReads = []
+        const client = yield* makeE2eeCloudClient({
+          platformKind: 'cloud',
+          deploymentUrl: 'https://synthetic.convex.cloud',
+          convexToken: async () => ({ data: { token: 'synthetic-jwt' } }),
+          fetch: async (_url, init) => {
+            const {
+              path,
+              args: [args]
+            } = JSON.parse(init.body)
+            assert.equal(path, 'e2eeWorkspaces:history')
+            if (!args.after) indexedReads.push(args.fromIndex)
+            const start = args.after ? Number(args.after.split(':')[2]) : args.fromIndex
+            return Response.json({
+              status: 'success',
+              value: page(records, prepared.genesisHashHex, start)
+            })
+          }
+        })
+        const remote = (signal, feed) => ({
           history: () => Effect.succeed(page(records, prepared.genesisHashHex, 0)),
           mailbox: () => {
             throw new Error('this flow installs its own committed candidate')
           },
           log: {
+            ...(failure === 'stage' ? client.ledgerLog(workspaceId, signal, feed) : {}),
             read: () =>
               Effect.succeed({ records, checkpoint: { head: view.head, length: view.length } }),
             appendCas: (_anchor, expected, record) =>
@@ -434,6 +455,7 @@ async function managementFailureFixture(t, commandType) {
           }
         }
         yield* owner.host.manage(workspaceId, { type: 'revoke', target: targets[0] }, remote)
+        const rotationBase = view.length
         blocked = true
         assert.equal(
           Result.isFailure(
@@ -490,6 +512,7 @@ async function managementFailureFixture(t, commandType) {
             yield* owner.host.manage(workspaceId, { type: 'rotate' }, remote),
             'Committed'
           )
+          assert.deepEqual(indexedReads, [rotationBase])
           assert.equal(attempts.length, 2)
           assert.equal(Buffer.from(attempts[1].record).equals(original), false)
           for (const target of targets)

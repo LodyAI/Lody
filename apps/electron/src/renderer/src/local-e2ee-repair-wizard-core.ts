@@ -1,4 +1,5 @@
 import type { IpcServices } from '@lody/components/lib/electron-ipc-client'
+import type { LocalE2eeRepairWizardStep } from '../../shared/rust-e2ee-incompatibility'
 
 export type RepairWizardIpc = {
   cli: Pick<IpcServices['cli'], 'getState' | 'resetIncompatibleLocalE2ee'>
@@ -25,14 +26,32 @@ const DESKTOP_CREDENTIAL_UNAVAILABLE_CODES = new Set([
   'e2ee_missing-binding',
   'e2ee_identity-lost',
   'e2ee_corrupt',
-  'e2ee_conflict',
   'e2ee_account_unavailable',
   'e2ee_account_mismatch'
 ])
 
+// Desktop IPC rejections arrive as "Error invoking remote method '<channel>': Error: <code>".
+const IPC_ERROR_PREFIX = /^Error invoking remote method '[^']+': Error: /
+const IPC_E2EE_CODE = /^(?:Error invoking remote method '[^']+': Error: )?(e2ee_[\w-]+)$/
+
 export function readRepairErrorCode(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) return error.message.trim()
-  if (typeof error === 'string' && error.trim()) return error.trim()
+  if (
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    error.code.startsWith('e2ee_')
+  ) {
+    return error.code
+  }
+  const raw =
+    error instanceof Error ? error.message.trim() : typeof error === 'string' ? error.trim() : ''
+  if (raw) {
+    const matched = IPC_E2EE_CODE.exec(raw)
+    if (matched?.[1]) return matched[1]
+    const stripped = raw.replace(IPC_ERROR_PREFIX, '').trim()
+    if (stripped) return stripped
+  }
   return 'e2ee_local_agent_unavailable'
 }
 
@@ -54,13 +73,16 @@ export async function runIncompatibleE2eeResetAndPrepare(input: {
     hasDeviceCredential = status.hasDeviceCredential === true
   } catch (statusError) {
     const code = readRepairErrorCode(statusError)
-    if (code === 'e2ee_not_open') {
+    if (code === 'e2ee_not_open' || code === 'e2ee_host_operation_failed') {
       try {
         const openedStatus = await ipc.e2ee.open(workspaceId)
         openedForRepair = true
         hasDeviceCredential = openedStatus.hasDeviceCredential === true
       } catch (openError) {
         const openCode = readRepairErrorCode(openError)
+        if (openCode === 'e2ee_host_operation_failed' && code === 'e2ee_host_operation_failed') {
+          throw statusError
+        }
         if (!DESKTOP_CREDENTIAL_UNAVAILABLE_CODES.has(openCode)) {
           throw openError
         }
@@ -70,31 +92,38 @@ export async function runIncompatibleE2eeResetAndPrepare(input: {
     }
   }
 
-  let resetHandled = false
-  if (hasDeviceCredential) {
-    try {
-      await ipc.e2ee.resetLocalAgent({ workspaceId, resetId, confirm: true })
-      resetHandled = true
-    } catch (resetError) {
-      const code = readRepairErrorCode(resetError)
-      if (!DESKTOP_CREDENTIAL_UNAVAILABLE_CODES.has(code)) {
-        throw resetError
+  try {
+    let resetHandled = false
+    if (hasDeviceCredential) {
+      try {
+        await ipc.e2ee.resetLocalAgent({ workspaceId, resetId, confirm: true })
+        resetHandled = true
+      } catch (resetError) {
+        const code = readRepairErrorCode(resetError)
+        if (!DESKTOP_CREDENTIAL_UNAVAILABLE_CODES.has(code)) {
+          throw resetError
+        }
+        hasDeviceCredential = false
       }
-      hasDeviceCredential = false
     }
-  }
 
-  if (!resetHandled) {
-    await ipc.cli.resetIncompatibleLocalE2ee({ workspaceId, resetId })
-    return { outcome: 'reset_only_done', openedForRepair }
-  }
+    if (!resetHandled) {
+      await ipc.cli.resetIncompatibleLocalE2ee({ workspaceId, resetId })
+      return { outcome: 'reset_only_done', openedForRepair }
+    }
 
-  const material = await ipc.e2ee.prepareLocalAgent(workspaceId)
-  return {
-    outcome: 'confirm_pair',
-    pairingSessionId: material.pairingSessionId,
-    protection: material.protection,
-    openedForRepair
+    const material = await ipc.e2ee.prepareLocalAgent(workspaceId)
+    return {
+      outcome: 'confirm_pair',
+      pairingSessionId: material.pairingSessionId,
+      protection: material.protection,
+      openedForRepair
+    }
+  } catch (error) {
+    if (openedForRepair) {
+      await ipc.e2ee.close(workspaceId).catch(() => {})
+    }
+    throw error
   }
 }
 
@@ -112,33 +141,94 @@ export async function runIncompatibleE2eeAdmit(input: {
   return { outcome: result.ready ? 'done' : 'waiting_keys' }
 }
 
+/** Locale keys (`locales/*.json`) for the wizard's buttons and labels. */
+export const REPAIR_WIZARD_ACTION_KEYS = {
+  workspaceLabel: 'desktop.e2eeRepair.workspaceLabel',
+  later: 'desktop.e2eeRepair.action.later',
+  cancel: 'desktop.e2eeRepair.action.cancel',
+  resetAndRepair: 'desktop.e2eeRepair.action.resetAndRepair',
+  confirmAndPair: 'desktop.e2eeRepair.action.confirmAndPair',
+  checkStatus: 'desktop.e2eeRepair.action.checkStatus',
+  tryAgain: 'desktop.e2eeRepair.action.tryAgain',
+  done: 'desktop.e2eeRepair.action.done'
+} as const
+
+/** The heading for a wizard step. */
+export function repairWizardTitleKey(step: LocalE2eeRepairWizardStep): string {
+  switch (step) {
+    case 'resetting':
+      return 'desktop.e2eeRepair.title.resetting'
+    case 'confirm_pair':
+      return 'desktop.e2eeRepair.title.confirm'
+    case 'pairing':
+      return 'desktop.e2eeRepair.title.pairing'
+    case 'waiting_keys':
+      return 'desktop.e2eeRepair.title.waiting'
+    case 'reset_only_done':
+      return 'desktop.e2eeRepair.title.resetOnly'
+    case 'done':
+      return 'desktop.e2eeRepair.title.done'
+    case 'error':
+      return 'desktop.e2eeRepair.title.error'
+    default:
+      return 'desktop.e2eeRepair.title.detected'
+  }
+}
+
+/** The sentences under the heading, in order; file custody adds its notice. */
+export function repairWizardDescriptionKeys(
+  step: LocalE2eeRepairWizardStep,
+  protection: 'os-keystore' | 'file' | null
+): string[] {
+  switch (step) {
+    case 'resetting':
+      return ['desktop.e2eeRepair.description.resetting']
+    case 'confirm_pair':
+      return protection === 'file'
+        ? [
+            'desktop.e2eeRepair.description.confirm',
+            'desktop.e2eeRepair.description.fileProtection'
+          ]
+        : ['desktop.e2eeRepair.description.confirm']
+    case 'pairing':
+      return ['desktop.e2eeRepair.description.pairing']
+    case 'waiting_keys':
+      return ['desktop.e2eeRepair.description.waiting']
+    case 'reset_only_done':
+      return ['desktop.e2eeRepair.description.resetOnly']
+    case 'done':
+      return ['desktop.e2eeRepair.description.done']
+    default:
+      return ['desktop.e2eeRepair.description.detected']
+  }
+}
+
 /**
- * Map desktop/daemon repair error codes to concise user-facing guidance.
+ * Map desktop/daemon repair error codes to the locale key of concise user-facing guidance.
  */
-export function formatRepairWizardError(errorCode: string | null, isZh: boolean): string {
+export function repairWizardErrorKey(errorCode: string | null): string {
   switch (errorCode) {
     case 'e2ee_account_unavailable':
     case 'e2ee_account_mismatch':
-      return isZh
-        ? '请先登录对应账号后再重置并重新配对工作区。'
-        : 'Sign in to the workspace account before resetting and re-pairing.'
+      return 'desktop.e2eeRepair.error.accountUnavailable'
     case 'e2ee_local_agent_pending':
-      return isZh
-        ? '本机 Agent 正在处理中，请稍候片刻后重试确认状态。'
-        : 'Local agent preparation is still in progress. Try again in a moment.'
+      return 'desktop.e2eeRepair.error.localAgentPending'
+    case 'e2ee_custody_locked':
+      return 'desktop.e2eeRepair.error.custodyLocked'
+    case 'e2ee_storage':
+      return 'desktop.e2eeRepair.error.storage'
+    case 'e2ee_permissions':
     case 'e2ee_machine_permissions':
-      return isZh
-        ? '请检查本地加密目录权限（仅限当前系统用户访问）后重试。'
-        : 'Check local encryption folder permissions for your user account, then retry.'
+      return 'desktop.e2eeRepair.error.permissions'
+    case 'e2ee_upgrade-required':
+      return 'desktop.e2eeRepair.error.upgradeRequired'
+    case 'e2ee_conflict':
+      return 'desktop.e2eeRepair.error.conflict'
     case 'e2ee_machine_binding_conflict':
     case 'e2ee_binding_conflict':
-      return isZh
-        ? '本地绑定格式与新引擎仍冲突，请重新执行重置并配对。'
-        : 'The local binding still conflicts with the upgraded engine. Retry reset and re-pair.'
+      return 'desktop.e2eeRepair.error.bindingConflict'
     case 'e2ee_local_agent_unavailable':
     default:
-      return isZh
-        ? '本机 Agent 暂时不可用，请确认本地 Agent 已开启并运行后重试。'
-        : 'Local agent is temporarily unavailable. Ensure it is running and try again.'
+      return 'desktop.e2eeRepair.error.localAgentUnavailable'
   }
 }

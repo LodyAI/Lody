@@ -473,6 +473,8 @@ export interface ClientPluginRegistry {
   readonly files: {
     registerEditor(spec: {
       readonly extensions: readonly `.${string}`[];
+      /** Relative path to a file icon declared in the plugin manifest's assets. */
+      readonly icon?: string;
       readonly Component: ComponentType<FileEditorProps>;
     }): void;
   };

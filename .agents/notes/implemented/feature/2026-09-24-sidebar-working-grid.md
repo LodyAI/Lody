@@ -219,14 +219,6 @@ Electron trace remains necessary before claiming the hitch is fixed.
 
 ## Verification
 
-- `tests/working-grid.test.tsx`: the delay reproduces the travelling wave at any
-  timeline time; stitching makes consecutive rows continuous; the rhythm steps
-  down a list in small increments; all 19 animations (one rhythm, eighteen tile
-  layers) target HTML, touch only `transform`/`opacity`, share one start time,
-  follow the speed factor, stay within the size and opacity ranges, and are
-  cancelled on unmount; reduced motion stays still; the sidebar end slot shows
-  the grid while working, holds it for a late unread write so the transition
-  still plays, and lets it go when none arrives.
 - Rendered in Storybook and inspected by screenshot.
 - Not done: a renderer CPU / layer trace in the packaged Electron app with many
   sessions running. That is the check to run before widening the grid to other

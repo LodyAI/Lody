@@ -23,7 +23,7 @@ export const internalExtensions = new Map<string, InternalExtension>([
       roles: {},
       manifest: {
         id: 'instabox',
-        version: '0.1.0',
+        version: '0.1.2',
         title: 'InstaBox sandboxes',
         author: '@wibus',
         stage: 'internal',
@@ -41,7 +41,7 @@ export const internalExtensions = new Map<string, InternalExtension>([
             type: 'secret',
             label: 'Machine pairing token',
             description:
-              'One-time lody_pair_ token from Add machine. The sandbox daemon exchanges it for its own credential on first boot.',
+              'Optional override. Leave empty to issue a fresh pairing token automatically when creating or connecting a sandbox.',
           },
           templateId: {
             type: 'string',

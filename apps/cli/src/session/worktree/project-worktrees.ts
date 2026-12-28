@@ -63,6 +63,25 @@ export type ProjectRepositoryResolutionOptions = {
   allowManagedClone?: boolean;
 };
 
+/**
+ * The real path of an existing Project group session directory, or null when it is missing
+ * or resolves outside `<data dir>/repos/<root>/worktrees/<sessionId>`.
+ */
+export async function containedProjectGroupWorkdir(
+  run: SessionProjectRun,
+  sessionId: string
+): Promise<string | null> {
+  const root = await realpath(path.join(projectGroupDirectory(run), 'worktrees', sessionId)).catch(
+    () => null
+  );
+  if (!root) return null;
+  const reposRoot = await realpath(path.join(getLodyDataDir(), 'repos'));
+  return resolveSessionFilePath([{ id: 'repos', absolutePath: reposRoot }], root)?.relativePath ===
+    `${run.root}/worktrees/${sessionId}`
+    ? root
+    : null;
+}
+
 export async function resolveProjectGroupRepositories(
   run: SessionProjectRun,
   options: ProjectRepositoryResolutionOptions
@@ -215,13 +234,8 @@ export async function materializeProjectGroup(
       throw new Error('Invalid session ID');
     const workdir = path.join(projectGroupDirectory(run), 'worktrees', options.sessionId);
     await mkdir(workdir, { recursive: true });
-    const root = await realpath(workdir);
-    const reposRoot = await realpath(path.join(getLodyDataDir(), 'repos'));
-    if (
-      resolveSessionFilePath([{ id: 'repos', absolutePath: reposRoot }], root)?.relativePath !==
-      `${run.root}/worktrees/${options.sessionId}`
-    )
-      throw new Error('Project group directory escaped its storage root');
+    const root = await containedProjectGroupWorkdir(run, options.sessionId);
+    if (!root) throw new Error('Project group directory escaped its storage root');
     options.onProgress?.(encodeProjectPreparationProgress({ step: 'resolve' }));
     const resolved = await resolveProjectGroupRepositories(run, options);
     // Commit the selected store before creating branches, so retries never repick a copy.

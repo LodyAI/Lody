@@ -1,0 +1,196 @@
+---
+title: "CLI：エージェント・MCP・Today・オートメーション"
+description: lody agent-config、dsh、agent-role、mcp、today、schedule、automation、operation コマンドの完全リファレンスです。
+---
+
+# CLI：エージェント・MCP・Today・オートメーション
+
+このページでは、AI Providers、DeepSeek Harness プラグイン、Agent Roles、MCP サーバー、Today アウトラインノート、スケジュールタスク、条件駆動オートメーション、オペレーションに関する CLI コマンドを解説します。インストールとデーモンモードについては [CLI リファレンス](/ja/docs/cli)をご覧ください。
+
+## lody agent-config
+
+マシン所有の [AI Providers](/ja/docs/ai-providers) をターミナルから管理します。`create`、`update`、`delete` にはマシン所有者の権限とオンラインマシンが必要です。保存された環境変数の値は書き込み専用であり、再表示されることはありません。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody agent-config list` | ワークスペースの Agent Config 一覧を表示（`--machine`、`--query`、`--limit`、`--cursor`、`--all-pages`、`--json`） |
+| `lody agent-config get <id>` | 1 件の設定について安全なサマリーと機能メタデータを取得 |
+| `lody agent-config show [idOrName]` | 設定項目と設定済みの環境変数キー名を表示（`LODY_AGENT_CONFIG_ID` 対応） |
+| `lody agent-config create` | 組み込みまたは ACP Registry プロバイダー設定を作成 |
+| `lody agent-config update <idOrName>` | 名前・説明・プロンプトの更新、または環境変数のマージ / 削除 |
+| `lody agent-config delete <idOrName>` | ID または一意な名前で設定を削除 |
+| `lody agent-config refresh-capabilities <idOrName>` | **現在のマシン**上でキャッシュされたモデル・モード・オプションを再取得 |
+| `lody agent-config import-magpie` | このマシン上のローカル [Magpie](/ja/docs/magpie) ゲートウェイエンドポイントをインポート |
+
+### `agent-config create` における組み込み vs Registry タイプ
+
+`--agent-type <type>` は **9 個の組み込み識別子**（`claude`、`codex`、`antigravity`、`grok`、`pi`、`deepseek`、`bub`、`dimcode`、`minimax`）を組み込みランタイムとして自動分類します。その他の識別子（後方互換性のために残された `kimi` や `devin` を含む）は ACP Registry 経路で解決されます。
+
+```bash
+lody agent-config create \
+  --workspace my-team \
+  --agent-type codex \
+  --name "Codex CI" \
+  --env OPENAI_API_KEY=... \
+  --prompt "Always run unit tests before finishing"
+
+lody agent-config update "Codex CI" --unset-env OLD_KEY --prompt ""
+lody agent-config refresh-capabilities "Codex CI" --workspace my-team
+```
+
+## lody dsh
+
+ローカルの DeepSeek Harness プロバイダーに紐づく Lody 管理プロファイル内で、ネイティブの DeepSeek Harness（`dsh`）プラグインコマンドを実行します。
+
+```bash
+lody dsh plugin add <package> --agent-config <configId>
+lody dsh plugin remove <package> --agent-config <configId>
+```
+
+- 対話ターミナルで `--agent-config` を省略すると、ローカルの DSH プロバイダー一覧から選択できます。
+- `--profile` / `-p` は指定**しないでください**。選択したプロバイダーに対して Lody がプロファイルを直接バインドします。
+
+## lody agent-role
+
+[Agent Roles](/ja/docs/agent-roles) の参照、または自分が所有するロールの作成・更新提案を行います。提案はアクティブなセッション内（`--session <id>` または `LODY_SESSION_ID`）に確認カードとして表示され、Lody 上で **Save** をクリックすると適用されます。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody agent-role list` | ワークスペースのロール一覧を表示（`--query`、`--limit`、`--cursor`、`--all-pages`、`--json`） |
+| `lody agent-role get <roleId>` | `promptPrefix` を含むロールの全詳細を表示 |
+| `lody agent-role create` | 新しい非公開ロールを提案（`--name`、`--machine-id`、`--agent-config-id`、任意の `--description`、`--prompt-prefix`、または `--file role.json`） |
+| `lody agent-role update <roleId>` | `--name`、`--description`、`--prompt-prefix` の更新を提案（クリアは `""`、または `--file patch.json`） |
+
+```bash
+lody agent-role list --workspace my-team --all-pages --json
+lody agent-role create --session SESSION_ID \
+  --name "Reviewer" --description "Review PRs for P0/P1 bugs" \
+  --prompt-prefix "$(cat reviewer.md)" \
+  --machine-id MACHINE_ID --agent-config-id CONFIG_ID
+lody agent-role update ROLE_ID --session SESSION_ID --file patch.json --request-id req-1
+```
+
+同じ入力で `--request-id <id>` を再利用すると安全にリトライできます。JSON ファイルは camelCase キー（`name`、`machineId`、`agentConfigId`、`description`、`promptPrefix`）を使用し、直接フィールドフラグとは併用できません。
+
+## lody mcp
+
+ワークスペースの [MCP サーバー](/ja/docs/mcp)を管理し、ヘッドレスマシン上で OAuth やトークンを認証します（カスタムサーバーは **`stdio`** と **Streamable HTTP** のみ対応）。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody mcp list` | ワークスペースに設定済みの MCP サーバー一覧（`--workspace`、`--offline`、`--json`） |
+| `lody mcp catalog` | 15 種類の公式ワンクリック連携と導入状況の一覧を表示 |
+| `lody mcp add` | 公式（`--official <id>`）またはカスタム（`--command`/`--arg`/`--env`/`--env-passthrough` または `--url`/`--bearer-token`/`--header`）サーバーを追加。`--default` / `--no-default` |
+| `lody mcp set <idOrName>` | 名前、説明、接続情報、既定有効化設定を更新 |
+| `lody mcp remove <idOrName>` | ワークスペースから MCP サーバーを削除 |
+| `lody mcp auth status` | 全サーバーに対するこのマシンの認証状態を表示 |
+| `lody mcp auth login <server>` | このマシンで OAuth サインインを実行（`--open` でローカルブラウザーを起動。リモートの `http://127.0.0.1/...` コールバック URL 貼り付けに対応） |
+| `lody mcp auth token <server>` | stdin からトークンを読み込み、このマシンのローカル認証情報ストアへ保存（`--header <name>` または `--env <NAME>`） |
+| `lody mcp auth logout <server>` | このマシンに保存された対象サーバーの認証情報を削除 |
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth token github
+lody mcp auth status
+```
+
+## lody today
+
+日次アウトラインノート [Today](/ja/docs/today-notes) の読み取り・検索・編集・エクスポートを行います。ノード参照には正規の `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>` リンク、クラウド Web リンク、または同一ページ内の素の `TreeID` を指定でき、別の日へ移動されたノードも自動で追跡します。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody today [date]` | Today ページを読み取り（`today`、`yesterday`、または `YYYY-MM-DD`） |
+| `lody today list` | 指定期間内の Today ページ一覧を表示 |
+| `lody today search` | テキスト、To-do 状態、メンションでノードを検索 |
+| `lody today add` | ノードを追記または挿入（`--todo`、`--outline`、`--kind code --lang <lang>`、`--markdown`） |
+| `lody today edit <ref>` | ノードのテキスト、コード、または GFM テーブル全体を置換（`--expect-text`、`--kind text\|code`） |
+| `lody today cell <ref> <row> <col> <text>` | テーブルの 1 セルを更新（`row 0` はヘッダー。同時編集はセル単位でマージ） |
+| `lody today todo <ref> [--done\|--open\|--clear]` | To-do チェックボックス状態を設定・解除 |
+| `lody today move` | 同一ページ内でノードの順序や親を変更 |
+| `lody today rm` | ノードを削除（サブツリーを含める場合は `--recursive`） |
+| `lody today image <upload\|edit\|remove\|get>` | ノード画像の添付（ローカルファイルまたは公開 `http(s)` URL、最大 10 MB）、`--alt` / `--display-width` 更新、解除、ダウンロード |
+| `lody today export` | Today ページを Markdown または JSON 形式でエクスポート |
+| `lody today open` | Lody デスクトップで Today ページまたはフォーカスノードを開く |
+
+```bash
+lody today
+lody today add --todo "Verify release checklist"
+lody today add --kind code --lang ts "const ok = true;"
+lody today image upload <ref> ./screenshot.png --alt "Latency chart"
+lody today cell <ref> 1 2 "Shipped"
+lody today search --todo open --json
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
+```
+
+## lody schedule
+
+定期実行または単発の[スケジュールタスク](/ja/docs/scheduled-tasks)を管理します（実行は対象マシンのデーモンが担当）。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody schedule list` | スケジュール一覧を表示（`--query`、`--limit`、`--offset`、`--json`） |
+| `lody schedule show <schedule-id>` | 1 件のスケジュールのトリガー、ターゲット、ポリシーを確認 |
+| `lody schedule create --file <draft.json>` | スケジュールを作成（`--every 90m\|5h`、`--time-zone <IANA>`、`--mcp-server-ids <json>`、`--request-id` で上書き可能） |
+| `lody schedule edit <schedule-id> --file <draft.json>` | 既存スケジュールを更新 |
+| `lody schedule pause <schedule-id>` | スケジュールを一時停止 |
+| `lody schedule resume <schedule-id>` | 一時停止中のスケジュールを再開 |
+| `lody schedule run <schedule-id>` | 今すぐ 1 回実行 |
+| `lody schedule delete <schedule-id>` | スケジュールを削除 |
+
+```bash
+lody schedule list --workspace my-team --json
+lody schedule create --workspace my-team --file daily-triage.json --every 6h --time-zone America/Los_Angeles
+lody schedule run <schedule-id> --workspace my-team
+```
+
+## lody automation
+
+条件達成や長時間コマンド終了時にセッションを自動再開させる JavaScript 条件待機および監視実行を登録します（詳しくは[オートメーション](/ja/docs/automations)を参照）。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody automation register --file <check.js>` | JS 条件をポーリング登録（`--key <slot>`、`--reason`、`--interval <ms>`、`--expires-at <ISO\|epochMs>`） |
+| `lody automation run <cmd> [args...]` | シェルを介さず長時間コマンドを直接実行し、終了時にセッションを再開（`--cwd`、繰り返し可能な `--env KEY=VALUE`、`--reason`） |
+| `lody automation list` | セッションの稼働中待機・実行一覧を表示（`--session` または `LODY_SESSION_ID`） |
+| `lody automation show <id>` | 1 件のオートメーション記録を確認 |
+| `lody automation cancel <id>` | 未完了の待機または実行をキャンセル |
+| `lody automation activities` | 直近のオートメーションアクティビティ履歴をページ取得（`--limit`、`--before <cursor>`） |
+| `lody automation settings` | 現在のセッションオートメーション設定を表示 |
+| `lody automation configure --file <settings.json>` | Auto Delivery オプションなどセッションオートメーション設定を適用 |
+
+```bash
+lody automation register --session SESSION_ID --file wait-for-ci.js --key ci --interval 30000 --reason "Wait for PR checks"
+lody automation run --session SESSION_ID --reason "Full integration suite" -- pnpm test:e2e
+lody automation list --session SESSION_ID --json
+```
+
+## lody operation
+
+**このマシン**に記録されている複数セッション連携操作を、リクエスト元セッションと認証ユーザーの範囲内で確認します（他マシンのローカルストアは集約しません）。
+
+```bash
+lody operation list --workspace my-team --session SESSION_ID --state active --json
+lody operation list --workspace my-team --session SESSION_ID --state finished --limit 20
+```
+
+フラグ：`--workspace`、`--session`（既定は `LODY_SESSION_ID`）、`--state <active|finished>`、`--limit`（1〜100）、`--cursor`、`--json`。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/cli" title="CLI リファレンス">
+    インストール、デーモンモード、アップグレード、ワークスペース、全 28 コマンド一覧へ戻ります。
+  </Card>
+  <Card href="/ja/docs/cli-sessions" title="CLI：セッション・プロジェクト・Git">
+    `session`、`project`、`machine`、`github`、`git-host`、`git-identity` を確認します。
+  </Card>
+  <Card href="/ja/docs/mcp" title="MCP サーバー">
+    15 種類の公式ワンクリック MCP 連携と OAuth セットアップを確認します。
+  </Card>
+  <Card href="/ja/docs/automations" title="オートメーション">
+    条件待機、監視コマンド、Auto Delivery の実践的な使い方を学びます。
+  </Card>
+</Cards>

@@ -355,9 +355,7 @@ describe('ManagedPreviewSurface', () => {
       );
       ta.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await act(async () =>
-      [...box!.querySelectorAll('button')].find((b) => b.textContent?.includes('Send'))!.click()
-    );
+    await act(async () => q<HTMLButtonElement>('button[aria-label="Send"]')!.click());
     expect(mocks.createComment).toHaveBeenCalledOnce();
     expect(onAddVisualAnnotationToChat).toHaveBeenCalledWith(
       expect.objectContaining({

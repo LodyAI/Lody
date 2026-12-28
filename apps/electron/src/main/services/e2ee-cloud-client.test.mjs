@@ -311,6 +311,7 @@ void test('uses only explicit E2EE endpoints and preserves immutable frame/repor
           token: 'synthetic-content',
           bucketId: 'e2ee',
           gatewayBaseUrl: 'https://synthetic.invalid',
+          routeCandidates: ['tokyo'],
           expiresIn: 900,
           expiresAt: 900_000
         })
@@ -360,7 +361,10 @@ void test('uses only explicit E2EE endpoints and preserves immutable frame/repor
           (yield* client.history({ workspaceId: 'workspace', after: 'original' })).position,
           'p1:workspace:1:original'
         )
-        assert.equal((yield* client.contentStreamsToken(access)).bucketId, 'e2ee')
+        const grant = yield* client.contentStreamsToken(access)
+        assert.equal(grant.bucketId, 'e2ee')
+        // The server route switch reaches the renderer's Streams token provider.
+        assert.deepEqual(grant.routeCandidates, ['tokyo'])
       })
     )
   )
@@ -826,9 +830,7 @@ void test('5D-1: management ledger transport pages past 256 pages sending cursor
   )
 })
 
-void test('the relay copy of a member invitation reaches the approving host intact for verification', async () => {
-  // Automatic email admission verifies this copy itself; dropping it here would silently
-  // turn every genuine email invitation into an explicit approval.
+void test('member submit and review require the full relay request even when the applicant only needs progress', async () => {
   const offer = {
     version: 2,
     workspaceId: access.workspaceId,
@@ -854,15 +856,26 @@ void test('the relay copy of a member invitation reaches the approving host inta
     expiresAt: 9_000_000_000_000,
     offer
   }
-  const read = await Effect.runPromise(
-    Effect.scoped(
-      Effect.flatMap(
-        build(async () => response(reply)),
-        (client) => client.memberRead({ ...access, requestId: reply.requestId })
+  const submit = (client) =>
+    client.memberSubmit({ token: offer.token, keyPackageHex: reply.keyPackageHex })
+  const read = (client) => client.memberRead({ ...access, requestId: reply.requestId })
+  const { accountId, workspaceId, requestId, state } = reply
+  for (const operation of [submit, read]) {
+    const run = (value) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.flatMap(
+            build(async () => response(value)),
+            operation
+          )
+        )
       )
+    assert.deepEqual(await run(reply), reply)
+    await assert.rejects(
+      run({ accountId, workspaceId, requestId, state }),
+      (error) => error.reason === 'invalid-response'
     )
-  )
-  assert.deepEqual(read.offer, offer)
+  }
 })
 
 void test('the member list stays usable when it holds an unsigned or unreadable invitation', async () => {
@@ -1364,7 +1377,7 @@ for (const mode of ['conflict', 'empty', 'misbound', 'paged']) {
             return response(suffix)
           })
           const log = client.ledgerLog(access.workspaceId, undefined, {
-            position: () => Effect.succeed('retained-prefix'),
+            positionFor: () => Effect.succeed('retained-prefix'),
             ingest: (page) =>
               Effect.sync(() => {
                 ingested.push(page)
@@ -2424,6 +2437,100 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
           .readSnapshot(tightDigest, exactBudget)
         assert.deepEqual(retry, fullSnapshot)
         assert.equal(chunk0Calls, 1)
+      })
+    )
+  )
+})
+
+void test('contentStreamGcToken calls e2eeContent:contentStreamGcToken, decodes shardHostSuffix, and preserves GC refusal codes', async () => {
+  const seen = []
+  let mode = 'ok'
+  const fetch = async (_url, init) => {
+    const { path, args } = JSON.parse(init.body)
+    seen.push({ path, args: args[0] })
+    if (path !== 'e2eeContent:contentStreamGcToken') {
+      throw new Error(`Unexpected endpoint ${path}`)
+    }
+    if (mode === 'not_enabled') {
+      return Response.json(
+        { status: 'error', errorMessage: 'off', errorData: { code: 'stream_gc_not_enabled' } },
+        { status: 560 }
+      )
+    }
+    if (mode === 'forbidden') {
+      return Response.json(
+        {
+          status: 'error',
+          errorMessage: 'forbidden',
+          errorData: { code: 'e2ee_stream_gc_forbidden' }
+        },
+        { status: 560 }
+      )
+    }
+    if (mode === 'missing_action') {
+      return Response.json(
+        {
+          status: 'error',
+          errorMessage: 'Could not find public function for e2eeContent:contentStreamGcToken'
+        },
+        { status: 560 }
+      )
+    }
+    return response({
+      token: 'synthetic-gc-jwt',
+      bucketId: 'lody-ec',
+      gatewayBaseUrl: 'https://synthetic.invalid',
+      shardHostSuffix: 'streams.synthetic.invalid',
+      expiresIn: 300,
+      expiresAt: 300_000
+    })
+  }
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* build(fetch)
+        const grant = yield* client.contentStreamGcToken({
+          workspaceId: 'workspace',
+          credential: '33'.repeat(32),
+          rejectedToken: 'old-jwt'
+        })
+        assert.deepEqual(grant, {
+          token: 'synthetic-gc-jwt',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://synthetic.invalid',
+          shardHostSuffix: 'streams.synthetic.invalid',
+          expiresIn: 300,
+          expiresAt: 300_000
+        })
+        assert.deepEqual(seen[0], {
+          path: 'e2eeContent:contentStreamGcToken',
+          args: {
+            workspaceId: 'workspace',
+            credential: '33'.repeat(32),
+            rejectedToken: 'old-jwt'
+          }
+        })
+
+        mode = 'not_enabled'
+        const off = yield* Effect.result(
+          client.contentStreamGcToken({ workspaceId: 'workspace', credential: '33'.repeat(32) })
+        )
+        assert.equal(Result.isFailure(off), true)
+        assert.equal(off.failure?.code, 'stream_gc_not_enabled')
+
+        mode = 'forbidden'
+        const forb = yield* Effect.result(
+          client.contentStreamGcToken({ workspaceId: 'workspace', credential: '33'.repeat(32) })
+        )
+        assert.equal(Result.isFailure(forb), true)
+        assert.equal(forb.failure?.code, 'e2ee_stream_gc_forbidden')
+
+        mode = 'missing_action'
+        const missing = yield* Effect.result(
+          client.contentStreamGcToken({ workspaceId: 'workspace', credential: '33'.repeat(32) })
+        )
+        assert.equal(Result.isFailure(missing), true)
+        assert.equal(missing.failure?.code, 'stream_gc_not_enabled')
       })
     )
   )

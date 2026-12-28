@@ -4,6 +4,7 @@ import { useTheme } from 'next-themes';
 import { useEffect, useState, type ReactNode } from 'react';
 import { I18nextProvider } from 'react-i18next';
 import { SpinnerLabelContext } from '@lody/ui/spinner';
+import { componentPaletteThemes, ThemeRoot } from '@lody/ui/theme';
 import {
   darkShadowTheme,
   darkSheenTheme,
@@ -64,6 +65,7 @@ export function SiteViewsPreviewScope({
     isDark ? productDarkPalette : productLightPalette,
     isDark ? darkShadowTheme : lightShadowTheme,
     isDark ? darkSheenTheme : lightSheenTheme,
+    ...componentPaletteThemes,
     scopedThemeColors,
     scopedThemeSpace,
     scopedConversationTheme
@@ -72,12 +74,14 @@ export function SiteViewsPreviewScope({
   return (
     <I18nextProvider i18n={i18n}>
       <SpinnerLabelContext value={loadingLabel}>
-        <div
-          className={cn('lody-app-preview', paletteProps.className, className)}
-          style={paletteProps.style}
-        >
-          {children}
-        </div>
+        <ThemeRoot mode={isDark ? 'dark' : 'light'}>
+          <div
+            className={cn('lody-app-preview not-prose', paletteProps.className, className)}
+            style={paletteProps.style}
+          >
+            {children}
+          </div>
+        </ThemeRoot>
       </SpinnerLabelContext>
     </I18nextProvider>
   );

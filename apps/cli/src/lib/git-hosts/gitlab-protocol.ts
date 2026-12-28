@@ -32,10 +32,94 @@ export type GitLabConnectionTestResult =
     }
   | {
       status: 'unreachable';
-      tlsError: boolean;
+      reason: 'tls-error' | 'not-gitlab';
+      error: string;
+    }
+  | {
+      status: 'unreachable';
+      reason: 'network-or-http';
       serverVersion?: string;
       error: string;
     };
+
+export type GitLabVersionProbeOutcome =
+  | { kind: 'gitlab-version'; serverVersion: string }
+  | { kind: 'gitlab-auth-required'; status: 401 | 403 }
+  | { kind: 'not-gitlab'; status: number }
+  | { kind: 'http-error'; status: number };
+
+const GITLAB_VERSION_RE = /^\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?$/;
+const GITLAB_API_AUTH_MESSAGE_RE = /^(?:401\s+unauthorized|403\s+forbidden)(?:\b|$)/i;
+
+function hasGitLabResponseHeaders(headers: Headers): boolean {
+  for (const [key, value] of headers.entries()) {
+    const lowerKey = key.toLowerCase();
+    if (lowerKey.startsWith('x-gitlab-')) return true;
+    if (lowerKey === 'set-cookie' && /\b_gitlab_session=/i.test(value)) return true;
+  }
+  return false;
+}
+
+function isNonGitLabErrorEnvelope(record: Record<string, unknown>): boolean {
+  return (
+    'errorCode' in record || 'errorMessage' in record || 'success' in record || 'errors' in record
+  );
+}
+
+/**
+ * Pure fingerprint classifier for `GET /api/v4/version`.
+ * Requires a real GitLab signature (semver JSON on 2xx, or GitLab headers /
+ * Grape `401 Unauthorized` / `403 Forbidden` JSON on 401/403) so non-GitLab
+ * servers returning HTML login pages or generic auth JSON are never misidentified
+ * as GitLab instances needing a PAT.
+ */
+export function classifyGitLabVersionResponse(input: {
+  status: number;
+  headers: Headers;
+  bodyText: string;
+}): GitLabVersionProbeOutcome {
+  const { status, headers, bodyText } = input;
+  const isHtml = (headers.get('content-type') ?? '').toLowerCase().includes('text/html');
+
+  if (status >= 200 && status < 300) {
+    if (isHtml) return { kind: 'not-gitlab', status };
+    try {
+      const parsed = JSON.parse(bodyText) as { version?: unknown } | null;
+      const version = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+      if (version && GITLAB_VERSION_RE.test(version)) {
+        return { kind: 'gitlab-version', serverVersion: version };
+      }
+    } catch {}
+    return { kind: 'not-gitlab', status };
+  }
+
+  if (status === 401 || status === 403) {
+    if (hasGitLabResponseHeaders(headers)) {
+      return { kind: 'gitlab-auth-required', status };
+    }
+    if (!isHtml && bodyText.trim()) {
+      try {
+        const parsed = JSON.parse(bodyText) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const record = parsed as Record<string, unknown>;
+          if (
+            !isNonGitLabErrorEnvelope(record) &&
+            typeof record.message === 'string' &&
+            GITLAB_API_AUTH_MESSAGE_RE.test(record.message.trim())
+          ) {
+            return { kind: 'gitlab-auth-required', status };
+          }
+        }
+      } catch {}
+    }
+    return { kind: 'not-gitlab', status };
+  }
+
+  if (status === 404 || status === 405 || status === 410) {
+    return { kind: 'not-gitlab', status };
+  }
+  return { kind: 'http-error', status };
+}
 
 const TLS_ERROR_CODES = new Set([
   'SELF_SIGNED_CERT_IN_CHAIN',
@@ -244,6 +328,11 @@ export function parseResetOrRetryAfterMs(headers: Headers, nowMs: number): numbe
     if (Number.isFinite(dateMs)) return dateMs + clockSkewMs;
   }
   return null;
+}
+
+export function parseNextPageHeader(headers: Headers, currentPage: number): number | undefined {
+  const nextPageRaw = Number(headers.get('x-next-page'));
+  return Number.isInteger(nextPageRaw) && nextPageRaw > currentPage ? nextPageRaw : undefined;
 }
 
 export function parseGitLabRateLimitHeaders(

@@ -36,7 +36,7 @@ Read parent rules and linked context.
   Registry, stacking-context (`desktopPanelShell`), and detached-window invariants live in
   [side-panel/AGENTS.md](side-panel/AGENTS.md).
 - Side Chat is a durable child Session (`childSessionPlacement: 'side-panel'`):
-  no top tab or sidebar row; rolls up into the parent row. Only tab close deletes it;
+  no top tab or sidebar row; rolls up into parent. Close sets `isTabClosed`, stops agent;
   mount lazily.
 - `SessionMeta.openedBySessionId` is presentation-only provenance: never
   `parentSessionId`, never rolled into the opener, never filtered out of the
@@ -49,9 +49,9 @@ Read parent rules and linked context.
 ## [Browser and Managed Preview](../../../../../.agents/docs/sessions-browser.md)
 
 - Managed Preview accepts only agent LOOPBACK; everything else uses public-browser capability without iframe/system-browser/CLI/gateway fallback.
-- Approval never authorizes LAN previews; `fromPageContent` refuses private LAN (address bar only).
+- Approval never authorizes LAN previews; `fromPage` refuses private LAN (address bar only).
 - Preload one bounded frame after live confirmation; require atomic moves, no polling, and safe cleanup after takeover.
-- Static HTML uses `srcdoc` (`useManagedPreviewFrame`) or consented `local-html-preview.tsx`; never render partial text, and destroy static frames with their tab.
+- Static HTML uses `srcdoc` (`useManagedPreviewFrame`) or `local-html-preview.tsx`; never render partial text, and destroy static frames with their tab.
 - `PublicBrowserSurface` uses `observeBlockingOverlay(..., { includeMenus: true })` so native `WebContentsView` never covers popovers or menus; external links use `openExternalUrl`.
 - Encrypted remote preview controls require the protected feature host and verified write role, never ordinary proofs, and disclose plaintext tunnel transit.
 - Preview comment writes go through `runtime.writer.mutatePreviewVisualComments`, never the store's `setState`.
@@ -73,6 +73,7 @@ Read parent rules and linked context.
   sessions), captures `useModalContainer()` for mobile Vaul drawers, and closes on runtime
   switch or unmount. `CurrentSessionRelationsChip` hides `Parent…` when `readOnly` is true.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
+- Read-only views preview pending `ask_question` prompts via `pending-permission-queue.tsx`, never `FloatingPermissionRequest`, `PermissionPrompt`, or `usePermissionResponse`.
 - Window-top history headers reuse the shared drag-region helper and exempt interactive controls, so workspace drag strips cannot cover their buttons.
 - Keep question drafts on navigation and IME Enter; show failures.
 - Markdown copy uses `buildConversationMarkdown`, not `buildReplayPromptFromHistory`:
@@ -80,10 +81,10 @@ Read parent rules and linked context.
   include the selected message regardless of ACP fork support.
 - Read ACP capabilities via `useResolvedMachineMeta()` and selectors via
   `useSessionAcpSelectorContext()`; never recompute options in the composer.
-- Rendering changes mostly belong in `../ai-gui/view.tsx`; conversation `VList`
-  is vertical-only; wide content owns its scroller.
-- Optimistic forks live in `optimisticForkRegistryAtom` (`use-optimistic-session-fork.ts`): wait on both `docReady` and `metaReady`, abort Send Gate on unmount, and mint fresh IDs on worktree-saga retries.
-- All quota surfaces (`SessionUsagePopover`, `AgentQuotaHoverCard`, Harness/Slash Hub rows) report unified `% used` copy, bar/ring fill, and strict `>` `QuotaTone` thresholds (`>75%` warning, `>90%` critical) via `lib/session-usage.ts` (`buildAgentQuotaDisplayWindows` never fabricates missing windows), never mixed remaining/left phrasing.
+- Rendering changes mostly belong in `../ai-gui/view.tsx`; the conversation
+  list is vertical-only; wide content owns its scroller.
+- Optimistic forks (`use-optimistic-session-fork.ts`) await `docReady` and `metaReady`, abort Send Gate on unmount, mint fresh IDs on worktree-saga retries, and retry sync errors without resending `session/fork`.
+- All quota surfaces (`SessionUsagePopover`, `AgentQuotaHoverCard`, Harness/Slash Hub rows) report unified `% used` copy, bar/ring fill, and strict `>` `QuotaTone` thresholds (`>75%` warning, `>90%` critical) via `lib/session-usage.ts` (`buildAgentQuotaDisplayWindows` never fabricates missing windows), never mixed remaining/left phrasing. Desktop strips show 5h/Weekly only with ample room or `<15%` remaining (`>85%` used); otherwise Context only.
 
 ## [Run config and Agent Roles](../../../../../.agents/docs/sessions-run-config.md)
 
@@ -111,10 +112,10 @@ Read parent rules and linked context.
 - Presence owns Working/Waiting UI, not `SessionMeta.status`, `lastRunningSeen`,
   or CLI dispatch pointers.
 - Only derived activity: dispatched-but-not-started; use durable turn time, stop at 30s.
-- No presence: queue behind unfinished turns; never relight Working.
+- Without presence, queue behind unfinished turns. Keep index-based Stop available. Never relight Working.
 - Busy composer without authoritative steer uses Queue.
-- Interrupt-and-send cancels with `{ interrupt: true }`, never the Stop identity:
-  Stop retains paused drafts; only explicit queue actions reissue them.
+- Offer Interrupt & Send (`interrupt: true`) for queue head or paused drafts regardless of Steer.
+  Preserve head ID. Reissue paused drafts only explicitly.
 - Uploads: [contract](../../../../../specs/composer-send-during-upload.md).
 
 ## [Composer info bar](../../../../../.agents/docs/sessions-info-bar.md)

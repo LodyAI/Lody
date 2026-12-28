@@ -23,7 +23,7 @@ import { createSessionBackend, type SessionBackendFactory } from '../src/session
 import { MessageHandler } from '../src/lib/message-handler';
 import { getDefaultLogger } from '../src/utils/logger';
 import { createTestCloudPort } from './test-cloud-port';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import type { SessionBackendContractFixtureFactory } from './session-backend-contract';
 
 export let nativeDirectory: string;
@@ -146,11 +146,11 @@ export async function nativeFixture(
 }
 
 export async function invalidateGoalIndex(sessionId: string): Promise<void> {
-  const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+  const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
   const client = new RoostNativeClient({
     dbPath: join(nativeDirectory, 'history.db'),
-    seed,
-    allowedOwners: [Identity.fromSeed(seed).owner()],
+    owner,
+    allowedOwners: [owner],
     maxQueuedRequests: 32,
     maxQueuedBytes: 8 * 1024 * 1024,
   });

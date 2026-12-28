@@ -7,7 +7,17 @@ export const ROOST_STREAM_LSCE_UPDATE_BATCH_KIND = 1;
 export const ROOST_STREAM_LSCE_PROVIDER_HEADER_BYTE = 3;
 export const ROOST_STREAM_LSCE_AAD_DOMAIN = 'loro-streams-crdt-payload-protection/v2\0';
 
-/** Hard plaintext content-v1 limit aligned with `@lody/e2ee-core` `MAX_CONTENT_BYTES`. */
+/**
+ * Version of the stored Roost download progress (explicit cursor and backward paging state).
+ *
+ * Bump it whenever the Roost SDK starts reading a new wire version: an SDK that does not know a
+ * frame drops it while the cursor moves on, so progress recorded by that SDK would hide the frame
+ * for good. Progress of another version is ignored and the stream is downloaded again once.
+ * Version 2 reads Roost wire v2.
+ */
+export const ROOST_STREAM_PROGRESS_VERSION = 2;
+
+/** Roost batch plaintext limit, matching `@loro-dev/streams-crdt`; content-v1 itself has no limit. */
 export const ROOST_STREAM_MAX_CONTENT_BYTES = 16 * 1024 * 1024;
 /** Fixed `content-v1` non-snapshot overhead (39B header + 24B nonce + 16B tag + 96B P-384 signature). */
 export const ROOST_STREAM_CONTENT_OVERHEAD_BYTES = 175;
@@ -19,8 +29,7 @@ export const ROOST_STREAM_MAX_SEAL_OVERHEAD_BYTES = 4096;
 /**
  * Writer plaintext batch cap (`encodeItems(items)` byte length) for `makeDurableStream`.
  * Reserving the 4 KiB seal-overhead budget keeps both the sealed LSCE v2 wire body
- * (`+190 B`) and device P-384 signing inputs strictly within the 16 MiB
- * host-admission and custody ceilings.
+ * (`+190 B`) and device P-384 signing inputs strictly within the 16 MiB batch limit.
  */
 export const ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES =
   ROOST_STREAM_MAX_CONTENT_BYTES - ROOST_STREAM_MAX_SEAL_OVERHEAD_BYTES;

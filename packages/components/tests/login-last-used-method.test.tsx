@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Provider, createStore } from 'jotai';
-import { frameData, frameSteps, MotionGlobalConfig } from 'framer-motion';
+import { frameData, frameSteps, hasReducedMotionListener, MotionGlobalConfig } from 'framer-motion';
 
 import { LoginPage } from '../src/components/login-page';
 import { AuthProvider } from '../src/providers/convex-provider';
@@ -102,6 +102,9 @@ describe('login page last-used method', () => {
 
   beforeEach(async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    // Motion caches the media query per worker, so an earlier file's matchMedia
+    // stub could leave reduced motion on. Make the next render read it again.
+    hasReducedMotionListener.current = false;
     await initI18n('en');
     window.localStorage.clear();
     window.sessionStorage.clear();

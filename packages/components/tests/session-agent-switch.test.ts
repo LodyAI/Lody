@@ -18,7 +18,13 @@ import {
 } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { agentConfigMetaCacheAtom, machineMetaCacheAtom } from '../src/atoms/doc-meta';
+import { buildAcpSelectorOptions } from '../src/components/shared/acp-selector-options';
 import { useSessionAgentSwitch } from '../src/hooks/use-session-agent-switch';
+import {
+  EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
+  resolveAcpSessionConfigSelection,
+} from '../src/lib/acp-session-config-selection';
+import { agentDefaultsCache } from '../src/lib/local-storage-cache';
 import {
   isLatestAssistantForkBlockedByAgentSwitch,
   resolveInFlightTurnAgentConfigId,
@@ -27,6 +33,7 @@ import {
 } from '../src/lib/conversation-view';
 import {
   resolveRunConfigAgentLock,
+  resolveSessionAgentSwitchPreferences,
   resolveSessionSwitchBaseAgentConfigId,
   resolveTurnInputAgentSwitchFields,
 } from '../src/lib/session-agent-switch';
@@ -224,7 +231,9 @@ describe('session-agent-switch frontend logic', () => {
       { id: 'agent-switched:u-2', role: 'system', timestamp: '2026-10-01T00:00:02Z' },
       { id: 'u-2', role: 'user', timestamp: '2026-10-01T00:00:03Z' },
     ];
-    expect(isLatestAssistantForkBlockedByAgentSwitch(makeIndexView(unhydratedSwitchRows))).toBe(true);
+    expect(isLatestAssistantForkBlockedByAgentSwitch(makeIndexView(unhydratedSwitchRows))).toBe(
+      true
+    );
 
     const hydratedNoticeView = makeIndexView(
       [
@@ -264,6 +273,197 @@ describe('session-agent-switch frontend logic', () => {
       false
     );
   });
+
+  it('applies target saved defaults on switch (avoiding Codex Auto review fallback) without carrying over source permissions', () => {
+    localStorage.clear();
+    try {
+      const machineId = 'machine-switch-defaults' as MachineId;
+      const agyId = 'cfg-agy' as AgentConfigId;
+      const codexId = 'cfg-codex' as AgentConfigId;
+      const sorbetId = 'cfg-sorbet' as AgentConfigId;
+      const claudeId = 'cfg-claude' as AgentConfigId;
+
+      const codexConfig: AgentConfigMeta = {
+        id: codexId,
+        name: 'Codex',
+        machineId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        sessionDefaults: { modeId: 'agent-full-access' },
+      };
+      const sorbetConfig: AgentConfigMeta = {
+        id: sorbetId,
+        name: 'Lody Agent',
+        machineId,
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        sessionDefaults: { configOptionValues: { permission_mode: 'agent-full-access' } },
+      };
+      const claudeConfig: AgentConfigMeta = {
+        id: claudeId,
+        name: 'Claude',
+        machineId,
+        cliType: 'builtin',
+        agentType: 'claude',
+      };
+      const agyConversation = {
+        agentConfigId: agyId,
+        cliType: 'builtin' as const,
+        agentType: 'antigravity',
+        modeId: 'auto',
+        modelId: 'gemini-3-pro',
+      };
+
+      // Synced Provider sessionDefaults must beat a lower device-cached mode while keeping remembered model.
+      agentDefaultsCache.set(codexId, { modeId: 'read-only', modelId: 'gpt-5.4' });
+
+      const codexPrefs = resolveSessionAgentSwitchPreferences({
+        isSwitchingAgent: true,
+        isEmptyConversation: false,
+        activeTarget: {
+          agentConfigId: codexId,
+          agentConfig: codexConfig,
+          cliType: 'builtin',
+          agentType: 'codex',
+        },
+        conversationConfig: agyConversation,
+      });
+      const selectorOptions = buildAcpSelectorOptions({
+        configId: codexId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        selectedModeId: codexPrefs.modeId,
+        selectedModelId: codexPrefs.modelId,
+        configOptionValues: codexPrefs.configOptionValues,
+      });
+      const resolvedCodex = resolveAcpSessionConfigSelection(
+        {
+          edits: EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
+          preferences: codexPrefs,
+          runtimePreferences: null,
+        },
+        selectorOptions,
+        { cliType: 'builtin', agentType: 'codex' }
+      );
+      expect(resolvedCodex.selectedModeId).toBe('agent-full-access');
+      expect(resolvedCodex.selectedModelId).toBe('gpt-5.4');
+
+      // Option-based permission defaults (Sorbet/Pi) are preserved on switch.
+      expect(
+        resolveSessionAgentSwitchPreferences({
+          isSwitchingAgent: true,
+          isEmptyConversation: false,
+          activeTarget: {
+            agentConfigId: sorbetId,
+            agentConfig: sorbetConfig,
+            cliType: 'builtin',
+            agentType: 'sorbet',
+          },
+          conversationConfig: agyConversation,
+        }).configOptionValues
+      ).toEqual({ permission_mode: 'agent-full-access' });
+
+      // A target with no saved defaults never inherits source agy permissions or model.
+      const claudePrefs = resolveSessionAgentSwitchPreferences({
+        isSwitchingAgent: true,
+        isEmptyConversation: false,
+        activeTarget: {
+          agentConfigId: claudeId,
+          agentConfig: claudeConfig,
+          cliType: 'builtin',
+          agentType: 'claude',
+        },
+        conversationConfig: agyConversation,
+      });
+      expect(claudePrefs.modeId).toBeUndefined();
+      expect(claudePrefs.modelId).toBeUndefined();
+
+      // Post-commit identity mismatch (not actively staged) also uses target saved defaults.
+      expect(
+        resolveSessionAgentSwitchPreferences({
+          isSwitchingAgent: false,
+          isEmptyConversation: false,
+          activeTarget: {
+            agentConfigId: codexId,
+            agentConfig: codexConfig,
+            cliType: 'builtin',
+            agentType: 'codex',
+          },
+          conversationConfig: agyConversation,
+        }).modeId
+      ).toBe('agent-full-access');
+    } finally {
+      localStorage.clear();
+    }
+  });
+
+  it('seeds target defaults only for empty conversations without turn config and never before hydration', () => {
+    localStorage.clear();
+    try {
+      const codexId = 'cfg-codex-empty' as AgentConfigId;
+      const codexTarget = {
+        agentConfigId: codexId,
+        agentConfig: {
+          id: codexId,
+          name: 'Codex',
+          machineId: 'machine-1' as MachineId,
+          cliType: 'builtin' as const,
+          agentType: 'codex',
+          sessionDefaults: { modeId: 'agent-full-access' },
+        },
+        cliType: 'builtin' as const,
+        agentType: 'codex',
+      };
+
+      // Empty conversation with no turn/queue config seeds from target defaults.
+      expect(
+        resolveSessionAgentSwitchPreferences({
+          isSwitchingAgent: false,
+          isEmptyConversation: true,
+          activeTarget: codexTarget,
+          conversationConfig: {},
+        }).modeId
+      ).toBe('agent-full-access');
+
+      // Empty conversation with a held/queued turn config keeps that turn's config.
+      expect(
+        resolveSessionAgentSwitchPreferences({
+          isSwitchingAgent: false,
+          isEmptyConversation: true,
+          activeTarget: codexTarget,
+          conversationConfig: { agentConfigId: codexId, modeId: 'read-only' },
+        }).modeId
+      ).toBe('read-only');
+
+      // Non-empty (or still-hydrating) session with {} must not inject start defaults prematurely.
+      expect(
+        resolveSessionAgentSwitchPreferences({
+          isSwitchingAgent: false,
+          isEmptyConversation: false,
+          activeTarget: codexTarget,
+          conversationConfig: {},
+        }).modeId
+      ).toBeUndefined();
+
+      // Non-empty session with matching turn config preserves it.
+      expect(
+        resolveSessionAgentSwitchPreferences({
+          isSwitchingAgent: false,
+          isEmptyConversation: false,
+          activeTarget: codexTarget,
+          conversationConfig: {
+            agentConfigId: codexId,
+            cliType: 'builtin',
+            agentType: 'codex',
+            modeId: 'agent',
+            modelId: 'gpt-5.4',
+          },
+        })
+      ).toEqual({ modeId: 'agent', modelId: 'gpt-5.4', configOptionValues: undefined });
+    } finally {
+      localStorage.clear();
+    }
+  });
 });
 
 describe('useSessionAgentSwitch hook', () => {
@@ -271,6 +471,7 @@ describe('useSessionAgentSwitch hook', () => {
   let root: Root;
 
   beforeEach(() => {
+    localStorage.clear();
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -279,6 +480,7 @@ describe('useSessionAgentSwitch hook', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    localStorage.clear();
   });
 
   it('compares AgentConfigMeta.id against baseAgentConfigId on re-selection, external commit, and legacy sessions', async () => {
@@ -353,9 +555,9 @@ describe('useSessionAgentSwitch hook', () => {
         sessionRuntimeConfig: runtimeConfig,
         sessionRuntimeAvailableCommands: commands,
         isEmptyConversation: false,
-        isChildSession: false,
+        allowEmptyAgentSelection: false,
         hasRuntime: true,
-        onUpdateEmptyChildAgent: () => {},
+        onUpdateEmptyAgent: () => {},
       });
       return null;
     }
@@ -475,5 +677,133 @@ describe('useSessionAgentSwitch hook', () => {
       cliType: 'builtin',
       agentType: 'codex',
     });
+  });
+
+  it('unlocks agent switching on empty Bot/reset conversations and locks archived empty sessions', async () => {
+    const machineId = 'machine-bot-1' as MachineId;
+    const sorbetId = 'cfg-sorbet' as AgentConfigId;
+    const piId = 'cfg-pi' as AgentConfigId;
+    const sorbetConfig: AgentConfigMeta = {
+      id: sorbetId,
+      name: 'Lody Agent',
+      machineId,
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      createdAt: '2026-10-01T00:00:00Z',
+    };
+    const piConfig: AgentConfigMeta = {
+      id: piId,
+      name: 'Pi',
+      machineId,
+      cliType: 'builtin',
+      agentType: 'pi',
+      createdAt: '2026-10-01T00:00:00Z',
+    };
+    const machineMeta: MachineMeta = {
+      id: machineId,
+      name: 'Dev Mac',
+      cliVersion: '0.124.0',
+      os: 'darwin',
+      sessions: [],
+      protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    };
+
+    const store = createStore();
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machineId)]: machineMeta });
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId(sorbetId)]: sorbetConfig,
+      [getAgentConfigRoomId(piId)]: piConfig,
+    });
+
+    type HookResult = ReturnType<typeof useSessionAgentSwitch>;
+    let latest!: HookResult;
+    const updatedConfigs: AgentConfigMeta[] = [];
+    let currentSession: Pick<
+      SessionMeta,
+      'id' | 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId' | 'isArchived'
+    > = {
+      id: 'bot-fresh-1' as SessionId,
+      machineId,
+      agentConfigId: sorbetId,
+      cliType: 'builtin',
+      agentType: 'sorbet',
+    };
+    let allowEmptyAgentSelection = true;
+
+    function Consumer() {
+      latest = useSessionAgentSwitch({
+        session: currentSession,
+        mq: [],
+        hasPendingConfig: false,
+        conversationConfig: {},
+        sessionRuntimeConfig: null,
+        isEmptyConversation: true,
+        allowEmptyAgentSelection,
+        hasRuntime: true,
+        onUpdateEmptyAgent: (config) => {
+          updatedConfigs.push(config);
+        },
+      });
+      return null;
+    }
+
+    const renderConsumer = async () => {
+      await act(async () => {
+        root.render(createElement(Provider, { store }, createElement(Consumer)));
+      });
+    };
+
+    await renderConsumer();
+
+    const emptyMode = latest.resolveComposerAgent().mode;
+    expect(emptyMode.kind).toBe('unlocked');
+    if (emptyMode.kind !== 'unlocked') throw new Error('expected unlocked mode');
+    expect(emptyMode.onSelectAgent).toBeTypeOf('function');
+    expect(
+      resolveRunConfigAgentLock({
+        agentLockMode: emptyMode.kind,
+        hasChangeHandler: emptyMode.onSelectAgent != null,
+        optionCount: 2,
+      })
+    ).toEqual({ agentLocked: false, presetLocked: false });
+
+    // Re-selecting the current agent on an empty conversation is a no-op.
+    await act(async () => {
+      emptyMode.onSelectAgent?.({
+        agentId: sorbetId,
+        cliType: 'builtin',
+        agentType: 'sorbet',
+      });
+    });
+    expect(updatedConfigs).toEqual([]);
+
+    // Selecting a different agent updates the empty session metadata directly without staging a handover.
+    await act(async () => {
+      emptyMode.onSelectAgent?.({
+        agentId: piId,
+        cliType: 'builtin',
+        agentType: 'pi',
+      });
+    });
+    expect(updatedConfigs).toHaveLength(1);
+    expect(updatedConfigs[0]).toMatchObject({
+      id: piId,
+      machineId,
+      cliType: 'builtin',
+      agentType: 'pi',
+    });
+    expect(latest.isSwitchingAgent).toBe(false);
+
+    // Archived empty sessions stay locked even when allowEmptyAgentSelection is true.
+    currentSession = { ...currentSession, isArchived: true };
+    await renderConsumer();
+    expect(latest.resolveComposerAgent().mode).toEqual({ kind: 'locked' });
+
+    // Non-Bot root sessions with allowEmptyAgentSelection=false stay read-only when empty.
+    currentSession = { ...currentSession, isArchived: false };
+    allowEmptyAgentSelection = false;
+    await renderConsumer();
+    const disabledEmptyMode = latest.resolveComposerAgent().mode;
+    expect(disabledEmptyMode).toEqual({ kind: 'unlocked', onSelectAgent: undefined });
   });
 });

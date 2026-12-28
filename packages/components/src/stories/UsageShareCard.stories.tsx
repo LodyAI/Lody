@@ -132,7 +132,7 @@ function cardPropsFor(
     modelSlices: computeUsageShareModelSlices(timeline, (id) => id, 'Other', metric),
     memberSlices: computeUsageShareMemberSlices(timeline, () => 'Unknown member', 'Other', metric),
     rangeLabel,
-    workspaceName: 'Loro',
+    workspaceName: 'Lody',
   };
 }
 
@@ -174,6 +174,7 @@ export const TeamPortrait: Story = {
     aspect: 'portrait',
     subject: 'team',
     theme: 'dark',
+    workspaceName: 'Acme Studio',
   },
 };
 

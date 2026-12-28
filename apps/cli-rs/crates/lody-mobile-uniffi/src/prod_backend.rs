@@ -21,7 +21,7 @@ use lody_core::{
     AuthAndAccessPort, ControlApiUrl, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
     NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerId,
     ServerProfile, SessionSharePublishRequest, SessionShareRecord, SessionSharingPort,
-    StreamsSyncUrl, StreamsTokenPort,
+    StreamsSyncUrl, StreamsTokenPort, WorkspaceVisibilityFacts, WorkspaceVisibilityPort,
 };
 use lody_ports::{
     ClockPort, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
@@ -229,6 +229,29 @@ impl MobileConvexControlBackend {
         guard.remove(&workspace_id.0);
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn seed_cached_attachment_token_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        token: String,
+    ) {
+        let future_ms = self
+            .inner
+            .clock
+            .now_epoch_ms()
+            .as_u64()
+            .saturating_add(600_000);
+        if let Ok(mut guard) = self.inner.attachment_tokens.write() {
+            guard.insert(
+                workspace_id.0.clone(),
+                CachedAttachmentToken {
+                    token,
+                    refresh_after_ms: future_ms,
+                },
+            );
+        }
+    }
 }
 
 impl LodyControlBackend for MobileConvexControlBackend {
@@ -283,6 +306,33 @@ impl LodyControlBackend for MobileConvexControlBackend {
             .profile
             .supports(PlatformCapability::Billing)
             .then_some(self as &dyn EntitlementControlPort)
+    }
+
+    fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
+        self.inner
+            .profile
+            .supports(PlatformCapability::CloudSync)
+            .then_some(self as &dyn WorkspaceVisibilityPort)
+    }
+}
+
+#[async_trait]
+impl WorkspaceVisibilityPort for MobileConvexControlBackend {
+    async fn fetch_workspace_visibility(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceVisibilityFacts> {
+        if self.inner.read_only_offline {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .workspace_visibility()
+                    .ok_or_else(|| PortError::capability_unavailable("workspace_visibility"))?;
+                port.fetch_workspace_visibility(workspace_id).await
+            })
+            .await
     }
 }
 
@@ -349,6 +399,30 @@ impl AuthAndAccessPort for MobileConvexControlBackend {
         Ok(parse_jwt_sub(&resolved).map(UserId))
     }
 
+    async fn fetch_ordinary_workspace_role(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        if self.inner.read_only_offline {
+            return Err(PortError::retryable("client is offline", None));
+        }
+        let (host_token, backend) = self.inner.live_better_auth_backend().await?;
+        let Some(host_token) = host_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !lody_backend::convex_auth::is_three_segment_jwt(t))
+        else {
+            return Ok(None);
+        };
+        backend
+            .fetch_ordinary_workspace_role_with_host_session(
+                &host_token,
+                workspace_id,
+                expected_user_id,
+            )
+            .await
+    }
+
     fn cached_user_id(&self) -> Option<UserId> {
         if let Some(ref uid) = self.inner.fallback_user_id {
             let trimmed = uid.0.trim();
@@ -405,6 +479,44 @@ impl StreamsTokenPort for MobileConvexControlBackend {
     }
 }
 
+fn parse_encrypted_content_token_reply(
+    response: &Value,
+    now_ms: u64,
+) -> PortResult<(StreamsSyncToken, Option<CachedAttachmentToken>)> {
+    lody_backend::loro_streams::validate_e2ee_content_bucket_value(response)?;
+    let invalid = || PortError::new(PortErrorKind::Forbidden, "invalid encrypted content grant");
+    let expires_in_secs = response["expiresIn"].as_u64();
+    let expires_at_epoch_ms = response["expiresAt"]
+        .as_u64()
+        .or_else(|| expires_in_secs.map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000))))
+        .ok_or_else(invalid)?;
+    let attachment_token = response["attachmentToken"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|att_tok| {
+            let lead_ms = if expires_in_secs.is_some_and(|s| s > 60) {
+                30_000
+            } else {
+                0
+            };
+            CachedAttachmentToken {
+                token: att_tok.to_string(),
+                refresh_after_ms: expires_at_epoch_ms.saturating_sub(lead_ms),
+            }
+        });
+    let sync_token = StreamsSyncToken {
+        token: response["token"].as_str().ok_or_else(invalid)?.to_owned(),
+        sync_url: response["gatewayBaseUrl"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .trim_end_matches('/')
+            .to_owned(),
+        expires_at_epoch_ms,
+    };
+    Ok((sync_token, attachment_token))
+}
+
 #[async_trait]
 impl E2eeControlPort for MobileConvexControlBackend {
     async fn mint_encrypted_content_token(
@@ -418,51 +530,19 @@ impl E2eeControlPort for MobileConvexControlBackend {
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeContentStreamsToken {
                 workspace_id: workspace_id.0.clone(),
                 credential: zeroize::Zeroizing::new(credential.to_string()),
+                rejected_token: None,
+                rpc_only: None,
             })
             .await?;
-        let invalid =
-            || PortError::new(PortErrorKind::Forbidden, "invalid encrypted content grant");
-        if response["bucketId"].as_str() != Some("lody-ec") {
-            return Err(invalid());
-        }
         let now_ms = self.inner.clock.now_epoch_ms().as_u64();
-        let expires_in_secs = response["expiresIn"].as_u64();
-        let expires_at_epoch_ms = response["expiresAt"]
-            .as_u64()
-            .or_else(|| {
-                expires_in_secs.map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)))
-            })
-            .ok_or_else(invalid)?;
-        if let Some(att_tok) = response["attachmentToken"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let (sync_token, attachment_token) =
+            parse_encrypted_content_token_reply(&response, now_ms)?;
+        if let Some(cached) = attachment_token
+            && let Ok(mut guard) = self.inner.attachment_tokens.write()
         {
-            let lead_ms = if expires_in_secs.is_some_and(|s| s > 60) {
-                30_000
-            } else {
-                0
-            };
-            let refresh_after_ms = expires_at_epoch_ms.saturating_sub(lead_ms);
-            if let Ok(mut guard) = self.inner.attachment_tokens.write() {
-                guard.insert(
-                    workspace_id.0.clone(),
-                    CachedAttachmentToken {
-                        token: att_tok.to_string(),
-                        refresh_after_ms,
-                    },
-                );
-            }
+            guard.insert(workspace_id.0.clone(), cached);
         }
-        Ok(StreamsSyncToken {
-            token: response["token"].as_str().ok_or_else(invalid)?.to_owned(),
-            sync_url: response["gatewayBaseUrl"]
-                .as_str()
-                .ok_or_else(invalid)?
-                .trim_end_matches('/')
-                .to_owned(),
-            expires_at_epoch_ms,
-        })
+        Ok(sync_token)
     }
 
     fn iroh_relays(&self) -> Option<&IrohRelaySet> {
@@ -628,42 +708,37 @@ impl E2eeCloudRpcPort for MobileConvexControlBackend {
     }
 }
 
-struct RuntimeDeviceCredentialResolver {
+fn runtime_device_credential_resolver(
     engine: Weak<LoroE2eeRuntimeEngine>,
-}
-
-#[async_trait]
-impl DeviceCredentialResolver for RuntimeDeviceCredentialResolver {
-    async fn resolve_device_credential(
-        &self,
-        workspace_id: &str,
-        genesis_hash: Option<&str>,
-    ) -> Result<SecretString, BackendError> {
-        let Some(engine) = self.engine.upgrade() else {
-            return Err(BackendError::Unauthorized(
-                "e2ee runtime engine is dropped".to_string(),
-            ));
-        };
-        let ws = WorkspaceId(workspace_id.to_string());
-        match engine
-            .resolve_active_device_credential_hex(&ws, genesis_hash)
-            .await
-        {
-            Ok(hex_cred) => Ok(SecretString::new(hex_cred.as_str())),
-            Err(err) => match err.kind {
-                PortErrorKind::NotFound | PortErrorKind::Unavailable => Err(BackendError::NotFound),
-                PortErrorKind::Unauthorized | PortErrorKind::Forbidden => {
-                    Err(BackendError::Unauthorized(err.message))
+) -> Arc<dyn DeviceCredentialResolver> {
+    Arc::new(lody_backend::e2ee_backend::FnDeviceCredentialResolver::new(
+        move |workspace_id: String, genesis_hash: Option<String>| {
+            let engine = Weak::clone(&engine);
+            async move {
+                let Some(engine) = engine.upgrade() else {
+                    return Err(BackendError::Unauthorized(
+                        "e2ee runtime engine is dropped".to_string(),
+                    ));
+                };
+                let ws = WorkspaceId(workspace_id);
+                match engine
+                    .resolve_active_device_credential_hex(&ws, genesis_hash.as_deref())
+                    .await
+                {
+                    Ok(hex_cred) => Ok(SecretString::new(hex_cred.as_str())),
+                    Err(err) => Err(
+                        lody_backend::e2ee_backend::device_credential_port_error_to_backend_error(
+                            err,
+                        ),
+                    ),
                 }
-                _ => Err(BackendError::Protocol(err.message)),
-            },
-        }
-    }
+            }
+        },
+    ))
 }
 
 /// Builds the production [`LoroE2eeRuntimeEngine`] wired to [`ConvexE2eeBackend`] with a
-/// dynamic host-session [`ConvexAuthProvider`] and [`RuntimeDeviceCredentialResolver`] injection.
-#[cfg(feature = "sqlite-store")]
+/// dynamic host-session [`ConvexAuthProvider`] and [`FnDeviceCredentialResolver`] injection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_production_e2ee_engine(
     repo_client: Arc<loro_repo_client::RepoClient>,
@@ -686,10 +761,7 @@ pub(crate) fn build_production_e2ee_engine(
         jwt_broker,
     ));
     Arc::new_cyclic(|weak_engine| {
-        let resolver: Arc<dyn DeviceCredentialResolver> =
-            Arc::new(RuntimeDeviceCredentialResolver {
-                engine: Weak::clone(weak_engine),
-            });
+        let resolver = runtime_device_credential_resolver(Weak::clone(weak_engine));
         let factory_clock = Arc::clone(&clock);
         let factory: BlindE2eeBackendFactory =
             Arc::new(move |ws_id: &WorkspaceId| {
@@ -734,7 +806,7 @@ pub(crate) fn build_production_e2ee_engine(
 /// Shares the no-redirect, no-retry HTTP client with native Streams.
 pub(crate) struct NativeReadControl {
     pub(crate) backend: Arc<MobileConvexControlBackend>,
-    pub(crate) http: Arc<crate::callbacks::MobileRpcHttp>,
+    pub(crate) http: Arc<lody_backend::ReqwestRpcStreamsHttp>,
 }
 
 #[async_trait]
@@ -759,7 +831,7 @@ impl lody_client::streams_remote_rpc::plain_reads::PlainReadControl for NativeRe
                     )
                 })?;
             post_convex_rpc(
-                &self.http.0,
+                self.http.client(),
                 url,
                 "machines:listSessionAccess",
                 &serde_json::json!({"workspaceId":workspace.0}),
@@ -795,7 +867,7 @@ impl lody_client::streams_remote_rpc::plain_reads::PlainReadControl for NativeRe
         url.set_path("/api/rpc/identity");
         let mut response = self
             .http
-            .0
+            .client()
             .post(url.as_str())
             .bearer_auth(login)
             .json(&serde_json::json!({
@@ -815,5 +887,56 @@ impl lody_client::streams_remote_rpc::plain_reads::PlainReadControl for NativeRe
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_encrypted_content_token_reply_enforces_lody_ec_bucket() {
+        let base_ok = json!({
+            "token": "streams-tok-1",
+            "bucketId": "lody-ec",
+            "gatewayBaseUrl": "https://streams.example/",
+            "expiresIn": 300,
+            "expiresAt": 1_760_000_300_000u64,
+            "attachmentToken": "att-tok-1"
+        });
+        let (sync_tok, att_tok) = parse_encrypted_content_token_reply(&base_ok, 1_760_000_000_000)
+            .expect("lody-ec must succeed");
+        assert_eq!(sync_tok.token, "streams-tok-1");
+        assert_eq!(sync_tok.sync_url, "https://streams.example");
+        assert_eq!(sync_tok.expires_at_epoch_ms, 1_760_000_300_000);
+        let att_tok = att_tok.expect("attachment token should be parsed");
+        assert_eq!(att_tok.token, "att-tok-1");
+        assert_eq!(att_tok.refresh_after_ms, 1_760_000_270_000);
+
+        let invalid_cases = vec![
+            ("legacy", json!("lody-e2ee-content")),
+            ("plaintext", json!("lody")),
+            ("empty", json!("")),
+            ("null", Value::Null),
+            ("number", json!(123)),
+        ];
+        for (case, bad_bucket) in invalid_cases {
+            let mut bad = base_ok.clone();
+            bad["bucketId"] = bad_bucket;
+            let err = parse_encrypted_content_token_reply(&bad, 1_760_000_000_000)
+                .err()
+                .expect("invalid bucketId must fail closed");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{case}");
+            assert_eq!(err.message, "invalid encrypted content bucket", "{case}");
+        }
+
+        let mut missing = base_ok;
+        missing.as_object_mut().unwrap().remove("bucketId");
+        let err = parse_encrypted_content_token_reply(&missing, 1_760_000_000_000)
+            .err()
+            .expect("missing bucketId must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "missing");
+        assert_eq!(err.message, "invalid encrypted content bucket", "missing");
     }
 }

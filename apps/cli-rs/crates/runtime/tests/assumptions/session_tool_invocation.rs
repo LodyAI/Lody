@@ -2,6 +2,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolve_session_tool_invocation_context_enforces_account_parity_across_modes() {
+    use crate::support::StaticBackend;
     use lody_app::{ApplicationService, PortErrorKind, SessionToolAccountBinding};
     use lody_ports::{
         BackendNetworkPolicy, BackendPort, BackendProfile, ControlPlanePort, MachineAccessCheck,
@@ -60,21 +61,6 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
         }
     }
 
-    struct StubBackend {
-        profile: BackendProfile,
-        cp: Arc<ToggleAuthControlPlane>,
-    }
-
-    impl BackendPort for StubBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            self.cp.as_ref()
-        }
-    }
-
     let build_with_backend =
         |machine_id: &str, acp_state: Arc<LiveAcpState>, backend: Option<Arc<dyn BackendPort>>| {
             let mid = MachineId(machine_id.to_string());
@@ -83,32 +69,20 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
             let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
             let runtime = DaemonRuntime::with_settling_timeout(
                 DaemonDependencies {
-                    machine_id: mid.clone(),
-                    identity: Arc::new(StaticMachineIdentity(mid)),
-                    default_cwd: PathBuf::from("."),
-                    shell_command: ("/bin/sh".to_string(), vec![]),
-                    agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                    terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                    storage_lease_mode: StorageLeaseMode::OnlineHost,
-                    storage_lease: None,
                     engine,
                     history: Arc::new(MemoryHistory::default()),
                     inbox: Arc::new(MemoryInbox::default()),
-                    projects: Arc::new(LocalNoopProjects),
-                    schedule_repo: Arc::new(UnavailableScheduleRepo),
-                    schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                    automation_store: Arc::new(UnavailableAutomationStore),
-                    automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                    pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                    github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+                    projects: Arc::new(crate::support::NoopProjects),
                     diff_store: Arc::new(RecordingDiff::default()),
-                    artifacts: Arc::new(LocalTestArtifacts(ManagedArtifactSource::Disabled)),
+                    artifacts: Arc::new(crate::support::NoopArtifacts(
+                        ManagedArtifactSource::Disabled,
+                    )),
                     acp: Arc::new(LiveTestAcpLauncher { state: acp_state }),
-                    pty: Arc::new(lody_ports::UnavailablePtyPort),
                     worktree: Arc::new(RecordingWorktree::default()),
                     backend,
                     clock: Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
                     ids: Arc::new(SequentialIdGenerator::default()),
+                    ..crate::support::noop_deps(mid.clone())
                 },
                 Duration::from_millis(50),
             )
@@ -120,7 +94,7 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
     let acp_conn = Arc::new(LiveAcpState::default());
     let authenticated = Arc::new(AtomicBool::new(true));
     let login_user = Arc::new(Mutex::new(Some("u-owner".to_string())));
-    let backend: Arc<dyn BackendPort> = Arc::new(StubBackend {
+    let backend: Arc<dyn BackendPort> = Arc::new(StaticBackend {
         profile: BackendProfile {
             profile_id: ProfileId("connected-test".to_string()),
             server_origin: "https://api.example.test".to_string(),
@@ -140,7 +114,7 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
             },
             network: BackendNetworkPolicy::default(),
         },
-        cp: Arc::new(ToggleAuthControlPlane {
+        control: Arc::new(ToggleAuthControlPlane {
             authenticated: Arc::clone(&authenticated),
             login_user: Arc::clone(&login_user),
         }),
@@ -168,6 +142,9 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "connected turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -269,7 +246,7 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
     authenticated.store(false, Ordering::SeqCst);
     assert_eq!(
         conn_rt
-            .resolve_session_tool_account_binding()
+            .resolve_session_tool_account_binding(&conn_ws)
             .expect("unauthenticated binding"),
         SessionToolAccountBinding::Unauthenticated
     );
@@ -288,7 +265,7 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
     *login_user.lock() = Some(switched_uid.0.clone());
     assert_eq!(
         conn_rt
-            .resolve_session_tool_account_binding()
+            .resolve_session_tool_account_binding(&conn_ws)
             .expect("switched binding"),
         SessionToolAccountBinding::Authenticated(switched_uid.clone())
     );
@@ -311,6 +288,9 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "switched turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -387,6 +367,9 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "local turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

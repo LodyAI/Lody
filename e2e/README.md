@@ -114,7 +114,9 @@ process/resource snapshots. It writes
 `artifacts/load/<round>/load-result.json`, `seed/boot.json`,
 `reopen/boot.json`, `reopen/runtime.json`, `reopen/heavy-session.png`, and a
 Playwright `reopen/trace.zip`. The default 24-session run is a bounded baseline;
-larger counts are opt-in and do not establish a performance threshold.
+larger counts are opt-in and do not establish a performance threshold. Concurrency, soak
+and fault-injection lanes do not exist
+([decision](../.agents/notes/implemented/testing/2026-09-19-heavy-desktop-load-acceptance.md)).
 
 ## PR journey selection
 
@@ -130,6 +132,11 @@ suite, so a missed name is caught at release, later and at higher cost.
 | --------------------------- | ----------------------------------------------------------------- |
 | `agent-provider-lifecycle`  | Agent Provider configuration add, edit, disable, delete           |
 | `agent-role`                | Agent Role execution target freezing                              |
+| `bot-collaboration-ui`      | Team Bots isolation and collaboration request approval/decline    |
+| `bot-dispatch-and-inbox`    | Bot MCP bubbles, decision cards, Global Inbox, threads, and tasks |
+| `bot-lifecycle`             | Bot beta flags, filter, settings, switching, and reset            |
+| `bot-memory`                | Bot Lody Memory SOUL.md edits, MCP write/search, and sharing      |
+| `bot-triggers-panel`        | Bot Schedule connector triggers and routine vs decision receipts  |
 | `conversation-context-copy` | Copying a Session's context as Markdown                           |
 | `desktop-windows` (P0)      | Multiple workspace windows                                        |
 | `lifecycle` (P0)            | Desktop resource lifecycle, large diffs and the side-panel Review |

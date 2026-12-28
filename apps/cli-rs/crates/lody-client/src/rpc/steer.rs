@@ -1,28 +1,19 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use lody_mobile_projection::{ControlTurnParams, ControlTurnResult, mq_item_matches_id};
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::{DocHandle, Namespace, ReadMode};
 use serde_json::{Map, Value, json};
 
-use super::roost_access::{assert_roost_write_allowed, is_roost_session};
-use super::roost_write::{
-    ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostUploadOutcome, RoostUserEntryInput,
-    atomic_write_and_seal_roost_turn, build_lody_message_envelope, build_roost_user_entry,
-    load_roost_writer_identity, normalize_roost_input_config, persist_roost_control_receipt,
-    remove_mq_item_doc_cas, resolve_promoted_mq_turn_identity, resolve_roost_e2ee_intent,
-    roost_binding_key_b64, sync_roost_upload_bounded,
-};
+use super::roost_write::resolve_promoted_mq_turn_identity;
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
     load_session_meta_fields_cas, now_epoch_ms, now_iso, read_session_doc_root, require_user_id,
     trimmed_str,
 };
-use crate::rooms::{DEFAULT_REMOTE_ID, session_doc_id, wire_value_from_json};
+use crate::rooms::{session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 
@@ -305,6 +296,174 @@ pub(super) async fn upsert_steer_turn_status_meta_cas(
     ))
 }
 
+fn interrupt_target<'a>(
+    root: &'a Value,
+    parsed: &ControlTurnParams,
+    current: Option<&str>,
+    machine: &str,
+) -> Result<(usize, &'a Value), &'static str> {
+    if parsed.turn_id.trim().is_empty() || current != Some(parsed.turn_id.trim()) {
+        return Err("stale_turn");
+    }
+    if machine.is_empty() || parsed.machine_id.trim() != machine {
+        return Err("machine_unavailable");
+    }
+    let id = parsed.message_id.as_deref().unwrap_or_default().trim();
+    let (index, item) = root["mq"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        // A positional fallback can name a different row after reordering.
+        .find(|(_, item)| {
+            !id.is_empty()
+                && (lody_mobile_projection::mq_item_turn_id(item) == Some(id)
+                    || item.get("$cid").and_then(Value::as_str) == Some(id))
+        })
+        .ok_or("message_not_queued")?;
+    if item["isEditing"] == true || (index != 0 && item["paused"] != true) {
+        return Err("message_not_first");
+    }
+    if !item["acpSessionConfig"].is_object()
+        || lody_mobile_projection::mq_item_turn_id(item).is_none()
+    {
+        return Err("invalid_queue");
+    }
+    Ok((index, item))
+}
+
+/// A forced follow-up stays in the queue. Only the daemon that owns the exact
+/// assistant may release it and promote the row. Never fall back to a guide.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn interrupt_queued_input(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+    sid: &SessionId,
+    doc: &DocHandle,
+    tx: super::TxId,
+    root: &Value,
+    meta: &BTreeMap<String, Value>,
+    parsed: &ControlTurnParams,
+    current: Option<&str>,
+) -> PortResult<ControlTurnResult> {
+    let refused = |reason: &str| ControlTurnResult::NotApplied {
+        reason: Some(reason.to_owned()),
+    };
+    let machine = trimmed_str(meta.get("machineId")).unwrap_or_default();
+    let (idx, item) = match interrupt_target(root, parsed, current, &machine) {
+        Ok(target) => target,
+        Err(reason) => return Ok(refused(reason)),
+    };
+    let now = now_epoch_ms(runtime);
+    let mut identity = resolve_promoted_mq_turn_identity(runtime, item, "", now).await?;
+    // An earlier resend can itself have been paused by a later Stop. Derive
+    // this attempt from the currently retired ID, as the native JS client does.
+    if item["paused"] == true
+        && let Some(retired) = lody_mobile_projection::mq_item_turn_id(item)
+    {
+        identity.turn_id = format!("queue-resend:{retired}");
+    }
+    let id = &identity.turn_id;
+    if root["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["id"] == *id)
+        || root["mq"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .any(|(i, row)| i != idx && mq_item_matches_id(row, i, id))
+    {
+        return Ok(refused("message_not_queued"));
+    }
+    let mut ops = Vec::new();
+    if item["paused"] == true {
+        // Stop tombstoned the old ID. Re-author and sign the resumed draft,
+        // atomically with the move, against the snapshot validated above.
+        let mut config = item["acpSessionConfig"].clone();
+        if let Some(fields) = config.as_object_mut() {
+            for key in [
+                "_lodyDeliveryKind",
+                "_lodySteerTarget",
+                "_lodySteerMode",
+                "e2eeIntent",
+            ] {
+                fields.remove(key);
+            }
+        }
+        let intent =
+            super::turns_helpers::sign_member_turn(runtime, ws, &machine, sid, id, &config).await?;
+        if super::turns_helpers::is_encrypted_workspace(runtime, ws) && intent.is_none() {
+            return Ok(refused("missing_intent"));
+        }
+        for (field, value) in [
+            ("userTurnId", json!(id)),
+            ("operationId", json!(format!("queue:{id}"))),
+            ("userId", json!(identity.user_id)),
+            ("timestamp", json!(identity.timestamp)),
+            ("acpSessionConfig", config),
+            ("paused", json!(false)),
+            ("e2eeIntent", json!(intent)),
+            ("author", Value::Null),
+            ("derivedFrom", Value::Null),
+            ("userName", Value::Null),
+        ] {
+            if !value.is_null() {
+                ops.push(json!({"op":"set", "path":["mq",idx,field],"value":value}));
+            } else if item.get(field).is_some() {
+                ops.push(json!({"op":"unset", "path":["mq",idx,field]}));
+            }
+        }
+        if idx > 0 {
+            ops.push(json!({"op":"move","from":["mq",idx],"to":["mq",0]}));
+        }
+    }
+    // A human queue created before receipts were supported may still need
+    // one to resume the Inbox. Never claim another user's or derived input.
+    if item["paused"] == true
+        || (root["humanInputReceipts"].get(id).is_none()
+            && item["derivedFrom"].is_null()
+            && item["author"]
+                .get("kind")
+                .is_none_or(|kind| kind == "human")
+            && item["userId"] == identity.user_id
+            && identity.user_id == require_user_id(runtime, None).await?)
+    {
+        push_map_entry_set_op(
+            &mut ops,
+            root,
+            "humanInputReceipts",
+            id,
+            json!({"userId": identity.user_id}),
+        );
+    }
+    if root["meta"]["queuePaused"] == true {
+        ops.push(json!({"op":"set","path":["meta","queuePaused"],"value":false}));
+    }
+    if !ops.is_empty() && apply_doc_patch_cas(doc, ops, tx).await?.is_err() {
+        return Ok(refused("queue_changed"));
+    }
+    super::turns_helpers::publish_send_meta_cas(runtime, ws, ns, sid, id, now, false).await?;
+    let cancel = best_effort_feature_rpc(
+        runtime,
+        ws,
+        &machine,
+        "session/cancel",
+        json!({"sessionId":sid.0,"turnId": parsed.turn_id.trim(),"pauseInbox":false}),
+    );
+    match tokio::time::timeout(std::time::Duration::from_secs(5), cancel).await {
+        Ok(Ok(reply))
+            if reply["success"] == true && reply.get("sessionId").is_none_or(|v| v == &sid.0) =>
+        {
+            Ok(ControlTurnResult::Applied)
+        }
+        _ => Ok(refused("steer_unconfirmed")),
+    }
+}
+
 /// Steers the queued input `messageId` into the running turn. Steering never cancels:
 /// only the daemon's `applied` answer removes the queued input, and every refusal or
 /// transport failure rolls back the provisional history write instead of claiming success.
@@ -312,7 +471,7 @@ pub(super) async fn upsert_steer_turn_status_meta_cas(
 pub(super) async fn steer_queued_input(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
-    ns: &Namespace,
+    _ns: &Namespace,
     sid: &SessionId,
     doc: &DocHandle,
     mode: ReadMode,
@@ -325,10 +484,6 @@ pub(super) async fn steer_queued_input(
     let not_applied = |reason: &str| ControlTurnResult::NotApplied {
         reason: Some(reason.to_string()),
     };
-    let is_roost = is_roost_session(meta_fields);
-    if is_roost {
-        assert_roost_write_allowed(runtime, ws, meta_fields, None).await?;
-    }
     let Some(message_id) = parsed
         .message_id
         .as_deref()
@@ -371,146 +526,6 @@ pub(super) async fn steer_queued_input(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let fallback_prompt = item.get("task").and_then(Value::as_str).unwrap_or("");
-
-    if is_roost {
-        let identity = resolve_promoted_mq_turn_identity(runtime, item, message_id, now_ms).await?;
-        let normalized_input_config =
-            normalize_roost_input_config(&rpc_input_config, fallback_prompt, meta_fields);
-        let e2ee_intent = resolve_roost_e2ee_intent(
-            runtime,
-            ws,
-            &machine_id,
-            sid,
-            &identity.turn_id,
-            &rpc_input_config,
-            &normalized_input_config,
-            identity.existing_intent,
-        )
-        .await?;
-        let (writer_seed_b64, _owner_hex) = load_roost_writer_identity(runtime).await?;
-        let receipt_doc = persist_roost_control_receipt(
-            doc,
-            mode,
-            &identity.turn_id,
-            &identity.user_id,
-            Some(expected_turn_id),
-        )
-        .await?;
-        // Human steer omits `derivedFrom` so member-signed entries pass TS/Rust E2EE verification.
-        let roost_entry = build_roost_user_entry(RoostUserEntryInput {
-            turn_id: &identity.turn_id,
-            user_id: &identity.user_id,
-            timestamp: &identity.timestamp,
-            input_config: &normalized_input_config,
-            fallback_prompt,
-            author: identity.author.as_ref(),
-            user_name: identity.user_name.as_deref(),
-            e2ee_intent: e2ee_intent.as_deref(),
-            derived_from: None,
-            background_task_id: item.get("backgroundTaskId").and_then(Value::as_str),
-            is_steer: true,
-            meta_fields,
-        });
-        let envelope = build_lody_message_envelope(&identity.turn_id, "primary", &roost_entry);
-        let key_b64 = roost_binding_key_b64("message", &identity.turn_id, "primary");
-        atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
-            .await?;
-
-        // Never delete `mq` before the daemon confirms ownership (`applied || recoveryOwned`),
-        // and never write daemon-owned `:meta` `steerTurnStatuses` from the client. Keeping `mq`
-        // intact on RPC unavailability, upload refusal, or non-`recoveryOwned` rejection prevents
-        // silent message loss because `atomic_write_and_seal_roost_turn` is idempotent on retries
-        // and later `manageMessageQueue(send)` / daemon drain promotes the turn via `:meta`.
-        session_coord.set_steer_receipt(
-            sid,
-            identity.turn_id.clone(),
-            expected_turn_id.to_string(),
-            "pending",
-        );
-        session_coord.set_doc_value_and_flush(sid, receipt_doc);
-
-        // Immediately dispatch `session/steer` RPC concurrently with bounded `[roost_room, doc_room]`
-        // upload push, without blocking the RPC on cloud upload ACK (`session-send-delivery.ts:708-744`).
-        let remote_configured = session_coord.is_remote_configured();
-        let rpc_fut = best_effort_feature_rpc(
-            runtime,
-            ws,
-            &machine_id,
-            "session/steer",
-            json!({
-                "sessionId": sid.0,
-                "expectedTurnId": expected_turn_id,
-                "userTurnId": identity.turn_id,
-                "userId": identity.user_id,
-                "timestamp": identity.timestamp,
-                "inputConfig": normalized_input_config,
-            }),
-        );
-        let upload_fut = sync_roost_upload_bounded(
-            runtime,
-            ns,
-            ws,
-            sid,
-            remote_configured,
-            ROOST_UPLOAD_ACK_TIMEOUT_MS,
-            false,
-        );
-        let (rpc_res, upload) = tokio::join!(rpc_fut, upload_fut);
-        let reply = match rpc_res {
-            Ok(reply) => reply,
-            Err(_) => {
-                session_coord.clear_steer_receipt(sid, &identity.turn_id);
-                drop(session_coord.refresh_session(sid, false, true).await);
-                if let RoostUploadOutcome::Terminal { reason }
-                | RoostUploadOutcome::WriteBlocked { reason, .. } = upload
-                {
-                    return Ok(not_applied(&reason));
-                }
-                return Ok(not_applied("rpc_unavailable"));
-            }
-        };
-        let applied = reply.get("applied").and_then(Value::as_bool) == Some(true);
-        let recovery_owned = reply.get("recoveryOwned").and_then(Value::as_bool) == Some(true);
-        if applied || recovery_owned {
-            let post_mq_doc = remove_mq_item_doc_cas(doc, mode, message_id, false).await?;
-            if applied {
-                session_coord.set_steer_receipt(
-                    sid,
-                    identity.turn_id.clone(),
-                    expected_turn_id.to_string(),
-                    "accepted",
-                );
-                session_coord.mark_rpc_delivered(sid, identity.turn_id);
-            } else {
-                session_coord.clear_steer_receipt(sid, &identity.turn_id);
-            }
-            session_coord.set_doc_value_and_flush(sid, post_mq_doc);
-            if remote_configured {
-                drop(
-                    tokio::time::timeout(
-                        Duration::from_millis(ROOST_UPLOAD_ACK_TIMEOUT_MS),
-                        ns.sync_rooms(
-                            vec![RoomKey::doc(session_doc_id(sid))],
-                            Some(DEFAULT_REMOTE_ID),
-                            false,
-                        ),
-                    )
-                    .await,
-                );
-            }
-            drop(session_coord.refresh_session(sid, false, true).await);
-            if applied {
-                return Ok(ControlTurnResult::Applied);
-            }
-        } else {
-            session_coord.clear_steer_receipt(sid, &identity.turn_id);
-            drop(session_coord.refresh_session(sid, false, true).await);
-        }
-        let reason = trimmed_str(reply.get("disposition"))
-            .or_else(|| trimmed_str(reply.get("error")))
-            .unwrap_or_else(|| "not_applied".to_string());
-        return Ok(not_applied(&reason));
-    }
 
     let user_row = build_steer_user_row(SteerUserRowInput {
         turn_id: message_id,
@@ -846,6 +861,45 @@ fn plan_rollback_steer_ops(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupt_only_targets_current_turn_and_head_or_paused_draft() {
+        let mut root = json!({"mq":[
+            {"userTurnId":"a","acpSessionConfig":{}},
+            {"userTurnId":"b","acpSessionConfig":{}}
+        ],"history":[{"id":"old","role":"assistant"},{"id":"current","role":"assistant"}]});
+        let mut args: ControlTurnParams = serde_json::from_value(json!({
+            "action":"steer","interrupt":true,"turnId":"current","sessionId":"s","machineId":"m","messageId":"a"
+        })).unwrap();
+        let current = |doc: &Value| {
+            super::super::turns_helpers::find_active_assistant_turn_id(
+                Some(doc),
+                &[],
+                &Default::default(),
+            )
+        };
+        assert_eq!(
+            interrupt_target(&root, &args, current(&root).as_deref(), "m")
+                .unwrap()
+                .0,
+            0
+        );
+        assert!(interrupt_target(&root, &args, Some("new"), "m").is_err());
+        assert!(interrupt_target(&root, &args, Some("current"), "other").is_err());
+        args.message_id = Some("b".into());
+        assert!(interrupt_target(&root, &args, Some("current"), "m").is_err());
+        root["mq"][1]["paused"] = json!(true);
+        assert_eq!(
+            interrupt_target(&root, &args, Some("current"), "m")
+                .unwrap()
+                .0,
+            1
+        );
+        root["mq"][1]["isEditing"] = json!(true);
+        assert!(interrupt_target(&root, &args, Some("current"), "m").is_err());
+        root["history"][1]["finished"] = json!(true);
+        assert_eq!(current(&root), None);
+    }
 
     #[test]
     fn queued_steer_user_row_matches_webview_history_schema() {

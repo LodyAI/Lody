@@ -1,33 +1,54 @@
 import type { ComponentType, ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { cn } from '@lody/views/lib/cn';
+import { themeColors } from '../../style/theme-colors.stylex';
 
 /**
- * Colors are theme-measured, not eyeballed — see the surface-ladder comment in
- * `session-tab-bar.tsx` (canvas → inactive → active) before touching these;
- * re-derive and measure against the actual theme tokens, don't guess.
+ * Active tab uses `@lody/ui`'s raised tray-key material (`trayRaised` +
+ * `sheen.raised` + `shadow.raised`), so it reads as brighter and lightly lifted
+ * above recessed `trayBackground` inactive tabs in both light and dark modes
+ * (never `--tab-active`/`--tab-inactive`, which collapse onto `--background` in
+ * dark themes). `borderWidth: 0` keeps `shadow.raised`'s top inset catchlight
+ * flush with the outer edge instead of pushing the padding-box inward by 1px.
  */
 export const tabPillStyles = stylex.create({
   active: {
-    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 8%, transparent)',
-    color: 'hsl(var(--tab-active-foreground))',
+    backgroundColor: colors.trayRaised,
+    backgroundImage: sheen.raised,
+    borderWidth: 0,
+    boxShadow: shadow.raised,
+    color: themeColors.tabActiveForeground,
+    transitionProperty: 'none',
   },
   inactive: {
     backgroundColor: {
-      default: 'color-mix(in oklab, hsl(var(--foreground)) 3.5%, transparent)',
+      default: colors.trayBackground,
       ':hover': {
         default: null,
-        '@media (hover: hover)': 'color-mix(in oklab, hsl(var(--foreground)) 6%, transparent)',
+        '@media (hover: hover)': 'color-mix(in oklab, hsl(var(--foreground)) 9%, transparent)',
       },
     },
+    backgroundImage: 'none',
+    borderWidth: 0,
+    boxShadow: 'none',
     color: {
-      default: 'hsl(var(--tab-inactive-foreground))',
+      default: themeColors.tabInactiveForeground,
       ':hover': {
         default: null,
-        '@media (hover: hover)': 'hsl(var(--tab-hover-foreground))',
+        '@media (hover: hover)': themeColors.tabHoverForeground,
       },
     },
+    transitionProperty: 'none',
+  },
+  solo: {
+    backgroundColor: 'transparent',
+    backgroundImage: 'none',
+    borderWidth: 0,
+    boxShadow: 'none',
+    color: themeColors.tabActiveForeground,
+    transitionProperty: 'none',
   },
 });
 
@@ -39,6 +60,8 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[1],
+    paddingBlock: '3px',
+    paddingInline: '1px',
   },
   pill: {
     display: 'flex',
@@ -47,16 +70,10 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     borderRadius: 'var(--radius-md)',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'transparent',
+    borderWidth: 0,
     paddingInline: space[3],
     fontSize: '0.9em',
     fontWeight: 500,
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
   icon: {
     width: '14px',

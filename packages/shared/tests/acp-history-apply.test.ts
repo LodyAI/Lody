@@ -40,6 +40,7 @@ import {
 import {
   MAX_STORED_TERMINAL_COMMAND_BYTES,
   MAX_STORED_TERMINAL_OUTPUT_BYTES,
+  applyMessageContentsBatch,
   applyNotificationOnHistory,
 } from '../src/acp/history-apply';
 import {
@@ -318,6 +319,82 @@ describe('acp history apply', () => {
         items: [{ type: 'text', text: 'Hello world' }],
       }),
     ]);
+  });
+
+  it('bounds live command previews without changing imported history or pruning a detailed retry', () => {
+    const command = `export FIRST=1; export SECOND=2 && rg ${'🍊中文'.repeat(60)} src/目录`;
+    const result = makeNotification({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'search',
+      _meta: { lody: { toolName: 'exec_command' } },
+      status: 'completed',
+      kind: 'execute',
+      title: command,
+      rawInput: { command },
+      rawOutput: { exit_code: 0, aggregated_output: 'matching lines' },
+    });
+    const offline = applyNotificationOnHistory([], [result]);
+    const detailed = structuredClone(offline[0]?.items);
+    expect(detailed).toMatchObject([
+      {
+        title: command,
+        content: [{ command }, { output: 'matching lines' }],
+      },
+    ]);
+    const live = { summarizeSuccessfulCommands: true };
+    const [row] = applyNotificationOnHistory([], [result], undefined, live);
+    const tool = (row?.items as MessageContent[])?.find((item) => item.type === 'tool_call');
+    expect(tool?.content).toBeUndefined();
+    const title = tool?.title ?? '';
+    expect(title).toMatch(/^… rg 🍊.* … .*src\/目录$/);
+    expect(new TextEncoder().encode(title).length).toBeLessThanOrEqual(128);
+    expect(new TextDecoder().decode(new TextEncoder().encode(title))).toBe(title);
+    const [retried] = applyNotificationOnHistory(offline, [result], undefined, live);
+    expect(retried?.items).toMatchObject(detailed ?? []);
+  });
+
+  it('keeps diagnostics, approvals and protocol extensions when summarizing successful commands', () => {
+    const command = { type: 'terminal_command', command: 'pnpm test' } as const;
+    const output = {
+      type: 'terminal_output',
+      output: 'diagnostic',
+      exitStatus: { exitCode: 0 },
+    } as const;
+    const annotatedCommand = { ...command, _meta: { provider: { revision: 1 } } };
+    const annotatedOutput = { ...output, exitStatus: { exitCode: 0, providerReason: 'recovered' } };
+    type ToolCall = Extract<MessageContent, { type: 'tool_call' }>;
+    const base: Omit<ToolCall, 'toolCallId'> = {
+      type: 'tool_call',
+      toolName: 'exec_command',
+      kind: 'execute',
+      status: 'completed',
+      title: command.command,
+      content: [command, output],
+    };
+    const changes: Partial<ToolCall>[] = [
+      { status: 'failed' },
+      { status: 'in_progress' },
+      { content: [command] },
+      { content: [output] },
+      { content: [command, { ...output, exitStatus: undefined }] },
+      { content: [command, { ...output, exitStatus: { exitCode: 1 } }] },
+      { content: [command, { ...output, exitStatus: { exitCode: 0, signal: 'SIGINT' } }] },
+      { content: [annotatedCommand, output] },
+      { content: [command, annotatedOutput] },
+      { content: [{ ...command, args: ['--run'] }, output] },
+      { content: [command, output, { type: 'diff', path: 'src/test.ts', newText: 'changed' }] },
+      { toolName: 'other' },
+      { title: 'Run project tests' },
+      { locations: [{ path: 'src/test.ts' }] },
+      { permissionRequest: { requestId: 'approve', options: [] } },
+    ];
+    const calls = changes.map((change, index) => ({
+      ...base,
+      toolCallId: String(index),
+      ...change,
+    }));
+    const [turn] = applyMessageContentsBatch([], calls, { summarizeSuccessfulCommands: true });
+    expect(turn?.items).toMatchObject(calls);
   });
 
   it('shares the terminal history budget across stdout and stderr', () => {
@@ -1589,5 +1666,50 @@ describe('acp history apply', () => {
       expect(getStoredSubagent(store, childActive)).toBeUndefined();
       expect(resolveEntityForkCursorId(store, childDone, 'm-child')).toBeUndefined();
     });
+  });
+
+  it('drops standalone whitespace-only thought chunks while preserving spaces inside active thoughts', () => {
+    const notifications = [
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: '\n' },
+      }),
+      makeNotification({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'bash-1',
+        kind: 'execute',
+        title: 'bash',
+        status: 'completed',
+      }),
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: '  \n\t ' },
+      }),
+      makeNotification({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'bash-2',
+        kind: 'execute',
+        title: 'bash',
+        status: 'completed',
+      }),
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'Let me' },
+      }),
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: ' ' },
+      }),
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'check' },
+      }),
+    ];
+
+    const history = replayInChunks(notifications, [1]);
+    expect(history).toHaveLength(1);
+    const items = history[0]?.items ?? [];
+    expect(items.map((item) => item.type)).toEqual(['tool_call', 'tool_call', 'thought']);
+    expect(items[2]).toEqual({ type: 'thought', text: 'Let me check' });
   });
 });

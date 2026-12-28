@@ -1,18 +1,39 @@
 import {
   DEFAULT_GITLAB_BASE_URL,
+  GitHubAuthError,
+  GitHubFileNotFoundError,
+  GitHubFileTooLargeError,
+  GitHubPermissionError,
   deriveGitHostInstanceId,
+  githubCompareCommits,
+  githubFetchCheckRuns,
+  githubFetchFileBytesAtCommit,
+  githubFetchPRIssueComments,
+  githubFetchPRReviewComments,
+  githubFetchPullRequestCommits,
+  githubFetchPullRequestDetails,
+  githubFetchPullRequestReviews,
+  githubFetchRepoPullRequests,
   normalizeGitHostBaseUrl,
   normalizeRepoPathSegments,
   normalizeUserGitHostUrl,
   type DiscoveredGitHostCandidate,
   type GitHostConnectionTestResult,
   type GitHostInstanceDescriptor,
+  type GitHostMrChangesPayload,
+  type GitHostMrDetailsPayload,
+  type GitHostMrFileContentPayload,
   type GitHostRepositorySummary,
+  type GitHubCheckRunsSummary,
+  type GitHubPullRequestCommit,
   type GitLabRepoRef,
   type MachineGitHostControlOperation,
   type MachineGitHostControlResult,
   type MachineGitHostSummary,
+  type RemotePullRequestSummary,
 } from '@lody/shared';
+import { runCommandTextLegacy } from '@lody/shared/node/process';
+import { toShared } from '@/platform/process-options';
 import { mapWithConcurrency } from '@/lib/bounded-concurrency';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -27,6 +48,7 @@ import {
   fetchGitLabMrChanges,
   fetchGitLabMrDetails,
   listGitLabBranches,
+  listGitLabMergeRequests,
   listGitLabProjects,
   performGitLabMrAction,
 } from './gitlab-mr-api';
@@ -41,6 +63,105 @@ import {
 
 type CachedProbe = GitLabConnectionTestResult & { checkedAtMs: number };
 
+const GH_TOKEN_CACHE_TTL_MS = 60_000;
+const GH_UNAVAILABLE_CACHE_TTL_MS = 5_000;
+
+export type GhTokenHarvestResult =
+  | { outcome: 'token'; token: string }
+  | { outcome: 'gh_missing' }
+  | { outcome: 'gh_not_authenticated' };
+
+async function defaultHarvestGitHubToken(): Promise<GhTokenHarvestResult> {
+  try {
+    const { stdout } = await runCommandTextLegacy(
+      {
+        command: 'gh',
+        args: ['auth', 'token', '--hostname', 'github.com'],
+        timeout: 5000,
+        check: 'exit-0',
+      },
+      toShared()
+    );
+    const token = stdout.trim();
+    return token ? { outcome: 'token', token } : { outcome: 'gh_not_authenticated' };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return { outcome: code === 'ENOENT' ? 'gh_missing' : 'gh_not_authenticated' };
+  }
+}
+
+function sanitizeSecretError(error: unknown, secretToken?: string | null): string {
+  const message = formatErrorMessage(error);
+  if (!secretToken) return message;
+  return message.split(secretToken).join('[REDACTED]');
+}
+
+function sanitizeHttpUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return trimmed.slice(0, 1024);
+  } catch {
+    return undefined;
+  }
+}
+
+function clampPullRequestSummary(pr: RemotePullRequestSummary): RemotePullRequestSummary {
+  const safeAvatarUrl = sanitizeHttpUrl(pr.authorAvatarUrl);
+  const { authorAvatarUrl: _ignored, ...rest } = pr;
+  return {
+    ...rest,
+    key: pr.key.slice(0, 1024),
+    url: pr.url.slice(0, 1024),
+    title: pr.title.slice(0, 1024),
+    ...(pr.authorLogin ? { authorLogin: pr.authorLogin.slice(0, 256) } : {}),
+    ...(safeAvatarUrl ? { authorAvatarUrl: safeAvatarUrl } : {}),
+    ...(pr.headRefName ? { headRefName: pr.headRefName.slice(0, 512) } : {}),
+    ...(pr.baseRefName ? { baseRefName: pr.baseRefName.slice(0, 512) } : {}),
+  };
+}
+
+function decodeGitHubFileUtf8(bytes: Uint8Array): string {
+  if (bytes.includes(0)) throw new Error('binary');
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error('binary');
+  }
+}
+
+function resolveLocalGitHubCompareRange(input: {
+  baseRef: string;
+  baseSha?: string;
+  headSha: string;
+  commits: readonly GitHubPullRequestCommit[];
+  selection:
+    | { type: 'all' }
+    | { type: 'commit'; sha: string }
+    | { type: 'range'; startSha: string; endSha: string };
+}): { from: string; to: string } {
+  const fallback = { from: input.baseSha || input.baseRef, to: input.headSha };
+  const { selection } = input;
+  if (selection.type === 'all') return fallback;
+  if (selection.type === 'commit') {
+    const commitSha = selection.sha;
+    const commit = input.commits.find((item) => item.sha === commitSha);
+    if (!commit) return fallback;
+    return { from: commit.parentSha || input.baseSha || input.baseRef, to: commit.sha };
+  }
+  const { startSha, endSha } = selection;
+  const start = input.commits.find((item) => item.sha === startSha);
+  const end = input.commits.find((item) => item.sha === endSha);
+  if (!start || !end) return fallback;
+  const startIndex = input.commits.indexOf(start);
+  const endIndex = input.commits.indexOf(end);
+  if (startIndex < 0 || endIndex < startIndex) return fallback;
+  return { from: start.parentSha || input.baseSha || input.baseRef, to: end.sha };
+}
+
 export type GitHostServiceDeps = {
   dataDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -49,10 +170,29 @@ export type GitHostServiceDeps = {
   store?: GitHostStoreDeps;
   discovery?: GitHostDiscoveryDeps;
   transport?: GitLabTransportDeps;
+  harvestGitHubToken?: () => Promise<GhTokenHarvestResult>;
+  fetchGitHubRepoPullRequests?: typeof githubFetchRepoPullRequests;
+  githubPrApi?: {
+    fetchPullRequestDetails?: typeof githubFetchPullRequestDetails;
+    fetchPRReviewComments?: typeof githubFetchPRReviewComments;
+    fetchPullRequestReviews?: typeof githubFetchPullRequestReviews;
+    fetchPRIssueComments?: typeof githubFetchPRIssueComments;
+    fetchCheckRuns?: typeof githubFetchCheckRuns;
+    fetchPullRequestCommits?: typeof githubFetchPullRequestCommits;
+    compareCommits?: typeof githubCompareCommits;
+    fetchFileBytesAtCommit?: typeof githubFetchFileBytesAtCommit;
+  };
 };
 
 export type MachineGitHostControlContext = {
   listLocalProjects?: () => Promise<LocalProjectDiscoveryHint[]>;
+  /**
+   * Required opt-in for `list-github-prs`: grants read-only access to the
+   * machine owner's local `gh` CLI credentials. Must ONLY be `true` on local
+   * IPC or verified E2EE machine-owner requests.
+   */
+  allowMachineOwnerGitHubCredentials?: boolean;
+  signal?: AbortSignal;
 };
 
 function toRpcTestResult(result: GitLabConnectionTestResult): GitHostConnectionTestResult {
@@ -65,10 +205,11 @@ function toRpcTestResult(result: GitLabConnectionTestResult): GitHostConnectionT
       graphqlSupported: result.graphqlSupported,
     };
   }
+  const serverVersion = 'serverVersion' in result ? result.serverVersion : undefined;
   return {
     ok: false,
     status: result.status,
-    ...(result.serverVersion ? { serverVersion: result.serverVersion } : {}),
+    ...(serverVersion ? { serverVersion } : {}),
     error: result.error,
   };
 }
@@ -107,11 +248,42 @@ export class GitHostService {
   private readonly env?: NodeJS.ProcessEnv;
   private readonly nowMs: () => number;
   private readonly probes = new Map<string, CachedProbe>();
+  private readonly harvestGitHubToken: () => Promise<GhTokenHarvestResult>;
+  private readonly fetchGitHubRepoPullRequests: typeof githubFetchRepoPullRequests;
+  private readonly githubPrApi: {
+    fetchPullRequestDetails: typeof githubFetchPullRequestDetails;
+    fetchPRReviewComments: typeof githubFetchPRReviewComments;
+    fetchPullRequestReviews: typeof githubFetchPullRequestReviews;
+    fetchPRIssueComments: typeof githubFetchPRIssueComments;
+    fetchCheckRuns: typeof githubFetchCheckRuns;
+    fetchPullRequestCommits: typeof githubFetchPullRequestCommits;
+    compareCommits: typeof githubCompareCommits;
+    fetchFileBytesAtCommit: typeof githubFetchFileBytesAtCommit;
+  };
+  private cachedGhHarvest: { result: GhTokenHarvestResult; expiresAtMs: number } | null = null;
+  private ghHarvestInFlight: Promise<GhTokenHarvestResult> | null = null;
 
   constructor(deps: GitHostServiceDeps = {}) {
     this.nowMs = deps.nowMs ?? (() => Date.now());
     this.env = deps.env;
     this.discoveryDeps = deps.discovery;
+    this.harvestGitHubToken = deps.harvestGitHubToken ?? defaultHarvestGitHubToken;
+    this.fetchGitHubRepoPullRequests =
+      deps.fetchGitHubRepoPullRequests ?? githubFetchRepoPullRequests;
+    this.githubPrApi = {
+      fetchPullRequestDetails:
+        deps.githubPrApi?.fetchPullRequestDetails ?? githubFetchPullRequestDetails,
+      fetchPRReviewComments: deps.githubPrApi?.fetchPRReviewComments ?? githubFetchPRReviewComments,
+      fetchPullRequestReviews:
+        deps.githubPrApi?.fetchPullRequestReviews ?? githubFetchPullRequestReviews,
+      fetchPRIssueComments: deps.githubPrApi?.fetchPRIssueComments ?? githubFetchPRIssueComments,
+      fetchCheckRuns: deps.githubPrApi?.fetchCheckRuns ?? githubFetchCheckRuns,
+      fetchPullRequestCommits:
+        deps.githubPrApi?.fetchPullRequestCommits ?? githubFetchPullRequestCommits,
+      compareCommits: deps.githubPrApi?.compareCommits ?? githubCompareCommits,
+      fetchFileBytesAtCommit:
+        deps.githubPrApi?.fetchFileBytesAtCommit ?? githubFetchFileBytesAtCommit,
+    };
     this.store = new GitHostStore({
       ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
       ...(deps.env ? { env: deps.env } : {}),
@@ -171,6 +343,7 @@ export class GitHostService {
 
   private toSummary(entry: StoredGitHostEntry): MachineGitHostSummary {
     const probe = this.probes.get(entry.config.id);
+    const serverVersion = probe && 'serverVersion' in probe ? probe.serverVersion : undefined;
     return {
       ...entry.config,
       source: entry.source,
@@ -179,7 +352,7 @@ export class GitHostService {
       ...(probe?.status === 'connected'
         ? { account: probe.account, graphqlSupported: probe.graphqlSupported }
         : {}),
-      ...(probe?.serverVersion ? { serverVersion: probe.serverVersion } : {}),
+      ...(serverVersion ? { serverVersion } : {}),
       ...(probe && probe.status !== 'connected' ? { lastError: probe.error } : {}),
       ...(probe?.checkedAtMs ? { checkedAtMs: probe.checkedAtMs } : {}),
     };
@@ -232,7 +405,7 @@ export class GitHostService {
     if (!baseUrl) {
       return {
         status: 'unreachable',
-        tlsError: false,
+        reason: 'network-or-http',
         error: `Invalid Git host URL: ${input.baseUrl}`,
       };
     }
@@ -398,6 +571,443 @@ export class GitHostService {
     return { repos: allRepos, ...(nextPage ? { nextPage } : {}) };
   }
 
+  private async resolveLocalGitHubToken(forceRefresh = false): Promise<GhTokenHarvestResult> {
+    const now = this.nowMs();
+    if (!forceRefresh && this.cachedGhHarvest && this.cachedGhHarvest.expiresAtMs > now) {
+      return this.cachedGhHarvest.result;
+    }
+    if (!forceRefresh && this.ghHarvestInFlight) {
+      return await this.ghHarvestInFlight;
+    }
+    const flight = this.harvestGitHubToken().then((result) => {
+      const ttlMs =
+        result.outcome === 'token' ? GH_TOKEN_CACHE_TTL_MS : GH_UNAVAILABLE_CACHE_TTL_MS;
+      this.cachedGhHarvest = {
+        result,
+        expiresAtMs: this.nowMs() + ttlMs,
+      };
+      return result;
+    });
+    this.ghHarvestInFlight = flight;
+    try {
+      return await flight;
+    } finally {
+      if (this.ghHarvestInFlight === flight) {
+        this.ghHarvestInFlight = null;
+      }
+    }
+  }
+
+  private invalidateLocalGitHubToken(token?: string): void {
+    if (
+      !token ||
+      (this.cachedGhHarvest?.result.outcome === 'token' &&
+        this.cachedGhHarvest.result.token === token)
+    ) {
+      this.cachedGhHarvest = null;
+    }
+  }
+
+  private async listGitHubPullRequestsWithLocalGh(
+    operation: Extract<MachineGitHostControlOperation, { action: 'list-github-prs' }>,
+    context?: MachineGitHostControlContext
+  ): Promise<MachineGitHostControlResult> {
+    if (context?.allowMachineOwnerGitHubCredentials !== true) {
+      return {
+        type: 'machine/git-host-control',
+        ok: false,
+        error: 'Verified machine owner required',
+      };
+    }
+
+    let harvest = await this.resolveLocalGitHubToken(false);
+    if (harvest.outcome !== 'token') {
+      return {
+        type: 'machine/git-host-control',
+        ok: true,
+        pullRequests: [],
+        pullRequestsUnavailableReason: harvest.outcome,
+      };
+    }
+
+    const fetchOptions = {
+      states: operation.states ?? ('open' as const),
+      limit: operation.limit ?? 50,
+      ...(context.signal ? { signal: context.signal } : {}),
+    };
+
+    const runOnce = async (token: string) =>
+      (await this.fetchGitHubRepoPullRequests(token, operation.repoFullName, fetchOptions))
+        .slice(0, 50)
+        .map(clampPullRequestSummary);
+
+    let activeToken = harvest.token;
+    try {
+      const pullRequests = await runOnce(activeToken);
+      return { type: 'machine/git-host-control', ok: true, pullRequests };
+    } catch (error) {
+      if (error instanceof GitHubAuthError) {
+        this.invalidateLocalGitHubToken(activeToken);
+        harvest = await this.resolveLocalGitHubToken(true);
+        if (harvest.outcome !== 'token') {
+          return {
+            type: 'machine/git-host-control',
+            ok: true,
+            pullRequests: [],
+            pullRequestsUnavailableReason: harvest.outcome,
+          };
+        }
+        activeToken = harvest.token;
+        try {
+          const pullRequests = await runOnce(activeToken);
+          return { type: 'machine/git-host-control', ok: true, pullRequests };
+        } catch (retryError) {
+          if (retryError instanceof GitHubAuthError) {
+            this.invalidateLocalGitHubToken(activeToken);
+            return {
+              type: 'machine/git-host-control',
+              ok: true,
+              pullRequests: [],
+              pullRequestsUnavailableReason: 'gh_not_authenticated',
+            };
+          }
+          if (retryError instanceof GitHubPermissionError) {
+            return {
+              type: 'machine/git-host-control',
+              ok: true,
+              pullRequests: [],
+              pullRequestsUnavailableReason: 'permission_denied',
+            };
+          }
+          return {
+            type: 'machine/git-host-control',
+            ok: false,
+            error: sanitizeSecretError(retryError, activeToken),
+          };
+        }
+      }
+      if (error instanceof GitHubPermissionError) {
+        return {
+          type: 'machine/git-host-control',
+          ok: true,
+          pullRequests: [],
+          pullRequestsUnavailableReason: 'permission_denied',
+        };
+      }
+      return {
+        type: 'machine/git-host-control',
+        ok: false,
+        error: sanitizeSecretError(error, activeToken),
+      };
+    }
+  }
+
+  private async runWithLocalGitHubToken<T>(
+    context: MachineGitHostControlContext | undefined,
+    run: (token: string) => Promise<T>,
+    onSuccess: (value: T) => MachineGitHostControlResult
+  ): Promise<MachineGitHostControlResult> {
+    if (context?.allowMachineOwnerGitHubCredentials !== true) {
+      return {
+        type: 'machine/git-host-control',
+        ok: false,
+        error: 'Verified machine owner required',
+      };
+    }
+
+    let harvest = await this.resolveLocalGitHubToken(false);
+    if (harvest.outcome !== 'token') {
+      return {
+        type: 'machine/git-host-control',
+        ok: true,
+        pullRequestsUnavailableReason: harvest.outcome,
+      };
+    }
+
+    const isGitHubDenied = (err: unknown): boolean =>
+      err instanceof GitHubPermissionError ||
+      (err instanceof Error && /\bGitHub API error: (403|404)\b/.test(err.message));
+
+    let activeToken = harvest.token;
+    try {
+      return onSuccess(await run(activeToken));
+    } catch (error) {
+      if (error instanceof GitHubAuthError) {
+        this.invalidateLocalGitHubToken(activeToken);
+        harvest = await this.resolveLocalGitHubToken(true);
+        if (harvest.outcome !== 'token') {
+          return {
+            type: 'machine/git-host-control',
+            ok: true,
+            pullRequestsUnavailableReason: harvest.outcome,
+          };
+        }
+        activeToken = harvest.token;
+        try {
+          return onSuccess(await run(activeToken));
+        } catch (retryError) {
+          if (retryError instanceof GitHubAuthError) {
+            this.invalidateLocalGitHubToken(activeToken);
+            return {
+              type: 'machine/git-host-control',
+              ok: true,
+              pullRequestsUnavailableReason: 'gh_not_authenticated',
+            };
+          }
+          if (isGitHubDenied(retryError)) {
+            return {
+              type: 'machine/git-host-control',
+              ok: true,
+              pullRequestsUnavailableReason: 'permission_denied',
+            };
+          }
+          return {
+            type: 'machine/git-host-control',
+            ok: false,
+            error: sanitizeSecretError(retryError, activeToken),
+          };
+        }
+      }
+      if (isGitHubDenied(error)) {
+        return {
+          type: 'machine/git-host-control',
+          ok: true,
+          pullRequestsUnavailableReason: 'permission_denied',
+        };
+      }
+      return {
+        type: 'machine/git-host-control',
+        ok: false,
+        error: sanitizeSecretError(error, activeToken),
+      };
+    }
+  }
+
+  private async getGitHubPullRequestDetailsWithLocalGh(
+    operation: Extract<MachineGitHostControlOperation, { action: 'github-pr-get-details' }>,
+    context?: MachineGitHostControlContext
+  ): Promise<MachineGitHostControlResult> {
+    const emptyCheckRuns: GitHubCheckRunsSummary = {
+      status: 'none',
+      conclusion: null,
+      total: 0,
+      runs: [],
+    };
+    return await this.runWithLocalGitHubToken(
+      context,
+      async (token): Promise<GitHostMrDetailsPayload> => {
+        const pullRequest = await this.githubPrApi.fetchPullRequestDetails(
+          token,
+          operation.repoFullName,
+          operation.prNumber
+        );
+        const [reviewThreads, reviews, issueComments, checkRuns] = await Promise.all([
+          this.githubPrApi
+            .fetchPRReviewComments(token, operation.repoFullName, operation.prNumber)
+            .catch((err) => {
+              if (err instanceof GitHubAuthError) throw err;
+              return [];
+            }),
+          this.githubPrApi
+            .fetchPullRequestReviews(token, operation.repoFullName, operation.prNumber)
+            .catch((err) => {
+              if (err instanceof GitHubAuthError) throw err;
+              return [];
+            }),
+          this.githubPrApi
+            .fetchPRIssueComments(token, operation.repoFullName, operation.prNumber)
+            .catch((err) => {
+              if (err instanceof GitHubAuthError) throw err;
+              return [];
+            }),
+          pullRequest.headSha
+            ? this.githubPrApi
+                .fetchCheckRuns(token, operation.repoFullName, pullRequest.headSha)
+                .catch((err) => {
+                  if (err instanceof GitHubAuthError) throw err;
+                  return emptyCheckRuns;
+                })
+            : Promise.resolve(emptyCheckRuns),
+        ]);
+        return {
+          pullRequest,
+          reviewThreads,
+          reviews,
+          issueComments,
+          checkRuns,
+        };
+      },
+      (mrDetails) => ({
+        type: 'machine/git-host-control',
+        ok: true,
+        mrDetails,
+      })
+    );
+  }
+
+  private async getGitHubPullRequestChangesWithLocalGh(
+    operation: Extract<MachineGitHostControlOperation, { action: 'github-pr-get-changes' }>,
+    context?: MachineGitHostControlContext
+  ): Promise<MachineGitHostControlResult> {
+    return await this.runWithLocalGitHubToken(
+      context,
+      async (token): Promise<GitHostMrChangesPayload> => {
+        const commits = await this.githubPrApi.fetchPullRequestCommits(
+          token,
+          operation.repoFullName,
+          operation.prNumber
+        );
+        const selection = operation.selection ?? { type: 'all' as const };
+        const range = resolveLocalGitHubCompareRange({
+          baseRef: operation.baseRef,
+          baseSha: operation.baseSha,
+          headSha: operation.headSha,
+          commits,
+          selection,
+        });
+        const comparison = await this.githubPrApi.compareCommits(
+          token,
+          operation.repoFullName,
+          range.from,
+          range.to
+        );
+        return {
+          commits,
+          files: comparison.files,
+          mergeBaseSha: comparison.mergeBaseSha,
+          headSha: range.to,
+        };
+      },
+      (mrChanges) => ({
+        type: 'machine/git-host-control',
+        ok: true,
+        mrChanges,
+      })
+    );
+  }
+
+  private async getGitHubFileContentWithLocalGh(
+    operation: Extract<MachineGitHostControlOperation, { action: 'github-pr-get-file-content' }>,
+    context?: MachineGitHostControlContext
+  ): Promise<MachineGitHostControlResult> {
+    return await this.runWithLocalGitHubToken(
+      context,
+      async (token): Promise<GitHostMrFileContentPayload> => {
+        try {
+          const [oldBytes, newBytes] = await Promise.all([
+            operation.status === 'added'
+              ? Promise.resolve(new Uint8Array())
+              : this.githubPrApi.fetchFileBytesAtCommit(
+                  token,
+                  operation.repoFullName,
+                  operation.previousPath ?? operation.path,
+                  operation.baseSha
+                ),
+            operation.status === 'removed'
+              ? Promise.resolve(new Uint8Array())
+              : this.githubPrApi.fetchFileBytesAtCommit(
+                  token,
+                  operation.repoFullName,
+                  operation.path,
+                  operation.headSha
+                ),
+          ]);
+          return {
+            status: 'ready',
+            oldText: decodeGitHubFileUtf8(oldBytes),
+            newText: decodeGitHubFileUtf8(newBytes),
+          };
+        } catch (caught) {
+          if (caught instanceof GitHubAuthError) throw caught;
+          const reason =
+            caught instanceof GitHubFileTooLargeError
+              ? 'large'
+              : caught instanceof GitHubFileNotFoundError
+                ? 'missing'
+                : caught instanceof Error && caught.message === 'binary'
+                  ? 'binary'
+                  : 'error';
+          return { status: 'unavailable', reason };
+        }
+      },
+      (mrFileContent) => ({
+        type: 'machine/git-host-control',
+        ok: true,
+        mrFileContent,
+      })
+    );
+  }
+
+  private async listGitLabMergeRequestsForOverview(
+    operation: Extract<MachineGitHostControlOperation, { action: 'list-gitlab-mrs' }>,
+    context?: MachineGitHostControlContext
+  ): Promise<MachineGitHostControlResult> {
+    const instance = this.resolveGitLabInstance(operation.remoteRepo.baseUrl);
+    if (!instance) {
+      return {
+        type: 'machine/git-host-control',
+        ok: false,
+        error: `Invalid GitLab host URL: ${operation.remoteRepo.baseUrl}`,
+      };
+    }
+    const credential = await this.store.resolveGitLabCredential(instance, this.transport, {
+      ...(context?.signal ? { signal: context.signal } : {}),
+    });
+    if (!credential) {
+      const configured = Boolean(this.store.findByBaseUrl('gitlab', instance.baseUrl));
+      return {
+        type: 'machine/git-host-control',
+        ok: true,
+        pullRequests: [],
+        pullRequestsUnavailableReason: configured
+          ? 'gitlab_unauthenticated'
+          : 'gitlab_unconfigured',
+      };
+    }
+
+    try {
+      const pullRequests = await listGitLabMergeRequests(this.transport, {
+        instance,
+        token: credential.token,
+        viewerUserId: credential.viewerUserId,
+        ...(context?.signal ? { signal: context.signal } : {}),
+        repoPath: operation.remoteRepo.repoPath,
+        states: operation.states,
+        limit: operation.limit,
+      });
+      return {
+        type: 'machine/git-host-control',
+        ok: true,
+        pullRequests: pullRequests.slice(0, 50).map(clampPullRequestSummary),
+      };
+    } catch (error) {
+      if (error instanceof GitLabHttpError) {
+        if (error.status === 401) {
+          this.store.invalidateCredential(instance.id, credential.token);
+          return {
+            type: 'machine/git-host-control',
+            ok: true,
+            pullRequests: [],
+            pullRequestsUnavailableReason: 'gitlab_unauthenticated',
+          };
+        }
+        if (error.status === 403 || error.status === 404) {
+          return {
+            type: 'machine/git-host-control',
+            ok: true,
+            pullRequests: [],
+            pullRequestsUnavailableReason: 'permission_denied',
+          };
+        }
+      }
+      return {
+        type: 'machine/git-host-control',
+        ok: false,
+        error: sanitizeSecretError(error, credential.token),
+      };
+    }
+  }
+
   async executeControlOperation(
     operation: MachineGitHostControlOperation,
     context?: MachineGitHostControlContext
@@ -533,6 +1143,21 @@ export class GitHostService {
             })
           );
           return { type: 'machine/git-host-control', ok: true, mrAction };
+        }
+        case 'list-github-prs': {
+          return await this.listGitHubPullRequestsWithLocalGh(operation, context);
+        }
+        case 'github-pr-get-details': {
+          return await this.getGitHubPullRequestDetailsWithLocalGh(operation, context);
+        }
+        case 'github-pr-get-changes': {
+          return await this.getGitHubPullRequestChangesWithLocalGh(operation, context);
+        }
+        case 'github-pr-get-file-content': {
+          return await this.getGitHubFileContentWithLocalGh(operation, context);
+        }
+        case 'list-gitlab-mrs': {
+          return await this.listGitLabMergeRequestsForOverview(operation, context);
         }
       }
     } catch (error) {

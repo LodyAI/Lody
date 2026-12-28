@@ -1,0 +1,96 @@
+---
+title: Slash Command Hub (/)
+description: Use the Desktop Slash Command Hub (/) to adjust run config mid-sentence, trigger conversation actions in English, Chinese, or Pinyin, insert Prompt Shortcuts, and invoke agent ACP commands.
+---
+
+# Slash Command Hub (/)
+
+Type `/` — or Chinese `、` — in the composer to open Lody's unified **Slash Command Hub**. From one keyboard-first menu you can switch models and Agent Roles mid-sentence, run any `⋯` conversation action, insert workspace Prompt Shortcuts, and trigger agent-provided ACP commands.
+
+<SlashCommandsPreview locale="en" />
+
+## How to open it
+
+- **In the composer:** Type `/` or `、` at the start of a line or after whitespace.
+- **Anywhere in the session:** Press `/` while focus is outside an editable input to focus the composer and open the hub immediately.
+- **Navigate & confirm:** Use `↑` / `↓` to highlight an entry, `Enter` to apply or open a scope, and `Escape` to close.
+
+## What the hub includes
+
+The hub brings together 21 built-in scopes, any dynamic ACP `config:<id>` controls advertised by the active runtime, direct root toggles (**Attach**, **Plan**, **Fast**, **Schedule**), and live search from root `/`.
+
+### 1. Run-config controls
+
+Adjust how the next turn runs without reaching for the mouse:
+
+| Scope | What it controls |
+| --- | --- |
+| `/model` | Switch the active model (e.g., `/model:opus`) |
+| `/role` | Apply an [Agent Role](/docs/agent-roles) preset or `@mention` one |
+| `/agent` | Switch the AI Provider / Agent Config for the session |
+| `/reasoning` | Change reasoning or thinking effort |
+| `/permission` | Change the session's permission mode |
+| `/mcp` | Enable or disable [MCP servers](/docs/mcp) for the session |
+| `/usage` | Inspect current subscription quota and usage status |
+| `/machine` | Switch the target [Machine](/docs/machines) |
+| `/project` | Pick or change the linked project or repository |
+| `/branch` | Pick or switch the session branch |
+| `config:<id>` | Dynamic ACP configuration options advertised by the active runtime |
+
+At root `/`, you also get direct one-step toggles for **Attach** (add files or images), **Plan** (toggle Plan mode), **Fast** (toggle Fast mode when supported), and **Schedule** ([schedule this message](/docs/scheduled-tasks)).
+
+<Callout type="idea" title="Keyboard power moves">
+- **Mid-sentence colon syntax:** Type `/model:opus` or `/role:reviewer` anywhere after whitespace — Lody applies the setting and strips the token cleanly from your prompt.
+- **Chain multiple changes (`⇧Enter`):** Press `Shift+Enter` on a selection to apply it and jump straight back to root `/` for the next adjustment.
+- **Mention instead of switch (`⌥Enter`):** Highlight an Agent Role under `/role` and press `Alt/Option+Enter` to insert an `@mention` instead of changing the session's active role.
+- **Multi-select MCP servers (`⌘Enter`):** Inside `/mcp`, toggle servers and press `Cmd/Ctrl+Enter` to confirm.
+- **Undo the last config change (`⌘Z`):** Immediately press `Cmd/Ctrl+Z` after a hub mutation to revert the previous run-config change.
+</Callout>
+
+### 2. All `⋯` Conversation Actions
+
+Every action in the session's `⋯` menu is searchable straight from root `/` — or scoped under `/session-actions`, `/status`, `/snooze`, `/fork`, `/automation`, `/share`, `/copy`, and `/open`.
+
+Search works in **English, Chinese, and Pinyin**:
+
+| Action | Example queries |
+| --- | --- |
+| Mark settled | `settle`, `wancheng`, `完成` |
+| Snooze for later | `snooze`, `shaohou`, `稍后` |
+| Fork session | `fork`, `fencha`, `分叉` |
+| Toggle Auto Delivery | `auto-delivery`, `zidongjiaofu`, `自动交付` |
+| Share, copy, open, archive, pin | `share`, `copy`, `open`, `archive`, `pin` |
+
+### 3. Prompt Shortcuts
+
+<SettingsSpotlightPreview locale="en" target="prompts" />
+
+[Prompt Shortcuts](/docs/prompt-shortcuts) (`/prompts`) are reusable workspace prompt templates managed in **Settings → Prompts**. Selecting one expands its editable body and embedded [`@mentions`, `$skills`, and `#issues`](/docs/mention) straight into the composer, filtered automatically by project, machine, and agent scope.
+
+### 4. Agent ACP commands
+
+When the composer is empty, `/commands` (and root `/` search) includes slash commands advertised by the active AI Provider over ACP — for example `/review`, `/compact`, or `/undo`, depending on the runtime and installed version.
+
+Because agent commands are cached per AI Provider on each machine, refresh the list after updating a CLI or changing its environment:
+
+- **In Lody:** Open **Settings → AI Providers**, locate the provider, and click refresh.
+- **From the CLI:** Run `lody agent-config refresh-capabilities <idOrName>` on the owning machine.
+
+See [AI Providers](/docs/ai-providers) and [CLI: Agents, MCP, Today & Automations](/docs/cli-automation) for details.
+
+## Next
+
+<Cards>
+  <Card href="/docs/prompt-shortcuts" title="Prompt Shortcuts">
+    Create scoped `/command` prompt templates with embedded `@file`, `@role`, `$skill`, and `#issue` mentions.
+  </Card>
+  <Card href="/docs/mention" title="Mentions (@ & $)">
+    Reference files, sessions, Agent Roles, Issues, PRs, and Skills inline.
+  </Card>
+  <Card href="/docs/keyboard-shortcuts" title="Keyboard Shortcuts">
+    Explore the full Command Palette, session navigation, and global shortcuts.
+  </Card>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Create reusable presets you can apply with /role or delegate with @role.
+  </Card>
+</Cards>

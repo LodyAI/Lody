@@ -28,7 +28,7 @@ Sending the first turn of a new mobile conversation with an `@session:<id>` refe
 
 ## Verification
 
-- iOS runtime & Outbox: `apps/mobile/ios/apps/ios/tests/native/mentions.test.mjs`, `apps/mobile/ios/apps/ios/tests/native/agent-roles.test.mjs`, `apps/mobile/ios/apps/ios/verification/kit/outbox/main.swift`.
+- iOS runtime: `apps/mobile/ios/apps/ios/tests/native/mentions.test.mjs`, `apps/mobile/ios/apps/ios/tests/native/agent-roles.test.mjs`.
 - Android mirrored runtime & unit suite: `apps/mobile/android/runtime/test/catalog-budget.test.mjs` and `:app:testDebugUnitTest`.
 - Limits: Exercised against deterministic synthetic Streams transports and host unit harnesses; live authenticated cloud bursts on physical devices were not re-run here.
 - Pull requests: [LodyAI/lody-ios#189](https://github.com/LodyAI/lody-ios/pull/189), [LodyAI/lody-android#63](https://github.com/LodyAI/lody-android/pull/63).

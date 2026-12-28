@@ -2,6 +2,8 @@ import { requireWorkspaceFeature } from '@/lib/workspace-feature';
 import {
   ScheduledMessageSchema,
   getServerNow,
+  scheduledMessagePrompt,
+  type McpServerId,
   type ScheduleDraft,
   type ScheduledMessage,
   type SessionId,
@@ -87,6 +89,38 @@ export async function prepareScheduledMessage(args: {
   });
 }
 
+/**
+ * A repeating send, as the prompt-only schedule that carries it. A complete
+ * message is consumed by its first dispatch, so it can never repeat; `null`
+ * means this content needs that complete form (attachments or references).
+ */
+export function repeatingMessageDraft(args: {
+  inputBlocks: readonly SessionInputBlock[];
+  attachments: readonly SessionAttachmentDraft[];
+  agent: ScheduleDraft['agent'];
+  message: Omit<ScheduledMessage, 'inputBlocks'>;
+}): Pick<ScheduleDraft, 'prompt' | 'agent' | 'mcpServerIds'> | null {
+  const textBlocks = args.inputBlocks.filter((block) => block.type === 'text');
+  if (args.attachments.length || textBlocks.length !== args.inputBlocks.length) return null;
+  const { mcpServerIds, agentRoleId, agentRoleRevision, agentRoleSnapshot, rolePromptPrefix } =
+    args.message;
+  return {
+    prompt: scheduledMessagePrompt({ inputBlocks: textBlocks }),
+    agent: agentRoleId
+      ? {
+          ...args.agent,
+          agentRole: {
+            id: agentRoleId,
+            ...(agentRoleRevision !== undefined ? { revision: agentRoleRevision } : {}),
+            ...(agentRoleSnapshot ? { snapshot: agentRoleSnapshot } : {}),
+            ...(rolePromptPrefix ? { promptPrefix: rolePromptPrefix } : {}),
+          },
+        }
+      : args.agent,
+    ...(mcpServerIds !== undefined ? { mcpServerIds: mcpServerIds as McpServerId[] } : {}),
+  };
+}
+
 /** Stable identity is supplied by the draft, including after an uncertain save. */
 export async function saveScheduledMessage(args: {
   runtime: WorkspaceRuntime;
@@ -99,8 +133,10 @@ export async function saveScheduledMessage(args: {
   now?: number;
 }) {
   const now = args.now ?? getServerNow();
-  if (args.draft.trigger.kind !== 'once' || Date.parse(args.draft.trigger.at) <= now)
-    throw new Error('SCHEDULE_TIME_PASSED');
+  const { trigger } = args.draft;
+  const firstSend =
+    trigger.kind === 'once' ? trigger.at : trigger.kind === 'interval' ? trigger.anchorAt : '';
+  if (!(Date.parse(firstSend) > now)) throw new Error('SCHEDULE_TIME_PASSED');
 
   // Boot-path module: keep `loro-mirror`/`loro-crdt` out of the initial
   // chunk; the repository loads on first use.

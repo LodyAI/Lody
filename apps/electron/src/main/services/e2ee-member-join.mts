@@ -83,13 +83,32 @@ const LegacyMemberOfferSchema = z
     token: z.string().regex(/^[0-9a-f]{64}$/)
   })
   .loose()
-type JoinRow = { offer: string; key_package: string | null; history: string | null }
+type JoinRow = {
+  offer: string
+  key_package: string | null
+  history: string | null
+  submitted: number
+  request_mac: string | null
+}
 /** Account-bootstrap-owned native journal. Every public request is saved before it can leave the host. */
 export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: DesktopE2eeCustody }) {
   const { db, custody } = input
   db.exec(
-    'CREATE TABLE IF NOT EXISTS member_joins(workspace_id TEXT PRIMARY KEY,offer TEXT NOT NULL,key_package TEXT,history TEXT); CREATE TABLE IF NOT EXISTS member_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL); CREATE TABLE IF NOT EXISTS member_join_upgrade_halts(workspace_id TEXT PRIMARY KEY,halted_at INTEGER NOT NULL)'
+    'CREATE TABLE IF NOT EXISTS member_joins(workspace_id TEXT PRIMARY KEY,offer TEXT NOT NULL,key_package TEXT,history TEXT,submitted INTEGER NOT NULL DEFAULT 1,request_mac TEXT); CREATE TABLE IF NOT EXISTS member_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL); CREATE TABLE IF NOT EXISTS member_join_upgrade_halts(workspace_id TEXT PRIMARY KEY,halted_at INTEGER NOT NULL)'
   )
+  const columns = new Set(
+    (
+      db.prepare('PRAGMA table_info(member_joins)').all() as Array<{
+        name: string
+      }>
+    ).map((column) => column.name)
+  )
+  if (!columns.has('submitted')) {
+    db.exec('ALTER TABLE member_joins ADD COLUMN submitted INTEGER NOT NULL DEFAULT 1')
+  }
+  if (!columns.has('request_mac')) {
+    db.exec('ALTER TABLE member_joins ADD COLUMN request_mac TEXT')
+  }
   const rowFor = (id: string) =>
     db.prepare('SELECT * FROM member_joins WHERE workspace_id=?').get(id) as JoinRow | undefined
   const checkpointRowFor = (id: string) =>
@@ -108,11 +127,19 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       const value: unknown = JSON.parse(row.offer)
       const current = MemberOfferSchema.safeParse(value)
       if (current.success)
-        return { offer: current.data, keyPackageHex: row.key_package, legacy: false as const }
+        return {
+          offer: current.data,
+          keyPackageHex: row.key_package,
+          ...(row.request_mac ? { requestMac: row.request_mac } : {}),
+          submitted: row.submitted !== 0,
+          legacy: false as const
+        }
       LegacyMemberOfferSchema.parse(value)
       return {
         offer: value as E2eeMemberOffer,
         keyPackageHex: row.key_package,
+        ...(row.request_mac ? { requestMac: row.request_mac } : {}),
+        submitted: row.submitted !== 0,
         legacy: true as const
       }
     })
@@ -186,6 +213,18 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
         if (!isAccepted(workspaceId, row) || !row?.key_package) return null
         return hex(decodeMemberKeyPackage(row.key_package).request.requestId.toBytes())
       }),
+    markSubmitted: (workspaceId: string, keyPackageHex: string) =>
+      sql(() => {
+        db.prepare(
+          'UPDATE member_joins SET submitted=1 WHERE workspace_id=? AND key_package=?'
+        ).run(workspaceId, keyPackageHex)
+      }),
+    recordRequestMac: (workspaceId: string, keyPackageHex: string, requestMac: string) =>
+      sql(() => {
+        db.prepare(
+          'UPDATE member_joins SET request_mac=? WHERE workspace_id=? AND key_package=? AND request_mac IS NULL'
+        ).run(requestMac, workspaceId, keyPackageHex)
+      }),
     prepare: Effect.fnUntraced(function* (source: E2eeMemberOffer, userId: Bytes.UserId) {
       const parsed = yield* sql(() => MemberOfferSchema.parse(source))
       const genesisRecordHex = parsed.genesisRecordHex
@@ -206,10 +245,9 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       const row = yield* sql(() => {
         const old = rowFor(offer.workspaceId)
         if (old && old.offer !== encoded) throw fail('conflict')
-        db.prepare('INSERT OR IGNORE INTO member_joins(workspace_id,offer) VALUES(?,?)').run(
-          offer.workspaceId,
-          encoded
-        )
+        db.prepare(
+          'INSERT OR IGNORE INTO member_joins(workspace_id,offer,submitted) VALUES(?,?,0)'
+        ).run(offer.workspaceId, encoded)
         return rowFor(offer.workspaceId)!
       })
       if (row.key_package) return { offer, keyPackageHex: row.key_package }

@@ -77,8 +77,10 @@ pub fn init_telemetry(config: TelemetryConfig) -> TelemetryGuard {
                     config.retention_ms,
                 );
                 // Fail-open non-blocking lossy writer prevents log bursts from stalling async RPC paths.
-                let (non_blocking, guard) =
-                    NonBlockingBuilder::default().lossy(true).finish(writer);
+                let (non_blocking, guard) = NonBlockingBuilder::default()
+                    .buffered_lines_limit(8192)
+                    .lossy(true)
+                    .finish(writer);
                 let layer = DailyJsonlLogLayer::new(non_blocking, Arc::clone(&clock))
                     .with_filter(jsonl_filter);
                 (Some(layer), Some(guard))
@@ -93,8 +95,10 @@ pub fn init_telemetry(config: TelemetryConfig) -> TelemetryGuard {
                     config.max_file_bytes,
                     config.retention_ms,
                 );
-                let (non_blocking, guard) =
-                    NonBlockingBuilder::default().lossy(true).finish(writer);
+                let (non_blocking, guard) = NonBlockingBuilder::default()
+                    .buffered_lines_limit(8192)
+                    .lossy(true)
+                    .finish(writer);
                 let layer = DailyTextLogLayer::new(non_blocking, Arc::clone(&clock))
                     .with_filter(text_filter);
                 (Some(layer), Some(guard))

@@ -11,6 +11,8 @@ import {
   isAcpFastModeConfigId,
   isAcpNormalSpeedAlias,
   isAcpThoughtLevelConfigOption,
+  isModelScopedSessionDefaultConfigId,
+  isPerModelControlConfigId,
   getAcpCapabilityCacheKey,
   getAcpCapabilityCacheEntryAuthority,
   getBuiltinDefaultModeId,
@@ -71,6 +73,11 @@ export const CODEX_COLLABORATION_MODE_DEFAULT_VALUE = ACP_COLLABORATION_MODE_DEF
 export const CODEX_COLLABORATION_MODE_PLAN_VALUE = ACP_COLLABORATION_MODE_PLAN_VALUE;
 export const CONFIG_OPTION_ON_VALUE = ACP_CONFIG_OPTION_ON_VALUE;
 export const CONFIG_OPTION_OFF_VALUE = ACP_CONFIG_OPTION_OFF_VALUE;
+
+export const isModelConfigOptionSelector = (
+  selector: AcpConfigOptionSelector
+): selector is AcpSelectConfigOptionSelector =>
+  selector.category === 'model' && selector.type === 'select';
 
 export const isOnOffSelectSelector = (selector: AcpSelectConfigOptionSelector): boolean => {
   const values = new Set(selector.options.map((option) => option.value));
@@ -221,6 +228,13 @@ export const togglePlanModeSelectorValue = (
  */
 export const isThoughtLevelSelector = (selector: AcpConfigOptionSelector): boolean =>
   isAcpThoughtLevelConfigOption({ id: selector.configId, category: selector.category });
+
+export const isPerModelSelector = (selector: AcpConfigOptionSelector): boolean =>
+  isThoughtLevelSelector(selector) ||
+  isFastModeSelector(selector) ||
+  isSpeedTierSelector(selector) ||
+  isPerModelControlConfigId(selector.configId) ||
+  isModelScopedSessionDefaultConfigId(selector.configId);
 
 export type AcpSelectorOptions = {
   capabilityAuthority: AcpCapabilityAuthority;
@@ -450,8 +464,7 @@ const formatModelSelectOptions = (
     if (desc && opt.name.includes('/')) {
       const displayName = stripRecommended(desc);
       const duplicate = (displayNameCounts.get(displayName) ?? 0) > 1;
-      const providerLabel =
-        opt.group?.trim() || formatSorbetProviderBrand(opt.name.split('/')[0]);
+      const providerLabel = opt.group?.trim() || formatSorbetProviderBrand(opt.name.split('/')[0]);
       return {
         value: opt.value,
         label: duplicate && providerLabel ? `${displayName} (${providerLabel})` : displayName,
@@ -869,9 +882,11 @@ const resolveDefaultModeId = (
 };
 
 /**
- * Builds ACP selector options without i18n translation.
- * Use this for non-React contexts or when you need raw config values.
- * For React components, prefer useAcpSelectorOptions hook instead.
+ * Builds ACP selector options without i18n translation: labels are the
+ * agent's text or Lody's English defaults. Use this for non-React contexts or
+ * when you need raw config values. Anything displayed goes through
+ * `localizeAcpSelectorOptions` (`lib/acp-selector-i18n.ts`), which the
+ * useAcpSelectorOptions hook applies.
  */
 export const buildAcpSelectorOptions = (target?: AcpSelectorTarget): AcpSelectorOptions => {
   const resolved = resolveConfigOptionsForSelectedModel(target);
@@ -958,3 +973,66 @@ const buildNormalizedSelectors = (
       selectedModelId: target ? resolveSelectedModelId(resolved.configOptions, target) : undefined,
     }
   );
+
+/**
+ * Appends already-selected Role model values that are absent from the
+ * authoritative catalog so pickers and dispatch keep the Role attached without
+ * mutating Stage-1 catalog checks (editor warnings and non-Role fallbacks).
+ */
+export const withPreservedUnlistedModelOptions = (
+  options: Pick<AcpSelectorOptions, 'modelOptions' | 'configOptionSelectors'>,
+  target: Pick<AcpSelectorTarget, 'agentType' | 'selectedModelId' | 'configOptionValues'> & {
+    synthesizeDedicatedModel?: boolean;
+    preserveUnlistedPerModelValues?: boolean;
+  }
+): Pick<AcpSelectorOptions, 'modelOptions' | 'configOptionSelectors'> => {
+  let modelOptions = options.modelOptions;
+  if (
+    target.selectedModelId &&
+    (modelOptions.length > 0 || target.synthesizeDedicatedModel) &&
+    !modelOptions.some((option) => option.value === target.selectedModelId)
+  ) {
+    modelOptions = [
+      ...modelOptions,
+      {
+        value: target.selectedModelId,
+        label: formatModelLabel(target.selectedModelId, target),
+        description: undefined,
+      },
+    ];
+  }
+  let selectorsChanged = false;
+  const nextSelectors = options.configOptionSelectors.map((selector) => {
+    if (selector.type !== 'select') return selector;
+    const isModel = isModelConfigOptionSelector(selector);
+    const preservePerModel =
+      !isModel && target.preserveUnlistedPerModelValues === true && isPerModelSelector(selector);
+    if (!isModel && !preservePerModel) return selector;
+    const value = target.configOptionValues?.[selector.configId];
+    if (
+      typeof value !== 'string' ||
+      !value ||
+      selector.options.some((option) => option.value === value)
+    ) {
+      return selector;
+    }
+    selectorsChanged = true;
+    const label = isModel
+      ? formatModelLabel(value, target)
+      : isThoughtLevelSelector(selector)
+        ? formatThoughtLevelLabel(value, value)
+        : value;
+    return {
+      ...selector,
+      options: [...selector.options, { value, label, description: undefined }],
+    };
+  });
+  const configOptionSelectors = selectorsChanged ? nextSelectors : options.configOptionSelectors;
+  if (
+    modelOptions === options.modelOptions &&
+    configOptionSelectors === options.configOptionSelectors
+  ) {
+    return options;
+  }
+  return { modelOptions, configOptionSelectors };
+};

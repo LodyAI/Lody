@@ -47,7 +47,7 @@ navigation, in 16px boxes. Every page header that offers to show a hidden sideba
 Cuida's source and Apache-2.0 license are retained beside the icon component.
 
 The Add folder and view controls use Lucide `FolderPlus` and `SlidersHorizontal`
-with 16px boxes and a 1.5 stroke width. Section-header actions both use the `mini`
+with 16px boxes and a 1.5 stroke width. Section-header actions use the `mini`
 ghost Button: 24px square, 6px corner radius, and shared colors and hover treatment.
 The filter accepts `triggerSize` so callers use the Button size contract rather than
 overriding its dimensions with CSS.
@@ -71,7 +71,7 @@ navigation must still return to the precise creating Tab.
 Updated organize mode is a flat mixed-recency list; Status uses the same rows
 split into status groups. Unlike Workspace mode, neither includes per-repository
 collapse/reorder groups, project headers with rename/remove, per-group new-session
-buttons, or GitHub Worktrees / Local Projects section headers. Users who need
+buttons, or Repositories / Local Projects section headers. Users who need
 that structure select Workspace through the sidebar filter popover;
 `sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
 actions remain available in every mode: rename, pin, archive, copy URL, copy
@@ -92,16 +92,34 @@ carry it, and the Workspace branch/time line collapses entirely when the
 branch switch is off. In the Project (Workspace) view a third switch, `Hide
 Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default), renders only
 while that view is active: on, a project is listed only while it has Session
-rows after pinned-tree separation and opener placement, and an emptied machine
+rows after per-conversation section placement and opener placement, and an emptied machine
 section is hidden unless it still holds a multi-repository project with
 conversations; off, every registered project under each machine stays listed.
 The selection lives in `selectVisibleLocalProjectSections`
 (`lib/project-group-placement.ts`); multi-repository projects that run anywhere
 sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says. Under `Actions`, `Mark all as read`
+conversations, whatever the switch says. A machine with no registered folder still
+gets a section when repository conversations run on it (a Cloud Machine usually
+does), listing those repositories under its name; `partitionRepoSessionsByMachine`
+files each opener tree by the machine its top row runs on. A machine that has
+registered folders keeps its repository conversations in the shared repository
+section, so the switch never moves a conversation between sections. Under
+`Actions`, `Mark all as read`
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+
+On desktop, hovering a section header or focusing its **…** button reveals the
+section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same
+receipts, restricted to the section after filtering and before collapse or preview
+limits. Project, repository and pin section menus keep their existing actions.
+Each organize mode ends with Later (when non-empty) and Settled (even at zero). The hover shortcut is Settle on active rows and Archive in Settled. Partition conversations before building each section’s tree.
+
+In every organize mode, **Settled → Archive** targets manageable conversations in
+that section, either all or those settled strictly more than 30 or 7 days ago.
+The archive path checks each conversation's current settlement and Tab activity
+again before writing. Independently opened conversations qualify separately.
+
 A new or unset branch preference
 starts off; a previously saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
 GitHub owner marks keep their original colors at a fixed
@@ -120,24 +138,14 @@ Mobile workspace creation and deletion use the Vaul-backed
 slotted-child styles keep precedence. The sheet still owns validation, pending
 state and keyboard handling.
 
-In the Project (Workspace) view the Details group adds a third switch, `Hide
-Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default). On, a project
-is listed only while it has Session rows after pinned-tree separation and opener
-placement, and an emptied machine section is hidden unless it still holds a
-multi-repository project with conversations; off, every registered project under
-each machine stays listed. The
-selection lives in `selectVisibleLocalProjectSections`
-(`lib/project-group-placement.ts`). Multi-repository projects that run anywhere
-sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says.
-
 Status organize mode lists the same rows as Updated below the Pinned area, in the
 Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sidebar-status-view.md).
 The shared Status view in `packages/shared/src/status-view/` decides each row's tier,
 order and opened-by nesting and plans every Status and pin-section write;
 `buildSidebarUpdatedBuckets` renders the layout's tiers in layout order for both the
-renderer and keyboard navigation (Workspace and Updated end with the layout's Settled
-tier as one collapsed section; `lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
+renderer and keyboard navigation (Workspace and Updated extract snoozed rows into a
+collapsed Later section when non-empty ahead of the collapsed Settled section;
+`lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
 mounted while empty as a drop target, only Settled folds behind Show all, and tier
 collapse and Show all share Updated's persisted per-bucket maps. Members who cannot
 write shared state (an encrypted workspace's Guest, a read-only membership) are not
@@ -183,7 +191,9 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   documentation, GitHub repository, community, GitHub Issues feedback, and bug-report menu.
   Desktop Help opens to the right of its button with bottom edges aligned; mobile Help opens upward.
   Archive is a direct
-  button and becomes the return action while open. Desktop controls are 28px and use
+  button and becomes the return action while open. On desktop, a downloaded update
+  replaces Help via `footerLeadingAction` with the persistent blue restart button
+  (even after dismissing the floating banner); mobile always keeps Help. Desktop controls are 28px and use
   the navigation rows' ink and fills (`sidebarSurface.iconButton`, shared with the
   header's icon buttons); mobile actions retain their touch targets. See the
   [footer Spec](../../../../specs/sidebar-footer.md).
@@ -240,9 +250,11 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   keeps its sandbox intact. It is not an isolation boundary for hostile scripts.
   Manual link activation is recorded without opening external software; these
   states cover UI, not OS handoff.
-- Desktop update prompt: `sidebar-update-banner.tsx` and
-  `update-changelog-dialog.tsx`, driven by the pure selectors in
-  `lib/electron-update-banner.ts`.
+- Desktop update prompt: `sidebar-update-banner.tsx` owns
+  `SidebarUpdateBanner`, `SidebarUpdateReadyButton`, and
+  `useSidebarDesktopUpdate` alongside `update-changelog-dialog.tsx`, driven by
+  the discriminated-union selectors in `lib/electron-update-banner.ts` and the
+  shared `useElectronUpdater` room in `hooks/use-electron-updater-state.ts`.
 - Desktop safe areas: `web-workspace-layout.tsx` and
   `getWebWorkspaceLayoutRootClassName`. The iPad native shell renders the desktop
   layout (`detectAppDeviceClass()` is `tablet`, viewport >= 768) with
@@ -253,8 +265,6 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   The root helper defaults to the page surface; the main workspace explicitly
   selects `surface: 'sidebar'`, choosing one background in the same StyleX
   composition. Settings and existing default callers keep the page surface.
-  Its retained `h-svh` hook also serves the old-browser fallback and Electron devbar;
-  it is not an unused utility.
   The persistent
   [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
   checks the real composer fixtures, local inset readers, natural keyboard-padding

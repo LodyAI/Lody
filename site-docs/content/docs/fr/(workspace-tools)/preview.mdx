@@ -1,0 +1,98 @@
+---
+title: Aperçu Navigateur et Simulateur
+description: Prévisualisez des serveurs de développement web locaux, annotez des éléments d'interface directement vers le chat, importez des cookies de navigateur et diffusez des sessions interactives iOS Simulator et Android Emulator dans Lody.
+---
+
+# Aperçu Navigateur et Simulateur
+
+Inspectez des applications web et des builds mobiles natifs juste à côté de votre conversation et de vos diffs. Lody fournit un **Aperçu Navigateur** intégré pour les serveurs de développement web ainsi que des aperçus interactifs en direct pour **iOS Simulator** et **Android Emulator** — y compris en vue scindée côte à côte et en fenêtres flottantes.
+
+## Aperçu Navigateur
+
+<SessionActionSpotlightPreview locale="fr" target="browser" />
+
+Ouvrez le panneau d'aperçu en cliquant sur le bouton **Navigateur** juste au-dessus du compositeur, ou demandez à un agent de démarrer votre serveur de développement et de le déclarer via `lody_report_preview_candidate` :
+
+```text
+Start the Vite dev server and report it for Browser Preview.
+```
+
+Sur la même machine de bureau, Lody se connecte directement à votre serveur de développement local — déclarer une adresse candidate ne crée **aucun** lien public.
+
+<BrowserPreview locale="fr" />
+
+### Contrôles de la barre d'outils
+
+La barre d'outils de l'Aperçu Navigateur vous donne un contrôle direct sur la navigation, l'authentification, les annotations, le partage et le cycle de vie du serveur :
+
+| Contrôle | Effet |
+| --- | --- |
+| **Précédent / Suivant / Recharger** | Navigation standard de page dans l'aperçu intégré. |
+| **Barre d'URL modifiable et badge de statut** | Saisissez ou modifiez des routes directement et visualisez l'état de connexion en direct (local, tunnel ou déconnecté). |
+| **Indicateur `Aperçu actif / Échap`** | Indique que le focus clavier est capturé par l'aperçu ; appuyez sur `Échap` pour rendre le focus aux raccourcis Lody. |
+| **Ouvrir dans le navigateur par défaut** | Ouvre l'URL courante dans votre navigateur système lorsque vous avez besoin des DevTools complets ou d'extensions navigateur. |
+| **Connexion navigateur et cookies** | Ouvrez **Connexion navigateur et cookies → Réutiliser la session du navigateur** pour importer les cookies de votre navigateur local pour les applications authentifiées. Les sessions persistent entre les rechargements ; sur ordinateur, utilisez **Effacer les cookies et données** pour réinitialiser le stockage de l'aperçu. |
+| **Annoter la page** | Disponible sur les pages locales et privées : cliquez sur n'importe quel élément UI, rédigez un commentaire et envoyez la référence ancrée directement dans le compositeur du chat. |
+| **Partager l'aperçu** | Ouvre un aperçu distant via Quick Tunnel afin que vos coéquipiers ou votre téléphone puissent consulter l'application en cours d'exécution (se ferme automatiquement après **1 heure d'inactivité**). |
+| **Fermer l'aperçu uniquement** / **Fermer l'aperçu et arrêter le serveur** | Détache le panneau d'aperçu tout en laissant le serveur actif, ou ferme l'aperçu et arrête simultanément le processus du serveur de développement. |
+
+<Callout type="warn" title="Les aperçus distants et partagés circulent en clair">
+Lorsque vous ouvrez un aperçu à distance ou cliquez sur **Partager l'aperçu**, le trafic transite par Quick Tunnel en clair. Gardez les pages locales sensibles sur des aperçus locaux sur la même machine.
+</Callout>
+
+## Aperçu iOS Simulator et Android Emulator
+
+Diffusez et manipulez des applications mobiles natives exécutées sur votre machine directement dans Lody.
+
+<Tabs items={['iOS Simulator', 'Android Emulator']}>
+<Tab value="iOS Simulator">
+
+### Prérequis
+
+- Mac Apple Silicon exécutant **macOS 15 ou plus récent**
+- **Xcode** avec un runtime **iOS Simulator** installé
+
+### Contrôles interactifs
+
+- **Gestes directs :** toucher, glisser et pincer directement dans le flux vidéo en direct.
+- **Boutons matériels et navigation :** Accueil, Sélecteur d'apps, Verrouiller, Pivoter, Volume, bouton Action et Secouer.
+- **Texte et liens profonds :** saisie clavier, **Saisir du texte** et **Ouvrir une URL** directement dans le simulateur.
+- **Apparence et habillage :** basculez entre mode **Clair / Sombre** et affichez ou masquez le **Cadre d'appareil**.
+- **Captures d'écran :** **Joignez** une capture du simulateur directement à votre brouillon de chat ou **Enregistrez-la** sur disque.
+- **Options d'arrêt :** choisissez **Arrêter l'aperçu uniquement** pour laisser le simulateur démarré, ou éteignez le simulateur en fermant l'aperçu.
+
+</Tab>
+<Tab value="Android Emulator">
+
+### Prérequis
+
+- **Android SDK** avec un **AVD** configuré
+- **ADB** local sur loopback écoutant sur le port `5037`
+
+### Diffusion et contrôles interactifs
+
+- **Flux WebCodecs H.264** avec trois niveaux de qualité au choix : **Économie de données**, **Équilibré** et **Net**.
+- **Navigation et saisie :** Retour, Accueil, Sélecteur d'apps, Pivoter, saisie de **texte Unicode**, bascule d'apparence **Clair / Sombre** et **Capture d'écran** en un clic.
+- **Gestion d'énergie en inactivité :** arrête automatiquement la capture d'écran active après **30 secondes** d'inactivité pour économiser le CPU et la bande passante.
+
+</Tab>
+</Tabs>
+
+### Vues scindées côte à côte, fenêtres flottantes et contrôle MCP
+
+- **Dispositions multi-appareils :** Ouvrez plusieurs instances d'aperçu côte à côte (par exemple un iOS Simulator à côté d'un Android Emulator ou d'un Aperçu Navigateur) ou détachez n'importe quel aperçu dans sa propre fenêtre flottante.
+- **Contrôle MCP par l'agent :** Les agents peuvent lister les simulateurs disponibles, démarrer ou inspecter un aperçu et l'arrêter à l'aide de l'outil MCP intégré `lody_simulator_preview`. La compilation et l'installation du binaire restent des étapes shell/build habituelles, et `platform: "ios"` est disponible sur les hôtes macOS.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/diff-viewer" title="Visionneuse de diffs et commentaires de ligne">
+    Relisez vos modifications de code à côté de l'aperçu en direct et renvoyez vos retours de ligne à l'agent.
+  </Card>
+  <Card href="/fr/docs/file-attachments" title="Fichiers et pièces jointes image">
+    Joignez des captures d'écran ou demandez à l'agent de renvoyer des rendus directement dans le chat.
+  </Card>
+  <Card href="/fr/docs/genui" title="GenUI et sorties visuelles">
+    Affichez des graphiques interactifs, frises chronologiques, maquettes et diagrammes Mermaid dans les réponses.
+  </Card>
+</Cards>

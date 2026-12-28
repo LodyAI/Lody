@@ -294,6 +294,19 @@ pub trait CodeCollabRpcPort: Send + Sync {
         )
     }
 
+    /// Owner-only Feature RPC, scoped to the verified ledger admission.
+    fn v3_e2ee_save(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _req: &crate::code_collab_v3_files::CodeCollabV3SaveRequest,
+        _genesis: &[u8; 32],
+        _generation: &str,
+    ) -> PortResult<crate::code_collab_v3_files::CodeCollabV3SaveResponse> {
+        Err(crate::PortError::capability_unavailable(
+            "codeCollabV3E2eeSave",
+        ))
+    }
+
     fn v3_save(
         &self,
         _ctx: CodeCollabCallContext<'_>,

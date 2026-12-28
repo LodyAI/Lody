@@ -286,10 +286,19 @@ const accountDirectory = (accountId: string) =>
 /** The account-wide pairing journal; it holds no secret and no private key. */
 export const desktopAccountPairingDatabase = (accountId: string) =>
   join(accountDirectory(accountId), 'account-pairing.sqlite')
+function isAppServerE2eeCustodyActive(): boolean {
+  try {
+    return getIpcServiceDeps().appServerRuntime?.isE2eeCutoverActive?.() === true
+  } catch {
+    return false
+  }
+}
+
 /** Whether this device has a completed identity for the workspace. An unfinished restore
  * leaves a directory behind, so the directory alone does not count. An identity that cannot
  * be read fails instead of counting as absent: a vault replacement would leave it out. */
 export const desktopE2eeHasWorkspaceIdentity = async (accountId: string, workspaceId: string) => {
+  if (isAppServerE2eeCustodyActive()) return false
   if (!existsSync(identityDirectory(accountId, workspaceId))) return false
   return withDesktopE2eeAccount(
     (owner) =>
@@ -498,6 +507,9 @@ export function withDesktopE2eeAccount<A>(
   create = true,
   retiring?: RemovalFence
 ): Promise<A> {
+  if (isAppServerE2eeCustodyActive()) {
+    return Promise.reject(accountFailure('missing-binding'))
+  }
   observeIdentity()
   // Settled before the permit; the permit-held open below only reuses its answer.
   const iroh: Promise<Exit.Exit<IrohPreparation, unknown>> | undefined = mayOpenCold(location)
@@ -900,6 +912,7 @@ export async function desktopE2eeCloudClient(): Promise<{
 
 /** Signing and retrying a creation stay local; the account lock admits no network work. */
 export async function prepareDesktopE2eeCreation(input: DesktopE2eeCreationIntent) {
+  if (isAppServerE2eeCustodyActive()) throw accountFailure('missing-binding')
   const auth = getIpcServiceDeps().authService
   const identity = auth.getCachedSessionIdentity()
   await withDesktopE2eeAccount(
@@ -947,6 +960,9 @@ export async function prepareDesktopE2eeCreation(input: DesktopE2eeCreationInten
 /** Archive one isolated workspace, or all local encrypted identities for the
  * current account. Neither operation needs to decrypt the broken KEK. */
 export function resetDesktopE2eeIdentity(input: { workspaceId?: string; resetId: string }) {
+  if (isAppServerE2eeCustodyActive()) {
+    return Promise.reject(accountFailure('missing-binding'))
+  }
   const auth = getIpcServiceDeps().authService
   const { userId: accountId, generation } = auth.getCachedSessionIdentity()
   const { workspaceId, resetId } = input
@@ -1116,6 +1132,7 @@ export async function recordDesktopE2eeCreated(input: {
   genesisHash: string
   requestId?: string
 }) {
+  if (isAppServerE2eeCustodyActive()) throw accountFailure('missing-binding')
   const accountId = getIpcServiceDeps().authService.getCachedSessionIdentity().userId
   if (!accountId) throw accountFailure('account_unavailable')
   const target = identityDirectory(accountId, input.workspaceId)

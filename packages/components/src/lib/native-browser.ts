@@ -39,10 +39,26 @@ export async function openExternalUrl(url: string): Promise<boolean> {
     }
   }
 
-  const openedWindow = window.open(url, '_blank', 'noopener,noreferrer');
-  if (openedWindow) {
-    openedWindow.opener = null;
+  // Opening with `noopener`/`noreferrer` makes `window.open` always return `null`
+  // per spec, even when the tab opened. Open `about:blank` first so popup blocking
+  // stays detectable, then apply both protections before navigating.
+  const openedWindow = window.open('', '_blank');
+  if (!openedWindow) {
+    return isElectron;
   }
-
-  return openedWindow !== null || isElectron;
+  openedWindow.opener = null;
+  try {
+    const doc = openedWindow.document;
+    const head = doc?.head;
+    if (doc && head) {
+      const referrerMeta = doc.createElement('meta');
+      referrerMeta.name = 'referrer';
+      referrerMeta.content = 'no-referrer';
+      head.appendChild(referrerMeta);
+    }
+  } catch {
+    // Continue navigating even if the blank document cannot be modified.
+  }
+  openedWindow.location.replace(url);
+  return true;
 }

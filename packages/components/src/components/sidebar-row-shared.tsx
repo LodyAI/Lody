@@ -9,6 +9,7 @@ import {
   useLayoutEffect,
   useMemo,
   useState,
+  type ComponentPropsWithoutRef,
   type CSSProperties,
   type ReactElement,
   type ReactEventHandler,
@@ -22,6 +23,7 @@ export {
   type SessionRowOpenedByTreeSlot,
 } from './session-row-leading-slot';
 import {
+  AlarmClock,
   Check,
   ChevronDown,
   CircleAlert,
@@ -57,6 +59,7 @@ import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
 import { Skeleton } from '@lody/ui/skeleton';
 import {
+  GitLabIcon,
   getGitHostPresentation,
   resolveGitHostPresentationFromUrl,
   type GitHostIconComponent,
@@ -70,7 +73,7 @@ import { getGitHubOwnerAvatarUrl } from '@/lib/github-avatar';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
 import { SidebarShortcutPill, useSidebarRowShortcut } from './sidebar-shortcut-pill';
-import { sidebarSurface } from './sidebar-surface';
+import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
 import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
@@ -405,6 +408,12 @@ const rowParts = stylex.create({
     gap: themeSpace[1],
   },
   idleGlyph: { width: themeSpace[3], height: themeSpace[3], color: sidebar.faintText },
+  wokenGlyph: {
+    width: '13px',
+    height: '13px',
+    flexShrink: 0,
+    color: themeColors.statusWarning,
+  },
   warningGlyph: { width: themeSpace[3], height: themeSpace[3], color: themeColors.statusWarning },
   smallGlyph: { width: themeSpace[3], height: themeSpace[3], flexShrink: 0 },
   /** A row's trailing meta: a quiet line that never wraps. */
@@ -500,6 +509,42 @@ const rowParts = stylex.create({
   },
   skeletonLine: { height: themeSpace[3], minWidth: 0 },
   skeletonTail: { marginLeft: 'auto', height: themeSpace[3], width: themeSpace[8], flexShrink: 0 },
+  showMoreButton: {
+    display: 'flex',
+    width: '100%',
+    userSelect: 'none',
+    alignItems: 'center',
+    textAlign: 'left',
+    cursor: 'pointer',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    color: {
+      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+      '@media (hover: hover)': { ':hover': themeColors.sidebarHoverForeground },
+    },
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': sidebar.hoverFill },
+    },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  showMoreGapDesktop: { gap: themeSpace[2] },
+  showMoreGapMobile: { gap: themeSpace[1.5] },
+  showMoreSpacer: {
+    width: themeSpace[3.5],
+    flexShrink: 0,
+  },
+  showMoreLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
 });
 
 /**
@@ -525,10 +570,10 @@ const rowParts = stylex.create({
  * metrics, where PR status owns the right edge when present. Line totals stay
  * off the row (hover card only). The ⋯ and Archive actions replace the trailing content on
  * hover, so the row's rightmost mark never shifts. The leading slot (①) is therefore free to
- * ALWAYS draw the opened-by tree: a running or unread child keeps its ├/└ and an
+ * ALWAYS draw the opened-by tree: a running or unread child keeps its line and an
  * active opener keeps its disclosure.
  */
-export type SidebarRowKind = 'github' | 'local' | 'chat';
+export type SidebarRowKind = 'github' | 'gitlab' | 'local' | 'chat';
 
 type PrCiVerdict = 'success' | 'failure' | 'pending' | 'expected';
 
@@ -705,7 +750,7 @@ export function SessionSendProgressRing({
  *
  * It lives at the end rather than at the leading edge so the opened-by tree can
  * own the leading slot unconditionally: before this, an active child had to drop
- * its ├/└ connectors and the nesting silently disappeared exactly on the rows a
+ * its connector and the nesting silently disappeared exactly on the rows a
  * user watches most.
  */
 export function SessionRowStatusIndicator({
@@ -1381,7 +1426,17 @@ function useSidebarRowIdle(sessionId?: string): boolean {
 }
 
 /** The low-emphasis idle mark: a faint moon left of the row's resting content. */
-export function SessionRowIdleMark() {
+export function SessionRowIdleMark({
+  atEnd = false,
+}: {
+  /**
+   * The glyph is the cluster's last mark (no resting metrics after it). It then
+   * takes the PR icon's centred 20px column, so its centre lines up with the PR
+   * icons, worktree glyphs, and status marks of the rows around it instead of
+   * sitting flush right.
+   */
+  atEnd?: boolean;
+} = {}) {
   const { t } = useTranslation();
   return (
     <span
@@ -1389,9 +1444,60 @@ export function SessionRowIdleMark() {
       role="img"
       aria-label={t('sidebar.status.idle', 'Idle')}
       title={t('sidebar.status.idleHint', 'Quiet for 7 days')}
-      {...stylex.props(rowParts.statusMark)}
+      {...stylex.props(atEnd ? rowParts.prAnchor : rowParts.statusMark)}
     >
       <Moon {...stylex.props(rowParts.idleGlyph)} aria-hidden="true" />
+    </span>
+  );
+}
+
+/**
+ * Conversations that draw the quiet woken alarm mark (expired snooze within 24h,
+ * not yet opened or manually placed). Mirrors `sidebarIdleSessionIdsAtom`.
+ */
+export const sidebarWokenSessionIdsAtom = atom<ReadonlySet<string>>(EMPTY_IDLE_SET);
+
+/** Leaf sync node so woken-set updates only wake rows whose woken state flipped. */
+export function SidebarWokenSessionsSync({
+  wokenSessionIds,
+}: {
+  wokenSessionIds: ReadonlySet<string>;
+}) {
+  const setWokenSessionIds = useSetAtom(sidebarWokenSessionIdsAtom);
+  useLayoutEffect(() => {
+    setWokenSessionIds(wokenSessionIds);
+  }, [wokenSessionIds, setWokenSessionIds]);
+  useLayoutEffect(
+    () => () => {
+      setWokenSessionIds(EMPTY_IDLE_SET);
+    },
+    [setWokenSessionIds]
+  );
+  return null;
+}
+
+function useSidebarRowWoken(sessionId?: string): boolean {
+  return useAtomValue(
+    useMemo(
+      () => atom((get) => Boolean(sessionId && get(sidebarWokenSessionIdsAtom).has(sessionId))),
+      [sessionId]
+    )
+  );
+}
+
+/** The quiet amber alarm-clock mark shown after a snooze expires. */
+export function SessionRowWokenMark({ atEnd = false }: { atEnd?: boolean } = {}) {
+  const { t } = useTranslation();
+  const label = t('sidebar.status.woken', 'Returned from snooze');
+  return (
+    <span
+      data-session-woken=""
+      role="img"
+      aria-label={label}
+      title={label}
+      {...stylex.props(atEnd ? rowParts.prAnchor : rowParts.statusMark)}
+    >
+      <AlarmClock {...stylex.props(rowParts.wokenGlyph)} aria-hidden="true" />
     </span>
   );
 }
@@ -1498,17 +1604,25 @@ export function SidebarRowEndSlot({
       sendState: effectiveSendState,
       prMergePhase: activePrMergePhase,
     });
-  // Idle is the quietest fact a row carries: any status mark replaces it, and it
-  // sits beside (never instead of) the resting metrics.
+  // Woken and idle are quiet resting marks: any status mark replaces them, and
+  // they sit beside (never instead of) resting metrics. Woken outranks idle.
+  const woken = useSidebarRowWoken(sessionId);
   const idle = useSidebarRowIdle(sessionId);
   const restWithIdle =
-    idle && restIcon ? (
+    woken && restIcon ? (
+      <span {...stylex.props(rowParts.idleMark)}>
+        <SessionRowWokenMark />
+        {restIcon}
+      </span>
+    ) : woken ? (
+      <SessionRowWokenMark atEnd />
+    ) : idle && restIcon ? (
       <span {...stylex.props(rowParts.idleMark)}>
         <SessionRowIdleMark />
         {restIcon}
       </span>
     ) : idle ? (
-      <SessionRowIdleMark />
+      <SessionRowIdleMark atEnd />
     ) : (
       restIcon
     );
@@ -1565,17 +1679,14 @@ export function SidebarRowEndSlot({
     // revealed action lands, so the row's rightmost mark never shifts on hover.
     <div data-session-row-end-slot="" {...endSlotStyle}>
       {hasRest ? (
-        // A status mark centres in one 20px column, the same column the revealed
-        // actions and a folded group's mark centre their 14px icons in, so it
-        // lines up with both instead of sitting 3px right of them. The shortcut
-        // pill is wider than the column; it must still centre on the same axis
-        // (overflowing evenly left into the title gap and right into the row's
-        // padding), not hang off the row's right edge.
+        // Status marks and the compact ⌘ pill share the actions' 20px centre
+        // column. Let the wider Control pill size the slot so the title
+        // truncates before it and the digit stays inside the row.
         <span
           className={cn(
             stylex.props(
               rowParts.rest,
-              (showStatus || shortcut) && rowParts.restStatus,
+              (showStatus || shortcut?.platform === 'mac') && rowParts.restStatus,
               showActions && rowParts.restFade
             ).className,
             showActions && fadeClassName
@@ -1860,21 +1971,27 @@ export function SidebarGroupActivityMark({
 }
 
 /**
- * A GitHub owner (user/org) avatar resolved from just `owner/repo`: the owner's
- * avatar, falling back to the GitHub glyph while it loads, when the handle can't be
- * resolved, or on load error. Shared by the repo group header (`task-list.tsx`) and
- * the session info card. The caller's className threads into BOTH the glyph and the
- * `<img>`, so it can carry size + the header's hover-fade / absolute positioning.
+ * Remote repository identity mark shared by sidebar group headers, Updated rows,
+ * and `SessionInfoCard`. Renders the static GitLab mark for GitLab hosts (never
+ * requesting a GitHub avatar for a GitLab namespace) and the cached GitHub owner
+ * avatar with a `<Github />` fallback for GitHub hosts.
+ *
+ * `provider` is required so callers cannot silently omit host resolution.
  */
-export function GitHubOwnerIcon({
+export function RemoteRepoIcon({
   repoFullName,
+  provider,
   className,
+  avatarClassName,
   style,
   crossOrigin,
   onImageLoad,
 }: {
   repoFullName: string | null;
+  provider: GitHostKind | null | undefined;
   className?: string;
+  /** Optional styling applied only to the avatar `<img>` (not SVG glyphs). */
+  avatarClassName?: string;
   style?: CSSProperties;
   crossOrigin?: 'anonymous' | 'use-credentials' | '';
   onImageLoad?: ReactEventHandler<HTMLImageElement>;
@@ -1882,6 +1999,9 @@ export function GitHubOwnerIcon({
   const ownerHandle = repoFullName ? (repoFullName.split('/')[0] ?? '').trim() : '';
   const [failed, setFailed] = useState(false);
 
+  if (provider === 'gitlab') {
+    return <GitLabIcon className={className} style={style} aria-hidden="true" />;
+  }
   if (!ownerHandle || failed) {
     return <Github className={className} style={style} aria-hidden="true" />;
   }
@@ -1890,7 +2010,7 @@ export function GitHubOwnerIcon({
       src={getGitHubOwnerAvatarUrl(ownerHandle)}
       alt=""
       aria-hidden="true"
-      className={cn(stylex.props(rowParts.ownerAvatar).className, className)}
+      className={cn(stylex.props(rowParts.ownerAvatar).className, avatarClassName ?? className)}
       style={style}
       crossOrigin={crossOrigin}
       onLoad={onImageLoad}
@@ -1900,13 +2020,13 @@ export function GitHubOwnerIcon({
 }
 
 // Shared section-header metrics. Every sidebar organize mode (Workspace local
-// project / GitHub Worktrees sections and the flat Updated list) uses these so
+// project / Repositories sections and the flat Updated list) uses these so
 // section labels read identically (the footnote role, in the sidebar's muted
 // ink — a step quieter than the session titles under them, but not a further
 // fade: /55 and then /70 left "Pinned"/"Chats" and the filter icon nearly
 // illegible on light sidebars).
 /**
- * Top-level group label (a machine, GitHub Worktrees, Chats). Projects and
+ * Top-level group label (a machine, Repositories, Chats). Projects and
  * repos sit flush below it, so the header is told apart by type alone: about
  * 12px medium at the default tier, muted, a 26px row with no hover fill, above
  * the 13px rows with a hover fill. Every group label uses exactly this class —
@@ -2074,7 +2194,6 @@ export function SidebarSectionHeader({
     ) : null;
   const trailingActivityMark = menu && activityMark ? activityMark : null;
   const toggleActivityMark = !menu && activityMark ? activityMark : null;
-  const overlayMenuOnHover = Boolean(menu) && !isMobile;
   const toggle = (
     <div
       role={canToggle ? 'button' : undefined}
@@ -2109,7 +2228,7 @@ export function SidebarSectionHeader({
               collapsed ? rowParts.collapsed : rowParts.expanded
             ).className,
             // This shared header is reserved for top-level sections (Chats,
-            // machine names, GitHub Worktrees), whose folded affordance stays visible.
+            // machine names, Repositories), whose folded affordance stays visible.
             !collapsed && !isMobile && stylex.props(rowParts.chevronReveal).className
           )}
           aria-hidden="true"
@@ -2128,53 +2247,73 @@ export function SidebarSectionHeader({
       )}
     >
       {wrapToggle ? wrapToggle(toggle) : toggle}
-      {menu || trailingActivityMark || action ? (
-        <div
+      {menu || action ? (
+        <SidebarSectionHeaderEnd
+          menu={menu}
+          action={action}
+          activityMark={trailingActivityMark}
+          onToggle={canToggle ? handleToggle : undefined}
+          isMobile={isMobile}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** A folded section's status gives its slot to the menu on hover or keyboard focus. */
+export function SidebarSectionHeaderEnd({
+  menu,
+  action,
+  activityMark,
+  onToggle,
+  isMobile,
+}: {
+  menu?: ReactNode;
+  action?: ReactNode;
+  activityMark?: ReactNode;
+  onToggle?: () => void;
+  isMobile?: boolean;
+}) {
+  const overlayMenuOnHover = Boolean(menu) && !isMobile;
+  const mark = activityMark ? (
+    <span
+      onClick={onToggle}
+      {...stylex.props(
+        rowParts.sectionActivity,
+        Boolean(onToggle) && rowParts.clickable,
+        overlayMenuOnHover && rowParts.sectionActivityHide
+      )}
+    >
+      {activityMark}
+    </span>
+  ) : null;
+  return (
+    <div
+      {...stylex.props(
+        rowParts.sectionEnd,
+        Boolean(action) && rowParts.sectionEndAction,
+        !action && (overlayMenuOnHover || mark) && rowParts.sectionEndMark
+      )}
+    >
+      {overlayMenuOnHover ? (
+        <span
+          data-sidebar-section-menu=""
           {...stylex.props(
-            rowParts.sectionEnd,
-            Boolean(action) && rowParts.sectionEndAction,
-            !action && (overlayMenuOnHover || trailingActivityMark) && rowParts.sectionEndMark
+            rowParts.sectionMenu,
+            Boolean(action) && rowParts.sectionMenuWide,
+            sidebarSectionMenuMarker
           )}
         >
-          {overlayMenuOnHover ? (
-            <span
-              data-sidebar-section-menu=""
-              {...stylex.props(
-                rowParts.sectionMenu,
-                Boolean(action) && rowParts.sectionMenuWide,
-                sidebarSectionMenuMarker
-              )}
-            >
-              {trailingActivityMark ? (
-                <span
-                  onClick={canToggle ? handleToggle : undefined}
-                  {...stylex.props(
-                    rowParts.sectionActivity,
-                    canToggle && rowParts.clickable,
-                    rowParts.sectionActivityHide
-                  )}
-                >
-                  {trailingActivityMark}
-                </span>
-              ) : null}
-              <span {...stylex.props(rowParts.sectionMenuOverlay)}>{menu}</span>
-            </span>
-          ) : (
-            <>
-              {menu}
-              {trailingActivityMark ? (
-                <span
-                  onClick={canToggle ? handleToggle : undefined}
-                  {...stylex.props(rowParts.sectionActivity, canToggle && rowParts.clickable)}
-                >
-                  {trailingActivityMark}
-                </span>
-              ) : null}
-            </>
-          )}
-          {action}
-        </div>
-      ) : null}
+          {mark}
+          <span {...stylex.props(rowParts.sectionMenuOverlay)}>{menu}</span>
+        </span>
+      ) : (
+        <>
+          {menu}
+          {mark}
+        </>
+      )}
+      {action}
     </div>
   );
 }
@@ -2229,5 +2368,49 @@ export function SidebarListSkeleton({
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * Tail disclosure row ("Show more" / "Show less") shared by desktop sidebar
+ * session lists so it keeps the exact height (`8px + text.subheadlineLeading`)
+ * and title column alignment of a one-line session row across font-size tiers.
+ */
+export function SidebarShowMoreButton({
+  label,
+  isMobile = false,
+  onClick,
+  ...props
+}: Omit<
+  ComponentPropsWithoutRef<'button'>,
+  'type' | 'children' | 'className' | 'aria-label' | 'onClick'
+> & {
+  [key: `data-${string}`]: string | undefined;
+  label: string;
+  isMobile?: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      {...props}
+      type="button"
+      aria-label={label}
+      onClick={onClick}
+      className={cn(
+        SIDEBAR_CAPTION_TEXT_CLASS,
+        stylex.props(
+          sidebarSurface.row,
+          sidebarSurface.snug,
+          rowParts.showMoreButton,
+          isMobile ? rowParts.showMoreGapMobile : rowParts.showMoreGapDesktop
+        ).className
+      )}
+    >
+      <span
+        className={cn(stylex.props(rowParts.showMoreSpacer).className, SIDEBAR_ROW_LINE_CLASS)}
+        aria-hidden="true"
+      />
+      <span {...stylex.props(rowParts.showMoreLabel)}>{label}</span>
+    </button>
   );
 }

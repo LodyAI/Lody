@@ -163,14 +163,6 @@ the svg fails.
   emulation; the decision rests on the Electron measurement, which matches the
   shipped runtime.
 
-- `tests/spinner-rotates-in-place.test.tsx` also renders the desktop and mobile
-  machine pickers and the provider-less mobile file browser, asserting no
-  animation in the resting states and exactly one in the loading state, so a
-  fix that simply never spins fails too. It asserts for the sidebar working row,
-  the syncing indicator, the mobile status pill and the `Spinner` primitive that
-  the single animated element is an HTML span, explicitly square, `shrink-0`,
-  icon-only, and that the glyph does not also spin. The PR tab refresh and
-  sidebar PR badge tests were adapted to the wrapper.
 - `pnpm check` and `pnpm format` were run on macOS; the packaged app was not
   re-profiled with live sessions. The trace above uses the same markup and CSS
   as the component in the same Chromium.

@@ -1,3 +1,4 @@
+import { leaseMetaPeer, destroyWorkspaceRepo } from '@lody/shared/meta-peer-lease';
 import { cliStreamsHost } from '@/utils/streams-attribution';
 import { streamsClientHeader } from '@lody/shared/streams-attribution';
 import type { PluginRuntime } from '../../plugins/plugin-runtime';
@@ -35,7 +36,7 @@ import {
   acquireRoostStreamsSyncOwner,
   defaultRoostDatabasePath,
 } from '@/session/roost-node-session';
-import { loadRoostOwnerSeedLegacy } from '@/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '@/session/roost-writer-identity';
 import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
@@ -97,6 +98,7 @@ import {
   type SessionExternalHistoryCursorDocState,
   ACP_CAPABILITY_CACHE_VERSION,
   MessageQueueItem,
+  readMessageAuthor,
   type MessageQueueItemInput,
   SessionTitleSource,
   getAcpCapabilityCacheKey,
@@ -110,6 +112,8 @@ import {
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  classifyAcpCapabilityRegression,
+  hasEmptyModelSelectOption,
   getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
@@ -202,6 +206,7 @@ import type { RateLimit } from 'acp-extension-core';
 import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
+  cliMetaPeers,
   getLoroRepoStorageBaseDir,
   hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
@@ -544,6 +549,8 @@ export interface LoroDocumentManagerOptions {
         | 'stopRpc'
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
+        | 'status'
+        | 'readVerifiedMemberRole'
       >
     >;
   streamsTokens?: CloudStreamsTokenPort | null;
@@ -787,6 +794,8 @@ export class LoroDocumentManager {
         | 'stopRpc'
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
+        | 'status'
+        | 'readVerifiedMemberRole'
       >
     >;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
@@ -1051,15 +1060,13 @@ export class LoroDocumentManager {
   }
 
   private startRoostCloudHistory(): void {
-    if (this.nativeRoost && this.encryptedWorkspace) return;
+    // Only the private session provider knows the pair and sharing policy.
+    const privateOnly = Boolean(this.nativeRoost && this.encryptedWorkspace);
     const machineId = this.roostCloudHistoryMachineId;
     const nativePlaintextRemoteReadOnly =
       Boolean(this.nativeRoost) && !this.encryptedWorkspace && Boolean(machineId);
     const commandRemoteReadOnly =
-      !this.nativeRoost &&
-      !machineId &&
-      this.encryptedCommandRoostRemoteReadEnabled &&
-      Boolean(this.encryptedWorkspace);
+      !machineId && this.encryptedCommandRoostRemoteReadEnabled && Boolean(this.encryptedWorkspace);
     const remoteReadOnly = nativePlaintextRemoteReadOnly || commandRemoteReadOnly;
     const config = this.remoteStreamsConfig;
     if (
@@ -1266,6 +1273,7 @@ export class LoroDocumentManager {
         webSocketEnabled: activeConfig.webSocketEnabled,
         auth: activeConfig.auth,
         isOwned: async (sessionId, signal) => {
+          if (privateOnly && !sessionId.startsWith('ps1_')) return false;
           const versionBefore = knownMetaVersion.get(sessionId) ?? 0;
           const meta = await metadata(sessionId, signal);
           if ((knownMetaVersion.get(sessionId) ?? 0) === versionBefore) {
@@ -1369,7 +1377,7 @@ export class LoroDocumentManager {
         }
       },
       {
-        query: { prefix: SESSION_DOC_PREFIX },
+        query: { prefix: privateOnly ? `${SESSION_DOC_PREFIX}ps1_` : SESSION_DOC_PREFIX },
         filter: {
           kinds: ['doc-metadata', 'doc-existence-changed'],
           metadataFields: [...trackedFields],
@@ -1465,7 +1473,7 @@ export class LoroDocumentManager {
     sessionId: SessionId,
     options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
   ): Promise<boolean> {
-    if (this.nativeRoost) {
+    if (this.hasNativeRoostHistory(sessionId)) {
       if (!this.encryptedWorkspace) {
         const record = await this.repo.getDocMeta(getSessionRoomId(sessionId));
         const sessionMeta = !isLoroRepoDocDeleted(record)
@@ -1921,8 +1929,20 @@ export class LoroDocumentManager {
     await this.nativeCloudWorkspaceAttach;
   }
 
-  hasNativeRoostHistory(): boolean {
-    return this.nativeRoost !== null;
+  hasNativeRoostHistory(sessionId?: SessionId): boolean {
+    return this.nativeRoost !== null && !this.usesPrivateSessionProvider(sessionId);
+  }
+
+  private usesPrivateSessionProvider(sessionId?: SessionId): boolean {
+    return Boolean(this.encryptedWorkspace && sessionId?.startsWith('ps1_'));
+  }
+
+  private sessionBackendFactory(sessionId: SessionId) {
+    return (
+      this.sessionHistoryFactory ??
+      (this.usesPrivateSessionProvider(sessionId) ? undefined : this.nativeRoost?.historyFactory) ??
+      this.ownerHistoryRouter
+    );
   }
 
   private expectsNativeRoostCloudSync(): boolean {
@@ -1954,9 +1974,9 @@ export class LoroDocumentManager {
     const identityPath = this.resolveNativeRoostIdentityPath(sessionDoc);
     let pending = state.adapters.get(identityPath);
     if (!pending) {
-      pending = loadRoostOwnerSeedLegacy(identityPath).then(
-        (seed) =>
-          new RepoRoostNativeClient(state.client, this.workspaceId, seed, {
+      pending = loadRoostOwnerLegacy(identityPath).then(
+        (owner) =>
+          new RepoRoostNativeClient(state.client, this.workspaceId, owner, {
             expectsCloudSync: () => this.expectsNativeRoostCloudSync(),
           })
       );
@@ -1972,6 +1992,8 @@ export class LoroDocumentManager {
     sessionId: SessionId,
     options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
   ): Promise<boolean> {
+    if (this.usesPrivateSessionProvider(sessionId))
+      return this.syncRoostCloudHistory(sessionId, options);
     if (!this.nativeRoost) return true;
     const adapter = await this.getNativeRoostAdapter();
     return await adapter.syncStream(getLoroSessionHistoryStreamId(this.workspaceId, sessionId), {
@@ -2192,6 +2214,23 @@ export class LoroDocumentManager {
     return this.encryptedWorkspace !== undefined;
   }
 
+  /** Encrypted workspaces: verified member role from the workspace's own member ledger. */
+  async getVerifiedEncryptedMemberRole(): Promise<'owner' | 'admin' | 'member' | 'guest' | null> {
+    const e2ee = this.encryptedWorkspace;
+    if (!e2ee) return null;
+    if (e2ee.readVerifiedMemberRole) {
+      return await e2ee.readVerifiedMemberRole();
+    }
+    if (!e2ee.status) return null;
+    try {
+      const status = await e2ee.status();
+      if (status.upgradeRequired !== null || !status.hasCurrentKey) return null;
+      return status.memberRole ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Exact-session read authority for the actual invoking human, with a fresh policy read. */
   async authorizeEncryptedSessionRead(
     target: Parameters<CliE2eeWorkspaceLegacy['authorizeSessionTarget']>[0]
@@ -2313,6 +2352,8 @@ export class LoroDocumentManager {
             | 'subscribeEpochReady'
             | 'stopRpc'
             | 'detachNativeEngine'
+            | 'status'
+            | 'readVerifiedMemberRole'
           >
         >;
       streamsTokens?: CloudStreamsTokenPort | null;
@@ -2437,6 +2478,7 @@ export class LoroDocumentManager {
       nativeMeta = native?.meta ?? null;
       const repoOptions = {
         storageAdapter: cliSqliteRepoStore.storageAdapter,
+        metaPeerPool: nativeMeta ? undefined : cliMetaPeers(cliSqliteRepoStore.dbPath),
         metaDebounceCommitMs: 0,
         // Session metadata (what lists a Session) must reach disk with its history;
         // loro-repo's default 5 s trailing debounce let a crash drop new Sessions.
@@ -2459,6 +2501,7 @@ export class LoroDocumentManager {
           )
       );
       const createdRepo = repo;
+      if (repoOptions.metaPeerPool) await leaseMetaPeer(createdRepo, repoOptions.metaPeerPool);
       // Cloud replicas catch up through their own Streams cursors. During the
       // rollout pause leave the native outbox and markers intact for recovery.
       // Only local-only workspaces depend on write-back for their latest data.
@@ -2576,7 +2619,7 @@ export class LoroDocumentManager {
       }
       try {
         if (repo) {
-          await repo.destroy();
+          await destroyWorkspaceRepo(repo);
           await nativeMeta?.close();
         } else {
           await nativeMeta?.close();
@@ -3445,7 +3488,7 @@ export class LoroDocumentManager {
 
   private async destroyRepo(options: { fast?: boolean }): Promise<void> {
     const nativeMeta = this.nativeMeta;
-    const repoDestroyPromise = this.repo.destroy().finally(() =>
+    const repoDestroyPromise = destroyWorkspaceRepo(this.repo).finally(() =>
       nativeMeta?.close().catch((error: unknown) => {
         this.logger.debug(
           `[${this.workspaceId}] Native Meta observation release failed: ${formatErrorMessage(error)}`
@@ -3484,6 +3527,8 @@ export class LoroDocumentManager {
       sub: RepoRoomSubscription | null;
       cancel: () => void;
       canceled: Promise<void>;
+      /** A read already waited its full bound for this room's first sync. */
+      syncWaitExpired?: boolean;
     }
   >();
   private localFlockRoomBridges = new Map<
@@ -3885,7 +3930,7 @@ export class LoroDocumentManager {
         sessionId,
         (sessionDocId) => this.unloadDocRoom(sessionDocId),
         this.logger,
-        this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+        this.sessionBackendFactory(sessionId),
         this.encryptedWorkspace?.repositoryDirectory,
         (localStreamId) => this.enqueueRoostCloudHistory(sessionId, false, localStreamId),
         (syncOptions) => this.syncRoostCloudHistory(sessionId, syncOptions),
@@ -3991,7 +4036,7 @@ export class LoroDocumentManager {
           sessionId,
           (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
           this.logger,
-          this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+          this.sessionBackendFactory(sessionId),
           this.encryptedWorkspace?.repositoryDirectory,
           undefined,
           undefined,
@@ -4009,6 +4054,7 @@ export class LoroDocumentManager {
         if (
           historyBackend === 'roost' &&
           this.nativeRoost &&
+          !this.usesPrivateSessionProvider(sessionId) &&
           !this.offline &&
           !this.isRemotePlaintextSessionMeta(sessionMeta) &&
           !this.cleaningUp &&
@@ -4088,7 +4134,7 @@ export class LoroDocumentManager {
             await this.unloadDocRoom(readDocId);
           },
           this.logger,
-          this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+          this.sessionBackendFactory(sessionId),
           this.encryptedWorkspace?.repositoryDirectory,
           undefined,
           undefined,
@@ -4106,6 +4152,7 @@ export class LoroDocumentManager {
         if (
           historyBackend === 'roost' &&
           this.nativeRoost &&
+          !this.usesPrivateSessionProvider(sessionId) &&
           !this.offline &&
           !this.isRemotePlaintextSessionMeta(sessionMeta) &&
           options.remoteSyncTimeoutMs > 0 &&
@@ -4129,13 +4176,17 @@ export class LoroDocumentManager {
           remoteSync: false,
           ...(historyBackend ? { historyBackend } : {}),
         });
-        // A room already retained for this doc is still in a slow or stuck first
-        // sync; waiting again would only add latency to every read.
-        const syncPending = this.localDocRoomBridges.has(docId);
+        // A room retained by an earlier read is still in its first sync. Wait on it
+        // unless a read already waited its full bound: a status read that never
+        // waited must not leave the next history read on an empty replica, while a
+        // stuck sync must not add latency to every read.
+        const retained = this.localDocRoomBridges.get(docId);
         const room = this.cleaningUp ? null : await this.joinTransientDocRoom(sessionId, docId);
+        const syncRoom = retained ? (retained.syncWaitExpired ? null : retained.sub) : room;
+        let syncWaitExpired = false;
         let outcome: { ok: true; value: T } | { ok: false; error: unknown };
         try {
-          if (room && !syncPending && options.remoteSyncTimeoutMs > 0 && !this.cleaningUp) {
+          if (syncRoom && options.remoteSyncTimeoutMs > 0 && !this.cleaningUp) {
             const abortSignal = this.cleanupAbortController.signal;
             let onAbort: (() => void) | undefined;
             const cleanupAbortPromise = new Promise<void>((_, reject) => {
@@ -4145,10 +4196,16 @@ export class LoroDocumentManager {
             });
             try {
               await withTimeout(
-                Promise.race([streamsRoomBinding(room).firstSyncedWithRemote, cleanupAbortPromise]),
+                Promise.race([
+                  streamsRoomBinding(syncRoom).firstSyncedWithRemote,
+                  cleanupAbortPromise,
+                ]),
                 options.remoteSyncTimeoutMs,
                 `Timeout waiting for transient session doc sync (room=${docId})`
               ).catch((error: unknown) => {
+                const pending = this.localDocRoomBridges.get(docId);
+                if (pending?.sub === syncRoom) pending.syncWaitExpired = true;
+                else if (syncRoom === room) syncWaitExpired = true;
                 this.logger.debug(
                   `[${sessionId}] Transient session read continues from the local replica: ${formatErrorMessage(error)}`
                 );
@@ -4166,7 +4223,8 @@ export class LoroDocumentManager {
         }
         // Registered before the wrapper is destroyed, so its unload is skipped
         // and the in-flight first sync is not aborted.
-        if (room && !this.cleaningUp) this.retainTransientDocRoom(sessionId, docId, room);
+        if (room && !this.cleaningUp)
+          this.retainTransientDocRoom(sessionId, docId, room, { syncWaitExpired });
         else if (room) room.unsubscribe();
         // The read already completed; a failed wrapper cleanup only leaves the
         // doc loaded for its next holder and must not replace that result.
@@ -4216,7 +4274,8 @@ export class LoroDocumentManager {
   private retainTransientDocRoom(
     sessionId: SessionId,
     docId: string,
-    room: RepoRoomSubscription
+    room: RepoRoomSubscription,
+    options: { syncWaitExpired: boolean }
   ): void {
     if (this.cleaningUp || this.localDocRoomBridges.has(docId)) {
       room.unsubscribe();
@@ -4226,7 +4285,7 @@ export class LoroDocumentManager {
     const canceled = new Promise<void>((resolve) => {
       cancel = resolve;
     });
-    const bridge = { sub: room, cancel, canceled };
+    const bridge = { sub: room, cancel, canceled, syncWaitExpired: options.syncWaitExpired };
     this.localDocRoomBridges.set(docId, bridge);
     const generation = this.localDocRoomBridgeGeneration;
     let timer: NodeJS.Timeout | undefined;
@@ -5378,7 +5437,12 @@ export class LoroDocumentManager {
    * replica otherwise. Reads through it never open, adopt or arm the document.
    */
   async openIdleSessionReader(sessionId: SessionId) {
-    if (!this.nativeMeta || this.peekSessionDoc(sessionId)) return undefined;
+    if (
+      !this.nativeMeta ||
+      this.usesPrivateSessionProvider(sessionId) ||
+      this.peekSessionDoc(sessionId)
+    )
+      return undefined;
     const roomId = getSessionRoomId(sessionId);
     if (!isNativeSessionDocId(roomId)) return undefined;
     const record = await this.repo.getDocMeta(roomId);
@@ -6119,7 +6183,26 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       preview: state.preview as SessionDocMeta['preview'],
       externalHistoryCursor: state.externalHistoryCursor as SessionDocMeta['externalHistoryCursor'],
       acpRuntimeConfig: state.acpRuntimeConfig as SessionDocMeta['acpRuntimeConfig'],
+      workItems: state.workItems as SessionDocMeta['workItems'],
     };
+  }
+
+  upsertBotWorkItem(
+    workItemId: string,
+    updater: (
+      existing: import('@lody/shared').BotWorkItemDoc | undefined
+    ) => import('@lody/shared').BotWorkItemDoc
+  ): import('@lody/shared').BotWorkItemDoc {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    const existing = this.mirror.getState().workItems?.[workItemId] as
+      | import('@lody/shared').BotWorkItemDoc
+      | undefined;
+    const next = updater(existing);
+    this.mirror.setState((draft) => {
+      draft.workItems ??= {};
+      draft.workItems[workItemId] = next;
+    });
+    return next;
   }
 
   /** Trusted human send only; generic history writes/imports never author this outbox. */
@@ -6543,6 +6626,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
   }
 
   async setTitle(title: string, source?: SessionTitleSource) {
+    if (this.sessionId.startsWith('ps1_')) return;
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
     }
@@ -6573,6 +6657,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     source: SessionTitleSource,
     allowedSources: readonly SessionTitleSource[]
   ): Promise<boolean> {
+    if (this.sessionId.startsWith('ps1_')) return false;
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
     }
@@ -6684,7 +6769,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       return meta?.parentSessionId;
     });
     if (parentSessionId && parentSessionId !== this.sessionId) {
-      await this.setParentLastMessageAt(parentSessionId, next, { alertUser });
+      await this.setParentLastMessageAt(parentSessionId, next);
     }
   }
 
@@ -6708,18 +6793,19 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     await this.repo.upsertDocMeta(this.roomId, { awaitingUserSince: undefined });
   }
 
-  private async setParentLastMessageAt(
-    parentSessionId: SessionId,
-    timestamp: number,
-    options?: { alertUser?: boolean }
-  ) {
-    const alertUser = options?.alertUser !== false;
+  /**
+   * Rolls a child tab's activity onto its workspace's main session so the
+   * workspace sorts, stays unsettled and keeps its shared worktree while any tab
+   * works. Unread stays per tab: the child carries its own `unreadMessageAt`, and
+   * every surface showing a whole workspace aggregates its tabs.
+   */
+  private async setParentLastMessageAt(parentSessionId: SessionId, timestamp: number) {
     const parentRoomId = getSessionRoomId(parentSessionId);
     return this.activityWrites.enqueue(parentRoomId, async () => {
       const parent = await this.repo.getDocMeta(parentRoomId);
       if (isLoroRepoDocDeleted(parent)) return;
       const parentMeta = parent?.meta as SessionMeta | undefined;
-      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser });
+      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser: false });
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(parentRoomId, patch);
       }
@@ -6790,6 +6876,9 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     this.logger.debug(
       `[${this.sessionId}] setStatus: calling upsertDocMeta (status.type=${status.type})`
     );
+    if (this.sessionId.startsWith('ps1_') && status.type === 'initializing') {
+      status = { type: 'initializing', stage: status.stage };
+    }
     const patch: Partial<SessionMeta> = { ...extraPatch, status };
     if (status.type !== 'idle') {
       patch.lastRunningSeen = getServerNow();
@@ -6822,6 +6911,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
               scheduleName: notification.presentation.scheduleName,
               projectName: notification.presentation.projectName,
               pullRequestNumber: notification.presentation.pullRequestNumber,
+              replyPreview: notification.presentation.replyPreview,
             }
           : undefined,
       },
@@ -7095,6 +7185,34 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
+  /** Match the live row and delete it in one control-document mutation. */
+  withdrawUserDraft(input: {
+    queueItemId: string;
+    userTurnId: string;
+    userId: string;
+  }): 'withdrawn' | 'not_owner' | 'not_found' {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    let outcome: 'withdrawn' | 'not_owner' | 'not_found' = 'not_found';
+    this.mirror.setState((draft) => {
+      const queue = draft.mq;
+      if (!queue) return;
+      const index = queue.findIndex((item) => item.$cid === input.queueItemId);
+      const item = queue[index];
+      if (!item || item.userTurnId !== input.userTurnId) return;
+      const author = readMessageAuthor(item.author);
+      if (
+        item.userId !== input.userId ||
+        (item.author !== undefined && (author?.kind !== 'human' || author.userId !== input.userId))
+      ) {
+        outcome = 'not_owner';
+        return;
+      }
+      queue.splice(index, 1);
+      outcome = 'withdrawn';
+    });
+    return outcome;
+  }
+
   async removeMessageQueueItem(cid: string): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
@@ -7258,6 +7376,8 @@ type MachineMetaPatch = Partial<MachineMeta> & Pick<MachineMeta, 'id'>;
 export type AcpCapabilityWriteOptions = {
   signal?: AbortSignal;
   sessionTitle?: boolean;
+  /** Runtime advertised standard ACP `sessionCapabilities.systemPrompt`. */
+  systemPrompt?: boolean;
   rateLimits?: LodyRateLimitsCapability;
   /**
    * Every model's controls from the adapter's `_meta.lody.modelCapabilities`,
@@ -7277,6 +7397,12 @@ export type AcpCapabilityWriteOptions = {
    * the reader stops waiting for a list that will never arrive.
    */
   authMethods?: AcpAuthMethodSummary[];
+  /**
+   * Explicit probe refresh: allow updated default `currentValue`s (for example
+   * after Provider `sessionDefaults` changed, or when replacing a row first
+   * seeded by a live session) even when the option structure is unchanged.
+   */
+  refreshConfigOptionDefaults?: boolean;
 };
 
 const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry): string =>
@@ -7296,6 +7422,7 @@ const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry):
     acknowledgedSteer: entry.acknowledgedSteer,
     goalActions: entry.goalActions,
     sessionTitle: entry.sessionTitle,
+    systemPrompt: entry.systemPrompt,
     rateLimits: entry.rateLimits,
     sessionForkWorktree: entry.sessionForkWorktree,
   });
@@ -7467,6 +7594,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       acknowledgedSteer,
       goalActions: goalActions?.length ? goalActions : undefined,
       sessionTitle: options.sessionTitle,
+      systemPrompt: options.systemPrompt,
       rateLimits: options.rateLimits,
       sessionForkWorktree: sessionFork,
       modelReasoningEfforts:
@@ -7483,6 +7611,15 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[capabilityKey];
+    // An empty or model-less degraded catalog from the same launch is a failed read
+    // (network blip, auth lag), not the agent's real catalog. Keep the usable entry
+    // and write nothing.
+    if (
+      existing?.sourceVersion === sourceVersion &&
+      classifyAcpCapabilityRegression(entry, existing) !== null
+    ) {
+      return existing;
+    }
     // A caller that did not ask the agent — session-created capability updates —
     // must not erase methods an earlier probe recorded for the same launch.
     if (
@@ -7518,9 +7655,13 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       sourceVersion,
       modelAnswers
     );
-    // Keep the probe/default selection when only a session's model, mode or
-    // effort changed. Capture the session's own per-model answer above first.
+    // Keep the probe/default selection when a created live session updates the
+    // capability row and only the session's model, mode or effort changed.
+    // Explicit probes (`refreshConfigOptionDefaults: true`) remain authoritative
+    // so updated Provider `sessionDefaults` or a clean probe after a
+    // session-seeded row refreshes `currentValue`.
     if (
+      !options.refreshConfigOptionDefaults &&
       existing?.sourceVersion === sourceVersion &&
       existing.configOptions &&
       entry.configOptions &&
@@ -7598,7 +7739,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     configOptions: AcpConfigOptionSummary[]
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
-    if (!modelId || !sourceVersion || configOptions.length === 0) return false;
+    if (!modelId || !sourceVersion || hasEmptyModelSelectOption(configOptions)) return false;
     const handle = await this.openAgentRows();
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })

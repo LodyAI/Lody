@@ -1,0 +1,196 @@
+---
+title: "CLI: 에이전트, MCP, Today 및 자동화"
+description: lody agent-config, dsh, agent-role, mcp, today, schedule, automation, operation 명령어 레퍼런스입니다.
+---
+
+# CLI: 에이전트, MCP, Today 및 자동화
+
+이 페이지에서는 AI 프로바이더, DeepSeek Harness 플러그인, 에이전트 역할, MCP 서버, Today 아웃라인 노트, 예약 작업, 조건 기반 자동화, 작업 추적(operation)을 다루는 CLI 명령어를 안내합니다. 설치와 데몬 모드는 [CLI 레퍼런스](/ko/docs/cli)를 참고하세요.
+
+## lody agent-config
+
+터미널에서 머신 소유 [AI 프로바이더](/ko/docs/ai-providers)를 관리합니다. `create`, `update`, `delete`는 머신 소유자 권한과 온라인 머신이 필요합니다. 저장된 환경 변수 값은 쓰기 전용이며 다시 출력되지 않습니다.
+
+| 하위 명령어 | 용도 |
+| --- | --- |
+| `lody agent-config list` | 워크스페이스 에이전트 설정 목록 조회 (`--machine`, `--query`, `--limit`, `--cursor`, `--all-pages`, `--json`) |
+| `lody agent-config get <id>` | 설정 하나에 대한 안전한 요약 및 기능 메타데이터 조회 |
+| `lody agent-config show [idOrName]` | 설정 필드 및 설정된 환경 변수 키 목록 표시 (`LODY_AGENT_CONFIG_ID` 지원) |
+| `lody agent-config create` | 내장 또는 ACP Registry 프로바이더 설정 생성 |
+| `lody agent-config update <idOrName>` | 이름, 설명, 프롬프트 수정 또는 환경 변수 병합/해제 |
+| `lody agent-config delete <idOrName>` | ID 또는 고유 이름으로 설정 하나 삭제 |
+| `lody agent-config refresh-capabilities <idOrName>` | **현재 머신**에서 캐시된 모델, 모드, 옵션 새로고침 |
+| `lody agent-config import-magpie` | 이 머신의 로컬 [Magpie](/ko/docs/magpie) 게이트웨이 엔드포인트 가져오기 |
+
+### `agent-config create`의 내장 유형 vs Registry 유형
+
+`--agent-type <type>`은 **9개의 내장 식별자**를 내장 런타임으로 자동 분류합니다: `claude`, `codex`, `antigravity`, `grok`, `pi`, `deepseek`, `bub`, `dimcode`, `minimax`. 그 외 모든 식별자(하위 호환성을 위해 유지되는 `kimi`와 `devin` 포함)는 ACP Registry 경로로 해석됩니다.
+
+```bash
+lody agent-config create \
+  --workspace my-team \
+  --agent-type codex \
+  --name "Codex CI" \
+  --env OPENAI_API_KEY=... \
+  --prompt "Always run unit tests before finishing"
+
+lody agent-config update "Codex CI" --unset-env OLD_KEY --prompt ""
+lody agent-config refresh-capabilities "Codex CI" --workspace my-team
+```
+
+## lody dsh
+
+로컬 DeepSeek Harness 프로바이더의 Lody 관리형 프로필 안에서 네이티브 DeepSeek Harness(`dsh`) 플러그인 명령을 실행합니다.
+
+```bash
+lody dsh plugin add <package> --agent-config <configId>
+lody dsh plugin remove <package> --agent-config <configId>
+```
+
+- 대화형 터미널에서는 `--agent-config`를 생략하면 로컬 DSH 프로바이더 목록에서 선택할 수 있습니다.
+- `--profile` / `-p`는 전달하지 **마세요**. Lody가 선택한 프로바이더에 프로필을 직접 바인딩합니다.
+
+## lody agent-role
+
+[에이전트 역할](/ko/docs/agent-roles)을 조회하거나 내가 소유한 역할의 생성·수정을 제안합니다. 제안은 활성 세션(`--session <id>` 또는 `LODY_SESSION_ID`) 안에 확인 카드로 표시되며 Lody에서 **Save**를 클릭해야 적용됩니다.
+
+| 하위 명령어 | 용도 |
+| --- | --- |
+| `lody agent-role list` | 워크스페이스 역할 목록 조회 (`--query`, `--limit`, `--cursor`, `--all-pages`, `--json`) |
+| `lody agent-role get <roleId>` | `promptPrefix`를 포함한 역할 전체 상세 표시 |
+| `lody agent-role create` | 새 비공개 역할 제안 (`--name`, `--machine-id`, `--agent-config-id`, 선택 `--description`, `--prompt-prefix` 또는 `--file role.json`) |
+| `lody agent-role update <roleId>` | `--name`, `--description`, `--prompt-prefix` 수정 제안 (`""`로 비우기 가능; 또는 `--file patch.json`) |
+
+```bash
+lody agent-role list --workspace my-team --all-pages --json
+lody agent-role create --session SESSION_ID \
+  --name "Reviewer" --description "Review PRs for P0/P1 bugs" \
+  --prompt-prefix "$(cat reviewer.md)" \
+  --machine-id MACHINE_ID --agent-config-id CONFIG_ID
+lody agent-role update ROLE_ID --session SESSION_ID --file patch.json --request-id req-1
+```
+
+동일한 입력으로 안전하게 재시도하려면 `--request-id <id>`를 재사용하세요. JSON 파일은 camelCase 키(`name`, `machineId`, `agentConfigId`, `description`, `promptPrefix`)를 사용하며 직접 필드 플래그와 혼용할 수 없습니다.
+
+## lody mcp
+
+워크스페이스 [MCP 서버](/ko/docs/mcp)를 관리하고 헤드리스 머신에서 OAuth 또는 토큰을 인증합니다(커스텀 서버는 **`stdio`**와 **Streamable HTTP**만 지원).
+
+| 하위 명령어 | 용도 |
+| --- | --- |
+| `lody mcp list` | 구성된 워크스페이스 MCP 서버 목록 조회 (`--workspace`, `--offline`, `--json`) |
+| `lody mcp catalog` | 15개 공식 원클릭 연동 목록과 추가 여부 표시 |
+| `lody mcp add` | 공식(`--official <id>`) 또는 커스텀(`--command`/`--arg`/`--env`/`--env-passthrough` 또는 `--url`/`--bearer-token`/`--header`) 서버 추가; `--default` / `--no-default` |
+| `lody mcp set <idOrName>` | 이름, 설명, 연결 또는 기본 선택 여부 수정 |
+| `lody mcp remove <idOrName>` | 워크스페이스 MCP 서버 제거 |
+| `lody mcp auth status` | 모든 서버에 대한 이 머신의 인증 상태 표시 |
+| `lody mcp auth login <server>` | 이 머신에서 OAuth 로그인 실행 (`--open`은 로컬 브라우저 열기; 원격 `http://127.0.0.1/...` 콜백 URL 붙여 넣기 지원) |
+| `lody mcp auth token <server>` | stdin에서 토큰을 읽어 이 머신의 로컬 자격 증명 저장소에 저장 (`--header <name>` 또는 `--env <NAME>`) |
+| `lody mcp auth logout <server>` | 이 머신에 저장된 서버 자격 증명 삭제 |
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth token github
+lody mcp auth status
+```
+
+## lody today
+
+일일 [Today](/ko/docs/today-notes) 아웃라인 노트를 읽고, 검색하고, 편집하고, 내보냅니다. 노드 참조는 정식 `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>` 링크, 클라우드 웹 링크 또는 한 페이지 내 `TreeID`를 허용하며 다른 날짜로 이동된 노드도 자동으로 추적합니다.
+
+| 하위 명령어 | 용도 |
+| --- | --- |
+| `lody today [date]` | Today 페이지 읽기 (`today`, `yesterday` 또는 `YYYY-MM-DD`) |
+| `lody today list` | 날짜 범위 내 Today 페이지 목록 |
+| `lody today search` | 텍스트, 할 일 상태 또는 멘션으로 노드 검색 |
+| `lody today add` | 노드 추가 또는 삽입 (`--todo`, `--outline`, `--kind code --lang <lang>`, `--markdown`) |
+| `lody today edit <ref>` | 노드 텍스트, 코드 또는 전체 GFM 표 교체 (`--expect-text`, `--kind text\|code`) |
+| `lody today cell <ref> <row> <col> <text>` | 표 셀 하나 수정 (`row 0`은 헤더; 동시 편집은 셀 단위로 병합) |
+| `lody today todo <ref> [--done\|--open\|--clear]` | 할 일 체크박스 상태 설정 또는 해제 |
+| `lody today move` | 같은 페이지 내에서 노드 순서 변경 또는 상위 이동 |
+| `lody today rm` | 노드 삭제 (하위 트리 포함 시 `--recursive`) |
+| `lody today image <upload\|edit\|remove\|get>` | 노드 이미지 첨부(로컬 파일 또는 공개 `http(s)` URL, 최대 10 MB), `--alt` / `--display-width` 수정, 제거 또는 다운로드 |
+| `lody today export` | Today 페이지를 Markdown 또는 JSON으로 내보내기 |
+| `lody today open` | Lody 데스크톱에서 Today 페이지 또는 특정 노드 열기 |
+
+```bash
+lody today
+lody today add --todo "Verify release checklist"
+lody today add --kind code --lang ts "const ok = true;"
+lody today image upload <ref> ./screenshot.png --alt "Latency chart"
+lody today cell <ref> 1 2 "Shipped"
+lody today search --todo open --json
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
+```
+
+## lody schedule
+
+반복 또는 일회성 [예약 작업](/ko/docs/scheduled-tasks)(대상 머신의 데몬이 실행)을 관리합니다.
+
+| 하위 명령어 | 용도 |
+| --- | --- |
+| `lody schedule list` | 예약 작업 목록 조회 (`--query`, `--limit`, `--offset`, `--json`) |
+| `lody schedule show <schedule-id>` | 예약 작업 하나의 트리거, 대상, 정책 확인 |
+| `lody schedule create --file <draft.json>` | 예약 작업 생성 (`--every 90m\|5h`, `--time-zone <IANA>`, `--mcp-server-ids <json>`, `--request-id`로 재정의 가능) |
+| `lody schedule edit <schedule-id> --file <draft.json>` | 기존 예약 작업 수정 |
+| `lody schedule pause <schedule-id>` | 예약 작업 일시 중지 |
+| `lody schedule resume <schedule-id>` | 일시 중지된 예약 작업 재개 |
+| `lody schedule run <schedule-id>` | 즉시 실행 트리거 |
+| `lody schedule delete <schedule-id>` | 예약 작업 삭제 |
+
+```bash
+lody schedule list --workspace my-team --json
+lody schedule create --workspace my-team --file daily-triage.json --every 6h --time-zone America/Los_Angeles
+lody schedule run <schedule-id> --workspace my-team
+```
+
+## lody automation
+
+조건이 충족되거나 명령이 종료될 때 세션이 자동으로 재개되도록 Lody 아래에 JavaScript 조건 대기 또는 장시간 실행 명령을 등록합니다([자동화](/ko/docs/automations) 참고).
+
+| 하위 명령어 | 용도 |
+| --- | --- |
+| `lody automation register --file <check.js>` | JS 조건 폴링 등록 (`--key <slot>`, `--reason`, `--interval <ms>`, `--expires-at <ISO\|epochMs>`) |
+| `lody automation run <cmd> [args...]` | 셸 없이 장시간 명령을 직접 실행하고 종료 시 세션 재개 (`--cwd`, 반복 가능한 `--env KEY=VALUE`, `--reason`) |
+| `lody automation list` | 세션의 활성 대기 및 실행 목록 조회 (`--session` 또는 `LODY_SESSION_ID`) |
+| `lody automation show <id>` | 자동화 레코드 상세 조회 |
+| `lody automation cancel <id>` | 미완료 대기 또는 실행 취소 |
+| `lody automation activities` | 최근 자동화 활동 항목 페이지 조회 (`--limit`, `--before <cursor>`) |
+| `lody automation settings` | 현재 세션의 자동화 설정 표시 |
+| `lody automation configure --file <settings.json>` | 세션 자동화 설정 적용 (예: 자동 전달 옵션) |
+
+```bash
+lody automation register --session SESSION_ID --file wait-for-ci.js --key ci --interval 30000 --reason "Wait for PR checks"
+lody automation run --session SESSION_ID --reason "Full integration suite" -- pnpm test:e2e
+lody automation list --session SESSION_ID --json
+```
+
+## lody operation
+
+요청 세션과 인증된 사용자 범위 내에서 **이 머신**에 기록된 다중 세션 오케스트레이션 작업을 조회합니다(다른 머신의 로컬 저장소는 집계하지 않음).
+
+```bash
+lody operation list --workspace my-team --session SESSION_ID --state active --json
+lody operation list --workspace my-team --session SESSION_ID --state finished --limit 20
+```
+
+플래그: `--workspace`, `--session`(기본값 `LODY_SESSION_ID`), `--state <active|finished>`, `--limit`(1–100), `--cursor`, `--json`.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/cli" title="CLI 레퍼런스">
+    설치, 데몬 모드, 업그레이드, 워크스페이스, 28개 명령어 개요로 돌아갑니다.
+  </Card>
+  <Card href="/ko/docs/cli-sessions" title="CLI: 세션, 프로젝트 및 Git">
+    `session`, `project`, `machine`, `github`, `git-host`, `git-identity`를 확인합니다.
+  </Card>
+  <Card href="/ko/docs/mcp" title="MCP 서버">
+    15개 공식 원클릭 MCP 연동과 OAuth 설정을 살펴봅니다.
+  </Card>
+  <Card href="/ko/docs/automations" title="자동화">
+    조건 대기, 모니터링 명령, 자동 전달(Auto Delivery)의 실제 활용법을 알아봅니다.
+  </Card>
+</Cards>

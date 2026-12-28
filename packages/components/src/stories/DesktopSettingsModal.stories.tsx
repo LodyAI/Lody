@@ -404,6 +404,61 @@ const previewQueries: Record<string, unknown> = {
   'localProjects:listVisibleLocalProjects': [],
   'machineCredentials:getMachineCredentialState': { revocableCount: 1 },
   'machinePairing:listPendingMachinePairings': [],
+  'feedback:listMine': [
+    {
+      id: 'k579a8f2c1b0e4d3',
+      source: 'app',
+      description: 'Electron 窗口分屏调整宽度后，左侧会话列表偶尔卡住无法滚动。',
+      status: 'fixed',
+      publicPrUrl: 'https://github.com/LodyAI/Lody/pull/4128',
+      publicPrNumber: 4128,
+      fixedInVersion: '0.114.0',
+      note: null,
+      hasDiagnostics: true,
+      createdAt: Date.UTC(2026, 11, 18),
+      updatedAt: Date.UTC(2026, 11, 20),
+    },
+    {
+      id: 'k578c3d1a9f0e2b7',
+      source: 'mcp',
+      description:
+        'lody_session_status_many 在批量查询离线机器时返回报错信息不够直观，建议直接提示机器离线。',
+      status: 'in_progress',
+      publicPrUrl: 'https://github.com/LodyAI/Lody/pull/4185',
+      publicPrNumber: 4185,
+      fixedInVersion: null,
+      note: '正在完善离线状态错误码与文案。',
+      hasDiagnostics: false,
+      createdAt: Date.UTC(2026, 11, 19),
+      updatedAt: Date.UTC(2026, 11, 20),
+    },
+    {
+      id: 'k576e9a4b2c8d1f5',
+      source: 'app',
+      description: '开启端到端加密后希望支持服务端全局历史消息全文搜索。',
+      status: 'wontfix',
+      publicPrUrl: null,
+      publicPrNumber: null,
+      fixedInVersion: null,
+      note: '出于端到端加密的零知识设计，服务端无法读取加密工作区内容，暂不支持云端全文搜索；本地索引搜索已在规划中。',
+      hasDiagnostics: false,
+      createdAt: Date.UTC(2026, 11, 15),
+      updatedAt: Date.UTC(2026, 11, 16),
+    },
+    {
+      id: 'k57a1b7e4d3c9f02',
+      source: 'mcp',
+      description: '支持在设置页直接查看自己所有历史反馈与修复版本。',
+      status: 'open',
+      publicPrUrl: null,
+      publicPrNumber: null,
+      fixedInVersion: null,
+      note: null,
+      hasDiagnostics: false,
+      createdAt: Date.UTC(2026, 11, 21),
+      updatedAt: Date.UTC(2026, 11, 21),
+    },
+  ],
 };
 /** Nothing is shared: every machine is the owner's private machine. */
 const privatePreviewQueries: Record<string, unknown> = {
@@ -622,11 +677,24 @@ function LodyAgentEnabled({ children }: { children: ReactNode }) {
 }
 
 /** The hosted product's platform: cloud kind with a read-only preview CloudApi. */
-function CloudPreviewPlatform({ children }: { children: ReactNode }) {
+function CloudPreviewPlatform({
+  children,
+  queriesOverride,
+}: {
+  children: ReactNode;
+  queriesOverride?: Record<string, unknown>;
+}) {
   const parent = usePlatform();
+  const cloudApi = useMemo(
+    () =>
+      queriesOverride
+        ? createPreviewCloudApi({ ...previewQueries, ...queriesOverride })
+        : previewCloudApi,
+    [queriesOverride]
+  );
   const platform = useMemo(
-    () => ({ ...parent, kind: 'cloud' as const, cloudApi: previewCloudApi }),
-    [parent]
+    () => ({ ...parent, kind: 'cloud' as const, cloudApi }),
+    [parent, cloudApi]
   );
   return (
     <PlatformContext.Provider value={platform}>
@@ -656,6 +724,7 @@ function SettingsModalStory({
   noneShared = false,
   machinesListOnly = false,
   encrypted = false,
+  queriesOverride,
 }: {
   tab: SettingsTabId;
   roles?: readonly AgentRole[];
@@ -667,6 +736,7 @@ function SettingsModalStory({
   /** Start on the Machines fleet list instead of opening a specific machine detail. */
   machinesListOnly?: boolean;
   encrypted?: boolean;
+  queriesOverride?: Record<string, unknown>;
 }) {
   return (
     <SettingsStoryProviders
@@ -685,7 +755,7 @@ function SettingsModalStory({
             }
           />
         ) : (
-          <CloudPreviewPlatform>
+          <CloudPreviewPlatform queriesOverride={queriesOverride}>
             <Provider>
               <OpenModalAt tab={tab} encrypted={encrypted}>
                 {tab === 'agent-roles' ? (
@@ -834,4 +904,21 @@ export const GitHubConnectionTab: Story = {
 /** General › Shared links, a sub-page titled under its parent. */
 export const SharedLinksTab: Story = {
   render: () => <SettingsModalStory tab="shares" />,
+};
+
+/** Settings → Feedback: unified history of App and MCP feedback with fix status. */
+export const FeedbackTab: Story = {
+  render: () => <SettingsModalStory tab="feedback" />,
+};
+
+export const DarkModeFeedbackTab: Story = {
+  render: () => (
+    <div className="dark">
+      <SettingsModalStory tab="feedback" />
+    </div>
+  ),
+};
+
+export const FeedbackEmptyTab: Story = {
+  render: () => <SettingsModalStory tab="feedback" queriesOverride={{ 'feedback:listMine': [] }} />,
 };

@@ -31,6 +31,14 @@ export type ChatLandingFileDraftItem = {
   status: SessionFileTransferPhase | 'draft' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
+  /** Present when this file is the conversation the next Session forks as text. */
+  forkedConversation?: {
+    title: string;
+    estimatedTokens: number;
+    overBudget: boolean;
+    sizeBytes: number;
+    readText: () => Promise<string>;
+  };
 };
 
 const toFileInputBlock = (file: SessionFilePayload): SessionInputBlock => ({
@@ -188,6 +196,17 @@ export function useChatLandingFileDraft(args: {
         status: entry.status,
         progress: entry.progress,
         error: entry.error,
+        ...(entry.forkContext
+          ? {
+              forkedConversation: {
+                title: entry.forkContext.sourceTitle,
+                estimatedTokens: entry.forkContext.estimatedTokens,
+                overBudget: entry.forkContext.overBudget === true,
+                sizeBytes: entry.file.size,
+                readText: () => entry.file.text(),
+              },
+            }
+          : {}),
       })),
     [pendingFiles]
   );
@@ -205,6 +224,8 @@ export function useChatLandingFileDraft(args: {
   return {
     attachments: snapshotAttachmentDrafts([], pendingFiles),
     fileItems,
+    /** Source of the conversation this draft forks as text, while its file is attached. */
+    forkContext: pendingFiles.find((entry) => entry.forkContext)?.forkContext,
     hasBlockingFiles,
     hasUploadedFiles,
     canAddMoreFiles: pendingFiles.length < SESSION_FILE_MAX_COUNT,

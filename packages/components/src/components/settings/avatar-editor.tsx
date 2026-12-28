@@ -1,3 +1,4 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Pencil } from 'lucide-react';
@@ -6,6 +7,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius } from '@lody/ui/tokens/scales.stylex';
 import { toast } from '@/lib/toast';
+import { describeAccountActionError } from '@/lib/account-action-error';
 import type { AvatarKind } from '@lody/shared';
 import { withClassName } from '@/lib/stylex';
 import { AVATAR_ACCEPT, validateAvatarFile } from '@/lib/avatar-upload';
@@ -113,29 +115,29 @@ export function AvatarEditor({
     if (!open) setCropFile(null);
   };
 
-  const handleCropConfirm = async (file: File, crop: AvatarCropArea): Promise<boolean> => {
-    setIsUploading(true);
-    try {
-      let croppedFile: File;
-      try {
-        croppedFile = await cropAvatarFile(file, crop);
-      } catch {
-        toast.error(t('settings.avatar.crop.failed'));
-        return false;
-      }
-
-      try {
-        await onUpload(croppedFile);
-        return true;
-      } catch (error) {
-        toast.error(t('settings.profile.avatar.uploadFailed'), {
-          description: error instanceof Error ? error.message : undefined,
-        });
-        return false;
-      }
-    } finally {
-      setIsUploading(false);
-    }
+  const handleCropConfirm = (file: File, crop: AvatarCropArea) => {
+    void runConfirmedAction(
+      t,
+      async () => {
+        setIsUploading(true);
+        try {
+          let croppedFile: File;
+          try {
+            croppedFile = await cropAvatarFile(file, crop);
+          } catch {
+            throw new Error(t('settings.avatar.crop.failed'));
+          }
+          try {
+            await onUpload(croppedFile);
+          } catch (error) {
+            throw new Error(describeAccountActionError(error, t));
+          }
+        } finally {
+          setIsUploading(false);
+        }
+      },
+      { failureTitle: t('settings.profile.avatar.uploadFailed') }
+    );
   };
 
   const avatar =

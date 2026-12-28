@@ -59,7 +59,7 @@ import {
   usePairedMachineAutoSelect,
 } from '../src/components/chat/use-machine-pairing-flow';
 import { AddMachineButton } from '../src/components/settings/add-machine-button';
-import { authTokenAtom } from '../src/atoms/runtime';
+import { authTokenAtom, runtimeAtom } from '../src/atoms/runtime';
 import { installCloudHttpPort } from '../src/lib/cloud-http-port';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
@@ -750,6 +750,33 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
     expect(settingsAddMachine().disabled).toBe(true);
     await act(async () => settingsAddMachine().click());
     expect(created).toEqual([]);
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it('disables Add machine and skips pairing dialog for E2EE guests', async () => {
+    store.set(runtimeAtom, {
+      workspaceId: 'ws-pairing',
+      contentMode: 'e2ee',
+      protectedMemberRole: {
+        get: () => 'guest' as const,
+        subscribe: () => () => undefined,
+      },
+    } as never);
+    const e2eePlatform: PlatformProvider = {
+      ...platformWith(CLOUD_PLATFORM_CAPABILITIES),
+      e2eeWorkspaces: {
+        runtime: {
+          beginRemoteMachinePairing: vi.fn(),
+          inspectRemoteMachinePairing: vi.fn(),
+          approveRemoteMachinePairing: vi.fn(),
+          cancelRemoteMachinePairing: vi.fn(),
+        },
+      } as never,
+    };
+    await render({ platform: e2eePlatform });
+    expect(settingsAddMachine().disabled).toBe(true);
+    await act(async () => settingsAddMachine().click());
+    expect(e2eePlatform.e2eeWorkspaces!.runtime!.beginRemoteMachinePairing).not.toHaveBeenCalled();
     expect(dialogOpen()).toBe(false);
   });
 });

@@ -1,17 +1,18 @@
+mod support;
+
+use crate::support::DisabledInbox;
+use crate::support::StaticBackend;
+use crate::support::UnresolvedArtifacts;
 use lody_app::{ApplicationService, PortErrorKind};
 use lody_engine::{
     EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
 };
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
-    AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
-    BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlaneRoom, DataPlaneSyncPort,
-    InboxStorePort, InstalledArtifact, MachineAccessCheck, MachineAccessDecision, MachineId,
-    ManagedArtifactSource, PortError, PortResult, ProfileId, SequentialIdGenerator, SessionId,
-    StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, SubmissionStage, TurnId,
-    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-    UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger, UserId,
-    VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
+    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+    ControlPlanePort, DataPlaneRoom, DataPlaneSyncPort, MachineAccessCheck, MachineAccessDecision,
+    MachineId, PortError, PortResult, ProfileId, SequentialIdGenerator, SessionId,
+    StreamsSyncToken, UserId, VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument,
+    WorkspaceId,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
@@ -21,58 +22,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-struct DisabledExecution;
-
-impl InboxStorePort for DisabledExecution {
-    fn store_name(&self) -> &'static str {
-        "disabled"
-    }
-    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: SubmissionStage,
-    ) -> PortResult<()> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-}
-
-impl ArtifactRegistryPort for DisabledExecution {
-    fn source(&self) -> &ManagedArtifactSource {
-        &ManagedArtifactSource::Disabled
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::capability_unavailable("artifacts"))
-    }
-}
-
-impl AcpLauncherPort for DisabledExecution {
-    fn max_concurrent_starts(&self) -> usize {
-        1
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Err(PortError::capability_unavailable("acp"))
-    }
-}
 
 struct MockCloudControlPlane {
     authenticated: bool,
@@ -105,44 +54,31 @@ impl ControlPlanePort for MockCloudControlPlane {
     }
 }
 
-struct MockCloudBackend {
-    profile: BackendProfile,
-    control: MockCloudControlPlane,
-}
-
-impl MockCloudBackend {
-    fn new(control_api_url: String, authenticated: bool) -> Self {
-        Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("cloud-test".into()),
-                server_origin: control_api_url.clone(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst-test".into(),
-                    control_api_url,
-                    auth_issuer_url: "https://auth.example.test".into(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: None,
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
+fn cloud_backend(
+    control_api_url: String,
+    authenticated: bool,
+) -> StaticBackend<MockCloudControlPlane> {
+    StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("cloud-test".into()),
+            server_origin: control_api_url.clone(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst-test".into(),
+                control_api_url,
+                auth_issuer_url: "https://auth.example.test".into(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
             },
-            control: MockCloudControlPlane { authenticated },
-        }
-    }
-}
-
-impl BackendPort for MockCloudBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        &self.control
+            network: BackendNetworkPolicy::default(),
+        },
+        control: Arc::new(MockCloudControlPlane { authenticated }),
     }
 }
 
@@ -162,32 +98,22 @@ fn build_fixture(
     // 2026-12-15T00:00:00Z = 1_797_292_800_000 ms
     let clock = Arc::new(VirtualClock::new(1_797_292_800_000));
     let mut runtime = DaemonRuntime::new(DaemonDependencies {
-        machine_id: machine.clone(),
-        identity: Arc::new(StaticMachineIdentity(machine)),
         default_cwd: path.to_path_buf(),
         shell_command: ("unused".into(), vec![]),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
         history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
-        inbox: Arc::new(DisabledExecution),
+        inbox: Arc::new(DisabledInbox),
         projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), workspace.clone())),
         schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(UnavailableGithubPollerClient),
         diff_store: Arc::new(LocalTurnDiffStore::new(path)),
-        artifacts: Arc::new(DisabledExecution),
-        acp: Arc::new(DisabledExecution),
-        pty: Arc::new(UnavailablePtyPort),
+        artifacts: Arc::new(UnresolvedArtifacts(
+            lody_ports::ManagedArtifactSource::Disabled,
+        )),
         worktree: Arc::new(GitWorktreeManager::new(path)),
         backend,
         clock,
         ids: Arc::new(SequentialIdGenerator::default()),
+        ..crate::support::noop_deps(machine.clone())
     })
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
     if let Some(dir) = catalog_dir {
@@ -1002,7 +928,7 @@ async fn submit_agent_feedback_rejects_secrets_offline_and_submits_to_cloud() {
     )
     .unwrap();
 
-    let backend: Arc<dyn BackendPort> = Arc::new(MockCloudBackend::new(
+    let backend: Arc<dyn BackendPort> = Arc::new(cloud_backend(
         format!("http://127.0.0.1:{}", addr.port()),
         true,
     ));
@@ -1050,7 +976,7 @@ fn simulator_preview_control_returns_structured_host_gated_responses() {
     assert_eq!(status_idle["success"], true);
     assert!(status_idle.get("preview").is_none());
 
-    // Stop with unknown operationId returns structured unavailable error.
+    // Stop is idempotent: an unknown operationId has nothing left to stop.
     let stop_missing = runtime
         .simulator_preview_control(
             &caller,
@@ -1060,8 +986,8 @@ fn simulator_preview_control_returns_structured_host_gated_responses() {
             json!({ "action": "stop", "operationId": "op-nonexistent" }),
         )
         .unwrap();
-    assert_eq!(stop_missing["success"], false);
-    assert_eq!(stop_missing["error"], "unavailable");
+    assert_eq!(stop_missing["success"], true);
+    assert!(stop_missing.get("preview").is_none());
 
     // List on android returns either a real device array or structured `environment` error.
     let android_list = runtime
@@ -1306,4 +1232,202 @@ async fn schedule_proposal_replay_returns_the_confirmation_from_roost() {
     assert_eq!(replay.status, "created");
     assert_eq!(replay.schedule_id.as_deref(), Some("created-schedule"));
     assert_eq!(hub.roost_read_raw_entries(&ws, &sid.0).unwrap(), entries);
+}
+
+/// The next session turn can arrive before the registry watch or the definition watch.
+#[tokio::test]
+async fn immediate_edit_after_mobile_accept_before_registry_arrives() {
+    Box::pin(check_immediate_edit(false)).await;
+}
+
+#[tokio::test]
+async fn immediate_edit_after_mobile_accept_before_definition_arrives() {
+    Box::pin(check_immediate_edit(true)).await;
+}
+
+async fn check_immediate_edit(registry_arrived: bool) {
+    use base64::Engine as _;
+    use lody_app::{AppCommand, AppResponse};
+    use lody_ports::{
+        DataPlaneDelta, DataPlanePushSink, RemoteSyncHandle, ScheduleEditPatch, ScheduleRepoPort,
+    };
+    use sha2::{Digest, Sha256};
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct AcceptedSchedule {
+        online: AtomicBool,
+        hub: Arc<LoroEngineHub>,
+        ws: WorkspaceId,
+        registry: DataPlaneRoom,
+        row: Value,
+        doc: String,
+    }
+
+    impl RemoteSyncHandle for AcceptedSchedule {
+        fn shutdown(&self) {}
+    }
+
+    impl DataPlanePushSink for AcceptedSchedule {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+
+        fn sync_bundle_room_for_read_blocking(
+            &self,
+            ws: &str,
+            room: DataPlaneRoom,
+            _: u64,
+        ) -> PortResult<()> {
+            assert_eq!(ws, self.ws.0);
+            if !self.online.load(Ordering::SeqCst) {
+                return Err(PortError::retryable("disconnected", None));
+            }
+            if room == self.registry {
+                self.hub
+                    .flock_put_batch(&self.ws, &room, &[(&["schedule", "g3prop1"], &self.row)])
+            } else {
+                assert_eq!(
+                    room,
+                    DataPlaneRoom::Doc {
+                        doc_id: "schedule-g3prop1".into()
+                    }
+                );
+                self.hub.import_room_delta(
+                    &self.ws,
+                    &room,
+                    DataPlaneDelta::DocUpdate {
+                        data_base64: self.doc.clone(),
+                    },
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    let mut definition = json!({
+        "scheduleId":"g3prop1", "ownerId":"alice", "machineId":"machine-p2d2", "enabled":true,
+        "activationId":"activation", "activeFrom":1234, "destination":{"kind":"new_session"},
+        "agent":{"agentConfigId":"agent"}, "misfirePolicy":{"kind":"run_once"}, "overlapPolicy":"queue_one",
+        "trigger":{"kind":"cron","expression":"0 8 * * *","timeZone":"UTC"},
+        "retryPolicy":{"dispatchMaxAttempts":5,"dispatchMaxAgeMs":86400000}
+    });
+    let mut content = json!({"definition":definition,"prompt":"Collect open PRs"});
+    content.sort_all_objects();
+    let fingerprint = hex::encode(Sha256::digest(content.to_string()));
+    definition["title"] = json!("Proposed digest");
+    let doc = loro::LoroDoc::new();
+    for (key, value) in definition.as_object().unwrap() {
+        let value: loro::LoroValue = serde_json::from_value(value.clone()).unwrap();
+        doc.get_map("definition").insert(key, value).unwrap();
+    }
+    doc.get_text("prompt")
+        .insert(0, "Collect open PRs")
+        .unwrap();
+    let event: loro::LoroValue = serde_json::from_value(json!({
+        "id":"proposal-g3prop1","kind":"created","actorId":"alice","createdAt":1234
+    }))
+    .unwrap();
+    doc.get_list("timeline").push(event).unwrap();
+    let mut row = definition;
+    row["definitionFingerprint"] = json!(fingerprint);
+    row["agentConfigId"] = json!("agent");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, hub, ws, _) = build_fixture(dir.path(), None, None);
+    let sid = SessionId("proposals".into());
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(&["e", "session-proposals"], &json!(true))],
+    )
+    .unwrap();
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([
+            ("userId".into(), json!("alice")),
+            ("machineId".into(), json!("machine-p2d2")),
+        ]),
+    )
+    .unwrap();
+    let registry = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", ws.0),
+    };
+    let remote = Arc::new(AcceptedSchedule {
+        online: AtomicBool::new(true),
+        hub: hub.clone(),
+        ws: ws.clone(),
+        registry: registry.clone(),
+        row: row.clone(),
+        doc: base64::engine::general_purpose::STANDARD
+            .encode(doc.export(loro::ExportMode::Snapshot).unwrap()),
+    });
+    if registry_arrived {
+        hub.flock_put_batch(&ws, &registry, &[(&["schedule", "g3prop1"], &row)])
+            .unwrap();
+    }
+    let repo = EngineScheduleRepo::new(hub.clone());
+    assert!(repo.get_schedule(&ws, "g3prop1").unwrap().is_none());
+    runtime.set_remote_sync_handle(remote.clone());
+    let principal = |workspace: &str, session: &str, user: &str| VerifiedPrincipal::AgentSession {
+        workspace_id: WorkspaceId(workspace.into()),
+        session_id: SessionId(session.into()),
+        machine_id: MachineId("machine-p2d2".into()),
+        account_id: Some(UserId(user.into())),
+    };
+    let edit = AppCommand::ProposeScheduleEdit {
+        workspace_id: ws.clone(),
+        invoking_session_id: sid.clone(),
+        schedule_id: "g3prop1".into(),
+        request_id: "g3edit1".into(),
+        patch: ScheduleEditPatch {
+            title: Some("Edited digest".into()),
+            prompt_text: Some("Collect merged PRs".into()),
+            rule: None,
+        },
+    };
+    for foreign in [
+        principal("another", &sid.0, "alice"),
+        principal(&ws.0, "another", "alice"),
+        principal(&ws.0, &sid.0, "bob"),
+    ] {
+        assert_eq!(
+            runtime
+                .execute_async(&foreign, edit.clone())
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        assert!(repo.get_schedule(&ws, "g3prop1").unwrap().is_none());
+    }
+    let caller = principal(&ws.0, &sid.0, "alice");
+    for _ in 0..2 {
+        let AppResponse::ScheduleProposed(out) =
+            runtime.execute_async(&caller, edit.clone()).await.unwrap()
+        else {
+            panic!("expected edit proposal")
+        };
+        assert_eq!(out.schedule_id.as_deref(), Some("g3prop1"));
+        assert_eq!(out.status, "pending_confirmation");
+        // Replaying a complete record must still work after the connection drops.
+        remote.online.store(false, Ordering::SeqCst);
+    }
+    let entries = hub.read_loro_session_history_entries(&ws, &sid.0).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], "schedule-edit-proposal-g3edit1");
+    let meta = &entries[0]["items"][0]["meta"];
+    assert_eq!(meta["baseActivityId"], "proposal-g3prop1");
+    assert_eq!(meta["patch"]["prompt"], "Collect merged PRs");
+    assert_eq!(
+        repo.get_schedule(&ws, "g3prop1").unwrap().unwrap().title,
+        "Proposed digest"
+    );
+
+    hub.flock_put_batch(&ws, &registry, &[(&["tombstone", "g3prop1"], &json!(true))])
+        .unwrap();
+    assert_eq!(
+        runtime.execute_async(&caller, edit).await.unwrap_err().kind,
+        PortErrorKind::NotFound
+    );
 }

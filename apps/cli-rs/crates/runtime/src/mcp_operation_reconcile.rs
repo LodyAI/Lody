@@ -575,15 +575,9 @@ impl DaemonRuntime {
             .ok()
             .flatten();
         let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
-        let entries = if is_roost {
-            data_plane
-                .roost_read_raw_entries(&ws, target_sid)
-                .unwrap_or_default()
-        } else {
-            data_plane
-                .read_loro_session_history_entries(&ws, target_sid)
-                .unwrap_or_default()
-        };
+        let entries = data_plane
+            .read_history_entries(&ws, target_sid, is_roost)
+            .unwrap_or_default();
 
         let frozen: Value = serde_json::from_str(&op.frozen_config_json).unwrap_or(Value::Null);
         let canonical: Value =
@@ -699,6 +693,8 @@ mod tests {
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("loro".to_string()),
             message_queue_updated_at: None,

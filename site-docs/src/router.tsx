@@ -5,6 +5,10 @@ export function createRouter() {
   return createTanStackRouter({
     routeTree,
     defaultPreload: 'intent',
+    defaultPreloadDelay: 35,
+    // All route loader data is immutable for this static build.
+    defaultPreloadStaleTime: Infinity,
+    defaultStaleTime: Infinity,
     trailingSlash: 'always',
     scrollRestoration: true,
   });

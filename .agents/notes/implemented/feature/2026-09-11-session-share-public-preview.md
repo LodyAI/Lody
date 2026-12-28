@@ -16,8 +16,8 @@ External services may retain already-fetched previews after revocation.
 
 ## Decision and evidence
 
-This extends [live sharing](2026-09-09-session-sharing.md) and preserves the
-[dialog layout](2026-09-09-session-share-dialog-and-reader-layout.md). The
+This extends [live sharing](../../archived/feature/2026-09-09-session-sharing.md) and preserves the
+[dialog layout](../../archived/feature/2026-09-09-session-share-dialog-and-reader-layout.md). The
 [draft spec](../../../../specs/session-sharing.md) describes the new title-only
 exception. The notice has English and Chinese translations and stays beside the
 existing disclosure; no shared DTO or reader authorization behavior changes.

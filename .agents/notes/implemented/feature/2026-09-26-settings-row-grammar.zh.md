@@ -73,7 +73,6 @@ Translation: current
 
 - `Settings/AccountSettings/DesktopPaneAccount` 与 `DesktopPaneWorkspace` 在窗口作用域和材质下渲染两页。
   前（三个组件临时换回 `main`）后截图，中文，两种配色。
-- `tests/account-machines-overview.test.tsx` 覆盖状态行、本机标注和唯一的“管理”按钮。
 - 面板底色在 Chromium 里用 `getComputedStyle` 实测两种配色；jsdom 不计算 StyleX 样式，所以没有单元测试覆盖。
 - 未在打包后的 Electron 应用中验证。
 

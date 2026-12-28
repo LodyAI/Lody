@@ -24,8 +24,8 @@ not sync across devices or teammates.
   default `false`) lives in `atoms/settings.ts` beside the other
   conversation-appearance prefs.
 - `ConversationColumn` is the ONE place the cap applies: it reads the atom and
-  swaps `CONVERSATION_CONTENT_WIDTH_CLASS` for the uncapped
-  `CONVERSATION_CONTENT_WIDTH_WIDE_CLASS` in `lib/conversation-layout.ts`, so
+  swaps the `capped` style for the uncapped `wide` one
+  (`conversationColumnStyles` in `packages/views/src/conversation/conversation-layout.tsx`), so
   stream rows, context strip, composer, info bar, pin and permission surfaces
   all switch together. `mx-auto` stays — a re-capped descendant still centers.
 - Settings gets the labelled switch (`settings.conversationWideMode.*`); the

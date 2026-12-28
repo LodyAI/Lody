@@ -2,6 +2,7 @@ import { cleanE2eeDeviceLabel, type E2eeDeviceNotes } from '@lody/shared/e2ee-de
 import { formatE2eeApprovalTime } from '../e2ee/e2ee-device-note';
 import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { E2eeDiagnosticCode } from '@/components/e2ee-diagnostic-code';
+import { usePageFailure } from '@/hooks/use-page-failure';
 import { E2eeMemberActions, type E2eeMemberManagement } from './e2ee-member-actions';
 import * as stylex from '@stylexjs/stylex';
 import { Accordion } from '@lody/ui/accordion';
@@ -83,6 +84,25 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     textAlign: 'start',
     fontWeight: 400,
+  },
+  omittedRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[3],
+    flexWrap: 'wrap',
+    paddingBlock: space[3],
+    boxShadow: {
+      default: `inset 0 -1px 0 ${colors.separator}`,
+      ':last-child': 'none',
+    },
+  },
+  omittedText: {
+    flexGrow: 1,
+    minWidth: 0,
+    color: colors.tertiaryLabel,
+    fontSize: type.footnoteSize,
+    lineHeight: type.footnoteLeading,
   },
   fields: {
     display: 'grid',
@@ -230,6 +250,30 @@ const failureCards: Record<
     action: 'devices',
     secondary: 'recovery',
   },
+  storage: {
+    title: 'e2ee.failure.storage.title',
+    body: 'e2ee.failure.storage.body',
+    action: 'refresh',
+  },
+  'identity-busy': {
+    title: 'e2ee.failure.identityBusy.title',
+    body: 'e2ee.failure.identityBusy.body',
+    action: 'refresh',
+  },
+  permissions: {
+    title: 'e2ee.identity.permissionsTitle',
+    body: 'e2ee.identity.permissionsHelp',
+    action: 'refresh',
+  },
+  'protection-unavailable': {
+    title: 'e2ee.failure.protectionUnavailable.title',
+    body: 'e2ee.failure.protectionUnavailable.body',
+    action: 'refresh',
+  },
+  'restart-required': {
+    title: 'e2ee.identity.restartTitle',
+    body: 'e2ee.identity.restartHelp',
+  },
   'custody-locked': {
     title: 'e2ee.custody.locked.title',
     body: custodyFailureMessages['custody-locked'],
@@ -297,7 +341,15 @@ const failureActionLabel: Record<FailureAction, string> = {
 
 /** Network and sign-in problems clear on their own; the rest stop verification. */
 const failureTone = (kind: E2eeControlFailure['kind']) =>
-  kind === 'network' || kind === 'auth' || kind === 'approval-required' || kind === 'custody-locked'
+  kind === 'network' ||
+  kind === 'auth' ||
+  kind === 'approval-required' ||
+  kind === 'custody-locked' ||
+  kind === 'storage' ||
+  kind === 'identity-busy' ||
+  kind === 'permissions' ||
+  kind === 'protection-unavailable' ||
+  kind === 'restart-required'
     ? 'warning'
     : 'danger';
 
@@ -552,6 +604,7 @@ function MembersSection(props: {
   const { t } = useTranslation();
   const { names } = props;
   const [actionError, setActionError] = useState<string>();
+  const reportFailure = usePageFailure();
   return (
     <div data-testid="e2ee-members" {...stylex.props(styles.group)}>
       {actionError && (
@@ -608,7 +661,11 @@ function MembersSection(props: {
                   name={name}
                   management={props.management}
                   replaceKey={props.replaceKey}
-                  onError={setActionError}
+                  onError={(message) =>
+                    message
+                      ? reportFailure(() => setActionError(message), t(message), name)
+                      : setActionError(undefined)
+                  }
                 />
               )}
             </div>
@@ -657,6 +714,10 @@ export interface E2eeWorkspaceControlPageProps {
   /** User-confirmed: forget this device's observed history position, then refresh. */
   onResetProgress: () => void;
   onLoadMore: () => void;
+  /** Loads and verifies the full history from the server when local records are compacted. */
+  onLoadFullHistory?: () => void;
+  loadingFullHistory?: boolean;
+  fullHistoryError?: string | null;
   onRefresh: () => void;
   /** Leaves the full-screen page for another workspace. */
   onBack?: () => void;
@@ -710,13 +771,17 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
   const rotationRequired = history?.view.inspectState().epoch.rotationRequired === true;
   const rotate = props.memberManagement?.rotate;
   const replacement = useKeyReplacement(props.accountId, props.workspaceId, rotationRequired);
+  const reportFailure = usePageFailure();
   const replaceKeyAfterRemoval = (work: () => Promise<void>) =>
     replacement.run(async () => {
       try {
         await work();
       } catch (error) {
         // The page was left before the replacement started; the ledger still asks for it.
-        if (!(error instanceof Error && error.message === 'e2ee_not_open')) throw error;
+        if (error instanceof Error && error.message === 'e2ee_not_open') return;
+        // The page shows the kept failure itself, now or when it opens again.
+        reportFailure(() => {}, t('e2ee.members.rotateFailed'));
+        throw error;
       }
     }, true);
   const failureKind = replacement.failure && managementFailureKind(replacement.failure.error);
@@ -810,6 +875,122 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
 
   // The full record, with hashes and fields, is for auditing: closed until asked for.
   // It stays mounted so its loaded pages and open rows survive closing it.
+  const shownCount = history?.records.length ?? 0;
+  const renderOmittedRow = (fromIndex: number, toIndex: number) => {
+    const from = fromIndex + 1;
+    const to = toIndex + 1;
+    const count = toIndex - fromIndex + 1;
+    const range = from === to ? String(from) : `${from}–${to}`;
+    return (
+      <div
+        key={`omitted-${fromIndex}-${toIndex}`}
+        data-testid="e2ee-history-omitted"
+        data-omitted-range={range}
+        {...stylex.props(styles.omittedRow)}
+      >
+        <span {...stylex.props(styles.eventRow)}>
+          <span {...stylex.props(styles.eventIndex)}>{range}</span>
+          <span {...stylex.props(styles.omittedText)}>
+            {t('e2ee.control.omittedRecords', { count })}
+          </span>
+        </span>
+        {props.onLoadFullHistory && (
+          <Button
+            size="small"
+            variant="ghost"
+            data-testid="e2ee-history-load-full"
+            disabled={props.loadingFullHistory}
+            onClick={props.onLoadFullHistory}
+          >
+            {props.loadingFullHistory ? (
+              <>
+                <Spinner size="small" />
+                {t('e2ee.control.loadingFullHistory')}
+              </>
+            ) : (
+              t('e2ee.control.loadFullHistory')
+            )}
+          </Button>
+        )}
+      </div>
+    );
+  };
+  const historyRows =
+    history && overview
+      ? (() => {
+          const items: ReactNode[] = [];
+          let expectedIndex = 0;
+          history.records.forEach((record, position) => {
+            if (record.index > expectedIndex) {
+              items.push(renderOmittedRow(expectedIndex, record.index - 1));
+            }
+            const event = overview.events[position];
+            const note = props.deviceNotes?.get(eventDevice(event) ?? '');
+            const approvedAt = addsDevice(event) ? note?.approvedAt : undefined;
+            items.push(
+              <Accordion.Item key={record.hash} value={record.hash}>
+                <Accordion.Trigger>
+                  <span {...stylex.props(styles.eventRow)}>
+                    <span {...stylex.props(styles.eventIndex)}>{record.index + 1}</span>
+                    <span {...stylex.props(styles.eventText)}>
+                      {eventSentence(t, names.name, props.deviceNotes, event)}
+                      {approvedAt !== undefined && (
+                        <span {...stylex.props(styles.muted)}>
+                          {' · '}
+                          <time dateTime={new Date(approvedAt).toISOString()}>
+                            {formatE2eeApprovalTime(approvedAt, i18n?.language)}
+                          </time>
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                </Accordion.Trigger>
+                <Accordion.Panel>
+                  <div {...stylex.props(styles.panel)}>
+                    <dl {...stylex.props(styles.fields)}>
+                      <dt {...stylex.props(styles.fieldName)}>{t('e2ee.control.operation')}</dt>
+                      <dd {...stylex.props(styles.muted)}>{t(`e2ee.events.${event.type}`)}</dd>
+                      {note?.label && (
+                        <div {...stylex.props(styles.fieldPair)}>
+                          <dt {...stylex.props(styles.fieldName)}>
+                            {t('e2ee.deviceIdentity.note')}
+                          </dt>
+                          <dd dir="auto" {...stylex.props(styles.muted)}>
+                            {note.label}
+                          </dd>
+                        </div>
+                      )}
+                      <dt {...stylex.props(styles.fieldName)}>{t('e2ee.fields.hash')}</dt>
+                      <dd {...stylex.props(styles.value)}>{record.hash}</dd>
+                      {Object.entries(ledgerRecordFields(record.body)).map(([key, value]) => (
+                        <div key={key} {...stylex.props(styles.fieldPair)}>
+                          <dt {...stylex.props(styles.fieldName)}>{t(`e2ee.fields.${key}`)}</dt>
+                          <dd {...stylex.props(styles.value)}>
+                            {value === null
+                              ? t('e2ee.fields.noExpiry')
+                              : key === 'role' || key === 'kind'
+                                ? t(`e2ee.values.${value}`)
+                                : value}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <details>
+                      <summary {...stylex.props(styles.rawToggle)}>{t('e2ee.control.raw')}</summary>
+                      <pre {...stylex.props(styles.raw)}>{record.rawHex}</pre>
+                    </details>
+                  </div>
+                </Accordion.Panel>
+              </Accordion.Item>
+            );
+            expectedIndex = record.index + 1;
+          });
+          if (expectedIndex < history.view.length) {
+            items.push(renderOmittedRow(expectedIndex, history.view.length - 1));
+          }
+          return items;
+        })()
+      : null;
   const historySection = history && overview && (
     <section aria-label={t('e2ee.control.history')} {...stylex.props(styles.section)}>
       <Collapsible.Root>
@@ -817,78 +998,19 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
           render={<Button variant="ghost" size="small" data-testid="e2ee-history-toggle" />}
         >
           {t('e2ee.control.historyToggle', {
-            shown: history.view.length < total ? `${history.view.length} / ${total}` : total,
+            shown: shownCount < total ? `${shownCount} / ${total}` : total,
           })}
           <ChevronDown size={14} aria-hidden="true" />
         </Collapsible.Trigger>
         <Collapsible.Panel keepMounted>
           <div {...stylex.props(styles.history)}>
-            <Accordion.Root multiple>
-              {history.records.map((record, position) => {
-                const event = overview.events[position];
-                const note = props.deviceNotes?.get(eventDevice(event) ?? '');
-                const approvedAt = addsDevice(event) ? note?.approvedAt : undefined;
-                return (
-                  <Accordion.Item key={record.hash} value={record.hash}>
-                    <Accordion.Trigger>
-                      <span {...stylex.props(styles.eventRow)}>
-                        <span {...stylex.props(styles.eventIndex)}>{record.index + 1}</span>
-                        <span {...stylex.props(styles.eventText)}>
-                          {eventSentence(t, names.name, props.deviceNotes, event)}
-                          {approvedAt !== undefined && (
-                            <span {...stylex.props(styles.muted)}>
-                              {' · '}
-                              <time dateTime={new Date(approvedAt).toISOString()}>
-                                {formatE2eeApprovalTime(approvedAt, i18n?.language)}
-                              </time>
-                            </span>
-                          )}
-                        </span>
-                      </span>
-                    </Accordion.Trigger>
-                    <Accordion.Panel>
-                      <div {...stylex.props(styles.panel)}>
-                        <dl {...stylex.props(styles.fields)}>
-                          <dt {...stylex.props(styles.fieldName)}>{t('e2ee.control.operation')}</dt>
-                          <dd {...stylex.props(styles.muted)}>{t(`e2ee.events.${event.type}`)}</dd>
-                          {note?.label && (
-                            <div {...stylex.props(styles.fieldPair)}>
-                              <dt {...stylex.props(styles.fieldName)}>
-                                {t('e2ee.deviceIdentity.note')}
-                              </dt>
-                              <dd dir="auto" {...stylex.props(styles.muted)}>
-                                {note.label}
-                              </dd>
-                            </div>
-                          )}
-                          <dt {...stylex.props(styles.fieldName)}>{t('e2ee.fields.hash')}</dt>
-                          <dd {...stylex.props(styles.value)}>{record.hash}</dd>
-                          {Object.entries(ledgerRecordFields(record.body)).map(([key, value]) => (
-                            <div key={key} {...stylex.props(styles.fieldPair)}>
-                              <dt {...stylex.props(styles.fieldName)}>{t(`e2ee.fields.${key}`)}</dt>
-                              <dd {...stylex.props(styles.value)}>
-                                {value === null
-                                  ? t('e2ee.fields.noExpiry')
-                                  : key === 'role' || key === 'kind'
-                                    ? t(`e2ee.values.${value}`)
-                                    : value}
-                              </dd>
-                            </div>
-                          ))}
-                        </dl>
-                        <details>
-                          <summary {...stylex.props(styles.rawToggle)}>
-                            {t('e2ee.control.raw')}
-                          </summary>
-                          <pre {...stylex.props(styles.raw)}>{record.rawHex}</pre>
-                        </details>
-                      </div>
-                    </Accordion.Panel>
-                  </Accordion.Item>
-                );
-              })}
-            </Accordion.Root>
+            <Accordion.Root multiple>{historyRows}</Accordion.Root>
           </div>
+          {props.fullHistoryError && (
+            <p role="alert" {...stylex.props(styles.footer)}>
+              {props.fullHistoryError}
+            </p>
+          )}
           {history.page.nextCursor !== null && history.upgradeRequiredAt === undefined && (
             <div {...stylex.props(styles.footer)}>
               <Button

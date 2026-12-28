@@ -18,7 +18,7 @@ import {
   GENERATED_FILES,
 } from '../site-docs/scripts/prepare-typecheck.mjs';
 import { runTypechecks as runElectronTypechecks } from '../apps/electron/scripts/run-typecheck.mjs';
-import { runTsgoConfigs } from './run-tsgo-parallel.mjs';
+import { runTsrsConfigs } from './run-tsrs-parallel.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { prepareAdapters, ADAPTERS } from './prepare-acp-adapters.mjs';
@@ -175,7 +175,8 @@ test('computeLocalTestWaves bounds hybrid worker pools and scales on workstation
 });
 
 test('runBoundaryChecks preserves deterministic script order and reports non-zero exits', async () => {
-  assert.equal(BOUNDARY_CHECK_SCRIPTS.length, 14);
+  assert.equal(BOUNDARY_CHECK_SCRIPTS.length, 15);
+  assert.ok(BOUNDARY_CHECK_SCRIPTS.includes('scripts/check-session-tab-transitions.mjs'));
   const passResult = await runBoundaryChecks({
     scripts: ['a.mjs', 'b.mjs', 'c.mjs'],
     concurrency: 2,
@@ -434,7 +435,7 @@ test('affected scope includes committed, staged, working and untracked paths', a
         JSON.stringify({
           name,
           dependencies,
-          scripts: { test: 'vitest run', typecheck: 'tsgo --noEmit' },
+          scripts: { test: 'vitest run', typecheck: 'tsrs --noEmit --fast' },
         })
       );
       await writeFile(path.join(root, 'packages', dir, 'src/index.ts'), 'export const value = 1;');
@@ -674,13 +675,13 @@ test('Electron typecheck joins both configurations before reporting failure', as
   assert.equal(await result, false);
 });
 
-test('runTsgoConfigs runs tsconfig passes in parallel and settles all before reporting failure', async () => {
+test('runTsrsConfigs runs tsconfig passes in parallel and settles all before reporting failure', async () => {
   let releaseFirst;
   const held = new Promise((resolve) => {
     releaseFirst = resolve;
   });
   const started = [];
-  const pending = runTsgoConfigs(['tsconfig.a.json', 'tsconfig.b.json'], {
+  const pending = runTsrsConfigs(['tsconfig.a.json', 'tsconfig.b.json'], {
     run: async (config) => {
       started.push(config);
       return config === 'tsconfig.a.json' ? held : false;
@@ -690,7 +691,7 @@ test('runTsgoConfigs runs tsconfig passes in parallel and settles all before rep
   releaseFirst(true);
   assert.equal(await pending, false);
   assert.equal(
-    await runTsgoConfigs(['tsconfig.a.json', 'tsconfig.b.json'], { run: async () => true }),
+    await runTsrsConfigs(['tsconfig.a.json', 'tsconfig.b.json'], { run: async () => true }),
     true
   );
 });
@@ -736,7 +737,9 @@ test('resolvePnpmInvocation prefers npm_execpath, then pnpm on PATH, then corepa
 
 test('vitest-rest config keeps shared and isolated package projects disjoint instead of concatenating base include globs', async () => {
   const config = await loadVitestRestConfig();
-  const sharedGroup = config.test.projects.find((project) => project.test?.name === 'shared:shared');
+  const sharedGroup = config.test.projects.find(
+    (project) => project.test?.name === 'shared:shared'
+  );
   const isolatedGroup = config.test.projects.find(
     (project) => project.test?.name === 'shared:isolated'
   );

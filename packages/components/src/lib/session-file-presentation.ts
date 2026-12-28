@@ -1,4 +1,9 @@
-import { getServerNow, SESSION_FILE_RETENTION_DAYS, type SessionFilePayload } from '@lody/shared';
+import {
+  getServerNow,
+  isForkedConversationMimeType,
+  SESSION_FILE_RETENTION_DAYS,
+  type SessionFilePayload,
+} from '@lody/shared';
 
 /** Human-readable byte size. Mirrors the All-Changes formatBytes shape. */
 export const formatFileSize = (sizeBytes: number): string => {
@@ -10,6 +15,7 @@ export const formatFileSize = (sizeBytes: number): string => {
 
 /** Coarse file kinds used to pick an icon. Extension-driven, MIME as a fallback. */
 export type SessionFileKind =
+  | 'fork'
   | 'text'
   | 'code'
   | 'data'
@@ -140,6 +146,8 @@ export const isVideoSessionFile = (
 
 /** Pick a coarse file kind from the name (then MIME) for icon selection. */
 export const getSessionFileKind = (fileName: string, mimeType?: string): SessionFileKind => {
+  // A forked conversation is Markdown by name; only its marker tells it apart.
+  if (isForkedConversationMimeType(mimeType)) return 'fork';
   const ext = getExtension(fileName);
   if (ext) {
     if (TEXT_EXTENSIONS.has(ext)) return 'text';

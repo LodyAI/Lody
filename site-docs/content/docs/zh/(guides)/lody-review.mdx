@@ -1,62 +1,98 @@
 ---
 title: Lody Review
-description: 使用 lody review 将 Agent 生成的代码审查转换为可交互、可分享的 HTML 报告，无需登录 Lody。
+description: 使用 npx lody review 将任意 Coding Agent 生成的代码审查转为自包含交互式 HTML 报告——本地只读解析、无需登录 Lody 账号。
 ---
 
 # Lody Review
 
-`lody review` 可以把结构化代码审查转换为一个自包含的 HTML 报告。它会在本地以只读方式解析 Git
-仓库，无需登录 Lody，也不需要启动服务器，直接通过 `file://` 打开结果。
+`lody review` 将结构化代码审查转换为**单个自包含 HTML 文件**，无需启动服务器、无需登录 Lody 账号，直接以 `file://` 在任意浏览器中打开，并以只读方式结合本地 Git 仓库解析差异。
 
-## 创建审查报告
+## 生成交互式审查报告
 
-最简单的方式是直接让 Coding Agent 完成整个流程：
+最快捷的用法是直接告诉任意 Coding Agent（在 Lody 内或其他终端均可）：
 
 ```text
 使用 `npx lody review` 帮我审查 <pull-request-url>。
 ```
 
-底层流程分为三步：
+底层包含三个标准步骤：
 
-1. 输出权威的审查格式说明：
+<Steps>
+<Step>
 
-   ```bash
-   npx lody review prompt
-   ```
-
-2. 让 Agent 检查目标分支或 Pull Request，并按照说明生成 `.review.md` 文件。
-3. 渲染并打开报告：
-
-   ```bash
-   npx lody review <name>.review.md
-   ```
-
-生成的 `.review.html` 默认写入系统临时目录，避免意外提交到仓库。CLI 会输出绝对路径，方便你重新
-打开、移动或分享这个文件。
-
-## 报告内容
-
-报告会按主题组织相关修改，渲染文件 Diff，将发现项链接到对应代码行，并支持严重级别和审查清单。
-阅读报告时也可以添加评论，再将评论复制为 Markdown。
-
-## 使用要求
-
-- 在待审查的 Git 工作目录中运行，或通过 `--repo <dir>` 指定仓库。
-- 审查引用的 Commit 必须存在于本地。渲染 Pull Request 前需要先 Fetch 或 Checkout 对应分支。
-- `.review.md` 会以只读方式结合本地仓库解析，不会修改代码。
-- 已导出的 `.review.json`、`.review.json.gz` 或 `.review.json.br` 快照是自包含的，无需 Git
-  仓库也能渲染。
-
-首次渲染时可能需要下载对应版本的 Review Viewer。Lody 会校验并缓存它，后续可以直接复用。
-
-## 常用参数
+### 1. 输出权威审查格式说明
 
 ```bash
-npx lody review <file> --repo <dir>
-npx lody review <file> --output <report.html>
+npx lody review prompt
+```
+
+该命令会输出完整的 `.review.md` 编写规范（按主题分组的 Diff、P0/P1/P2 严重级别标注、代码行引用与核对清单），供 Agent 严格遵循。
+
+</Step>
+<Step>
+
+### 2. 让 Agent 生成 `.review.md` 文件
+
+让 Agent 检查目标分支或 Pull Request，并将 `<name>.review.md` 写到仓库外部（例如系统临时目录），避免误提交进代码仓库。
+
+</Step>
+<Step>
+
+### 3. 渲染并打开独立 HTML 报告
+
+```bash
+npx lody review <name>.review.md
+```
+
+默认情况下，Lody 会将 `<name>.review.html` 写入系统临时目录、打印绝对路径并自动在浏览器打开。你可以在报告中按主题浏览 Diff、勾选检查项、添加行内评论，并将评论一键复制为 Markdown。
+
+</Step>
+</Steps>
+
+## CLI 参数与使用前提
+
+```bash
+npx lody review <file> -r <dir>      # 或 --repo <dir>
+npx lody review <file> -o <out.html> # 或 --output <out.html>
 npx lody review <file> --no-open
 ```
 
-- `--repo`：指定解析 `.review.md` 时使用的仓库。
-- `--output`：自定义生成的 HTML 路径。
-- `--no-open`：只生成报告，不自动打开浏览器。
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-r`, `--repo <dir>` | 当前目录 | 指定以只读方式解析 `.review.md` 行引用的本地 Git 仓库。 |
+| `-o`, `--output <path>` | 系统临时目录（`lody-review/<name>.review.html`） | 自定义生成的自包含 HTML 报告输出路径。 |
+| `--no-open` | 自动打开浏览器 | 仅生成 HTML 文件，不自动唤起浏览器。 |
+
+- 审查引用的 Commit 必须存在于本地仓库（渲染 PR 前请先 `fetch` 或检出对应分支）。
+- 之前导出的 `.review.json`、`.review.json.gz` 或 `.review.json.br` 快照是完全自包含的，无需本地 Git 仓库即可直接渲染。
+
+<Callout type="warn" title="使用注意：浏览器评论持久化与首次运行联网下载">
+  - **关闭或移动文件前务必复制评论（`file://` `localStorage` 限制）：** 在 `file://` 打开的报告中添加的评论保存在浏览器 `localStorage` 中，切换浏览器、移动/重命名文件或清理浏览器数据时**可能无法持久化**。关闭或移动报告前，请务必点击页面内的 **Copy as Markdown** 保存评论。
+  - **首次运行需要联网下载查看器：** 首次渲染会联网下载、校验并缓存对应版本的独立 Review Viewer 资源包；缓存完成后后续渲染即可离线运行。
+</Callout>
+
+## Lody Review vs. 应用内 Diff 与 PR 评审
+
+| 对比维度 | `lody review`（独立 HTML） | 应用内 [Diff 查看器](/zh/docs/diff-viewer) 与 [GitHub](/zh/docs/github) / [GitLab](/zh/docs/gitlab) |
+| --- | --- | --- |
+| **是否需要 Lody 账号** | 不需要，任意终端或 Agent 均可使用 | 需要（本地或云端 Lody 工作区） |
+| **最佳场景** | 生成结构化、可离线传阅的单文件审查报告 | Agent 边写代码边逐轮交互审阅与纠偏 |
+| **把意见发回给 Agent** | 点击复制为 Markdown 后粘贴进对话 | 悬停行号点 `+` 留评论，直接点击**发送到聊天** |
+| **PR / MR 与 CI 同步** | 仅静态离线快照 | 实时追踪 PR/MR 检查、评审串与[自动交付](/zh/docs/automations) |
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/diff-viewer" title="Diff 查看器与行评论">
+    在 Lody 会话内逐轮查看文件变更，直接把行评论发回给 Agent 修复。
+  </Card>
+  <Card href="/zh/docs/github" title="GitHub 集成">
+    在会话中直接关联 PR、代码评审与 CI 状态。
+  </Card>
+  <Card href="/zh/docs/gitlab" title="GitLab 集成">
+    接入 GitLab 仓库，启用 MR 评审与流水线追踪。
+  </Card>
+  <Card href="/zh/docs/cli" title="Lody CLI">
+    了解完整的 `lody` 命令行工具、Daemon 模式与无头服务器用法。
+  </Card>
+</Cards>

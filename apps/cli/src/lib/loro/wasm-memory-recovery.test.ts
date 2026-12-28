@@ -53,8 +53,8 @@ describe('Loro WebAssembly memory recovery', () => {
     const recovery = new LoroWasmMemoryRecovery(instance.reclaimer);
     const restarts: LoroMemoryRestartRequest[] = [];
     recovery.onRestartRequired((request) => restarts.push(request));
-    recovery.registerEvictor(async () => {
-      instance.calls.push('evict:a');
+    recovery.registerEvictor(async (trigger) => {
+      instance.calls.push(`evict:a:${trigger}`);
       instance.state.liveHeapBytes -= 150 * MIB;
       return 2;
     });
@@ -70,14 +70,19 @@ describe('Loro WebAssembly memory recovery', () => {
     await expect(recovery.recover('memory_limit')).resolves.toBe('recovered');
 
     // One workspace failing to evict does not stop the others or the reclaim.
-    expect(instance.calls).toEqual(['evict:a', 'evict:b', 'reclaim:160', 'reclaimToBudget']);
+    expect(instance.calls).toEqual([
+      'evict:a:memory_limit',
+      'evict:b',
+      'reclaim:160',
+      'reclaimToBudget',
+    ]);
     expect(restarts).toEqual([]);
 
     unregister();
     instance.calls.length = 0;
     await expect(recovery.recover('pressure')).resolves.toBe('recovered');
     // Pressure below the hard limit reclaims to target without the aggressive pass.
-    expect(instance.calls).toEqual(['evict:a', 'reclaim:160']);
+    expect(instance.calls).toEqual(['evict:a:pressure', 'reclaim:160']);
   });
 
   it('requests one restart when the heap stays over its limit after eviction', async () => {

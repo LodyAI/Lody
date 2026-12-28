@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useLayoutEffect,
   useMemo,
@@ -79,6 +80,10 @@ export function useConversationTextSelection<T>({
   });
 
   const reconcile = useRef<(() => void) | undefined>(undefined);
+  const clearSelectionRef = useRef<(() => void) | undefined>(undefined);
+  const clearSelection = useCallback(() => {
+    clearSelectionRef.current?.();
+  }, []);
   useLayoutEffect(() => {
     if (!viewport) return undefined;
     const doc = viewport.ownerDocument;
@@ -297,6 +302,10 @@ export function useConversationTextSelection<T>({
       }
     };
     reconcile.current = reconcileRetained;
+    clearSelectionRef.current = () => {
+      if (selectionRange()) doc.getSelection()?.removeAllRanges();
+      release();
+    };
     const unsubscribe = view?.subscribe((change) => {
       if (change.kind === 'structure') reconcileRetained();
     });
@@ -312,6 +321,7 @@ export function useConversationTextSelection<T>({
     return () => {
       disposed = true;
       reconcile.current = undefined;
+      clearSelectionRef.current = undefined;
       unsubscribe?.();
       doc.removeEventListener('pointerdown', onPointerDown, true);
       doc.removeEventListener('pointerup', onPointerUp, true);
@@ -328,6 +338,8 @@ export function useConversationTextSelection<T>({
     reconcile.current?.();
   }, [view, rows]);
 
+  if (!retained.current.size)
+    return { activeRef, clearSelection, keepMounted: [], holds: new Map<string, T>(), version };
   for (const row of rows) {
     const turn = retained.current.get(row.turnId);
     if (turn && turn.snapshot === undefined && row.ready && !row.local)
@@ -338,5 +350,5 @@ export function useConversationTextSelection<T>({
     retained.current.has(row.turnId) ? [index + leadingRowCount] : []
   );
   const holds = new Map([...retained.current].map(([id, turn]) => [id, turn.snapshot]));
-  return { activeRef, keepMounted, holds, version };
+  return { activeRef, clearSelection, keepMounted, holds, version };
 }

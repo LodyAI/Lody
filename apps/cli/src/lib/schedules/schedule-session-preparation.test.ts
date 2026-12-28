@@ -87,6 +87,7 @@ const agentConfig = {
 /** No billing entitlement, so the quota check returns before any scan. */
 const manager = {
   repo: {
+    getMeta: () => undefined,
     getDocMeta: async () => undefined,
     getWorkspaceMeta: async () => undefined,
     openFlockDoc: async () => ({ flock: { scan: () => [] } }),
@@ -197,6 +198,7 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
   const localManager = {
     syncMetaOrThrow: async () => {},
     repo: {
+      getMeta: () => undefined,
       getDocMeta: async () => undefined,
       getWorkspaceMeta: async () => undefined,
       openFlockDoc: async () => ({
@@ -365,6 +367,7 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
     const piManager = {
       syncMetaOrThrow: async () => {},
       repo: {
+        getMeta: () => undefined,
         getDocMeta: async () => undefined,
         getWorkspaceMeta: async () => undefined,
         openFlockDoc: async () => ({
@@ -443,6 +446,7 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
     const missingCapManager = {
       syncMetaOrThrow: async () => {},
       repo: {
+        getMeta: () => undefined,
         getDocMeta: async () => undefined,
         getWorkspaceMeta: async () => undefined,
         openFlockDoc: async () => ({ flock: { scan: () => [] } }),
@@ -1108,6 +1112,7 @@ describe('Schedule MCP resolution at run preparation', () => {
         }
       },
       repo: {
+        getMeta: () => undefined,
         getDocMeta: async (roomId: string) =>
           sessionExists && roomId.startsWith('session-')
             ? {

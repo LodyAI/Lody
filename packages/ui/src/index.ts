@@ -91,6 +91,8 @@ export type {
 } from './field/field';
 export { Input } from './field/input';
 export type { InputProps, InputSize } from './field/input';
+export { DEFAULT_UI_LABELS, UiLabelsProvider, useUiLabels } from './labels/labels';
+export type { UiLabels, UiLabelsOverrides, UiLabelsProviderProps } from './labels/labels';
 export { Kbd, KbdGroup } from './kbd/kbd';
 export type { KbdGroupProps, KbdProps, KbdSize } from './kbd/kbd';
 export { Menu } from './menu/menu';
@@ -169,6 +171,8 @@ export type {
 export type { SeparatorProps } from './separator/separator';
 export { Skeleton } from './feedback/skeleton';
 export type { SkeletonProps, SkeletonShape } from './feedback/skeleton';
+export { Slider } from './field/slider';
+export type { SliderMark, SliderProps } from './field/slider';
 export { Spinner } from './feedback/spinner';
 export type { SpinnerProps, SpinnerSize } from './feedback/spinner';
 export { Switch } from './field/switch';

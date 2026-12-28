@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolvePrCompareRange } from '../src/lib/github-pr-diff';
+import { resolvePrCompareRange, resolvePrLineStats } from '../src/lib/github-pr-diff';
 import {
   EMPTY_PR_CACHE_VERSIONS,
   getPrCacheKey,
@@ -95,6 +95,59 @@ describe('github-pr-diff', () => {
           selection: { type: 'commit', sha: 'missing' },
         })
       ).toEqual({ from: 'base', to: 'c', historical: false });
+    });
+  });
+
+  describe('resolvePrLineStats', () => {
+    const file = (additions: number, deletions: number) => ({
+      path: 'src/a.ts',
+      previousPath: null,
+      status: 'modified' as const,
+      additions,
+      deletions,
+      changes: additions + deletions,
+      sha: null,
+      blobUrl: null,
+      rawUrl: null,
+      patch: null,
+    });
+
+    it('preserves GitHub 0/0 stats and withholds GitLab placeholder 0/0 until all-commits diffs load', () => {
+      expect(
+        resolvePrLineStats({ provider: 'github', pr: { additions: 0, deletions: 0 } })
+      ).toEqual({ additions: 0, deletions: 0 });
+      expect(
+        resolvePrLineStats({
+          provider: 'gitlab',
+          pr: { additions: 0, deletions: 0 },
+          changes: { state: 'error', selectionType: 'all', files: [] },
+        })
+      ).toBeNull();
+      expect(
+        resolvePrLineStats({
+          provider: 'gitlab',
+          pr: { additions: 0, deletions: 0 },
+          changes: { state: 'ready', selectionType: 'all', files: [file(12, 4), file(3, 1)] },
+        })
+      ).toEqual({ additions: 15, deletions: 5 });
+    });
+
+    it('never substitutes single-commit diff counts for whole-MR GitLab stats and retains cached whole-MR totals', () => {
+      const pr = { additions: 0, deletions: 0 };
+      const commitChanges = {
+        state: 'ready' as const,
+        selectionType: 'commit' as const,
+        files: [file(2, 1)],
+      };
+      expect(resolvePrLineStats({ provider: 'gitlab', pr, changes: commitChanges })).toBeNull();
+      expect(
+        resolvePrLineStats({
+          provider: 'gitlab',
+          pr,
+          changes: commitChanges,
+          cachedAllChangesStats: { additions: 15, deletions: 5 },
+        })
+      ).toEqual({ additions: 15, deletions: 5 });
     });
   });
 });

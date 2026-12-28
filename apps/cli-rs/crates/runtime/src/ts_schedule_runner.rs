@@ -127,11 +127,31 @@ fn validate_local_agent_config(
     {
         return None;
     }
+    let cfg = parse_agent_config_record(config_id, &raw);
+    let Ok(binding) = crate::managed_profile::parse_provider_account_binding(&raw) else {
+        return None;
+    };
+    if let Some(data_dir) = crate::managed_profile::resolve_profile_data_dir(None) {
+        if crate::managed_profile::resolve_profile_for_provider(
+            &data_dir,
+            &workspace_id.0,
+            machine_id,
+            &cfg,
+            &binding,
+            false,
+        )
+        .is_err()
+        {
+            return None;
+        }
+    } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
+        return None;
+    }
     let agent_prompt = fields
         .get("prompt")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    Some((parse_agent_config_record(config_id, &raw), agent_prompt))
+    Some((cfg, agent_prompt))
 }
 
 pub(crate) fn plan_ts_executable_schedules(
@@ -277,11 +297,17 @@ fn plan_single_ts_schedule(
         }
 
         let disposition = eval.misfire_disposition.unwrap_or(MisfireDisposition::Run);
+        let has_capacity_deferred_run =
+            crate::automation_capacity::has_capacity_deferred_run_for_schedule(
+                unfinished,
+                &schedule.schedule_id,
+                None,
+            );
         let outcome = decide_planned_slot_outcome(SlotPlanningContext {
             misfire_disposition: disposition,
             overlap_policy: map_overlap(schedule.overlap_policy),
             has_unfinished_auto_run: has_unfinished_auto,
-            has_capacity_deferred_run: false,
+            has_capacity_deferred_run,
         });
 
         if matches!(
@@ -544,24 +570,12 @@ fn write_session_meta_fields_from_object(
     session_id: &str,
     meta_obj: &serde_json::Map<String, Value>,
 ) -> PortResult<()> {
-    let room_id = format!("session-{session_id}");
-    let exists_key = ["e", room_id.as_str()];
-    let owned_keys: Vec<([String; 3], &Value)> = meta_obj
+    let fields: std::collections::BTreeMap<String, Value> = meta_obj
         .iter()
         .filter(|(_, v)| !v.is_null())
-        .map(|(k, v)| (["m".to_string(), room_id.clone(), k.clone()], v))
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let true_val = json!(true);
-    let mut batch: Vec<(&[&str], &Value)> = Vec::with_capacity(owned_keys.len() + 1);
-    batch.push((&exists_key, &true_val));
-    let slices: Vec<[&str; 3]> = owned_keys
-        .iter()
-        .map(|(parts, _)| [parts[0].as_str(), parts[1].as_str(), parts[2].as_str()])
-        .collect();
-    for (idx, (_, val)) in owned_keys.iter().enumerate() {
-        batch.push((&slices[idx], *val));
-    }
-    dp.flock_put_batch(workspace_id, &DataPlaneRoom::Meta, &batch)
+    dp.create_loro_session_meta(workspace_id, session_id, &fields)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1241,6 +1255,26 @@ pub(crate) async fn process_ts_active_run(
             }
         };
 
+        let model_id_opt = agent_overrides
+            .model_id
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        if let Some(reset_at) = crate::automation_capacity::maybe_defer_schedule_run_for_capacity(
+            &rt.deps,
+            &ws,
+            &run_c,
+            &cfg.id,
+            model_id_opt,
+            initial_c.record.retry_policy.dispatch_max_age_ms,
+            &mut payload_p2,
+            now_ms,
+        ) {
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake: Some(reset_at),
+            });
+        }
+
         let prior_attempts = payload_p2
             .get("attempts")
             .and_then(Value::as_u64)
@@ -1339,6 +1373,7 @@ pub(crate) async fn process_ts_active_run(
                     msg,
                     agent_prompt.as_deref(),
                     &rt.deps.machine_id.0,
+                    e2ee_genesis_p2.is_some(),
                 )
             {
                 let defer_from = if run_c.state == ScheduleRunState::SessionPrepared {
@@ -1451,12 +1486,47 @@ pub(crate) async fn process_ts_active_run(
                 wake,
             });
         }
-        let is_roost = materialize_prepared_session_with_backend(
+        let trust = rt.e2ee_gateway.trust_port();
+        let is_roost = match materialize_prepared_session_with_backend(
             &dp_c,
             &ws,
             &prepared_val,
+            Some((rt.deps.engine.as_ref(), trust.as_ref(), &rt.deps.machine_id)),
             write_session_meta_fields_from_object,
-        )?;
+        ) {
+            Ok(is_roost) => is_roost,
+            Err(err)
+                if matches!(
+                    err.code(),
+                    lody_ports::ErrorCode::SessionDeleted | lody_ports::ErrorCode::SessionArchived
+                ) =>
+            {
+                let code = if err.code() == lody_ports::ErrorCode::SessionDeleted {
+                    "SESSION_DELETED"
+                } else {
+                    "SESSION_ARCHIVED"
+                };
+                let skip_from = if run_c.state == ScheduleRunState::SessionPrepared {
+                    &[ScheduleRunState::SessionPrepared][..]
+                } else {
+                    &[ScheduleRunState::Claimed][..]
+                };
+                mark_run_state(
+                    &rt,
+                    &run_c.run_key,
+                    skip_from,
+                    ScheduleRunState::Skipped,
+                    &mut payload_p2,
+                    Some(code),
+                    now_ms,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+            Err(err) => return Err(err),
+        };
 
         if run_c.state != ScheduleRunState::SessionPrepared {
             if let Some(obj) = payload_p2.as_object_mut() {

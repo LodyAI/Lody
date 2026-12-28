@@ -1,0 +1,32 @@
+---
+title: '20261225-0.125.0'
+version: 0.125.0
+date: 2026-12-25
+description: Añade Vista general de Pull Requests multiplataforma con vista de detalle dividida, subconversaciones agrupadas por padre y bifurcación por texto, envío programado y paleta de comandos mejorados, GenUI ampliado y compresión de imágenes, respuestas instantáneas en diálogos y correcciones de estabilidad.
+---
+
+Versión 0.125.0
+
+### ✨ Funciones
+
+- **Vista general de Pull Requests y vista de detalle dividida (Escritorio y Móvil)**:
+  - Se añadió una vista general de Pull Requests con vista de detalle dividida redimensionable en escritorio, conversaciones vinculadas, listado de PR/MR locales por máquina, URLs de entorno de MR de GitLab, navegación de barra lateral personalizable, preferencia de destino al abrir enlaces de PR y respaldo local de la CLI `gh`.
+  - Se lanzó la Vista general de Pull Requests nativa en iOS y Android.
+- **Organización de sesiones y bifurcación**: Se agruparon las subconversaciones bajo su conversación padre en la barra lateral, se añadió **Mover a sección** en cada menú de sesión y **Nuevo chat** en las filas de repositorio de la barra lateral, se añadió bifurcación de conversaciones basada en texto, se agruparon subconversaciones por estado en el panel derecho y se mantuvieron abiertas las ventanas de panel lateral separadas al cambiar de ruta en el espacio de trabajo.
+- **Envío programado, paleta de comandos y mejoras de flujo de trabajo**: Se añadió un deslizador de retraso y soporte de intervalos repetitivos a los envíos programados, se renovó el diseño inicial de la paleta de comandos y la restauración de foco, se priorizaron los elementos elegidos con frecuencia en el Slash Hub, se añadió la opción **Abrir en navegador de Lody** en el menú contextual de enlaces del chat y una barra de URL interactiva en el estado vacío de la vista previa del navegador, se mostró el promedio de TPS de salida en los detalles del turno y se añadió un botón persistente **Reiniciar para actualizar** en el pie de la barra lateral.
+- **Expresividad de GenUI y manejo de imágenes**: Se ampliaron los componentes de GenUI y las capacidades interactivas en sandbox, se añadió compresión automática conservadora al subir imágenes y se añadió un deslizador de ancho de lienzo al compartir imágenes de chat.
+
+### 🛠️ Mejoras
+
+- **Respuestas instantáneas en diálogos y avisos de deshacer**: Se cerraron de inmediato los diálogos y hojas confirmados en escritorio y móvil sin esperar respuestas remotas, se añadió una notificación de Deshacer de 5 segundos para acciones de finalizar y archivar, y se hizo instantáneo el cambio de pestañas de sesión.
+- **Recuperación automática de worktrees**: Se recuperaron automáticamente los Git worktrees limpios de conversaciones finalizadas hace tiempo para liberar espacio en disco local.
+- **Pulido de editor, navegación y aspecto visual**: Se unificó el historial de deshacer/rehacer del editor y la copia/pega nativa de selección Markdown, se añadió un flujo unificado de Diff/Archivo sin aplastamiento de pestañas en el panel derecho, se refinó el contraste de diffs en modo oscuro, cambio de tema sin parpadeos, alineación de atajos de teclado y etiquetas de pestañas de terminal integrado, se silenciaron las notificaciones push móviles mientras escritorio está abierto y se reutilizaron las ventanas de conversación visibles al hacer clic en notificaciones de escritorio.
+- **Actualización del formato de sincronización multiplataforma**: Se actualizó el formato de sincronización de conversaciones y el aislamiento de sesiones móviles (se recomienda actualizar juntos escritorio, CLI y clientes iOS/Android para una compatibilidad completa de sincronización).
+
+### 🐛 Correcciones de errores
+
+- Se corrigió que cerrar chats laterales provocara su eliminación, se reforzaron los permisos de eliminación permanente y se conservaron las conversaciones con mensajes enviados al cerrar su pestaña.
+- Se corrigió que las sesiones finalizadas siguieran apareciendo en el tablero Now, que pulsar Intro enviara el mensaje mientras el Slash Hub está abierto, las casillas duplicadas en filas de tareas de Today y los manejadores de soltar desalineados en días vacíos de Today.
+- Se corrigió que no se renderizaran las imágenes devueltas por herramientas, el arrastre de conversaciones con títulos largos, la apertura de archivos ordinarios con su aplicación predeterminada y las interacciones del navegador integrado / paneles separados.
+- Se corrigió la pérdida de contexto de worktree en GitLab, la división del estado de comandos de Codex en varias filas, que las solicitudes de permiso pendientes no se cancelaran al detener un turno, las sesiones ACP no listas antes de enviar el prompt y los destellos de error transitorios al aceptar invitaciones o reconectar.
+- Se corrigieron mensajes de error engañosos para opciones de permiso no válidas en tareas programadas.

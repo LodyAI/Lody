@@ -1,7 +1,6 @@
 import { useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { AlertTriangle } from 'lucide-react';
-import { Spinner } from '@lody/ui/spinner';
 import { Popover } from '@lody/ui/popover';
 import { useTranslation } from 'react-i18next';
 import { parsePromptShortcut } from '@lody/shared/prompt-shortcuts/compiler';
@@ -18,7 +17,7 @@ import { Input } from '@lody/ui/input';
 import { Textarea } from '@lody/ui/textarea';
 import { Select } from '@lody/ui/select';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
 import {
   shortcutMentionRanges,
@@ -41,7 +40,7 @@ const styles = stylex.create({
   identity: {
     display: 'flex',
     flexDirection: { default: 'column', [WIDE]: 'row' },
-    alignItems: 'stretch',
+    alignItems: { default: 'stretch', [WIDE]: 'flex-start' },
     gap: space[3],
   },
   name: { flexGrow: 1, minWidth: 0 },
@@ -56,14 +55,14 @@ const styles = stylex.create({
     padding: 0,
     borderWidth: 0,
   },
-  axisIcon: { flexShrink: 0, width: '12px', height: '12px', color: colors.tertiaryLabel },
+  axisIcon: { flexShrink: 0, width: '12px', height: '12px', color: colors.secondaryLabel },
+  axisIconUnset: { color: colors.tertiaryLabel },
   /** An unset axis reads as the default it is, quieter than a chosen value. */
   unset: { color: colors.secondaryLabel },
   /** A trigger's content: not a <span>, which the trigger line-clamps. */
   trigger: { display: 'flex', flexGrow: 1, alignItems: 'center', gap: space[1.5], minWidth: 0 },
   value: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   issuesTitle: { display: 'block' },
-  fieldError: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
   issues: {
     display: 'flex',
     flexDirection: 'column',
@@ -82,8 +81,8 @@ const styles = stylex.create({
     alignItems: 'flex-start',
     gap: space[1.5],
     maxWidth: '240px',
-    fontSize: '12px',
-    lineHeight: 1.375,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.label,
   },
   slugWarningMark: {
@@ -134,7 +133,6 @@ const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 export function PromptShortcutForm({
   initial,
   options,
-  saving,
   allowMachineSelection = true,
   isNew = false,
   onSave,
@@ -144,7 +142,6 @@ export function PromptShortcutForm({
 }: {
   initial: PromptShortcut;
   options: ShortcutScopeOptions;
-  saving: boolean;
   /** Local-only platforms have no remote machine list to choose from. */
   allowMachineSelection?: boolean;
   /** Labels the footer action and lets the slug follow the name while typing. */
@@ -163,15 +160,19 @@ export function PromptShortcutForm({
   const nameRef = useRef<HTMLInputElement>(null);
   // A slug the author has typed is theirs; only an untouched one follows the
   // name, so renaming an existing Shortcut never silently moves its command.
-  const [slugTouched, setSlugTouched] = useState(() => !isNew || initial.slug.length > 0);
+  // Blur validation is tracked separately so tabbing past an empty command
+  // field does not disable auto-deriving the slug once the author types a name.
+  const [slugManual, setSlugManual] = useState(() => !isNew || initial.slug.length > 0);
+  const [slugBlurred, setSlugBlurred] = useState(false);
   const slugFieldRef = useRef<HTMLDivElement>(null);
+  const slugInputRef = useRef<HTMLInputElement>(null);
   // The field keeps what is typed rather than rejecting mid-token characters:
   // `a-` is a draft on the way to `a-b`, not an error to undo. Validity is
   // reported, not enforced — a valid draft is already the value when focus
   // leaves, and an invalid one keeps its warning instead of being reset.
   const slugInvalid =
     !SLUG_PATTERN.test(value.slug) || value.slug.length > PROMPT_SHORTCUT_LIMITS.slug;
-  const showSlugWarning = slugTouched && slugInvalid;
+  const showSlugWarning = (slugManual || slugBlurred) && slugInvalid;
   const scopeIssues = useMemo(() => {
     try {
       return shortcutTemplateMentions(value.prompt, ranges).flatMap((mention) => {
@@ -198,7 +199,7 @@ export function PromptShortcutForm({
     setValue((previous) => ({ ...previous, scope }));
   const blocked = scopeIssues.length > 0;
   const submit = async () => {
-    if (saving || blocked) return;
+    if (blocked) return;
     setError(undefined);
     // Said beside the field, in the form's own voice, rather than by the
     // browser's native bubble — the command and scope warn the same way.
@@ -209,7 +210,11 @@ export function PromptShortcutForm({
     }
     // A rejected save is when the field warning has to be honest too: a
     // command that never passed validation stops following the name.
-    setSlugTouched(true);
+    setSlugManual(true);
+    if (slugInvalid) {
+      slugInputRef.current?.focus();
+      return;
+    }
     try {
       const parsed = parsePromptShortcut({
         ...value,
@@ -253,12 +258,11 @@ export function PromptShortcutForm({
               <Field
                 htmlFor="shortcut-name"
                 label={t('settings.promptShortcuts.name', 'Name')}
-                hint={
-                  nameMissing ? (
-                    <span role="alert" {...stylex.props(styles.fieldError)}>
-                      {t('settings.promptShortcuts.nameRequired', 'Give this Prompt a name.')}
-                    </span>
-                  ) : undefined
+                errorId="shortcut-name-error"
+                error={
+                  nameMissing
+                    ? t('settings.promptShortcuts.nameRequired', 'Give this Prompt a name.')
+                    : undefined
                 }
               >
                 <Input
@@ -268,14 +272,18 @@ export function PromptShortcutForm({
                   value={value.name}
                   maxLength={PROMPT_SHORTCUT_LIMITS.name}
                   aria-invalid={nameMissing || undefined}
-                  disabled={saving}
+                  aria-describedby={nameMissing ? 'shortcut-name-error' : undefined}
+
+                  onBlur={() => {
+                    if (!value.name.trim()) setNameMissing(true);
+                  }}
                   onChange={(event) => {
                     const name = event.target.value;
                     if (name.trim()) setNameMissing(false);
                     setValue((previous) => ({
                       ...previous,
                       name,
-                      slug: slugTouched ? previous.slug : slugify(name),
+                      slug: slugManual ? previous.slug : slugify(name),
                     }));
                   }}
                 />
@@ -287,15 +295,17 @@ export function PromptShortcutForm({
                 label={t('settings.promptShortcuts.command', 'Slash command')}
               >
                 <Input
+                  ref={slugInputRef}
                   id="shortcut-slug"
                   autoComplete="off"
                   leading={<span aria-hidden="true">/</span>}
                   value={value.slug}
                   maxLength={PROMPT_SHORTCUT_LIMITS.slug}
-                  disabled={saving}
+
                   aria-invalid={showSlugWarning || undefined}
+                  onBlur={() => setSlugBlurred(true)}
                   onChange={(event) => {
-                    setSlugTouched(true);
+                    setSlugManual(true);
                     setValue((previous) => ({ ...previous, slug: event.target.value }));
                   }}
                 />
@@ -336,7 +346,7 @@ export function PromptShortcutForm({
               )}
               value={value.description ?? ''}
               maxLength={PROMPT_SHORTCUT_LIMITS.description}
-              disabled={saving}
+
               onChange={(event) => setValue({ ...value, description: event.target.value })}
             />
           </Field>
@@ -348,11 +358,7 @@ export function PromptShortcutForm({
             labelId={`${fieldId}-scope`}
             label={t('settings.promptShortcuts.scope', 'Applies to')}
           >
-            <fieldset
-              disabled={saving}
-              aria-labelledby={`${fieldId}-scope`}
-              {...stylex.props(styles.axes)}
-            >
+            <fieldset aria-labelledby={`${fieldId}-scope`} {...stylex.props(styles.axes)}>
               <ScopeSelect
                 id="shortcut-project"
                 axis="project"
@@ -419,7 +425,7 @@ export function PromptShortcutForm({
                 )}
                 resize="none"
                 value={value.prompt}
-                disabled={saving}
+
                 onChange={(event) => promptProps.onValueChange(event.target.value)}
               />
             )}
@@ -455,11 +461,10 @@ export function PromptShortcutForm({
       </div>
 
       <Dialog.Footer>
-        <Button type="button" variant="secondary" disabled={saving} onClick={onCancel}>
+        <Button type="button" variant="secondary" onClick={onCancel}>
           {t('common.cancel', 'Cancel')}
         </Button>
-        <Button type="submit" disabled={saving || blocked}>
-          {saving ? <Spinner size="small" aria-hidden="true" /> : null}
+        <Button type="submit" disabled={blocked}>
           {isNew ? t('settings.promptShortcuts.create', 'Create') : t('common.save', 'Save')}
         </Button>
       </Dialog.Footer>
@@ -515,7 +520,10 @@ function ScopeSelect({
         {/* Not a <span>: the trigger line-clamps its direct span children, which
             turns a flex row into a stacked box. */}
         <div {...stylex.props(styles.trigger)}>
-          <ScopeAxisIcon axis={axis} {...stylex.props(styles.axisIcon)} />
+          <ScopeAxisIcon
+            axis={axis}
+            {...stylex.props(styles.axisIcon, !selected && styles.axisIconUnset)}
+          />
           <span {...stylex.props(styles.value, !selected && styles.unset)}>
             {selected?.label ?? unsetLabel}
           </span>

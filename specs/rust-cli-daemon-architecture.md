@@ -233,9 +233,9 @@ explicitly.
 Ports stay vendor-neutral. Six are fixed now: the control plane (including OIDC
 sign-in, a custom CA and proxies), negotiated object upload, the artifact source
 (public, internal mirror, offline bundle), code hosting, the preview tunnel, and
-entitlement status. An expired entitlement refuses only new remote collaboration
-dispatch; reading local history, local recovery and workspace export always remain
-available.
+entitlement status. The control plane decides whether a plan allows new remote
+collaboration; the daemon does not check the plan before running a turn. Reading local
+history, local recovery and workspace export always remain available.
 
 ## Separate-process boundaries
 
@@ -320,10 +320,7 @@ owner decisions that this document keeps.
   and [`apps/cli/vite.config.ts`](../apps/cli/vite.config.ts).
 - Size: `apps/cli/src` has 604 non-test files with about 195,000 lines and 352 test
   files with about 180,000 lines; the CLI references `@lody/shared` 939 times.
-- Not validated: this change is design only, with no Rust code and no memory or
-  performance measurement. This repository currently contains no integration code
-  for the native engine, so the data plane is described from the approved Spec alone.
-  The internals of `@opencode/codemode` were not inspected.
+- Not validated: this Spec records no memory or performance measurement. The internals of `@opencode/codemode` were not inspected.
 - The companion document, whiteboard and crate explorer under `.ryugi/artifacts/`
   record the earlier proposal. Where they differ from this document, this document
   governs.

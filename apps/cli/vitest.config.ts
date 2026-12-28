@@ -16,12 +16,17 @@ const isolatedFiles = new Set([
   'src/lib/loro/presence.test.ts',
   // These suites replace process.env itself; Vitest retains the original object
   // for vi.stubEnv, so subsequent files must start with fresh worker state.
+  'src/lib/today/today-service.test.ts',
   'src/mcp/daemon-session-tools.test.ts',
+  'src/session/roost-native-repo-adapter.test.ts',
   'tests/cli-platform.test.ts',
   'tests/local-platform-zero-cloud.test.ts',
   'tests/loro-doc-unload-data-plane-integration.test.ts',
+  'tests/native-workspace-meta-daemon.test.ts',
   // Draining all fake timers must not execute another suite's retained background timers.
   'tests/session-dispatch-watcher.test.ts',
+  // Same reason: these tests advance fake time by days, so a retained polling timer times them out.
+  'src/lib/e2ee/machine-device-note.test.ts',
   'tests/local-loro-data-plane-bug-repro.test.ts',
 ]);
 // Global timer-count assertions need their own native timer context.

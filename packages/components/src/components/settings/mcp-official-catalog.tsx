@@ -1,25 +1,27 @@
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
-import { Monitor, Plus, RefreshCw } from 'lucide-react';
+import { Plus, RefreshCw } from 'lucide-react';
 import {
   officialMcpDescription,
   type OfficialMcpAuthentication,
-  type MachineId,
   type OfficialMcpTemplate,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
-import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import {
+  corner,
+  duration,
+  ease,
+  radius,
+  space,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
 import { OfficialMcpIcon } from './mcp-official-icons';
-import { settingsMaterial as material } from './material.stylex';
-import type { McpLocalState, McpMachineState, McpToolSummary } from './mcp-row-state';
+import type { McpLocalState, McpToolSummary } from './mcp-row-state';
 import { settingsCatalog as catalog } from './surface';
-
-const MAX_MACHINES = 3;
 
 const styles = stylex.create({
   grid: {
@@ -35,58 +37,44 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[1.5],
-    paddingBlock: space[2],
+    paddingBlock: '10px',
     paddingInline: space[3],
-    borderRadius: '10px',
-    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: `color-mix(in oklab, transparent, ${colors.label} 3.5%)`,
+      '@media (hover: hover)': {
+        ':hover': `color-mix(in oklab, transparent, ${colors.label} 6.5%)`,
+      },
+    },
+    transitionProperty: 'background-color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   head: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
   identity: { display: 'flex', flexDirection: 'column', gap: '1px', flexGrow: 1, minWidth: 0 },
-  publisher: { fontSize: uiText.footnoteSize, color: colors.tertiaryLabel },
+  publisher: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   description: {
     margin: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     display: '-webkit-box',
     WebkitLineClamp: 2,
     WebkitBoxOrient: 'vertical',
     overflow: 'hidden',
   },
-  machines: { display: 'flex', alignItems: 'center', gap: '2px' },
-  machine: {
-    position: 'relative',
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: '22px',
-    height: '22px',
-    borderRadius: '6px',
-    color: colors.secondaryLabel,
-    cursor: 'default',
-    outline: 'none',
-    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
-  },
-  machineGlyph: { width: '16px', height: '16px' },
-  dot: {
-    position: 'absolute',
-    insetInlineEnd: '1px',
-    insetBlockEnd: '2px',
-    width: '6px',
-    height: '6px',
-    borderRadius: '999px',
-    boxShadow: `0 0 0 1.5px ${material.groupFill}`,
-  },
-  dotReady: { backgroundColor: colors.success },
-  dotAttention: { backgroundColor: colors.warning },
-  dotError: { backgroundColor: colors.destructive },
-  more: {
-    marginInlineStart: '2px',
+  status: {
     fontSize: uiText.footnoteSize,
-    color: colors.tertiaryLabel,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+    whiteSpace: 'nowrap',
   },
-  status: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel, whiteSpace: 'nowrap' },
   statusError: { color: colors.destructive },
-  tip: { display: 'flex', flexDirection: 'column', gap: '2px', maxWidth: '280px' },
   toolsHead: {
     display: 'flex',
     alignItems: 'center',
@@ -94,8 +82,18 @@ const styles = stylex.create({
     gap: space[2],
     marginBottom: space[1.5],
   },
-  toolsTitle: { fontSize: uiText.footnoteSize, fontWeight: 600, color: colors.label },
-  toolsHint: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  toolsTitle: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  toolsHint: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   toolsList: {
     display: 'flex',
     flexDirection: 'column',
@@ -110,18 +108,19 @@ const styles = stylex.create({
   toolName: {
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.label,
     overflowWrap: 'anywhere',
   },
   toolDescription: {
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     display: '-webkit-box',
     WebkitLineClamp: 2,
     WebkitBoxOrient: 'vertical',
     overflow: 'hidden',
   },
-  tipHint: { opacity: 0.75 },
 });
 
 /**
@@ -185,124 +184,6 @@ export function OfficialMcpGallery({
         );
       })}
     </div>
-  );
-}
-
-/** The viewer's machines that have loaded the server, side by side; each names itself and its state on hover or focus. */
-export function MachineStack({
-  machines,
-  command,
-  onSelectMachine,
-}: {
-  machines: McpMachineState[];
-  command?: string;
-  onSelectMachine?: (machineId: MachineId) => void;
-}) {
-  const { t } = useTranslation();
-  const loaded = machines.filter((machine) => machine.state !== 'unknown');
-  if (loaded.length === 0) return null;
-  const shown = loaded.slice(0, MAX_MACHINES);
-  const hidden = loaded.slice(MAX_MACHINES);
-  return (
-    <span
-      role="group"
-      {...stylex.props(styles.machines)}
-      aria-label={t('settings.mcp.official.machinesLabel')}
-    >
-      {shown.map((machine) => (
-        <Tooltip.Root key={machine.id}>
-          <Tooltip.Trigger
-            render={
-              <Button
-                type="button"
-                variant="ghost"
-                size="mini"
-                aria-label={`${machine.name}: ${t(`settings.mcp.official.machineState.${machine.state}`)}`}
-                data-machine-state={machine.state}
-                xstyle={styles.machine}
-                onClick={
-                  onSelectMachine ? () => onSelectMachine(machine.id as MachineId) : undefined
-                }
-              >
-                <Monitor {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
-                <span
-                  aria-hidden="true"
-                  {...stylex.props(
-                    styles.dot,
-                    machine.state === 'ready' || machine.state === 'authorized'
-                      ? styles.dotReady
-                      : machine.state === 'unavailable'
-                        ? styles.dotError
-                        : styles.dotAttention
-                  )}
-                />
-              </Button>
-            }
-          />
-          <Tooltip.Content side="top">
-            <MachineTip machine={machine} command={command} />
-          </Tooltip.Content>
-        </Tooltip.Root>
-      ))}
-      {hidden.length > 0 ? (
-        <Tooltip.Root>
-          <Tooltip.Trigger
-            render={
-              <span
-                tabIndex={0}
-                aria-label={hidden
-                  .map(
-                    (machine) =>
-                      `${machine.name}: ${t(`settings.mcp.official.machineState.${machine.state}`)}`
-                  )
-                  .join(', ')}
-                {...stylex.props(styles.more)}
-              >
-                +{hidden.length}
-              </span>
-            }
-          />
-          <Tooltip.Content side="top">
-            <span {...stylex.props(styles.tip)}>
-              {hidden.map((machine) => (
-                <span key={machine.id}>
-                  {machine.name} · {t(`settings.mcp.official.machineState.${machine.state}`)}
-                </span>
-              ))}
-            </span>
-          </Tooltip.Content>
-        </Tooltip.Root>
-      ) : null}
-    </span>
-  );
-}
-
-function MachineTip({ machine, command }: { machine: McpMachineState; command?: string }) {
-  const { t } = useTranslation();
-  const state = t(`settings.mcp.official.machineState.${machine.state}`);
-  const tools =
-    machine.state === 'ready' && machine.toolCount !== undefined
-      ? ` · ${t('settings.mcp.official.tools', { count: machine.toolCount })}`
-      : '';
-  return (
-    <span {...stylex.props(styles.tip)}>
-      <span>
-        {machine.name}
-        {machine.local ? ` (${t('settings.mcp.official.thisMachine')})` : ''}
-      </span>
-      <span>
-        {state}
-        {tools}
-      </span>
-      {machine.defaultEnabled ? (
-        <span {...stylex.props(styles.tipHint)}>{t('settings.mcp.machineDefaultEnabled')}</span>
-      ) : null}
-      {command && !machine.local && machine.state !== 'ready' && machine.state !== 'authorized' ? (
-        <span {...stylex.props(styles.tipHint)}>
-          {t('settings.mcp.official.runOnMachine', { command })}
-        </span>
-      ) : null}
-    </span>
   );
 }
 

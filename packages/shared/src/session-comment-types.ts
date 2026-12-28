@@ -278,6 +278,23 @@ export interface GitHubCheckRunsSummary {
   runs: GitHubCheckRun[];
 }
 
+export type GitHostDeploymentStatus =
+  | 'created'
+  | 'running'
+  | 'success'
+  | 'failed'
+  | 'canceled'
+  | 'skipped'
+  | 'blocked';
+
+export interface GitHostEnvironmentDeployment {
+  id: number;
+  name: string;
+  url: string;
+  status?: GitHostDeploymentStatus | null;
+  updatedAt?: string | null;
+}
+
 export interface CommentAnnotationMeta {
   key: string;
   threadId?: string;

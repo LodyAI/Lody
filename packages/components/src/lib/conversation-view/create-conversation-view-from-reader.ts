@@ -1,3 +1,4 @@
+import { assistantItemIndex, attachTaskHistories } from '../assistant-item-index';
 import { readSessionHistoryMetadata } from '@lody/shared/session-data';
 import {
   SESSION_HISTORY_READ_MAX_PAGE,
@@ -270,9 +271,15 @@ export function createConversationViewFromReader(
     displayReader ? displayReader.readTurn(id) : reader.readTurn(id);
   const displayBody = (read: Extract<SessionTurnRead, { state: 'ready' }>): SessionHistory => {
     const turn = read.turn as unknown as SessionHistory;
-    if (!displayReader) return turn;
-    if (!(turn.items ?? []).some((item) => item?.type === 'subagent_task' && item.run)) return turn;
-    const items = (turn.items ?? []).map((item) => {
+    if (!displayReader || !turn.items) return turn;
+    const indices = assistantItemIndex(turn.items)?.taskIndices;
+    if (
+      indices
+        ? !indices.some((i) => turn.items?.[i]?.type === 'subagent_task' && turn.items[i]?.run)
+        : !turn.items.some((item) => item?.type === 'subagent_task' && item.run)
+    )
+      return turn;
+    const attach = (item: NonNullable<SessionHistory['items']>[number]) => {
       if (!item || typeof item !== 'object' || !('type' in item) || item.type !== 'subagent_task')
         return item;
       const task = item as Extract<MessageContent, { type: 'subagent_task' }>;
@@ -281,7 +288,10 @@ export function createConversationViewFromReader(
       return Object.defineProperty({ ...task }, 'history', {
         value: runHistorySource(new WeakRef(displayReader), turn.id, rootSessionId, task.taskId),
       });
-    });
+    };
+    const items = indices
+      ? attachTaskHistories(turn.items, indices, attach)
+      : turn.items.map(attach);
     return { ...turn, items };
   };
   /**
@@ -472,6 +482,7 @@ export function createConversationViewFromReader(
       old.acpTurnId !== next.acpTurnId ||
       old.startedAt !== next.startedAt ||
       old.permissionWaitMs !== next.permissionWaitMs ||
+      old.threadRoots !== next.threadRoots ||
       old.itemCount !== next.itemCount ||
       old.planCount !== next.planCount
     );
@@ -1338,8 +1349,8 @@ export function createConversationViewFromReader(
         : {
             kind: 'changed',
             ids: touchedSurvivors,
-            indexIds: page.rows.map((row, index) =>
-              rowFromDirectory(row, page.startPosition + index).id
+            indexIds: page.rows.map(
+              (row, index) => rowFromDirectory(row, page.startPosition + index).id
             ),
           }
     );
@@ -1391,7 +1402,10 @@ export function createConversationViewFromReader(
             }
           }
           while (!rebasing && nextHasMore && nextCursor && collectedCount < desiredCount) {
-            const remaining = Math.min(SESSION_HISTORY_READ_MAX_PAGE, desiredCount - collectedCount);
+            const remaining = Math.min(
+              SESSION_HISTORY_READ_MAX_PAGE,
+              desiredCount - collectedCount
+            );
             const older = await pagedReader.readOlder(nextCursor, remaining);
             validatePage(older);
             if (disposed) return;
@@ -1408,8 +1422,7 @@ export function createConversationViewFromReader(
             nextCursor = nextHasMore ? older.cursor : null;
             if (!progressed) break;
           }
-          const mergedEntries =
-            pageStack.length === 1 ? latest.rows : pageStack.reverse().flat();
+          const mergedEntries = pageStack.length === 1 ? latest.rows : pageStack.reverse().flat();
           const applied = await applyCursorWindow(mergedEntries, nextHasMore, nextCursor, {
             refreshSurvivors: true,
             expectedStructureEpoch: structureBefore,

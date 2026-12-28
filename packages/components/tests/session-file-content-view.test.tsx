@@ -22,8 +22,11 @@ import {
   SessionFileContentView,
   type SessionFileSaveViewState,
 } from '../src/components/sessions/session-file-content-view';
+import { SessionFileQuickOpen } from '../src/components/sessions/session-file-quick-open';
+import { PagedFileViewer } from '../src/components/sessions/paged-file-viewer';
 import { PlatformContext } from '@lody/platform/react';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
+import { createFrameHarness } from './support/scroll-frame-harness';
 import { createTestI18n, withTestI18n } from './test-i18n';
 import { setWorkspaceContextAtom } from '../src/atoms/workspace-context';
 import { settingsActiveTabAtom, settingsDialogOpenAtom } from '../src/atoms';
@@ -50,6 +53,7 @@ import { useSessionFileActions } from '../src/hooks/use-session-file-actions';
 import { SessionFileActionsMenu } from '../src/components/sessions/session-file-actions-menu';
 import { DiffFileHeaderActions } from '../src/ui/diff-viewer/diff-file-header-actions';
 import { DetachedPanelWindowPortal } from '../src/components/sessions/side-panel/detached-panel-window';
+import { __resetFileViewerViewStateCacheForTests } from '../src/components/sessions/side-panel/file-viewer-view-state-cache';
 import { SESSION_DEEP_LINK_EVENT } from '../src/lib/session-deep-link';
 
 const i18n = createTestI18n();
@@ -102,6 +106,7 @@ const monacoMockState = vi.hoisted(() => ({
   emitInitialContentChange: false,
   onContentChange: undefined as ((text: string) => void) | undefined,
   readOnly: undefined as boolean | undefined,
+  lastMountInitialText: undefined as string | undefined,
 }));
 
 vi.mock('../src/components/sessions/session-monaco-text-viewer', async () => {
@@ -116,6 +121,7 @@ vi.mock('../src/components/sessions/session-monaco-text-viewer', async () => {
       monacoMockState.readOnly = props.readOnly;
       React.useEffect(() => {
         monacoMockState.mountCount += 1;
+        monacoMockState.lastMountInitialText = props.text;
         if (monacoMockState.emitInitialContentChange) {
           props.onContentChange?.(props.text);
         }
@@ -198,6 +204,7 @@ afterEach(() => {
   monacoMockState.readOnly = undefined;
   mainClipboard.text = '';
   sharedCodeCollabTextState = createCodeCollabSessionFileProviderTextState();
+  __resetFileViewerViewStateCacheForTests();
   delete window.__LODY_ELECTRON__;
   delete window.ipc;
   vi.unstubAllGlobals();
@@ -386,6 +393,167 @@ async function renderCodeCollabProviderFile(
   await flushMicrotasks();
   return view;
 }
+
+function installFileListLayout(onTestFinished: TestContext['onTestFinished']) {
+  const layout = createFrameHarness({
+    viewportHeight: () => 200,
+    scrollHeightOf: () => 200,
+    sizeOf: () => 200,
+  });
+  onTestFinished(layout.restore);
+  const scrollIntoView = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = () => {};
+  onTestFinished(() => {
+    Element.prototype.scrollIntoView = scrollIntoView;
+  });
+  return layout;
+}
+
+async function searchFiles(input: HTMLInputElement, value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it('limits mounted Quick Open rows and finds files outside the visible window', async ({
+  onTestFinished,
+}) => {
+  installFileListLayout(onTestFinished);
+  const paths = Array.from({ length: 80 }, (_, index) => `src/file-${100 + index}.ts`);
+  await render(
+    <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
+      <SessionFileQuickOpen
+        open
+        fallbackPaths={paths}
+        onOpenChange={() => {}}
+        onOpenFile={() => {}}
+      />
+    </PlatformContext.Provider>
+  );
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const options = () => dialog.querySelectorAll('[role="option"]');
+  expect(options().length).toBeGreaterThan(0);
+  expect(options().length).toBeLessThan(paths.length);
+  expect(dialog.textContent).toContain('80 files');
+  expect(dialog.textContent).not.toContain('file-179.ts');
+  const input = dialog.querySelector('input')!;
+  await searchFiles(input, 'src/file-179');
+  expect(options()).toHaveLength(1);
+  expect([...dialog.querySelectorAll('mark')].map((mark) => mark.textContent)).toEqual([
+    'file-179',
+    'src',
+  ]);
+  await searchFiles(input, '');
+  expect(options()[0]?.textContent).toContain('file-100.ts');
+  expect(options().length).toBeLessThan(paths.length);
+});
+
+it('highlights file and directory matches, restores search focus and opens the selected path', async ({
+  onTestFinished,
+}) => {
+  installFileListLayout(onTestFinished);
+  const provider = createFakeSessionFileProvider({
+    files: [
+      { path: 'package.json', kind: 'text', sourceState: 'live-collaborative' },
+      {
+        path: 'src/ui.test/UI.test.ts',
+        kind: 'text',
+        sourceState: 'live-readonly',
+        readonly: true,
+      },
+    ],
+  });
+  let opened: string | undefined;
+  let open = true;
+  await render(
+    <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
+      <SessionFileQuickOpen
+        open={open}
+        provider={provider}
+        onOpenChange={(value) => {
+          open = value;
+        }}
+        onOpenFile={(path) => {
+          opened = path;
+        }}
+      />
+    </PlatformContext.Provider>
+  );
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const input = dialog.querySelector('input')!;
+  const rows = () => [...dialog.querySelectorAll('[role="option"]')];
+  expect(dialog.querySelector('button')).toBeNull();
+  expect(rows()[0]?.textContent).toBe('package.json');
+  expect(rows()[1]?.textContent).toContain('Read-only');
+  expect(rows()[1]?.textContent).not.toContain('src/ui.test/UI.test.ts');
+  expect(dialog.textContent).toContain('2 files');
+  await searchFiles(input, 'ui.test');
+  expect([...dialog.querySelectorAll('mark')].map((mark) => mark.textContent)).toEqual([
+    'UI.test',
+    'ui.test',
+  ]);
+  await act(async () =>
+    dialog.querySelector<HTMLButtonElement>('button[aria-label="Clear search"]')!.click()
+  );
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('');
+  await searchFiles(input, '  [missing]  ');
+  expect(dialog.textContent).toContain('No files matching “[missing]”');
+  const clear = [...dialog.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Clear search'
+  )!;
+  await act(async () => clear.click());
+  expect(document.activeElement).toBe(input);
+  expect(rows()).toHaveLength(2);
+  for (const key of ['ArrowDown', 'Enter']) {
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key }));
+    });
+  }
+  expect(opened).toBe('src/ui.test/UI.test.ts');
+  expect(open).toBe(false);
+});
+
+it('retries the current large-file page and keeps its row numbers out of selectable text', async ({
+  onTestFinished,
+}) => {
+  const layout = installFileListLayout(onTestFinished);
+  const pending = Promise.withResolvers<string>();
+  let retry = false;
+  const source = {
+    sizeBytes: 3 * 1024 ** 3,
+    pageBytes: 1024 ** 2,
+    async readPage(page: number) {
+      if (page === 0) return 'first page';
+      if (!retry) throw new Error('read failed');
+      return `page ${page + 1}\r\n${await pending.promise}`;
+    },
+  };
+  const view = await render(<PagedFileViewer source={source} />);
+  expect(view.textContent).toContain('3.00 GB');
+  await act(async () =>
+    view.querySelector<HTMLButtonElement>('button[aria-label="Next page"]')!.click()
+  );
+  const alert = view.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toContain('This page couldn’t be loaded. The file may have changed.');
+  expect(alert.textContent).toContain('Retry');
+  retry = true;
+  await act(async () => alert.querySelector('button')!.click());
+  expect(view.querySelector('[role="alert"]')).toBeNull();
+  expect(view.querySelector('[role="status"]')?.textContent).toContain('Loading file…');
+  await act(async () => pending.resolve('second line'));
+  act(() => {
+    layout.frame();
+  });
+  const lines = [...view.querySelectorAll('[data-text-selectable]')];
+  expect(lines.map((line) => line.textContent)).toEqual(['page 2', 'second line']);
+  expect(lines.map((line) => line.previousElementSibling?.textContent)).toEqual(['1', '2']);
+  expect(lines.map((line) => line.previousElementSibling?.getAttribute('aria-hidden'))).toEqual([
+    'true',
+    'true',
+  ]);
+});
 
 describe('SessionFileContentView', () => {
   it('cancels a hidden preview and discards a late response before reopening', async () => {
@@ -1597,7 +1765,7 @@ describe('SessionFileContentView', () => {
     }
   });
 
-  it('opens paged local HTML from disk after consent and returns to paged source', async () => {
+  it('opens paged local HTML directly from disk without consent and returns to paged source', async () => {
     vi.stubGlobal(
       'ResizeObserver',
       class {
@@ -1608,12 +1776,16 @@ describe('SessionFileContentView', () => {
     );
     const path = 'large.html';
     const url = 'lody-html-preview://preview/large.html';
+    let receivedRequest: unknown = null;
     Object.defineProperty(window, '__LODY_ELECTRON__', { configurable: true, value: true });
     Object.defineProperty(window, 'ipc', {
       configurable: true,
       value: {
-        invoke: async (channel: string) => {
-          if (channel === 'machineRpc.openHtmlPreview') return { status: 'ok', url };
+        invoke: async (channel: string, request: unknown) => {
+          if (channel === 'machineRpc.openHtmlPreview') {
+            receivedRequest = request;
+            return { status: 'ok', url };
+          }
           throw new Error(`Unexpected invoke ${channel}`);
         },
         on: () => () => {},
@@ -1640,15 +1812,17 @@ describe('SessionFileContentView', () => {
       { localMachine: true, workspacePath: '/work' }
     );
     expect(view.textContent).toContain('Large file · read-only');
-    const preview = view.querySelector<HTMLButtonElement>('button[aria-label="Preview"]');
+    const preview = view.querySelector<HTMLButtonElement>(
+      'button[aria-label="Preview HTML (runs scripts)"]'
+    );
     expect(preview).not.toBeNull();
     await act(async () => preview!.click());
-    const dialog = document.querySelector('[role="alertdialog"]');
-    expect(dialog?.textContent).toContain('Allow JavaScript');
-    const confirm = Array.from(dialog!.querySelectorAll('button')).find(
-      (b) => b.textContent === 'Preview'
-    );
-    await act(async () => confirm!.click());
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(receivedRequest).toEqual({
+      machineId: session.machineId,
+      path: '/work/large.html',
+      allowScripts: true,
+    });
     expect(view.querySelector('iframe')?.getAttribute('src')).toBe(url);
     expect(view.querySelector('iframe')?.getAttribute('sandbox')).toBe(
       'allow-scripts allow-same-origin allow-forms'
@@ -2065,5 +2239,289 @@ describe('failed file preview recovery', () => {
     expect(view.querySelector('[data-testid="monaco-viewer"]')?.getAttribute('data-text')).toBe(
       'unsaved local draft edit'
     );
+  });
+
+  it('retains rendered Markdown preview across transient provider re-handshake and withdraws it on error or file switch', async () => {
+    const firstProvider = createFakeSessionFileProvider({
+      files: [{ path: 'README.md', kind: 'text', sourceState: 'live-readonly' }],
+      snapshots: { 'README.md': { kind: 'text', text: '# Stable Heading\n\nOriginal body.' } },
+    });
+    const reopenDeferred = Promise.withResolvers<void>();
+    const secondProvider = createFakeSessionFileProvider({
+      files: [{ path: 'README.md', kind: 'text', sourceState: 'live-readonly' }],
+      snapshots: { 'README.md': { kind: 'text', text: '# Stable Heading\n\nUpdated body.' } },
+    });
+    const baseOpen = secondProvider.openFile.bind(secondProvider);
+    secondProvider.openFile = async (file, options) => {
+      await reopenDeferred.promise;
+      return baseOpen(file, options);
+    };
+
+    const renderMarkdown = (props: {
+      readonly filePath?: string;
+      readonly fileProvider: ReturnType<typeof createFakeSessionFileProvider> | null;
+      readonly fileProviderPending: boolean;
+      readonly fileProviderMessage?: string;
+    }) =>
+      createElement(SessionFileContentView, {
+        sessionId: session.id,
+        session,
+        filePath: props.filePath ?? 'README.md',
+        fileProvider: props.fileProvider,
+        fileProviderPending: props.fileProviderPending,
+        fileProviderMessage: props.fileProviderMessage,
+        active: true,
+      });
+
+    const view = await render(
+      renderMarkdown({ fileProvider: firstProvider, fileProviderPending: false })
+    );
+    await flushMicrotasks();
+
+    const markdownContainer = view.querySelector('[data-text-selectable]');
+    const initialHeading = view.querySelector('h1');
+    expect(markdownContainer).not.toBeNull();
+    expect(initialHeading?.textContent).toBe('Stable Heading');
+    expect(view.textContent).toContain('Original body.');
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')?.disabled).toBe(
+      false
+    );
+
+    // Transient re-handshake: provider briefly drops to null with fileProviderPending=true.
+    await rerender(renderMarkdown({ fileProvider: null, fileProviderPending: true }));
+    expect(view.textContent).toContain('Original body.');
+    expect(view.textContent).not.toContain('Connecting to code session');
+    expect(view.textContent).not.toContain('Loading file');
+    // Same Markdown DOM container and heading stay mounted (no unmount/remount flicker).
+    expect(view.querySelector('[data-text-selectable]')).toBe(markdownContainer);
+    expect(view.querySelector('h1')).toBe(initialHeading);
+    // Refresh toolbar button remains visible (no toolbar jump) but disabled until provider returns.
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')?.disabled).toBe(
+      true
+    );
+
+    // Provider returns and begins background openFile: keep showing retained content while opening.
+    await rerender(renderMarkdown({ fileProvider: secondProvider, fileProviderPending: false }));
+    expect(view.textContent).toContain('Original body.');
+    expect(view.textContent).not.toContain('Loading file');
+    expect(view.querySelector('[data-text-selectable]')).toBe(markdownContainer);
+
+    await act(async () => {
+      reopenDeferred.resolve();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(view.textContent).toContain('Updated body.');
+    expect(view.querySelector('[data-text-selectable]')).toBe(markdownContainer);
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')?.disabled).toBe(
+      false
+    );
+
+    // Switching to another file during provider-pending must never show the previous file's content.
+    await rerender(
+      renderMarkdown({
+        filePath: 'OTHER.md',
+        fileProvider: null,
+        fileProviderPending: true,
+      })
+    );
+    expect(view.textContent).not.toContain('Updated body.');
+    expect(view.textContent).toContain('Connecting to code session');
+
+    // Return to README.md, load it, then simulate revocation/handshake error (unavailable).
+    await rerender(
+      renderMarkdown({
+        filePath: 'README.md',
+        fileProvider: firstProvider,
+        fileProviderPending: false,
+      })
+    );
+    await flushMicrotasks();
+    expect(view.textContent).toContain('Original body.');
+
+    await rerender(
+      renderMarkdown({
+        filePath: 'README.md',
+        fileProvider: null,
+        fileProviderPending: true,
+      })
+    );
+    expect(view.textContent).toContain('Original body.');
+
+    await rerender(
+      renderMarkdown({
+        filePath: 'README.md',
+        fileProvider: null,
+        fileProviderPending: false,
+        fileProviderMessage: 'permission_denied',
+      })
+    );
+    await flushMicrotasks();
+    expect(view.textContent).not.toContain('Original body.');
+    expect(view.textContent).toContain('permission_denied');
+  });
+
+  it('keeps mounted Monaco editor and dirty draft intact across transient provider-pending re-handshake', async () => {
+    const firstProvider = createEditableProvider();
+    firstProvider.getLspDefinition = vi.fn(async () => ({ status: 'ok', locations: [] }));
+    const secondProvider = createEditableProvider();
+    secondProvider.getLspDefinition = vi.fn(async () => ({ status: 'ok', locations: [] }));
+    const saveText = vi.spyOn(secondProvider, 'saveText');
+
+    const renderEditor = (props: {
+      readonly fileProvider: ReturnType<typeof createFakeSessionFileProvider> | null;
+      readonly fileProviderPending: boolean;
+      readonly fileProviderRole?: 'write' | 'read';
+    }) =>
+      createElement(SessionFileContentView, {
+        sessionId: session.id,
+        session,
+        filePath: 'src/live.ts',
+        fileId: 't:live',
+        fileProvider: props.fileProvider,
+        fileProviderPending: props.fileProviderPending,
+        fileProviderRole: props.fileProviderRole,
+        active: true,
+      });
+
+    const view = await render(
+      renderEditor({
+        fileProvider: firstProvider,
+        fileProviderPending: false,
+        fileProviderRole: 'write',
+      })
+    );
+    await flushMicrotasks();
+    expect(monacoMockState.mountCount).toBe(1);
+    expect(monacoMockState.unmountCount).toBe(0);
+
+    await act(async () => {
+      monacoMockState.onContentChange?.('let value = 42;');
+    });
+    expect(view.textContent).toContain('Unsaved');
+
+    // Transient re-handshake drops provider and role while handshakePending is true.
+    await rerender(
+      renderEditor({
+        fileProvider: null,
+        fileProviderPending: true,
+        fileProviderRole: undefined,
+      })
+    );
+    expect(monacoMockState.mountCount).toBe(1);
+    expect(monacoMockState.unmountCount).toBe(0);
+    expect(view.textContent).toContain('Unsaved');
+    expect(view.textContent).not.toContain('Connecting to code session');
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Save"]')?.disabled).toBe(true);
+
+    // Reconnected provider restores Save and persists the untouched draft.
+    await rerender(
+      renderEditor({
+        fileProvider: secondProvider,
+        fileProviderPending: false,
+        fileProviderRole: 'write',
+      })
+    );
+    await flushMicrotasks();
+    expect(monacoMockState.mountCount).toBe(1);
+    expect(monacoMockState.unmountCount).toBe(0);
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Save"]')?.disabled).toBe(
+      false
+    );
+
+    await clickSave(view);
+    await flushMicrotasks();
+    expect(saveText).toHaveBeenCalledWith('t:live', 'let value = 42;');
+  });
+
+  it('restores unsaved edits across unmount and remount when detaching or docking a writable file', async () => {
+    const provider = createFakeSessionFileProvider({
+      files: [
+        { path: 'notes.txt', fileId: 'f:notes', kind: 'text', sourceState: 'live-collaborative' },
+      ],
+      snapshots: {
+        'notes.txt': { kind: 'text', text: 'Original line' },
+      },
+    });
+    const saveText = vi.spyOn(provider, 'saveText');
+    const renderTextEditor = () => (
+      <SessionFileContentView
+        sessionId={session.id}
+        session={session}
+        filePath="notes.txt"
+        fileId="f:notes"
+        fileProvider={provider}
+        fileProviderRole="write"
+        active
+      />
+    );
+
+    const view = await render(renderTextEditor());
+    await act(async () => {
+      currentStore!.set(setWorkspaceContextAtom, {
+        workspaceId: 'ws-1' as WorkspaceId,
+        slug: 'local',
+      });
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      monacoMockState.onContentChange?.('Original line\nUnsaved paragraph');
+    });
+    expect(view.textContent).toContain('Unsaved');
+
+    // Unmount and remount (simulating cross-Document detach or off-session redock).
+    await rerender(null);
+    await flushMicrotasks();
+    await rerender(renderTextEditor());
+    await flushMicrotasks();
+    expect(view.textContent).toContain('Unsaved');
+    expect(monacoMockState.lastMountInitialText).toBe('Original line\nUnsaved paragraph');
+    expect(view.querySelector('[data-testid="monaco-viewer"]')?.getAttribute('data-text')).toBe(
+      'Original line\nUnsaved paragraph'
+    );
+
+    await clickSave(view);
+    await flushMicrotasks();
+    expect(saveText).toHaveBeenCalledWith('f:notes', 'Original line\nUnsaved paragraph');
+  });
+
+  it('shows a Diff | File segmented toggle when onOpenDiff is provided and switches back to diff', async () => {
+    const onOpenDiff = vi.fn();
+    const provider = createFakeSessionFileProvider({
+      files: [{ path: 'src/auth.ts', kind: 'text', sourceState: 'live-collaborative' }],
+      snapshots: { 'src/auth.ts': { kind: 'text', text: 'export const ok = true;\n' } },
+    });
+    const view = await render(
+      <SessionFileContentView
+        sessionId={session.id}
+        session={session}
+        filePath="src/auth.ts"
+        fileProvider={provider}
+        onOpenDiff={onOpenDiff}
+        active
+      />
+    );
+    await flushMicrotasks();
+
+    const viewModeTabs = view.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeTabs).not.toBeNull();
+    const diffTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'Diff'
+    );
+    const fileTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'File'
+    );
+    expect(fileTab?.getAttribute('aria-selected')).toBe('true');
+    expect(diffTab?.getAttribute('aria-selected')).toBe('false');
+
+    await act(async () => {
+      fileTab?.click();
+    });
+    expect(onOpenDiff).not.toHaveBeenCalled();
+
+    await act(async () => {
+      diffTab?.click();
+    });
+    expect(onOpenDiff).toHaveBeenCalledWith('src/auth.ts');
   });
 });

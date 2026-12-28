@@ -16,11 +16,11 @@ agent 把原始命令作为标题（`sed -n '1,240p' …`），行内只剩裸�
 ## 问题与证据
 
 `ToolTitleWithHighlight` 只在 agent 标题本身以动词开头时才做高亮
-（`/^[A-Z][a-z]+/` 命中 `TOOL_VERB_FORMS`）。命令标题是小写的 shell 文本
+（`/^[A-Z][a-z]+/` 命中 `TOOL_TITLE_VERBS`）。命令标题是小写的 shell 文本
 或以标点开头（`"sed …`），永远匹配不到，行就一直缺动词。读取和搜索类
 步骤没有这个问题，因为它们的标题自带动词，或由 kind 标签提供。
 
-## 方案
+## 决策
 
 - `assistant-turn-render-blocks.ts` 导出 `isCommandToolCall`——与
   `summarizeAssistantActivity` 计数所用判定相同（`execute`/`bash` kind，
@@ -29,8 +29,8 @@ agent 把原始命令作为标题（`sed -n '1,240p' …`），行内只剩裸�
 - `ToolTitleWithHighlight` 新增 `verb`；`ToolCallCard` 对命令步骤传
   `'Run'`。仅当标题没有以大写单词开头时才前置动词，因此 agent 自己写的
   标签（如 "Shell: cat x"）保持原文，已带已知动词的标题仍走原时态替换。
-- 与其它步骤动词一致：加粗高亮，运行中 shimmer。动词在各语言下都保持
-  英文，与现有动词映射一致。
+- 与其它步骤动词一致：加粗高亮，运行中 shimmer。动词文案取自同一份已翻译的
+  动词映射（`tool-verb.ts`）。
 - 既然 shimmer 动词本身就是运行态信号，`ToolCallCard` 在所有标题带时态
   动词的进行中行（"Running …"、"Searching …"、带已知 kind 标签的文件行）
   上移除行尾 spinner。spinner 只保留在措辞不带时态的运行中行（如

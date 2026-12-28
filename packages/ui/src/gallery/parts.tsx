@@ -57,7 +57,7 @@ const styles = stylex.create({
     fontSize: text.titleSize,
     lineHeight: text.titleLeading,
     fontWeight: 600,
-    letterSpacing: text.controlTracking,
+    letterSpacing: text.headingTracking,
   },
   headerLead: {
     margin: 0,
@@ -71,7 +71,7 @@ const styles = stylex.create({
     fontSize: text.headlineSize,
     lineHeight: text.headlineLeading,
     fontWeight: 600,
-    letterSpacing: text.controlTracking,
+    letterSpacing: text.headingTracking,
   },
   sectionRule: {
     margin: 0,
@@ -313,6 +313,7 @@ export const dyn = stylex.create({
   height: (value: string) => ({ height: value }),
   width: (value: string) => ({ width: value }),
   type: (size: string, leading: string) => ({ fontSize: size, lineHeight: leading }),
+  tracking: (value: string) => ({ letterSpacing: value }),
   transition: (value: string) => ({ transitionDuration: value }),
 });
 

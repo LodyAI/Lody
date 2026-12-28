@@ -92,6 +92,14 @@ export {
 } from './history-actions';
 
 export {
+  isActivePermissionEntry,
+  canAttachPermissionToEntry,
+  findFallbackPermissionTargetIndex,
+  type PermissionRequestTarget,
+  type PermissionTargetCandidate,
+} from './permission-request';
+
+export {
   findProgressMessageId,
   getOperationProgressTurnId,
   getOperationProgressTargetKey,

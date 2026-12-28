@@ -2,7 +2,7 @@
 
 Lody desktop application built with Electron, React, and TypeScript.
 
-The desktop pins Electron 44.9.3 and requires macOS 13 or newer on Mac.
+The desktop pins Electron in `package.json` and requires macOS 13 or newer on Mac.
 This runtime is compatible with the pinned DeepSeek Harness native loader;
 see the [runtime compatibility decision](../../.agents/notes/implemented/bug-fix/2026-10-10-dsh-electron-runtime.md).
 
@@ -16,7 +16,7 @@ resource and callback protocols; see the [deep-link contract](../../specs/deep-l
 
 ## Recommended IDE Setup
 
-- [VSCode](https://code.visualstudio.com/) + [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) + [Oxc](https://marketplace.visualstudio.com/items?itemName=oxc.oxc-vscode)
+- [VSCode](https://code.visualstudio.com/) + [Oxc](https://marketplace.visualstudio.com/items?itemName=oxc.oxc-vscode)
 
 ## Project Setup
 
@@ -26,9 +26,14 @@ resource and callback protocols; see the [deep-link contract](../../specs/deep-l
 $ pnpm install
 ```
 
-Postinstall prepares the Electron binary and, on macOS, builds Sparkle through its
-own installer. SQLite and the embedded CLI native packages use their shipped
-Node-API prebuilds; installation does not rebuild them for an Electron ABI.
+Postinstall prepares the Electron binary. On macOS it builds Sparkle through its
+own installer and compiles the notification permission module with Xcode's command
+line tools and the active Node installation's headers. The main process uses this
+module to read the running app's authorization from UserNotifications. For packaged
+Mac apps, `eb-after-pack.mjs` builds it for the target architecture before signing.
+
+SQLite and the embedded CLI native packages use their shipped Node-API prebuilds.
+Installation does not rebuild them for an Electron ABI.
 Packaging stages the target platform/architecture binaries and probes them before
 signing.
 
@@ -120,9 +125,7 @@ build values use `LODY_SOURCE_SHA`, `LODY_NIGHTLY_BUILD_NUMBER`,
 `LODY_BUILD_RUN_ID`, `LODY_BUILD_TIMESTAMP`, and the reserved
 `LODY_NIGHTLY_VERSION`. A retry must restore its original candidate. Publication
 keeps immutable artifacts and a recoverable metadata journal. Historical two-repository
-records remain readable for recovery and version floors. At cutover, pass a
-`LODY_NIGHTLY_BUILD_NUMBER` above the old repository counter to preserve native
-version ordering; otherwise the new workflow run number is used. Mobile publication
+records remain readable for recovery and version floors. Mobile publication
 also uses the shared `.github/scripts/android-version-code.mjs` helper.
 
 ### Cloud browser login

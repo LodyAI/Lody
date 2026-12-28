@@ -2,10 +2,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  GitHubAuthError,
+  GitHubPermissionError,
+  remoteRepoKey,
+  type RemotePullRequestSummary,
+} from '@lody/shared';
 import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
+import { isSkippedNonGitLabHost } from './discovery';
+import { fetchGitLabMrChanges } from './gitlab-mr-api';
 import {
   classifyGitLabCiStatus,
   classifyGitLabMergeability,
+  classifyGitLabVersionResponse,
   parseGraphQlMrNode,
   parseResetOrRetryAfterMs,
   parseRestMrItem,
@@ -1516,6 +1525,1159 @@ Host corp-gl
       squash: false,
       auto_merge: true,
       merge_when_pipeline_succeeds: true,
+    });
+  });
+
+  it('paginates MR /diffs and /commits via x-next-page, downgrades to per_page=20 on 500 without losing commits, and keeps persistent 500s bounded', async () => {
+    const all34 = Array.from({ length: 34 }, (_, i) => ({
+      old_path: `src/file-${i + 1}.ts`,
+      new_path: `src/file-${i + 1}.ts`,
+      diff: `@@ -1 +1 @@\n-old\n+new\n`,
+    }));
+    let mode: '500-on-100' | 'paginated-100' | 'persistent-500' = '500-on-100';
+    let changesCalled = false;
+
+    const paginate = (items: unknown[], url: string, pageSizeOverride?: number) => {
+      const parsed = new URL(url);
+      const perPage = pageSizeOverride ?? Number(parsed.searchParams.get('per_page') ?? '20');
+      const page = Number(parsed.searchParams.get('page') ?? '1');
+      const slice = items.slice((page - 1) * perPage, page * perPage);
+      const hasNext = page * perPage < items.length;
+      return new Response(JSON.stringify(slice), {
+        status: 200,
+        headers: hasNext ? { 'x-next-page': String(page + 1) } : {},
+      });
+    };
+
+    const transport = track(
+      new GitLabTransport({
+        fetchImpl: (async (url: string | URL | Request) => {
+          const href = String(url);
+          if (href.endsWith('/merge_requests/18')) {
+            return new Response(
+              JSON.stringify({ diff_refs: { base_sha: 'base18', head_sha: 'head18' } }),
+              { status: 200 }
+            );
+          }
+          if (href.includes('/merge_requests/18/commits')) {
+            const page = Number(new URL(href).searchParams.get('page') ?? '1');
+            return page === 1
+              ? new Response(JSON.stringify([{ id: 'c2', title: 'Second', parent_ids: ['c1'] }]), {
+                  status: 200,
+                  headers: { 'x-next-page': '2' },
+                })
+              : new Response(
+                  JSON.stringify([{ id: 'c1', title: 'First', parent_ids: ['base18'] }]),
+                  { status: 200 }
+                );
+          }
+          if (href.includes('/merge_requests/18/diffs')) {
+            const perPage = Number(new URL(href).searchParams.get('per_page') ?? '20');
+            if (mode === 'persistent-500' || (mode === '500-on-100' && perPage === 100)) {
+              return new Response(JSON.stringify({ message: '500 Internal Server Error' }), {
+                status: 500,
+              });
+            }
+            return paginate(all34, href, mode === 'paginated-100' ? 20 : undefined);
+          }
+          if (href.includes('/repository/commits/c2/diff')) {
+            if (new URL(href).searchParams.get('per_page') === '100') {
+              return new Response('', { status: 500 });
+            }
+            return new Response(JSON.stringify(all34.slice(0, 2)), { status: 200 });
+          }
+          if (href.includes('/merge_requests/18/changes')) {
+            changesCalled = true;
+            return new Response(JSON.stringify({ changes: [] }), { status: 200 });
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        }) as typeof fetch,
+      })
+    );
+    const auth = {
+      instance: {
+        id: 'gitlab:git.corp.internal',
+        kind: 'gitlab' as const,
+        baseUrl: 'https://git.corp.internal',
+        authMode: 'pat' as const,
+      },
+      token: 'tok',
+      repoPath: 'org/app',
+      mrNumber: 18,
+    };
+
+    const downgraded = await fetchGitLabMrChanges(transport, {
+      ...auth,
+      selection: { type: 'all' },
+    });
+    expect(downgraded.files).toHaveLength(34);
+    expect(downgraded.commits.map((c) => c.sha)).toEqual(['c1', 'c2']);
+    expect(changesCalled).toBe(false);
+
+    mode = 'paginated-100';
+    const paginated = await fetchGitLabMrChanges(transport, {
+      ...auth,
+      selection: { type: 'all' },
+    });
+    expect(paginated.files).toHaveLength(34);
+
+    const singleCommit = await fetchGitLabMrChanges(transport, {
+      ...auth,
+      selection: { type: 'commit', sha: 'c2' },
+    });
+    expect(singleCommit.files).toHaveLength(2);
+
+    mode = 'persistent-500';
+    await expect(
+      fetchGitLabMrChanges(transport, { ...auth, selection: { type: 'all' } })
+    ).rejects.toThrow();
+    expect(changesCalled).toBe(false);
+  });
+
+  it('fingerprints /api/v4/version responses and matches non-GitLab public host rules without network I/O', () => {
+    const classify = (status: number, bodyText: string, headers: Record<string, string> = {}) =>
+      classifyGitLabVersionResponse({ status, headers: new Headers(headers), bodyText });
+
+    // Confirmed GitLab responses
+    expect(classify(200, JSON.stringify({ version: '17.9.0-ee' }))).toEqual({
+      kind: 'gitlab-version',
+      serverVersion: '17.9.0-ee',
+    });
+    expect(classify(401, JSON.stringify({ message: '401 Unauthorized' }))).toEqual({
+      kind: 'gitlab-auth-required',
+      status: 401,
+    });
+    expect(classify(403, JSON.stringify({ message: 'denied' }), { 'x-gitlab-meta': '{}' })).toEqual(
+      { kind: 'gitlab-auth-required', status: 403 }
+    );
+    expect(classify(401, 'denied', { 'set-cookie': '_gitlab_session=abc; Path=/' })).toEqual({
+      kind: 'gitlab-auth-required',
+      status: 401,
+    });
+
+    // Non-GitLab responses (HTML login, Codeup error envelope, generic 401, 404) vs transient 5xx
+    expect(classify(200, '<html>Login</html>', { 'content-type': 'text/html' }).kind).toBe(
+      'not-gitlab'
+    );
+    expect(classify(200, JSON.stringify({ status: 'ok' })).kind).toBe('not-gitlab');
+    expect(classify(401, JSON.stringify({ errorCode: 'Unauthorized', success: false })).kind).toBe(
+      'not-gitlab'
+    );
+    expect(classify(401, JSON.stringify({ message: 'Unauthorized' })).kind).toBe('not-gitlab');
+    expect(classify(404, 'Not Found').kind).toBe('not-gitlab');
+    expect(classify(503, 'Service Unavailable').kind).toBe('http-error');
+
+    // Non-GitLab public host filter covers apex, www., and suffix subdomains without blocking self-hosted hosts
+    expect(isSkippedNonGitLabHost('codeup.aliyun.com')).toBe(true);
+    expect(isSkippedNonGitLabHost('www.codeup.aliyun.com')).toBe(true);
+    expect(isSkippedNonGitLabHost('ent.codeup.aliyun.com')).toBe(true);
+    expect(isSkippedNonGitLabHost('e.coding.net')).toBe(true);
+    expect(isSkippedNonGitLabHost('git.corp.internal')).toBe(false);
+  });
+
+  it('drops inferred non-GitLab remotes during discovery while retaining explicit sources and verified GitLab hosts', async () => {
+    const probedUrls: string[] = [];
+    const service = track(
+      new GitHostService({
+        dataDir: createTempDir(),
+        env: { GITLAB_HOST: 'https://misconfigured-env.internal' },
+        store: {
+          readGlabConfigText: () => null,
+          fetchGlabCliToken: async () => ({ outcome: 'missing' }),
+        },
+        discovery: {
+          readSshConfigText: () => '',
+          readRemoteUrls: async (rootPath) => {
+            if (rootPath === '/repos/codeup') return ['git@codeup.aliyun.com:org/app.git'];
+            if (rootPath === '/repos/non-gitlab')
+              return ['https://codeup.corp.internal/org/app.git'];
+            if (rootPath === '/repos/gitlab') return ['https://git.corp.internal/org/app.git'];
+            return [];
+          },
+        },
+        transport: {
+          fetchImpl: (async (url: string | URL | Request) => {
+            const href = String(url);
+            probedUrls.push(href);
+            if (href === 'https://git.corp.internal/api/v4/version') {
+              return new Response(JSON.stringify({ message: '401 Unauthorized' }), { status: 401 });
+            }
+            return new Response('<html>Login</html>', {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            });
+          }) as typeof fetch,
+        },
+      })
+    );
+
+    const discovered = await handleMachineGitHostControl(
+      { action: 'discover', probe: true },
+      service,
+      {
+        listLocalProjects: async () => [
+          { name: 'codeup', rootPath: '/repos/codeup' },
+          { name: 'non-gitlab', rootPath: '/repos/non-gitlab' },
+          { name: 'gitlab', rootPath: '/repos/gitlab' },
+        ],
+      }
+    );
+    expect(discovered.ok).toBe(true);
+    if (!discovered.ok) return;
+
+    // Known non-GitLab public host is never probed; inferred non-GitLab private host is dropped;
+    // explicit GITLAB_HOST is retained as unreachable so misconfiguration stays visible.
+    expect(probedUrls.some((u) => u.includes('codeup.aliyun.com'))).toBe(false);
+    const byUrl = new Map((discovered.discovered ?? []).map((item) => [item.baseUrl, item]));
+    expect([...byUrl.keys()].sort()).toEqual([
+      'https://git.corp.internal',
+      'https://misconfigured-env.internal',
+    ]);
+    expect(byUrl.get('https://git.corp.internal')?.probeStatus).toBe('gitlab-auth-required');
+    expect(byUrl.get('https://misconfigured-env.internal')?.probeStatus).toBe('unreachable');
+  });
+
+  it('resolves SSH aliases and SSH remotes onto configured manual HTTP, custom-port, and sshHosts instances instead of fabricating unreachable HTTPS duplicates', async () => {
+    const probedUrls: string[] = [];
+    const service = track(
+      new GitHostService({
+        dataDir: createTempDir(),
+        env: {},
+        store: {
+          readGlabConfigText: () => null,
+          fetchGlabCliToken: async () => ({ outcome: 'missing' }),
+        },
+        discovery: {
+          readSshConfigText: () => `
+Host gitlab-corp
+  HostName git.example.test
+Host gitlab-ssh-alias
+  HostName gitlab-ssh.corp.internal
+`,
+          readRemoteUrls: async (rootPath) => {
+            if (rootPath === '/repos/app') return ['git@git.example.test:team/app.git'];
+            if (rootPath === '/repos/web') return ['git@gitlab-corp:team/web.git'];
+            if (rootPath === '/repos/port')
+              return ['ssh://git@git-port.example.test:2222/team/port.git'];
+            if (rootPath === '/repos/core') return ['git@gitlab-ssh.corp.internal:team/core.git'];
+            return [];
+          },
+        },
+        transport: {
+          fetchImpl: (async (url: string | URL | Request) => {
+            const href = String(url);
+            probedUrls.push(href);
+            if (
+              href.startsWith('http://git.example.test/') ||
+              href.startsWith('http://git-port.example.test:8080/gitlab/') ||
+              href.startsWith('https://git-web.corp.internal/')
+            ) {
+              return makeGitLabProbeFetch({ version: '17.8.0', id: 9, username: 'alice' })(url);
+            }
+            throw new TypeError(`unexpected probe for ${href}`);
+          }) as typeof fetch,
+        },
+      })
+    );
+
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'http://git.example.test',
+      token: 'glpat-http-only',
+    });
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'http://git-port.example.test:8080/gitlab',
+      token: 'glpat-http-port',
+    });
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git-web.corp.internal',
+      sshHosts: ['gitlab-ssh.corp.internal'],
+      token: 'glpat-separate-ssh',
+    });
+
+    const localProjects = [
+      { name: 'app', rootPath: '/repos/app' },
+      { name: 'web', rootPath: '/repos/web' },
+      { name: 'port', rootPath: '/repos/port' },
+      { name: 'core', rootPath: '/repos/core' },
+    ];
+    probedUrls.length = 0;
+
+    const discovered = await handleMachineGitHostControl(
+      { action: 'discover', probe: true },
+      service,
+      { listLocalProjects: async () => localProjects }
+    );
+    expect(discovered.ok).toBe(true);
+    if (!discovered.ok) return;
+
+    const byUrl = new Map((discovered.discovered ?? []).map((item) => [item.baseUrl, item]));
+    expect([...byUrl.keys()].sort()).toEqual([
+      'http://git-port.example.test:8080/gitlab',
+      'http://git.example.test',
+      'https://git-web.corp.internal',
+    ]);
+    expect(probedUrls.some((u) => u.startsWith('https://git.example.test/'))).toBe(false);
+    expect(probedUrls.some((u) => u.startsWith('https://git-port.example.test/'))).toBe(false);
+    expect(probedUrls.some((u) => u.startsWith('https://gitlab-ssh.corp.internal/'))).toBe(false);
+
+    expect(byUrl.get('http://git.example.test')).toMatchObject({
+      id: 'gitlab:http://git.example.test',
+      alreadyConfigured: true,
+      probeStatus: 'gitlab-ready',
+      sshHosts: ['gitlab-corp'],
+      projectNames: ['app', 'web'],
+    });
+    expect(byUrl.get('http://git-port.example.test:8080/gitlab')).toMatchObject({
+      id: 'gitlab:http://git-port.example.test:8080/gitlab',
+      alreadyConfigured: true,
+      probeStatus: 'gitlab-ready',
+      sshHosts: [],
+      projectNames: ['port'],
+    });
+    expect(byUrl.get('https://git-web.corp.internal')).toMatchObject({
+      id: 'gitlab:git-web.corp.internal',
+      alreadyConfigured: true,
+      probeStatus: 'gitlab-ready',
+      sshHosts: ['gitlab-ssh-alias', 'gitlab-ssh.corp.internal'],
+      projectNames: ['core'],
+    });
+
+    // Adding and then removing an explicit HTTPS entry for the same host must not cause
+    // SSH discovery to re-fabricate https://git.example.test on subsequent rescans.
+    await handleMachineGitHostControl(
+      { action: 'upsert', input: { kind: 'gitlab', baseUrl: 'https://git.example.test' } },
+      service
+    );
+    await handleMachineGitHostControl(
+      { action: 'remove', instanceId: 'gitlab:git.example.test' },
+      service
+    );
+    const afterRemove = await handleMachineGitHostControl(
+      { action: 'discover', probe: true },
+      service,
+      { listLocalProjects: async () => localProjects }
+    );
+    expect(afterRemove.ok).toBe(true);
+    if (!afterRemove.ok) return;
+    expect(
+      afterRemove.discovered?.some((item) => item.baseUrl === 'https://git.example.test')
+    ).toBe(false);
+  });
+
+  it('reuses explicit HTTP discovery sources for scheme-less SSH references while preserving explicit dual-protocol remotes', async () => {
+    const service = track(
+      new GitHostService({
+        dataDir: createTempDir(),
+        env: {},
+        store: {
+          readGlabConfigText: () => null,
+          fetchGlabCliToken: async () => ({ outcome: 'missing' }),
+        },
+        discovery: {
+          readSshConfigText: () => `
+Host gitlab-http
+  HostName http-only.example.test
+`,
+          readRemoteUrls: async (rootPath) => {
+            if (rootPath === '/repos/http-repo')
+              return ['http://http-only.example.test/team/a.git'];
+            if (rootPath === '/repos/ssh-repo') return ['git@http-only.example.test:team/b.git'];
+            if (rootPath === '/repos/dual-http') return ['http://dual.example.test/team/c.git'];
+            if (rootPath === '/repos/dual-https') return ['https://dual.example.test/team/d.git'];
+            return [];
+          },
+        },
+        transport: {
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ version: '17.8.0' }), { status: 200 })) as typeof fetch,
+        },
+      })
+    );
+
+    const discovered = await handleMachineGitHostControl(
+      { action: 'discover', probe: false },
+      service,
+      {
+        listLocalProjects: async () => [
+          { name: 'http-repo', rootPath: '/repos/http-repo' },
+          { name: 'ssh-repo', rootPath: '/repos/ssh-repo' },
+          { name: 'dual-http', rootPath: '/repos/dual-http' },
+          { name: 'dual-https', rootPath: '/repos/dual-https' },
+        ],
+      }
+    );
+    expect(discovered.ok).toBe(true);
+    if (!discovered.ok) return;
+
+    const byUrl = new Map((discovered.discovered ?? []).map((item) => [item.baseUrl, item]));
+    expect([...byUrl.keys()].sort()).toEqual([
+      'http://dual.example.test',
+      'http://http-only.example.test',
+      'https://dual.example.test',
+    ]);
+    expect(byUrl.get('http://http-only.example.test')).toMatchObject({
+      projectNames: ['http-repo', 'ssh-repo'],
+      sshHosts: ['gitlab-http'],
+    });
+  });
+
+  it('extracts active GitLab environment URLs for an MR, filters stopped/unsafe URLs, degrades on 403, and rethrows 401', async () => {
+    let deploymentsStatus = 200;
+    let userCalls = 0;
+
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.endsWith('/api/v4/user')) {
+        userCalls += 1;
+        return new Response(JSON.stringify({ id: 42, username: 'alice' }), { status: 200 });
+      }
+      if (href.endsWith('/merge_requests/14')) {
+        return new Response(
+          JSON.stringify({
+            id: 1400,
+            iid: 14,
+            title: 'Preview app MR',
+            state: 'opened',
+            draft: false,
+            source_branch: 'feat/preview',
+            target_branch: 'main',
+            source_project_id: 10,
+            target_project_id: 10,
+            diff_refs: { base_sha: 'base14', head_sha: 'head14' },
+            head_pipeline: { id: 800, sha: 'head14', status: 'success', project_id: 10 },
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/pipelines/800/jobs')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 801,
+              name: 'deploy_review',
+              status: 'success',
+              stage: 'deploy',
+              web_url: 'https://git.corp.internal/org/app/-/jobs/801',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/deployments?')) {
+        if (deploymentsStatus !== 200) {
+          return new Response(JSON.stringify({ message: 'error' }), { status: deploymentsStatus });
+        }
+        return new Response(
+          JSON.stringify([
+            // Unrelated MR deployment — must not match.
+            {
+              id: 99,
+              sha: 'other-sha',
+              ref: 'feat/other',
+              status: 'success',
+              environment: {
+                id: 90,
+                name: 'review/other',
+                external_url: 'https://other.preview.example.com',
+              },
+              deployable: { id: 999, pipeline: { id: 999 } },
+            },
+            // Newer canceled deployment for env 11 — must be skipped in favor of the earlier success below.
+            {
+              id: 98,
+              sha: 'head14',
+              ref: 'feat/preview',
+              status: 'canceled',
+              environment: {
+                id: 11,
+                name: 'review/feat-preview',
+                external_url: 'https://stale.preview.example.com',
+              },
+              deployable: { id: 801, pipeline: { id: 800 } },
+            },
+            // Active deployment matched by head pipeline; /environments/11 refreshes its external_url.
+            {
+              id: 97,
+              sha: 'head14',
+              ref: 'feat/preview',
+              status: 'success',
+              updated_at: '2026-12-01T10:00:00Z',
+              environment: {
+                id: 11,
+                name: 'review/feat-preview',
+                external_url: 'https://old.preview.example.com',
+              },
+              deployable: { id: 801, pipeline: { id: 800 } },
+            },
+            // Stopped environment — must be excluded after /environments/12 check.
+            {
+              id: 96,
+              sha: 'head14',
+              ref: 'feat/preview',
+              status: 'success',
+              environment: {
+                id: 12,
+                name: 'review/stopped',
+                external_url: 'https://stopped.preview.example.com',
+              },
+              deployable: { id: 802, pipeline: { id: 800 } },
+            },
+            // Malicious non-http(s) URL — must be rejected.
+            {
+              id: 95,
+              sha: 'head14',
+              ref: 'feat/preview',
+              status: 'success',
+              environment: {
+                id: 13,
+                name: 'review/xss',
+                external_url: 'javascript:alert(1)',
+              },
+              deployable: { id: 803, pipeline: { id: 800 } },
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.endsWith('/environments/11')) {
+        return new Response(
+          JSON.stringify({
+            id: 11,
+            name: 'review/feat-preview',
+            state: 'available',
+            external_url: 'https://feat-preview.example.com/app',
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.endsWith('/environments/12')) {
+        return new Response(
+          JSON.stringify({
+            id: 12,
+            name: 'review/stopped',
+            state: 'stopped',
+            external_url: 'https://stopped.preview.example.com',
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.endsWith('/environments/13')) {
+        return new Response(
+          JSON.stringify({
+            id: 13,
+            name: 'review/xss',
+            state: 'available',
+            external_url: 'javascript:alert(1)',
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch;
+
+    const service = track(
+      new GitHostService({
+        dataDir: createTempDir(),
+        store: { readGlabConfigText: () => null, env: {} },
+        transport: { fetchImpl },
+      })
+    );
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git.corp.internal',
+      token: 'glpat-ok',
+    });
+
+    const remoteRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal',
+      repoPath: 'org/app',
+    };
+
+    const details = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 14 },
+      service
+    );
+    expect(details.ok).toBe(true);
+    if (details.ok) {
+      expect(details.mrDetails?.environments).toEqual([
+        {
+          id: 11,
+          name: 'review/feat-preview',
+          url: 'https://feat-preview.example.com/app',
+          status: 'success',
+          updatedAt: '2026-12-01T10:00:00Z',
+        },
+      ]);
+    }
+
+    // Forbidden deployments endpoint degrades gracefully without failing MR details.
+    deploymentsStatus = 403;
+    const forbidden = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 14 },
+      service
+    );
+    expect(forbidden.ok).toBe(true);
+    if (forbidden.ok) {
+      expect(forbidden.mrDetails?.environments).toBeUndefined();
+    }
+
+    // 401 on /deployments propagates so expired credentials are invalidated.
+    const callsBefore401 = userCalls;
+    deploymentsStatus = 401;
+    const unauthorized = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 14 },
+      service
+    );
+    expect(unauthorized.ok).toBe(false);
+    deploymentsStatus = 200;
+    const recovered = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 14 },
+      service
+    );
+    expect(recovered.ok).toBe(true);
+    expect(userCalls).toBeGreaterThan(callsBefore401);
+  });
+});
+
+describe('machine/git-host-control v3 PR and MR listing', () => {
+  it('enforces machine-owner opt-in, caches and retries local gh token on 401, and redacts token from errors', async () => {
+    const dataDir = createTempDir();
+    let now = 1_700_000_000_000;
+    let harvestCalls = 0;
+    let currentToken = 'gho_secret_stale_token_1';
+    let fetchCalls = 0;
+
+    const samplePr: RemotePullRequestSummary = {
+      key: 'https://github.com/lodyai/private-repo/pull/42',
+      provider: 'github',
+      baseUrl: 'https://github.com',
+      repoFullName: 'LodyAI/private-repo',
+      repoKey: 'github:lodyai/private-repo',
+      number: 42,
+      url: 'https://github.com/LodyAI/private-repo/pull/42',
+      title: 'feat: local gh PR overview',
+      status: 'open',
+      displayStatus: 'open',
+      authorLogin: 'alice',
+      headRefName: 'feat/local-gh',
+      baseRefName: 'main',
+      updatedAtMs: now - 60_000,
+      ci: 's',
+      merge: 'c',
+      reviewDecision: 'APPROVED',
+    };
+
+    const service = track(
+      new GitHostService({
+        dataDir,
+        nowMs: () => now,
+        harvestGitHubToken: async () => {
+          harvestCalls += 1;
+          return { outcome: 'token', token: currentToken };
+        },
+        fetchGitHubRepoPullRequests: async (token, repoFullName) => {
+          fetchCalls += 1;
+          if (repoFullName === 'LodyAI/forbidden-repo') {
+            throw new GitHubPermissionError('Repository not accessible');
+          }
+          if (repoFullName === 'LodyAI/leaky-error') {
+            throw new Error(`Upstream rejected bearer ${token}`);
+          }
+          if (token === 'gho_secret_stale_token_1') {
+            currentToken = 'gho_secret_fresh_token_2';
+            throw new GitHubAuthError('Bad credentials');
+          }
+          return [samplePr];
+        },
+      })
+    );
+
+    // Fail closed when allowMachineOwnerGitHubCredentials is omitted or false.
+    const deniedOmitted = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/private-repo' },
+      service
+    );
+    expect(deniedOmitted).toEqual({
+      type: 'machine/git-host-control',
+      ok: false,
+      error: 'Verified machine owner required',
+    });
+    const deniedFalse = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/private-repo' },
+      service,
+      { allowMachineOwnerGitHubCredentials: false }
+    );
+    expect(deniedFalse.ok).toBe(false);
+    expect(harvestCalls).toBe(0);
+
+    // Owner call hits stale token -> 401 -> invalidates & re-harvests fresh token -> succeeds.
+    const ownerRes = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/private-repo', states: 'open', limit: 20 },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(ownerRes).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [samplePr],
+    });
+    expect(harvestCalls).toBe(2);
+    expect(fetchCalls).toBe(2);
+
+    // Second call within 60s reuses cached fresh token without re-harvesting.
+    now += 30_000;
+    const cachedRes = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/private-repo' },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(cachedRes.ok && cachedRes.pullRequests).toHaveLength(1);
+    expect(harvestCalls).toBe(2);
+
+    // Permission error degrades cleanly to pullRequestsUnavailableReason.
+    const forbidden = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/forbidden-repo' },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(forbidden).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'permission_denied',
+    });
+
+    // Unexpected errors must never echo the ambient gh token back across RPC.
+    const leaky = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/leaky-error' },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(leaky.ok).toBe(false);
+    if (!leaky.ok) {
+      expect(leaky.error).not.toContain('gho_secret_fresh_token_2');
+      expect(leaky.error).toContain('[REDACTED]');
+    }
+  });
+
+  it('reports structured unavailable reasons when gh CLI is missing or unauthenticated', async () => {
+    const dataDir = createTempDir();
+    const missingService = track(
+      new GitHostService({
+        dataDir,
+        harvestGitHubToken: async () => ({ outcome: 'gh_missing' }),
+      })
+    );
+    expect(
+      await handleMachineGitHostControl(
+        { action: 'list-github-prs', repoFullName: 'LodyAI/Lody' },
+        missingService,
+        { allowMachineOwnerGitHubCredentials: true }
+      )
+    ).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gh_missing',
+    });
+
+    const unauthedService = track(
+      new GitHostService({
+        dataDir,
+        harvestGitHubToken: async () => ({ outcome: 'gh_not_authenticated' }),
+      })
+    );
+    expect(
+      await handleMachineGitHostControl(
+        { action: 'list-github-prs', repoFullName: 'LodyAI/Lody' },
+        unauthedService,
+        { allowMachineOwnerGitHubCredentials: true }
+      )
+    ).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gh_not_authenticated',
+    });
+
+    // Coalesces concurrent gh harvests and recovers quickly after negative TTL (5s).
+    let now = 1_700_000_000_000;
+    let harvestCount = 0;
+    let authed = false;
+    const recoveringService = track(
+      new GitHostService({
+        dataDir,
+        nowMs: () => now,
+        harvestGitHubToken: async () => {
+          harvestCount += 1;
+          await Promise.resolve();
+          return authed
+            ? { outcome: 'token', token: 'gho_recovered' }
+            : { outcome: 'gh_not_authenticated' };
+        },
+        fetchGitHubRepoPullRequests: async () => [],
+      })
+    );
+    const burst = await Promise.all([
+      handleMachineGitHostControl(
+        { action: 'list-github-prs', repoFullName: 'LodyAI/repo-a' },
+        recoveringService,
+        { allowMachineOwnerGitHubCredentials: true }
+      ),
+      handleMachineGitHostControl(
+        { action: 'list-github-prs', repoFullName: 'LodyAI/repo-b' },
+        recoveringService,
+        { allowMachineOwnerGitHubCredentials: true }
+      ),
+    ]);
+    expect(
+      burst.every((res) => res.ok && res.pullRequestsUnavailableReason === 'gh_not_authenticated')
+    ).toBe(true);
+    expect(harvestCount).toBe(1);
+
+    authed = true;
+    now += 6_000;
+    const afterLogin = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/repo-a' },
+      recoveringService,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(afterLogin).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+    });
+    expect(harvestCount).toBe(2);
+  });
+
+  it('lists GitLab merge requests on self-hosted subpaths with canonical CI/merge classifiers and 401 invalidation', async () => {
+    const dataDir = createTempDir();
+    let mrStatus = 200;
+    let userCalls = 0;
+    let lastRequestedUrl = '';
+
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.endsWith('/api/v4/version')) {
+        return new Response(JSON.stringify({ version: '17.4.0' }), { status: 200 });
+      }
+      if (href.endsWith('/api/v4/user')) {
+        userCalls += 1;
+        return new Response(JSON.stringify({ id: 7, username: 'bob' }), { status: 200 });
+      }
+      if (href.includes('/merge_requests?')) {
+        lastRequestedUrl = href;
+        if (mrStatus !== 200) {
+          return new Response(JSON.stringify({ message: 'error' }), { status: mrStatus });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              iid: 19,
+              title: 'feat: self-hosted overview',
+              state: 'opened',
+              draft: false,
+              work_in_progress: false,
+              web_url: 'javascript:alert(1)',
+              source_branch: 'feat/overview',
+              target_branch: 'main',
+              detailed_merge_status: 'conflict',
+              has_conflicts: true,
+              head_pipeline: { status: 'failed' },
+              author: { username: 'bob', avatar_url: '/uploads/-/system/user/avatar/7/bob.png' },
+              user_notes_count: 5,
+              created_at: '2026-12-22T09:00:00Z',
+              updated_at: '2026-12-23T11:15:00Z',
+            },
+            {
+              iid: 18,
+              title: 'WIP: legacy draft',
+              state: 'opened',
+              work_in_progress: true,
+              web_url: 'https://evil.phishing.example/steal',
+              source_branch: 'wip/legacy',
+              target_branch: 'main',
+              detailed_merge_status: 'draft_status',
+              head_pipeline: { status: 'running' },
+              author: { username: 'mallory', avatar_url: 'javascript:alert(2)' },
+              updated_at: '2026-12-23T10:00:00Z',
+            },
+            {
+              iid: 17,
+              title: 'chore: already merged',
+              state: 'merged',
+              detailed_merge_status: 'mergeable',
+              updated_at: '2026-12-21T08:00:00Z',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ data: { __typename: 'Query' } }), { status: 200 });
+    }) as typeof fetch;
+
+    const service = track(
+      new GitHostService({
+        dataDir,
+        transport: { fetchImpl },
+        store: { readGlabConfigText: () => null },
+      })
+    );
+
+    const remoteRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal/gitlab',
+      repoPath: 'team/sub/app',
+    };
+
+    // Before host is configured -> gitlab_unconfigured.
+    const unconfigured = await handleMachineGitHostControl(
+      { action: 'list-gitlab-mrs', remoteRepo },
+      service
+    );
+    expect(unconfigured).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gitlab_unconfigured',
+    });
+
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git.corp.internal/gitlab',
+      token: 'glpat-subpath-ok',
+    });
+
+    const listed = await handleMachineGitHostControl(
+      { action: 'list-gitlab-mrs', remoteRepo, states: 'all', limit: 25 },
+      service
+    );
+    expect(lastRequestedUrl).toContain(
+      'https://git.corp.internal/gitlab/api/v4/projects/team%2Fsub%2Fapp/merge_requests?'
+    );
+    expect(lastRequestedUrl).toContain('state=all');
+    expect(lastRequestedUrl).toContain('per_page=25');
+    expect(listed.ok).toBe(true);
+    if (listed.ok) {
+      expect(listed.pullRequests).toHaveLength(3);
+      expect(listed.pullRequests?.[0]).toMatchObject({
+        key: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/19',
+        url: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/19',
+        provider: 'gitlab',
+        baseUrl: 'https://git.corp.internal/gitlab',
+        repoFullName: 'team/sub/app',
+        repoKey: remoteRepoKey(remoteRepo),
+        number: 19,
+        status: 'open',
+        displayStatus: 'open',
+        ci: 'f',
+        merge: 'd',
+        authorLogin: 'bob',
+        authorAvatarUrl: 'https://git.corp.internal/uploads/-/system/user/avatar/7/bob.png',
+        headRefName: 'feat/overview',
+        baseRefName: 'main',
+        commentCount: 5,
+      });
+      expect(listed.pullRequests?.[1]).toMatchObject({
+        number: 18,
+        url: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/18',
+        status: 'draft',
+        displayStatus: 'draft',
+        ci: 'p',
+        merge: null,
+      });
+      expect(listed.pullRequests?.[1]?.authorAvatarUrl).toBeUndefined();
+      expect(listed.pullRequests?.[2]).toMatchObject({
+        number: 17,
+        status: 'merged',
+        displayStatus: 'merged',
+        merge: null,
+      });
+    }
+
+    // 403 degrades to permission_denied.
+    mrStatus = 403;
+    expect(
+      await handleMachineGitHostControl({ action: 'list-gitlab-mrs', remoteRepo }, service)
+    ).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'permission_denied',
+    });
+
+    // 401 returns gitlab_unauthenticated and invalidates the cached credential.
+    const callsBefore401 = userCalls;
+    mrStatus = 401;
+    expect(
+      await handleMachineGitHostControl({ action: 'list-gitlab-mrs', remoteRepo }, service)
+    ).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gitlab_unauthenticated',
+    });
+
+    mrStatus = 200;
+    const recovered = await handleMachineGitHostControl(
+      { action: 'list-gitlab-mrs', remoteRepo },
+      service
+    );
+    expect(recovered.ok && recovered.pullRequests).toHaveLength(3);
+    expect(userCalls).toBeGreaterThan(callsBefore401);
+  });
+
+  it('serves github-pr-get-details, github-pr-get-changes, and github-pr-get-file-content strictly to the verified machine owner with 401 refresh retry', async () => {
+    const dataDir = createTempDir();
+    let tokenIndex = 0;
+    const tokens = ['gho_stale_token', 'gho_fresh_token'];
+    let detailCalls = 0;
+
+    const service = track(
+      new GitHostService({
+        dataDir,
+        store: { readGlabConfigText: () => null },
+        harvestGitHubToken: async () => ({
+          outcome: 'token',
+          token: tokens[Math.min(tokenIndex++, tokens.length - 1)]!,
+        }),
+        githubPrApi: {
+          fetchPullRequestDetails: async (token, repoFullName, prNumber) => {
+            detailCalls += 1;
+            if (token === 'gho_stale_token') {
+              throw new GitHubAuthError('expired');
+            }
+            return {
+              number: prNumber,
+              nodeId: 'PR_661',
+              title: `${repoFullName} #${prNumber}`,
+              body: 'Details via local gh',
+              state: 'open',
+              merged: false,
+              draft: false,
+              htmlUrl: `https://github.com/${repoFullName}/pull/${prNumber}`,
+              baseRef: 'main',
+              baseSha: 'base-sha',
+              headRef: 'feat/branch',
+              headSha: 'head-sha',
+              user: null,
+              createdAt: '2026-12-01T00:00:00Z',
+              updatedAt: '2026-12-01T00:00:00Z',
+              mergedAt: null,
+              closedAt: null,
+              additions: 3,
+              deletions: 1,
+              changedFiles: 1,
+              commits: 1,
+              mergeable: true,
+              mergeableState: 'clean',
+            };
+          },
+          fetchPRReviewComments: async () => [],
+          fetchPullRequestReviews: async () => [],
+          fetchPRIssueComments: async () => [],
+          fetchCheckRuns: async () => ({
+            status: 'completed',
+            conclusion: 'success',
+            total: 1,
+            runs: [],
+          }),
+          fetchPullRequestCommits: async () => [
+            {
+              sha: 'head-sha',
+              message: 'feat: work',
+              authorLogin: 'alice',
+              authoredAt: '2026-12-01T00:00:00Z',
+              htmlUrl: null,
+              parentSha: 'base-sha',
+            },
+          ],
+          compareCommits: async () => ({
+            mergeBaseSha: 'base-sha',
+            files: [
+              {
+                path: 'src/app.ts',
+                previousPath: null,
+                status: 'modified',
+                additions: 3,
+                deletions: 1,
+                changes: 4,
+                sha: 'file-sha',
+                blobUrl: null,
+                rawUrl: null,
+                patch: '@@ -1 +1 @@\n-old\n+new',
+              },
+            ],
+          }),
+          fetchFileBytesAtCommit: async (_token, _repo, _path, ref) =>
+            new TextEncoder().encode(ref === 'base-sha' ? 'old\n' : 'new\n'),
+        },
+      })
+    );
+
+    // Fails closed when caller is not the verified machine owner.
+    const denied = await handleMachineGitHostControl(
+      { action: 'github-pr-get-details', repoFullName: 'recall-org/Recall', prNumber: 661 },
+      service,
+      { allowMachineOwnerGitHubCredentials: false }
+    );
+    expect(denied).toEqual({
+      type: 'machine/git-host-control',
+      ok: false,
+      error: 'Verified machine owner required',
+    });
+
+    // Succeeds after refreshing an expired cached gh token once on 401.
+    const details = await handleMachineGitHostControl(
+      { action: 'github-pr-get-details', repoFullName: 'recall-org/Recall', prNumber: 661 },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(detailCalls).toBe(2);
+    expect(details.ok).toBe(true);
+    if (details.ok) {
+      expect(details.mrDetails?.pullRequest.title).toBe('recall-org/Recall #661');
+      expect(details.mrDetails?.checkRuns.conclusion).toBe('success');
+    }
+
+    const changes = await handleMachineGitHostControl(
+      {
+        action: 'github-pr-get-changes',
+        repoFullName: 'recall-org/Recall',
+        prNumber: 661,
+        baseRef: 'main',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+        selection: { type: 'all' },
+      },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(changes.ok).toBe(true);
+    if (changes.ok) {
+      expect(changes.mrChanges?.files.map((f) => f.path)).toEqual(['src/app.ts']);
+    }
+
+    const fileContent = await handleMachineGitHostControl(
+      {
+        action: 'github-pr-get-file-content',
+        repoFullName: 'recall-org/Recall',
+        path: 'src/app.ts',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+        status: 'modified',
+      },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(fileContent).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      mrFileContent: { status: 'ready', oldText: 'old\n', newText: 'new\n' },
     });
   });
 });

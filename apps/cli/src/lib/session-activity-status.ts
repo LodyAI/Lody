@@ -39,20 +39,28 @@ export const resolveImageGenerationPresencePhase = (input: {
 };
 
 /**
- * Whether permission resolution should restore `running` status.
- * `status: 'unknown'` means the doc could not report a status (test doubles);
- * historically that defaulted to restoring, but only active presence makes
- * the restored status sustainable.
+ * Next durable session status to write after the last pending permission
+ * request resolves, or `null` when no write is needed.
+ *
+ * - With active presence: restores `running` if the doc is in
+ *   `requestPermission` / `running` (or `'unknown'` for test doubles without
+ *   `getStatus`), without resurrecting `idle`.
+ * - Without active presence: clears durable `requestPermission` back to `idle`
+ *   (e.g. out-of-turn background continuations) and never writes `running`.
  */
-export const shouldRestoreRunningAfterPermission = (input: {
+export const resolveStatusAfterPermission = (input: {
   hasActivePresence: boolean;
   status: SessionStatus | undefined | 'unknown';
-}): boolean => {
-  if (!input.hasActivePresence) {
-    return false;
+}): 'running' | 'idle' | null => {
+  if (input.hasActivePresence) {
+    if (
+      input.status === 'unknown' ||
+      input.status?.type === 'requestPermission' ||
+      input.status?.type === 'running'
+    ) {
+      return 'running';
+    }
+    return null;
   }
-  if (input.status === 'unknown') {
-    return true;
-  }
-  return input.status?.type === 'requestPermission' || input.status?.type === 'running';
+  return input.status !== 'unknown' && input.status?.type === 'requestPermission' ? 'idle' : null;
 };

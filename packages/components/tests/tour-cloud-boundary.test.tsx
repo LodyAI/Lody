@@ -184,7 +184,6 @@ describe('TourApp real composer', () => {
       }
     );
     HTMLElement.prototype.scrollIntoView = () => {};
-    await import('../src/components/ai-gui/markdown-math-copy');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     container = document.createElement('div');
     document.body.appendChild(container);

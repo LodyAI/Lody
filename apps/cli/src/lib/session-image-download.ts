@@ -8,6 +8,8 @@ import {
 import {
   buildSessionImageApiUrl,
   getSessionImageDownloadApiPath,
+  resolveSessionImageMimeType,
+  type AllowedSessionImageMimeType,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -36,7 +38,7 @@ type DownloadSessionImageAsPromptBlockArgs = {
 export type DownloadedSessionImagePromptBlock = {
   block: Extract<ContentBlock, { type: 'image' }>;
   bytes: Buffer;
-  mimeType: string;
+  mimeType: AllowedSessionImageMimeType;
   sizeBytes: number;
 };
 
@@ -131,7 +133,7 @@ export async function downloadEncryptedSessionImageBytes(
     DownloadSessionImageAsPromptBlockArgs,
     'workspaceId' | 'sessionId' | 'imageId' | 'attachmentToken' | 'serverBaseUrl' | 'fetchImpl'
   > & { encryption: EncryptedAttachment }
-): Promise<{ bytes: Buffer; mimeType: string; sizeBytes: number }> {
+): Promise<{ bytes: Buffer; mimeType: AllowedSessionImageMimeType; sizeBytes: number }> {
   const fetchImpl = args.fetchImpl ?? globalThis.fetch;
   assertEncryptedAttachmentReference('image', args.imageId, args.encryption);
   if (!args.attachmentToken) throw new Error('e2ee_attachment_unavailable');
@@ -154,7 +156,7 @@ export async function downloadEncryptedSessionImageBytes(
   }))
     parts.push(bytes);
   const bytes = Buffer.concat(parts);
-  const mimeType = args.encryption.mimeType;
+  const mimeType = resolveSessionImageMimeType(bytes, args.encryption.mimeType);
   return { bytes, mimeType, sizeBytes: bytes.length };
 }
 
@@ -218,9 +220,11 @@ export async function downloadSessionImageForPrompt(
       }
 
       const mimeTypeHeader = response.headers.get('Content-Type');
-      const mimeType = mimeTypeHeader?.split(';')[0]?.trim().toLowerCase() || args.expectedMimeType;
       const imageBytes = await response.arrayBuffer();
       const bytes = Buffer.from(imageBytes);
+      // Prefer magic bytes; fall through generic headers like `application/octet-stream`
+      // to `expectedMimeType` before defaulting to `'image/png'`.
+      const mimeType = resolveSessionImageMimeType(bytes, mimeTypeHeader, args.expectedMimeType);
       return {
         block: {
           type: 'image',

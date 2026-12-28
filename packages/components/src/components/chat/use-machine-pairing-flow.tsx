@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import { atom, useAtom, useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { getServerNow, type MachineId, type MachinePairingStatus } from '@lody/shared';
 import { useCloudAction, useCloudMutation, useCloudQuery, usePlatform } from '@lody/platform/react';
 import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
-import { requestMachinePairingDialogAtom } from '@/atoms/settings';
+import { requestMachinePairingDialogAtom, rustDaemonDeveloperGateAtom } from '@/atoms/settings';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -116,13 +116,30 @@ export function canResumeMachinePairing(
 function useMachinePairingScope() {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
+  const protectedMemberRoleSource = isE2eeWorkspace ? runtime?.protectedMemberRole : undefined;
+  const subscribeProtectedRole = useCallback(
+    (listener: () => void) => protectedMemberRoleSource?.subscribe(listener) ?? (() => undefined),
+    [protectedMemberRoleSource]
+  );
+  const getProtectedRole = useCallback(
+    () => protectedMemberRoleSource?.get() ?? null,
+    [protectedMemberRoleSource]
+  );
+  const protectedMemberRole = useSyncExternalStore(
+    subscribeProtectedRole,
+    getProtectedRole,
+    getProtectedRole
+  );
   const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
   const remoteMachinesAvailable = useAppCapability('remoteMachines');
   const { workspaceId } = useResolvedWorkspaceScope();
   const accountId = useWorkspaceLocalAccountId();
   const key = workspaceId ? `${accountId ?? ''}:${workspaceId}` : null;
+  const isE2eeGuest = isE2eeWorkspace && protectedMemberRole === 'guest';
   const e2eeRuntime =
-    isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
+    isE2eeWorkspace && !isE2eeGuest && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee)
+      ? nativeE2ee
+      : null;
   const unavailableReason: MachinePairingUnavailableReason | null = isE2eeWorkspace
     ? e2eeRuntime
       ? null
@@ -130,7 +147,15 @@ function useMachinePairingScope() {
     : remoteMachinesAvailable
       ? null
       : 'local_only';
-  return { key, workspaceId, accountId, isE2eeWorkspace, e2eeRuntime, unavailableReason };
+  return {
+    key,
+    workspaceId,
+    accountId,
+    isE2eeWorkspace,
+    isE2eeGuest,
+    e2eeRuntime,
+    unavailableReason,
+  };
 }
 
 function useStartMachinePairingRequest() {
@@ -172,7 +197,10 @@ function useStartMachinePairingRequest() {
         creating: false,
         request: {
           requestId: request.id,
-          ...buildDaemonInstallCommands({ auth: token }),
+          ...buildDaemonInstallCommands({
+            auth: token,
+            rustDaemon: store.get(rustDaemonDeveloperGateAtom),
+          }),
           expiresAt: request.expiresAt,
         },
       }));
@@ -271,7 +299,8 @@ export function usePairedMachineAutoSelect(
 export function MachinePairingHost() {
   const { t } = useTranslation();
   const { openSettings } = useOpenSettings();
-  const { key, workspaceId, accountId, isE2eeWorkspace, e2eeRuntime } = useMachinePairingScope();
+  const { key, workspaceId, accountId, isE2eeWorkspace, isE2eeGuest, e2eeRuntime } =
+    useMachinePairingScope();
   const [states, setStates] = useAtom(machinePairingStatesAtom);
   const state = (key ? states[key] : undefined) ?? EMPTY_SCOPE_STATE;
   const update = useCallback(
@@ -402,7 +431,7 @@ export function MachinePairingHost() {
 
   if (!key || !workspaceId) return null;
   if (isE2eeWorkspace) {
-    return e2eeRuntime ? (
+    return e2eeRuntime && !isE2eeGuest ? (
       <E2eeRemoteMachinePairingDialog
         key={workspaceId}
         open={state.e2eeDialogOpen}

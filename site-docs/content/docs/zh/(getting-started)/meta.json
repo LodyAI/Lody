@@ -1,4 +1,8 @@
 {
   "title": "快速开始",
-  "pages": ["quickstart", "first-session"]
+  "pages": [
+    "quickstart",
+    "first-session",
+    "from-codex-claude-code"
+  ]
 }

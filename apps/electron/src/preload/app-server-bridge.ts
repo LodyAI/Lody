@@ -3,7 +3,7 @@ import {
   APP_SERVER_BRIDGE_ACQUIRE_CHANNEL,
   APP_SERVER_BRIDGE_PORT_CHANNEL,
   APP_SERVER_BRIDGE_REISSUE_CHANNEL
-} from '../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 
 export interface PreloadBridgeTargetWindow {
   postMessage(message: unknown, targetOrigin: string, transfer?: readonly unknown[]): void

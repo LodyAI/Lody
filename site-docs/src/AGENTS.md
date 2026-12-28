@@ -10,7 +10,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   file routes in `src/routes/**`, and shared route/page adapters in
   `src/site-pages/**`. Do not add new route logic under `app/`; `app/` is CSS-only.
   `__root.tsx` is on every URL — keep page-only CSS (`pricing.css`, `legal.css`)
-  and landing preview side effects (`pierre-diffs-web-components`) on the pages
+  and docs preview side effects (`pierre-diffs-element`) on the pages
   that need them. Shared-head gtag waits for `window.load`; do not preload the
   nav logo from this document (it is not the LCP element).
 - `src/routes/**` maps URLs to TanStack routes. Keep route files thin: define
@@ -25,7 +25,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   types and must stay free of page-component imports. Do not import
   `.source/server` from these client-shared modules.
 - Docs route files call `lib/docs.server.ts` through `src/docs-loader.ts`, and
-  `src/site-pages/docs.tsx` renders MDX through `.source/browser` client loaders.
+  `src/site-pages/docs.tsx` preloads `components/docs-page.tsx` and the selected
+  article together. The route head reads FAQ JSON-LD from the loader data.
 - The deployed site has no runtime server: every content `createServerFn` must use
   `staticFunctionMiddleware`, and client navigation reads the prerendered
   `__tsr/staticServerFnCache` output instead of calling a server endpoint.

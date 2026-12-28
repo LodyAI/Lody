@@ -5,6 +5,7 @@ import { toast } from '@/lib/toast';
 import { saveBytesAsFile } from '@/lib/download-file';
 import { Menu } from '@/ui/armed-overlays';
 import { CodeBlockCopyButton } from './markdown-code-block';
+import { MARKDOWN_DOM } from './markdown-selection-copy';
 import {
   renderMarkdownMermaidSvg,
   resolveMermaidColors,
@@ -138,7 +139,7 @@ export const MarkdownMermaidBlock = memo(function MarkdownMermaidBlock({ code }:
 
   return (
     <div data-streamdown="mermaid-block">
-      <div data-streamdown="mermaid-block-actions">
+      <div data-streamdown="mermaid-block-actions" {...{ [MARKDOWN_DOM.copyChromeAttr]: '' }}>
         <MermaidDownloadMenu code={code} svg={svg} hostRef={svgHostRef} />
         <CodeBlockCopyButton code={code} />
       </div>

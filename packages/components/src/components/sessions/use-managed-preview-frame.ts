@@ -36,8 +36,7 @@ type StaticPhase = 'pending' | 'reloading' | 'ready' | 'loaded' | 'retired';
 
 export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
   const popupWindow = usePopupWindow();
-  const ownerWindow =
-    popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+  const ownerWindow = popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const handledCmdRef = useRef(0);
   const staticPhaseRef = useRef<StaticPhase>('pending');

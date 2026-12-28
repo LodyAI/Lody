@@ -1,0 +1,55 @@
+---
+title: "Terminal integrada"
+description: "Abre hasta 8 pestañas de terminal interactiva dentro de sesiones locales de Lody Desktop con directorio de trabajo automático en el worktree, sincronización de temas de VS Code y fuentes personalizadas."
+---
+
+# Terminal integrada
+
+La aplicación de escritorio de Lody incluye una terminal interactiva integrada para sesiones locales. Cada terminal se abre directamente en el directorio de trabajo de la sesión para que puedas ejecutar pruebas, consultar el estado de Git o invocar herramientas locales sin salir de Lody.
+
+## Disponibilidad
+
+La terminal integrada está disponible para:
+
+- **App de escritorio** (Electron)
+- **Sesiones locales** propiedad del ordenador actual (activas o inactivas, siempre que exista el directorio del espacio de trabajo y la sesión no esté archivada ni eliminada)
+
+Las sesiones remotas, la app web y los clientes móviles no exponen una terminal integrada.
+
+## Abrir y gestionar pestañas de terminal
+
+<SessionActionSpotlightPreview locale="es" target="terminal" />
+
+Haz clic en el **icono del panel inferior de terminal** en la esquina superior derecha de la barra de sesión, o pulsa `` Ctrl+` `` o `Cmd/Ctrl+J`, para abrir u ocultar el panel inferior de terminal debajo de la conversación.
+
+Puedes tener hasta **8 pestañas de terminal** por sesión:
+
+- Haz clic en `+` en la barra de pestañas de la terminal para abrir otra pestaña de shell.
+- Mientras la terminal tiene el foco, pulsa `Alt+N` para abrir una nueva pestaña de terminal (cuando el foco está fuera de la terminal, `Alt+N` abre en cambio una nueva pestaña de sesión).
+- Cierra cualquier pestaña individual para terminar su proceso de shell.
+- Arrastra el divisor del panel para ajustar la altura.
+
+## Directorio de trabajo y ciclo de vida del daemon
+
+- **Directorio de trabajo vinculado a la sesión:** Lody resuelve el directorio de trabajo directamente desde la sesión: el Git worktree aislado para sesiones de repositorio, o la carpeta del proyecto en proyectos locales.
+- **Gestionada por el daemon local:** Los procesos de shell pertenecen al daemon en segundo plano de Lody, por lo que las terminales siguen activas al cambiar de sesión o recargar la interfaz.
+- **Limpieza:** Los procesos de terminal se cierran cuando la sesión se archiva o se elimina, o cuando se detiene el daemon local. El historial de desplazamiento (scrollback) no persiste tras reinicios del daemon.
+
+## Sincronización de tema y tipografía
+
+- **Sincronización de tema de color:** La terminal sigue automáticamente el modo claro/oscuro de Lody, así como los **temas de color de VS Code** incluidos y personalizados, incluida la paleta de colores ANSI.
+- **Familia y tamaño de fuente:** En escritorio, abre **Configuración → Preferencias → Avanzado** para personalizar la **familia de fuente** y el **tamaño de fuente** de la terminal integrada de forma independiente a la fuente de la interfaz principal. Selecciona **Predeterminado** para volver a la pila de fuentes integrada de Lody.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/keyboard-shortcuts" title="Atajos de teclado">
+    Consulta todos los atajos de terminal, sesión y escritorio globales en una sola referencia con búsqueda.
+  </Card>
+  <Card href="/es/docs/file-list" title="Archivos y editor en vivo">
+    Explora el worktree, previsualiza archivos, edita en vivo o abre la carpeta en un editor externo.
+  </Card>
+  <Card href="/es/docs/worktrees" title="Worktrees">
+    Descubre cómo Lody aísla cada sesión Git en su propio checkout y ejecuta scripts de preparación y limpieza.
+  </Card>
+</Cards>

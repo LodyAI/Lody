@@ -33,7 +33,12 @@ export type SessionProjectMemberRow = {
   branch?: string;
   /** Observed line changes for this Member, when the daemon has them. */
   diff?: LineChange;
-  pr?: { url: string; number: number; status: PrDisplayStatus; ciState?: SessionPullRequestCiState };
+  pr?: {
+    url: string;
+    number: number;
+    status: PrDisplayStatus;
+    ciState?: SessionPullRequestCiState;
+  };
 };
 
 /**

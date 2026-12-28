@@ -106,8 +106,8 @@ per doc id so an in-flight renderer-only release cannot evict a handle dispatch 
 ## Two planes, not one
 
 For both room kinds the CLI's cloud room status is never pushed to renderers as local
-room health: offline cloud failures must not poison the renderer's local reconnect loop
-(`specs/local-first-two-plane.md`). There is no polling and no request/response HTTP
+room health: offline cloud failures must not poison the renderer's local reconnect loop.
+There is no polling and no request/response HTTP
 path.
 
 ## The two ends

@@ -9,6 +9,7 @@ import type { SessionId } from '../src/ids';
 import type { SessionMeta } from '../src/schema';
 import {
   isSessionCollaborationStopped,
+  openSessionArchiveTargetIndex,
   readSessionOperationTargets,
   resolveSessionOperationTargetsFromMetas,
 } from '../src/session-operation-targets';
@@ -451,4 +452,70 @@ describe('Session operation target ownership', () => {
     ]);
     expect(filterValidParentConversationCandidates(tab.id, all)).toEqual([]);
   });
+
+  it.each(['legacy', 'external'] as const)(
+    'openSessionArchiveTargetIndex resolves containment batches once and tracks live tab changes in %s mode',
+    async (mode) => {
+      const rootA = session('root-a', { title: 'Root A', isArchived: false });
+      const tabA = session('tab-a', { parentSessionId: rootA.id, isArchived: false });
+      const openedA = session('opened-a', { openedBySessionId: rootA.id, isArchived: false });
+      const rootB = session('root-b', { title: 'Root B', isArchived: false });
+      const deletedRoot = session('deleted-root', { title: 'Deleted', isArchived: false });
+
+      const repo = await LoroRepo.create({});
+      try {
+        for (const entry of [rootA, tabA, openedA, rootB, deletedRoot]) {
+          await repo.upsertDocMeta(`session-${entry.id}`, entry);
+        }
+        await repo.deleteDoc(`session-${deletedRoot.id}`);
+
+        let listDocCalls = 0;
+        const targetRepo =
+          mode === 'external'
+            ? {
+                metadataMode: 'external' as const,
+                listDoc: async (query?: Parameters<LoroRepo['listDoc']>[0]) => {
+                  listDocCalls += 1;
+                  return repo.listDoc(query);
+                },
+                getDocMeta: repo.getDocMeta.bind(repo),
+                getDocMetaMany: repo.getDocMetaMany.bind(repo),
+                watch: repo.watch.bind(repo),
+              }
+            : repo;
+
+        const index = await openSessionArchiveTargetIndex(targetRepo);
+        try {
+          const first = await index.readTargetsForRoots([rootA.id, deletedRoot.id]);
+          expect(first.targetsByRoot.get(rootA.id)?.map((s) => s.id)).toEqual([rootA.id, tabA.id]);
+          expect(first.errorsByRoot.get(deletedRoot.id)?.message).toMatch(/missing/i);
+
+          // A new Tab created for rootB between chunks is discovered via repo.watch without rescanning.
+          const lateTabB = session('late-tab-b', { parentSessionId: rootB.id, isArchived: false });
+          await repo.upsertDocMeta(`session-${lateTabB.id}`, lateTabB);
+          await repo.upsertDocMeta(`session-${rootB.id}`, { title: 'Root B Updated' });
+
+          const second = await index.readTargetsForRoots([rootB.id]);
+          expect(second.targetsByRoot.get(rootB.id)?.map((s) => s.id)).toEqual([
+            rootB.id,
+            lateTabB.id,
+          ]);
+          expect(second.targetsByRoot.get(rootB.id)?.[0]?.title).toBe('Root B Updated');
+
+          // Deleting a Tab removes it from subsequent chunk reads.
+          await repo.deleteDoc(`session-${lateTabB.id}`);
+          const third = await index.readTargetsForRoots([rootB.id]);
+          expect(third.targetsByRoot.get(rootB.id)?.map((s) => s.id)).toEqual([rootB.id]);
+
+          if (mode === 'external') {
+            expect(listDocCalls).toBe(1);
+          }
+        } finally {
+          index.close();
+        }
+      } finally {
+        await repo.destroy();
+      }
+    }
+  );
 });

@@ -1,3 +1,4 @@
+import { text } from '@lody/ui/tokens/scales.stylex';
 import {
   memo,
   useCallback,
@@ -268,7 +269,7 @@ const updatedStyles = stylex.create({
     userSelect: 'none',
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 1.5)',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--sidebar-foreground-muted) / 1) 80%, transparent)',
   },
@@ -1201,7 +1202,11 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       isWorktree={item.isWorktree}
       latestMessageAt={item.latestMessageAt}
       now={now}
-      repoFullName={repoFullName}
+      repo={
+        repoFullName
+          ? { fullName: repoFullName, provider: item.kind === 'gitlab' ? 'gitlab' : 'github' }
+          : null
+      }
       // Local items carry the folder name as their subtitle; surface it in the card
       // so a local session in the Updated list isn't left with only title + time.
       folderName={item.kind === 'local' ? (item.subtitle ?? undefined) : undefined}

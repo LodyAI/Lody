@@ -6,6 +6,7 @@ import type {
 } from 'loro-repo';
 import type { FlockRegisterEntry } from '@loro-dev/loro-repo-client';
 import type { WorkspaceId } from './ids';
+import { isBotWorkspaceFlockDocId } from './bot-flock';
 import { getE2eeDeviceNotesFlockDocId } from './e2ee-device-notes';
 import { hasUnsafePrototypeOrProtoKey } from './e2ee-execution-intent';
 import { SESSION_HISTORY_READ_MAX_PAGE } from './message-schemas';
@@ -74,8 +75,9 @@ export const fileIndexSessionDocId = (workspaceId: string, flockDocId: string) =
   return index?.workspaceId === workspaceId ? `session-${index.sessionId}` : undefined;
 };
 
-/** Every owned named Flock document: the fixed ones, machine Flocks, Shortcut, file index
- * and device note rooms. Device notes are opened on demand and never kept live. */
+/** Every owned named Flock document: the fixed ones, machine Flocks, Shortcut, file index,
+ * device note, and lazy Bot state/requests/avatar rooms. Device notes and Bot rooms are opened
+ * on demand and never kept live. */
 export const isNativeFlockDocId = (workspaceId: string, flockDocId: string): boolean => {
   const machinePrefix = `${workspaceId}:${MACHINE_FLOCK_DOC_STREAM_SEGMENT}:`;
   return (
@@ -83,7 +85,8 @@ export const isNativeFlockDocId = (workspaceId: string, flockDocId: string): boo
     (flockDocId.startsWith(machinePrefix) && flockDocId.length > machinePrefix.length) ||
     flockDocId === getE2eeDeviceNotesFlockDocId(workspaceId) ||
     isNativeShortcutFlockDocId(workspaceId, flockDocId) ||
-    isNativeFileIndexFlockDocId(workspaceId, flockDocId)
+    isNativeFileIndexFlockDocId(workspaceId, flockDocId) ||
+    isBotWorkspaceFlockDocId(workspaceId, flockDocId)
   );
 };
 /**
@@ -523,6 +526,9 @@ export const NativeRoostRespondPermissionSchema = RoostSessionTarget.extend({
   requestId: z.string().min(1).max(256),
   outcome: BoundedRoostRecord,
   turnId: z.string().min(1).max(256).optional(),
+}).strict();
+export const NativeRoostApplyHistoryActionSchema = RoostSessionTarget.extend({
+  action: BoundedRoostRecord,
 }).strict();
 export const NativeRoostSyncSchema = RoostSessionTarget.extend({
   pullOnly: z.boolean().optional(),

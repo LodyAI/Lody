@@ -4,7 +4,8 @@ import { Cause, Effect, Exit, Layer, ManagedRuntime, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { ConvexHttpClient } from 'convex/browser';
 import { ConvexError } from 'convex/values';
-import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { IDBDatabase, IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { clientRecoveryJournal } from '../src/recovery-journal';
 import { makeClientRecovery, recoveryFailure } from '../src/recovery';
 import { makeRecoveryWorkspaces, type RecoveryWorkspaceProgress } from '../src/recovery-workspaces';
 import type { RecoveryVaultCiphertextDto } from '@lody/cloud-api';
@@ -427,7 +428,9 @@ it('bounds hung vault and workspace recovery RPCs at 90s while preserving 30s Un
     const hungBatch = clock.runPromise(workspaces.setup({ file }, ['w1']));
     await hungStarted;
     await clock.runPromise(TestClock.adjust(90_000));
-    expect(await hungBatch).toEqual([{ workspaceId: 'w1', name: 'Alpha', outcome: 'Failed' }]);
+    expect(await hungBatch).toEqual([
+      { workspaceId: 'w1', name: 'Alpha', outcome: 'Failed', code: 'e2ee_recovery_unavailable' },
+    ]);
 
     f.setIntercept(undefined);
     expect(await clock.runPromise(workspaces.setup({ file }, ['w1']))).toEqual([
@@ -1007,4 +1010,207 @@ it('commits an empty rev-0 index on 0-covered-workspaces file replacement so Con
   expect(f.state().replacing).toBeNull();
   expect(f.indexByVault.get(f.state().current!)).toBeTruthy();
   engine.dispose();
+});
+
+it.each([
+  ['InvalidStateError', 'e2ee_recovery_exists'],
+  ['SecurityError', 'e2ee_recovery_prf-unavailable'],
+  ['NotSupportedError', 'e2ee_recovery_prf-unavailable'],
+] as const)(
+  'translates passkey %s to %s without turning it into storage failure',
+  async (errorName, expected) => {
+    const f = fixture();
+    const passkey: E2eePasskeyPort = {
+      available: async () => true,
+      register: async () => {
+        throw new DOMException('passkey error', errorName);
+      },
+      authenticate: async () => {
+        throw new DOMException('passkey error', errorName);
+      },
+    };
+    const service = makeClientRecovery({ ...f.options, passkey });
+    await expect(Effect.runPromise(service.createWithPasskey('Test'))).rejects.toThrow(expected);
+  }
+);
+
+it('creates the first passkey vault and uses it in the same command with only two passkey prompts', async () => {
+  const f = fixture();
+  const synthetic = syntheticPasskeyPort();
+  const prompts: string[] = [];
+  const passkey: E2eePasskeyPort = {
+    available: synthetic.available,
+    register: (input) => {
+      prompts.push('register');
+      return synthetic.register(input);
+    },
+    authenticate: (input) => {
+      prompts.push('authenticate');
+      return synthetic.authenticate(input);
+    },
+  };
+  const service = makeClientRecovery({ ...f.options, passkey });
+  let announced: string | undefined;
+  const used = await Effect.runPromise(
+    service.withVault(
+      {
+        createPasskey: '  Work   Mac ',
+        onCreated: (vaultId) => {
+          announced = vaultId;
+        },
+      },
+      true,
+      (vault) => Effect.map(vault.listPasskeys(), (rows) => ({ vaultId: vault.vaultId, rows }))
+    )
+  );
+  // Registration, then the assertion that proves PRF; no third prompt to reopen the vault.
+  expect(prompts).toEqual(['register', 'authenticate']);
+  expect(used.vaultId).toBe(f.vaultId());
+  expect(announced).toBe(used.vaultId);
+  expect(used.rows.map((row) => row.label)).toEqual(['Work Mac']);
+  // A later unlock opens that same vault with the passkey just registered.
+  prompts.length = 0;
+  const reopened = await Effect.runPromise(
+    service.withVault('passkey', false, (vault) => Effect.succeed(vault.vaultId))
+  );
+  expect(reopened).toBe(used.vaultId);
+  expect(prompts).toEqual(['authenticate']);
+  // An account that already has a vault is refused before any prompt.
+  prompts.length = 0;
+  await expect(
+    Effect.runPromise(
+      service.withVault({ createPasskey: 'Another' }, false, () => Effect.succeed(null))
+    )
+  ).rejects.toThrow('e2ee_recovery_exists');
+  expect(prompts).toEqual([]);
+});
+
+it('forwards passkey signalUnknown through makeClientRecovery on pre-write failure', async () => {
+  const f = fixture();
+  const signaled: Array<{ rpId: string; credentialId: string }> = [];
+  const passkey: E2eePasskeyPort = {
+    available: async () => true,
+    register: async () => ({ credentialId: 'AQIDBAUGBwgJCgsMDQ4PEA', prfEnabled: false }),
+    authenticate: async () => {
+      throw new Error('authenticate should not be called');
+    },
+    signalUnknown: async (req) => {
+      signaled.push(req);
+    },
+  };
+  const service = makeClientRecovery({ ...f.options, passkey });
+  await expect(Effect.runPromise(service.createWithPasskey('Test'))).rejects.toThrow(
+    'e2ee_recovery_prf-unavailable'
+  );
+  expect(signaled).toEqual([{ rpId: 'lody.ai', credentialId: 'AQIDBAUGBwgJCgsMDQ4PEA' }]);
+});
+
+it('allows recovery journal writes when IDBTransaction.durability is undefined and rejects downgraded durability', async () => {
+  const original = IDBDatabase.prototype.transaction;
+  let mode: 'undefined' | 'default' = 'undefined';
+  const spy = vi
+    .spyOn(IDBDatabase.prototype, 'transaction')
+    .mockImplementation(function (this: IDBDatabase, storeNames, txMode, options) {
+      const tx = original.call(this, storeNames, txMode, options);
+      Object.defineProperty(tx, 'durability', {
+        configurable: true,
+        get: () => (mode === 'undefined' ? undefined : 'default'),
+      });
+      return tx;
+    });
+  try {
+    const runCas = () =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const journal = yield* clientRecoveryJournal('acc-durability', () => {}, 'web');
+            return yield* journal.compareAndSwap('k', null, new Uint8Array([1, 2, 3]));
+          })
+        )
+      );
+    await expect(runCas()).resolves.toBe('Committed');
+    mode = 'default';
+    await expect(runCas()).rejects.toThrow();
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('fails plan with e2ee_recovery_storage when local entry pins cannot be read', async () => {
+  const f = fixture();
+  const original = IDBDatabase.prototype.transaction;
+  const spy = vi
+    .spyOn(IDBDatabase.prototype, 'transaction')
+    .mockImplementation(function (this: IDBDatabase, storeNames, txMode, options) {
+      if (this.name.includes('entry-pins') && txMode === 'readonly') {
+        throw new DOMException('blocked', 'SecurityError');
+      }
+      return original.call(this, storeNames, txMode, options);
+    });
+  try {
+    const workspaces = makeRecoveryWorkspaces({
+      ...f.options,
+      commands: {
+        restore: async () => {
+          throw new Error('unused');
+        },
+        setup: async () => {
+          throw new Error('unused');
+        },
+        revokeOtherRecoveryDevices: async () => {
+          throw new Error('unused');
+        },
+        ledgerDevices: async () => [],
+        abandonRecovery: async () => {
+          throw new Error('unused');
+        },
+      },
+    });
+    await expect(Effect.runPromise(workspaces.plan())).rejects.toThrow('e2ee_recovery_storage');
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('keeps a passkey vault the port created when the backup step that follows cannot run', async () => {
+  // The vault exists once both prompts finished; a later failure (here the workspace list)
+  // must not report the creation as failed, or a retry would only hit `exists`.
+  const engine = {
+    createWithPasskeyAndSetup: (
+      _label: string,
+      _ids: readonly string[],
+      _observe: unknown,
+      onCreated?: (vaultId: string) => void
+    ) =>
+      Effect.flatMap(
+        Effect.sync(() => onCreated?.('vault-1')),
+        () => Effect.fail(new Error('e2ee_recovery_unavailable'))
+      ),
+  };
+  const port = recoveryWorkspacesPort({
+    engine: async () => engine as never,
+    run: (program) => Effect.runPromise(program),
+    chooseFile: () => Promise.resolve(null),
+    defaultLabel: async () => 'Browser',
+    saveFile: async (bytes) => bytes.slice(),
+  });
+  expect(await port.createWithPasskey!('Work Mac', 'here')).toEqual({
+    outcome: 'created',
+    vaultId: 'vault-1',
+    backup: { outcome: 'Failed', recoverable: false },
+  });
+  // Before the vault exists, a failure is still the person's error to see.
+  const failing = recoveryWorkspacesPort({
+    engine: async () =>
+      ({
+        createWithPasskeyAndSetup: () => Effect.fail(new Error('e2ee_recovery_unavailable')),
+      }) as never,
+    run: (program) => Effect.runPromise(program),
+    chooseFile: () => Promise.resolve(null),
+    defaultLabel: async () => 'Browser',
+    saveFile: async (bytes) => bytes.slice(),
+  });
+  await expect(failing.createWithPasskey!('Work Mac', 'here')).rejects.toThrow(
+    'e2ee_recovery_unavailable'
+  );
 });

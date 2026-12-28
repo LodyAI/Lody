@@ -25,6 +25,8 @@ const UNRESERVED_REFUSALS = new Set([
   'workspace_slug_taken',
   // Checked only after no retained reservation exists for the request ID.
   'free_workspace_limit_reached',
+  'workspace_checkout_already_pending',
+  'workspace_slug_unavailable',
 ]);
 
 /** Server refusal codes that have translated `e2ee.create.reason.<code>` copy. */
@@ -39,6 +41,15 @@ export function e2eeCreateRefusalReasonKey(
   const key = `e2ee.create.reason.${refusalCode}`;
   if (typeof i18n?.exists === 'function') return i18n.exists(key) ? key : undefined;
   return KNOWN_E2EE_CREATE_REFUSAL_CODES.has(refusalCode) ? key : undefined;
+}
+
+const NAME_REFUSALS = new Set(['workspace_slug_taken', 'workspace_slug_unavailable']);
+
+/** The sentence around a refusal reason. Only a taken handle suggests another name. */
+export function e2eeCreateRefusalMessageKey(refusalCode: string | undefined): string {
+  return refusalCode && NAME_REFUSALS.has(refusalCode)
+    ? 'e2ee.create.requestRemoved'
+    : 'e2ee.create.refused';
 }
 
 /** The server error code of a Convex error, if any. */
@@ -119,7 +130,8 @@ export async function createPreparedE2eeWorkspace(
   pending: PendingE2eeWorkspace
 ) {
   if (!port.prepareCreation) throw new Error('Device custody unavailable');
-  const prepared = await port.prepareCreation(pending);
+  const { paid, ...intent } = pending;
+  const prepared = await port.prepareCreation(intent);
   if (
     prepared.accountId !== pending.accountId ||
     prepared.requestId !== pending.requestId ||
@@ -137,6 +149,7 @@ export async function createPreparedE2eeWorkspace(
       genesisRecordHex: prepared.genesisRecordHex,
       deviceCredentialHash: prepared.deviceCredentialHash,
       developerMode: true,
+      ...(paid ? { paid } : {}),
     });
   } catch (error) {
     const code = e2eeCreationErrorCode(error);
@@ -173,7 +186,7 @@ export async function reconcilePendingE2eeWorkspaces(
   if (!port.prepareCreation) return null;
   let pendingList: PendingE2eeWorkspace[];
   try {
-    pendingList = listPendingE2eeWorkspaces(storage, accountId);
+    pendingList = listPendingE2eeWorkspacesByArchive(storage, accountId).active;
   } catch {
     return null;
   }

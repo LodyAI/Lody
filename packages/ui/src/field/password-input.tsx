@@ -2,6 +2,7 @@ import { Input as BaseInput } from '@base-ui/react/input';
 import * as stylex from '@stylexjs/stylex';
 import { forwardRef, useState, type ComponentProps, type CSSProperties } from 'react';
 import { appendClassName } from '../internal/class-name';
+import { useUiLabels } from '../labels/labels';
 import { EyeGlyph, EyeOffGlyph } from '../internal/glyphs';
 import { field } from './field.tokens.stylex';
 import { isInvalid } from './invalid';
@@ -28,9 +29,9 @@ export interface PasswordInputProps extends Omit<
   /** Height of the well; density and the reveal keep the named size's geometry. */
   controlHeight?: CSSProperties['height'];
   /**
-   * What the reveal is called in each of its two states. A surface shown to
-   * somebody not reading English states both: this is the only text in the
-   * control, and it is never on screen.
+   * What the reveal is called in each of its two states: this is the only
+   * text in the control, and it is never on screen. Unstated words come from
+   * the host's `UiLabelsProvider`, else English.
    */
   labels?: Partial<PasswordInputLabels>;
   /** Lands on the shell, which is the control: a width or a grid placement. */
@@ -38,11 +39,6 @@ export interface PasswordInputProps extends Omit<
   /** Lands on the `<input>` inside it, for a constraint only the value takes. */
   inputClassName?: string;
 }
-
-const DEFAULT_LABELS: PasswordInputLabels = {
-  show: 'Show password',
-  hide: 'Hide password',
-};
 
 const styles = stylex.create({
   /** The reveal keeps the shell's end padding off it. */
@@ -100,7 +96,7 @@ export const PasswordInput = forwardRef<HTMLInputElement, PasswordInputProps>(
     ref
   ) {
     const [visible, setVisible] = useState(false);
-    const words = { ...DEFAULT_LABELS, ...labels };
+    const words = { ...useUiLabels().passwordInput, ...labels };
     const ariaInvalid = rest['aria-invalid'];
     return (
       <BaseInput

@@ -19,34 +19,17 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
     let trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::new());
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&enc_engine) as Arc<dyn EnginePort>,
             history,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubArtifacts),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -87,6 +70,8 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
         caller_pid: None,
         account_id: Some(UserId("owner-u".to_string())),
     };
+    // The sink is published at launch, before the prompt is sent: wait for both.
+    let enc_prompt = acp_state.prompt_notify.subscribe_next();
     runtime
         .execute_async(
             &local_owner,
@@ -101,11 +86,15 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "hold".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
         .expect("create enc session");
     let enc_sink = wait_for_acp_sink(&acp_state).await;
+    enc_prompt.await;
 
     // Without verified E2EE workspace trust anchor, encrypted workspace exposes no active invocation.
     assert_eq!(
@@ -228,6 +217,7 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
 
     // Ordinary plaintext workspace keeps normal read behavior without E2EE trust.
     let plain_sid = SessionId("s-plain-inv".to_string());
+    let plain_prompt = acp_state.prompt_notify.subscribe_next();
     runtime
         .execute_async(
             &local_owner,
@@ -242,11 +232,15 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
                 custom_acp: None,
                 mcp_server_ids: vec!["docs".to_string()],
                 prompt: "hold".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
         .expect("create plain session");
     let plain_sink = wait_for_acp_sink(&acp_state).await;
+    plain_prompt.await;
     let plain_ctx = runtime
         .active_invocation_context(&local_owner, &plain_ws, &plain_sid)
         .expect("query plain")

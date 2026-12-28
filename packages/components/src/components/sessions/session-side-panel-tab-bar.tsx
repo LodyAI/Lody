@@ -1,12 +1,14 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useId,
   useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
@@ -27,12 +29,16 @@ import { space, radius, control } from '@lody/ui/tokens/scales.stylex';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { tabPillStyles } from '../shared/tab-pill-strip';
 import {
+  Brain,
   ExternalLink,
   FileDiff,
   Files,
   GitPullRequest,
+  LayoutList,
   MessageSquare,
+  MessagesSquare,
   MonitorPlay,
+  Plug,
   Plus,
   Smartphone,
   X,
@@ -43,6 +49,7 @@ import { useHorizontalWheelScroll } from '@/hooks/use-horizontal-wheel-scroll';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Menu } from '@/ui/menu';
 import { dndPointerPoint } from '@/lib/dnd-pointer';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { cn } from '@lody/views/lib/cn';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import {
@@ -89,6 +96,12 @@ export function getSideChatLauncherState(args: {
 }
 
 type SessionSidePanelTabBarProps = {
+  /**
+   * Identity of the owning session/surface (e.g. `activeSession.id`). Changing
+   * `scopeKey` remounts the tab strip and its Framer Motion `LayoutGroup` so
+   * tab positions, scroll offset, and drag state never animate across scopes.
+   */
+  scopeKey: string;
   tabs: SessionSidePanelTabItem[];
   activeTabId: string | null;
   /** Panels available in the `+` menu; omit/empty disables the menu (e.g. landing preview). */
@@ -128,7 +141,7 @@ const LONG_PRESS_DETACH_MS = 220;
 const pulse = stylex.keyframes({ '0%, 100%': { opacity: 1 }, '50%': { opacity: 0.5 } });
 
 const styles = stylex.create({
-  busySpinner: { width: '14px', height: '14px', color: colors.tertiaryLabel },
+  busySpinner: { width: '14px', height: '14px', flexShrink: 0, color: colors.tertiaryLabel },
   addMenu: { minWidth: '160px' },
   emptyState: {
     containerName: 'empty-panel',
@@ -141,7 +154,7 @@ const styles = stylex.create({
   },
   emptyContent: {
     width: '100%',
-    maxWidth: '20rem',
+    maxWidth: '25rem',
     textAlign: 'center',
   },
   emptyTitle: {
@@ -155,7 +168,7 @@ const styles = stylex.create({
     gridAutoRows: 'minmax(40px, 1fr)',
     gridTemplateColumns: {
       default: 'repeat(1, minmax(0, 1fr))',
-      '@container empty-panel (min-width: 320px)': 'repeat(2, minmax(0, 1fr))',
+      '@container empty-panel (min-width: 360px)': 'repeat(2, minmax(0, 1fr))',
     },
     gap: space[2],
     marginTop: '16px',
@@ -180,6 +193,7 @@ const styles = stylex.create({
         '@media (hover: hover)': 'hsl(var(--background))',
       },
     },
+    paddingBlock: space[2],
     paddingInline: space[3],
     textAlign: 'left',
     fontSize: '0.875rem',
@@ -230,52 +244,65 @@ const styles = stylex.create({
     containerName: 'side-tabs',
     containerType: 'inline-size',
     display: 'flex',
+    width: '100%',
     minWidth: 0,
     alignItems: 'center',
     gap: space[1],
-    paddingInline: '8px',
+    paddingInlineStart: '4px',
+    paddingInlineEnd: '8px',
   },
   viewport: {
     minWidth: 0,
     flex: 1,
   },
+  viewportFadeRight: {
+    maskImage: 'linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%)',
+    WebkitMaskImage: 'linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%)',
+  },
+  viewportFadeLeft: {
+    maskImage: 'linear-gradient(to right, transparent 0, #000 28px, #000 100%)',
+    WebkitMaskImage: 'linear-gradient(to right, transparent 0, #000 28px, #000 100%)',
+  },
+  viewportFadeBoth: {
+    maskImage:
+      'linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%)',
+    WebkitMaskImage:
+      'linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%)',
+  },
   tabList: {
     position: 'relative',
     display: 'flex',
-    width: '100%',
-    minWidth: 0,
+    boxSizing: 'border-box',
+    width: 'max-content',
+    minWidth: '100%',
     height: '40px',
     alignItems: 'center',
-    gap: space[1.5],
+    gap: space[1],
+    paddingInline: '4px',
   },
   tab: {
     position: 'relative',
     display: 'flex',
     height: '28px',
     maxWidth: {
-      default: '180px',
-      '@container side-tabs (width < 420px)': '175px',
+      default: '200px',
+      '@container side-tabs (width < 420px)': '180px',
     },
-    minWidth: '64px',
-    flexShrink: 1,
+    minWidth: '72px',
+    flexShrink: 0,
     alignItems: 'center',
-    gap: space[1.5],
+    gap: '5px',
     borderRadius: 'var(--radius-md)',
     cursor: 'default',
-    fontSize: '0.9em',
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, opacity, transform, box-shadow',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    fontSize: '0.875em',
+    fontWeight: 400,
   },
   tabPadded: {
-    paddingInline: '8px',
-  },
-  tabActive: {
-    minWidth: '100px',
+    paddingInlineStart: '8px',
+    paddingInlineEnd: '5px',
   },
   tabCompact: {
-    paddingInline: '8px',
+    paddingInline: '9px',
   },
   tabBusy: {
     cursor: 'wait',
@@ -351,41 +378,36 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   // A split pair reads as one tab holding two: `@lody/ui`'s tab-strip tray
-  // with the focused member as its one raised key. The minimum includes two
-  // 64px tabs, a 2px gap and 4px padding; the active minimum adds 36px.
+  // with the focused member as its one raised key. Keep both members at their
+  // readable minimums and let the horizontal ScrollArea scroll overflow.
   group: {
     position: 'relative',
     display: 'flex',
     height: '32px',
-    minWidth: '134px',
-    flexShrink: 1,
+    minWidth: '150px',
+    flexShrink: 0,
     alignItems: 'center',
     gap: '2px',
     padding: '2px',
     borderRadius: 'calc(var(--radius-md) + 2px)',
-    transitionProperty: 'background-color, box-shadow',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    transitionProperty: 'none',
   },
   groupInactive: {
     backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 3.5%, transparent)',
   },
   groupActive: {
-    minWidth: '170px',
     backgroundColor: colors.trayBackground,
   },
   groupDetaching: {
     boxShadow: 'inset 0 0 0 1px hsl(var(--border))',
     backgroundColor: 'transparent',
   },
-  groupMember: {
-    height: '26px',
-  },
   groupMemberFocused: {
     backgroundColor: colors.trayRaised,
     backgroundImage: sheen.raised,
     boxShadow: shadow.raised,
     color: colors.label,
+    transitionProperty: 'none',
   },
   groupMemberBackground: {
     backgroundColor: {
@@ -396,6 +418,7 @@ const styles = stylex.create({
       },
     },
     color: colors.label,
+    transitionProperty: 'none',
   },
   groupMemberIdle: {
     backgroundColor: {
@@ -412,6 +435,7 @@ const styles = stylex.create({
         '@media (hover: hover)': 'hsl(var(--tab-hover-foreground))',
       },
     },
+    transitionProperty: 'none',
   },
   iconSlot: {
     flexShrink: 0,
@@ -445,10 +469,14 @@ const styles = stylex.create({
     backgroundColor: 'hsl(var(--status-warning))',
   },
   closeButton: {
-    marginInlineStart: 'auto',
+    display: 'inline-flex',
+    width: '16px',
+    height: '16px',
+    marginInlineStart: '1px',
     flexShrink: 0,
-    borderRadius: 'var(--radius-sm)',
-    padding: '2px',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: '4px',
     transitionProperty: 'opacity, background-color, color',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
@@ -456,7 +484,7 @@ const styles = stylex.create({
       default: null,
       ':hover': {
         default: null,
-        '@media (hover: hover)': 'hsl(var(--muted-foreground) / 0.1)',
+        '@media (hover: hover)': 'hsl(var(--muted-foreground) / 0.14)',
       },
     },
     color: {
@@ -472,12 +500,22 @@ const styles = stylex.create({
       default: 0,
       [stylex.when.ancestor(':where([role="tab"]):hover')]: {
         default: null,
+        '@media (hover: hover)': 0.65,
+      },
+      ':hover': {
+        default: null,
         '@media (hover: hover)': 1,
       },
     },
   },
   closeVisible: {
-    opacity: 1,
+    opacity: {
+      default: 0.55,
+      ':hover': {
+        default: null,
+        '@media (hover: hover)': 1,
+      },
+    },
   },
   closeIcon: {
     width: '12px',
@@ -486,10 +524,12 @@ const styles = stylex.create({
   tabGlyph: {
     width: '14px',
     height: '14px',
+    flexShrink: 0,
   },
   tabGlyphDimmed: {
     width: '14px',
     height: '14px',
+    flexShrink: 0,
     opacity: 0.7,
   },
   addGlyph: {
@@ -566,6 +606,8 @@ export function SidePanelTabIcon({
     return <Spinner className={stylex.props(styles.busySpinner).className} />;
   }
   switch (tab.kind) {
+    case 'sub-conversations':
+      return <MessagesSquare {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'files':
       return <Files {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'changes':
@@ -580,6 +622,12 @@ export function SidePanelTabIcon({
       return <Smartphone {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'session':
       return <MessageSquare {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'board':
+      return <LayoutList {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'connectors':
+      return <Plug {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'memory':
+      return <Brain {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'file':
     case 'attachment':
       return tab.filePath ? (
@@ -653,7 +701,12 @@ type SidePanelTabProps = {
   duplicatePanelLabel?: string;
   canDetach: boolean;
   canCloseOthers: boolean;
-  registerElement: (tabId: string, element: HTMLDivElement | null, active: boolean) => void;
+  registerElement: (
+    tabId: string,
+    element: HTMLDivElement | null,
+    previousElement: HTMLDivElement | null,
+    active: boolean
+  ) => void;
   onSelect: (tabId: string) => void;
   onClose: (tabId: string) => void;
   onDetach?: () => void;
@@ -687,10 +740,13 @@ function SidePanelTab({
     id: tab.id,
     disabled: !draggable || busy,
   });
+  const ownElementRef = useRef<HTMLDivElement | null>(null);
   const setTabRef = useCallback(
     (element: HTMLDivElement | null) => {
+      const previousElement = ownElementRef.current;
+      ownElementRef.current = element;
       setNodeRef(element);
-      registerElement(tab.id, element, active);
+      registerElement(tab.id, element, previousElement, active);
     },
     [active, registerElement, setNodeRef, tab.id]
   );
@@ -732,9 +788,7 @@ function SidePanelTab({
           stylex.defaultMarker(),
           styles.tab,
           tab.closeable ? styles.tabPadded : styles.tabCompact,
-          active && styles.tabActive,
           pillStyle,
-          groupRole !== null && styles.groupMember,
           draggable && styles.tabDraggable,
           dragging && styles.tabDragging,
           detaching && styles.tabDetaching,
@@ -770,10 +824,7 @@ function SidePanelTab({
         />
       ) : null}
       <span
-        {...stylex.props(
-          styles.tabLabel,
-          tab.closeable && (tab.kind === 'file' || tab.kind === 'diff') && styles.monoLabel
-        )}
+        {...stylex.props(styles.tabLabel, tab.closeable && tab.kind === 'file' && styles.monoLabel)}
       >
         {tab.label}
       </span>
@@ -863,14 +914,21 @@ export function SessionSidePanelEmptyState({
   );
 }
 
-export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
+type SidePanelTabStripProps = Omit<
+  SessionSidePanelTabBarProps,
+  'scopeKey' | 'addPanelLabel' | 'moreSlot' | 'endSlot' | 'className' | 'xstyle'
+> & {
+  barRef: RefObject<HTMLDivElement | null>;
+};
+
+function SidePanelTabStrip({
+  barRef,
   tabs,
   activeTabId,
   availablePanels = [],
   onTabSelect,
   onTabClose,
   onPanelOpen = () => undefined,
-  addPanelLabel = 'Add panel',
   closeTabLabel,
   onTabReorder,
   onTabDetach,
@@ -882,26 +940,59 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   openInNewWindowLabel = 'Open in new window',
   closeOtherTabsLabel = 'Close other tabs',
   duplicatePanelLabel,
-  moreSlot,
-  endSlot,
-  className,
-  xstyle,
-}: SessionSidePanelTabBarProps) {
-  const windowDragStyle = useWindowDragRegionStyle();
+}: SidePanelTabStripProps) {
   const layoutGroupId = useId();
-  const barRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+  }, []);
   const tabElementsRef = useRef(new Map<string, HTMLDivElement>());
   const lastScrolledActiveTabIdRef = useRef<string | null>(null);
   const groupRef = useRef<HTMLDivElement>(null);
   const viewportRef = useHorizontalWheelScroll();
   const scrollViewportElementRef = useRef<HTMLDivElement | null>(null);
+  const [scrollViewportNode, setScrollViewportNode] = useState<HTMLDivElement | null>(null);
+  const [scrollFade, setScrollFade] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
   const setScrollViewportRef = useCallback(
     (element: HTMLDivElement | null) => {
       scrollViewportElementRef.current = element;
+      setScrollViewportNode(element);
       viewportRef(element);
     },
     [viewportRef]
   );
+
+  useEffect(() => {
+    const viewport = scrollViewportNode;
+    if (!viewport) {
+      setScrollFade((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
+      return;
+    }
+    const updateFade = () => {
+      const maxScroll = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
+      const nextLeft = viewport.scrollLeft > 2;
+      const nextRight = maxScroll - viewport.scrollLeft > 2;
+      setScrollFade((prev) =>
+        prev.left === nextLeft && prev.right === nextRight
+          ? prev
+          : { left: nextLeft, right: nextRight }
+      );
+    };
+    updateFade();
+    viewport.addEventListener('scroll', updateFade, { passive: true });
+    const stopViewportResize = observeResizeOnAnimationFrame(viewport, updateFade);
+    const stopContentResize = viewport.firstElementChild
+      ? observeResizeOnAnimationFrame(viewport.firstElementChild, updateFade)
+      : null;
+    return () => {
+      viewport.removeEventListener('scroll', updateFade);
+      stopViewportResize();
+      stopContentResize?.();
+    };
+  }, [scrollViewportNode]);
   const pressStartTimeRef = useRef(0);
   const dragPointerRef = useRef({ x: 0, y: 0 });
   const dragGhostRef = useRef<HTMLDivElement | null>(null);
@@ -929,9 +1020,20 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   );
 
   const registerElement = useCallback(
-    (tabId: string, element: HTMLDivElement | null, active: boolean) => {
-      if (element) tabElementsRef.current.set(tabId, element);
-      else tabElementsRef.current.delete(tabId);
+    (
+      tabId: string,
+      element: HTMLDivElement | null,
+      previousElement: HTMLDivElement | null,
+      active: boolean
+    ) => {
+      if (element) {
+        tabElementsRef.current.set(tabId, element);
+      } else if (
+        previousElement === null ||
+        tabElementsRef.current.get(tabId) === previousElement
+      ) {
+        tabElementsRef.current.delete(tabId);
+      }
       if (active && element && lastScrolledActiveTabIdRef.current !== tabId) {
         lastScrolledActiveTabIdRef.current = tabId;
         element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1199,19 +1301,22 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     };
   };
 
-  const containerStyleProps = stylex.props(styles.container, windowDragStyle, xstyle);
-
   return (
-    <div
-      ref={barRef}
-      className={cn(containerStyleProps.className, className)}
-      style={containerStyleProps.style}
-    >
+    <>
       <ScrollArea
         axis="horizontal"
         compact
         viewportRef={setScrollViewportRef}
-        contentStyle={{ minWidth: 0, width: '100%' }}
+        viewportXstyle={
+          scrollFade.left && scrollFade.right
+            ? styles.viewportFadeBoth
+            : scrollFade.right
+              ? styles.viewportFadeRight
+              : scrollFade.left
+                ? styles.viewportFadeLeft
+                : undefined
+        }
+        contentStyle={{ minWidth: '100%', width: 'max-content' }}
         className={stylex.props(styles.viewport).className}
         // The strip sits in the window drag region; Electron hands pointer
         // events over a drag region to the OS, so the track would never see
@@ -1227,7 +1332,11 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
         >
           <MotionConfig reducedMotion="user" transition={TAB_LAYOUT_TRANSITION}>
             <LayoutGroup id={layoutGroupId}>
-              <div role="tablist" {...stylex.props(styles.tabList)}>
+              <div
+                role="tablist"
+                data-lody-side-panel-tab-list="true"
+                {...stylex.props(styles.tabList)}
+              >
                 {visualSlots.map((slot) => {
                   if (slot.kind === 'split') {
                     const groupActive = slot.items.some((member) => member.id === activeTabId);
@@ -1237,7 +1346,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
                         ref={groupRef}
                         role="group"
                         layout="position"
-                        initial={{ opacity: 0.6, scale: 0.96 }}
+                        initial={mountedRef.current ? { opacity: 0.6, scale: 0.96 } : false}
                         animate={{ opacity: 1, scale: 1 }}
                         data-side-panel-tab-split=""
                         {...stylex.props(
@@ -1271,42 +1380,6 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
           </MotionConfig>
         </DndContext>
       </ScrollArea>
-      {moreSlot ? (
-        <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
-          {moreSlot}
-        </div>
-      ) : null}
-      <Menu.Root>
-        <Menu.Trigger
-          render={
-            <button
-              type="button"
-              disabled={availablePanels.length === 0}
-              aria-label={addPanelLabel}
-              className={cn(stylex.props(styles.addButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
-            />
-          }
-        >
-          <Plus {...stylex.props(styles.addGlyph)} />
-        </Menu.Trigger>
-        <Menu.Content align="end" xstyle={styles.addMenu}>
-          {availablePanels.map((panel) => (
-            <Menu.Item
-              key={panel.id}
-              icon={<SidePanelTabIcon tab={panel} />}
-              disabled={panel.disabled}
-              onClick={() => onPanelOpen(panel.id)}
-            >
-              {panel.label}
-            </Menu.Item>
-          ))}
-        </Menu.Content>
-      </Menu.Root>
-      {endSlot ? (
-        <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
-          {endSlot}
-        </div>
-      ) : null}
       {drag && drag.indicatorRect && typeof document !== 'undefined'
         ? createPortal(
             <div
@@ -1348,6 +1421,102 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
             document.body
           )
         : null}
+    </>
+  );
+}
+
+export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
+  scopeKey,
+  tabs,
+  activeTabId,
+  availablePanels = [],
+  onTabSelect,
+  onTabClose,
+  onPanelOpen = () => undefined,
+  addPanelLabel = 'Add panel',
+  closeTabLabel,
+  onTabReorder,
+  onTabDetach,
+  onCloseOtherTabs,
+  split = null,
+  onTabsSplit,
+  onTabUnsplit,
+  detachHintLabel = 'Release to open in new window',
+  openInNewWindowLabel = 'Open in new window',
+  closeOtherTabsLabel = 'Close other tabs',
+  duplicatePanelLabel,
+  moreSlot,
+  endSlot,
+  className,
+  xstyle,
+}: SessionSidePanelTabBarProps) {
+  const windowDragStyle = useWindowDragRegionStyle();
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const containerStyleProps = stylex.props(styles.container, windowDragStyle, xstyle);
+
+  return (
+    <div
+      ref={barRef}
+      className={cn(containerStyleProps.className, className)}
+      style={containerStyleProps.style}
+    >
+      <SidePanelTabStrip
+        key={scopeKey}
+        barRef={barRef}
+        tabs={tabs}
+        activeTabId={activeTabId}
+        availablePanels={availablePanels}
+        onTabSelect={onTabSelect}
+        onTabClose={onTabClose}
+        onPanelOpen={onPanelOpen}
+        closeTabLabel={closeTabLabel}
+        onTabReorder={onTabReorder}
+        onTabDetach={onTabDetach}
+        onCloseOtherTabs={onCloseOtherTabs}
+        split={split}
+        onTabsSplit={onTabsSplit}
+        onTabUnsplit={onTabUnsplit}
+        detachHintLabel={detachHintLabel}
+        openInNewWindowLabel={openInNewWindowLabel}
+        closeOtherTabsLabel={closeOtherTabsLabel}
+        duplicatePanelLabel={duplicatePanelLabel}
+      />
+      {moreSlot ? (
+        <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
+          {moreSlot}
+        </div>
+      ) : null}
+      <Menu.Root>
+        <Menu.Trigger
+          render={
+            <button
+              type="button"
+              disabled={availablePanels.length === 0}
+              aria-label={addPanelLabel}
+              className={cn(stylex.props(styles.addButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
+            />
+          }
+        >
+          <Plus {...stylex.props(styles.addGlyph)} />
+        </Menu.Trigger>
+        <Menu.Content align="end" xstyle={styles.addMenu}>
+          {availablePanels.map((panel) => (
+            <Menu.Item
+              key={panel.id}
+              icon={<SidePanelTabIcon tab={panel} />}
+              disabled={panel.disabled}
+              onClick={() => onPanelOpen(panel.id)}
+            >
+              {panel.label}
+            </Menu.Item>
+          ))}
+        </Menu.Content>
+      </Menu.Root>
+      {endSlot ? (
+        <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
+          {endSlot}
+        </div>
+      ) : null}
     </div>
   );
 });

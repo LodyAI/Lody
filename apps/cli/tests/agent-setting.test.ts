@@ -222,7 +222,9 @@ describe('resolveBuiltinACPSetting', () => {
     const input = { cliType: 'builtin' as const, agentType: 'deepseek', magpieGatewayUrl: gateway };
     vi.stubGlobal('fetch', async (url: string) =>
       Response.json(
-        url.endsWith('/api/hello') ? { name: 'magpie' } : { data: [{ id: 'synthetic/model' }] }
+        url.endsWith('/api/hello')
+          ? { name: 'magpie' }
+          : { data: [{ id: 'synthetic/vision', modalities: { input: ['text', 'image'] } }] }
       )
     );
     try {
@@ -233,9 +235,27 @@ describe('resolveBuiltinACPSetting', () => {
       });
       expect(launch.env).not.toHaveProperty('LODY_MAGPIE_GATEWAY');
       expect(launch.capabilitySourceVersion).toBe(getAcpCapabilitySourceVersion(input));
+      expect(launch.capabilitySourceVersion).toContain('+magpie-v2:');
       expect(launch.capabilitySourceVersion).not.toBe(
         getAcpCapabilitySourceVersion({ ...input, magpieGatewayUrl: 'http://127.0.0.1:3426' })
       );
+      // The gateway catalog is a launch input, not an environment overlay: the
+      // generated Harness layer has to declare the modalities it discovered.
+      const profileDir = join(dshHome, 'profiles', 'lody-acp');
+      const manifest = JSON.parse(await readFile(join(profileDir, 'package.json'), 'utf8'));
+      const bundle = manifest.dsh.profile.bundles.find((name: string) =>
+        name.startsWith('@lody/dsh-host-')
+      );
+      const generatedLayer = await readFile(
+        join(profileDir, 'node_modules', bundle, 'cordis.patch.yml'),
+        'utf8'
+      );
+      expect(generatedLayer).toContain('synthetic/vision');
+      // The catalog lives inside the row's JavaScript source, so compare the
+      // decoded expression instead of the YAML escaping around it.
+      const row = generatedLayer.split('- id: llm-deepseek\n')[1]?.split('\n')[0] ?? '';
+      const expression: unknown = JSON.parse(row.slice(row.indexOf('!!js ') + 5));
+      expect(String(expression)).toContain('"inputModalities":["text","image"]');
     } finally {
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
@@ -385,7 +405,7 @@ describe('resolveBuiltinACPSetting', () => {
           SORBET_OBSERVABILITY_CONFIG: '',
         },
         // The delivered connector remains fixed even with an empty npm cache.
-        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.47+auth-discovery:1',
+        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.55+auth-discovery:1',
       });
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
@@ -401,7 +421,7 @@ describe('resolveBuiltinACPSetting', () => {
         agentType: 'sorbet',
       });
       expect(launch.capabilitySourceVersion).toBe(
-        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.47+auth-discovery:1'
+        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.55+auth-discovery:1'
       );
       // A compatible running service may differ; always probe its capabilities.
       expect(
@@ -420,7 +440,7 @@ describe('resolveBuiltinACPSetting', () => {
     try {
       await expect(
         resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' })
-      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.47).');
+      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.55).');
     } finally {
       probe.mockRestore();
     }
@@ -1420,7 +1440,7 @@ describe('managed Antigravity', () => {
         await resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'antigravity' })
       ).toEqual({
         command: '/managed/agy',
-        args: ['acp', '--process-per-session', '--disable-telemetry'],
+        args: ['acp', '--disable-telemetry'],
         env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
         capabilitySourceVersion: 'builtin-antigravity:1.5.9',
       });
@@ -1440,12 +1460,7 @@ describe('managed Antigravity', () => {
         })
       ).toEqual({
         command: '/managed/agy',
-        args: [
-          'acp',
-          '--process-per-session',
-          '--disable-telemetry',
-          '--dangerously-skip-permissions',
-        ],
+        args: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
         env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
         capabilitySourceVersion: 'builtin-antigravity:1.5.9',
       });
@@ -1457,11 +1472,8 @@ describe('managed Antigravity', () => {
             runtimeOverrides: { antigravitySkipPermissions: false },
           })
         ).args
-      ).toEqual(['acp', '--process-per-session', '--disable-telemetry']);
+      ).toEqual(['acp', '--disable-telemetry']);
       expect(REGISTRY_ACP_AGENTS.some((a) => a.id === 'antigravity-acp')).toBe(false);
-      expect(
-        getAcpCapabilitySourceVersion({ cliType: 'registry', agentType: 'antigravity-acp' })
-      ).toBe('antigravity-acp@1.5.0');
     } finally {
       manager.mockRestore();
     }

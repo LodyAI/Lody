@@ -1,0 +1,64 @@
+---
+title: 上下文、Token 用量與訂閱額度
+description: 檢視工作階段內雙環上下文與 /compact 即時壓縮進度、工作區 Token 用量與預估費用熱度圖，以及各 Provider 的訂閱額度視窗。
+---
+
+# 上下文、Token 用量與訂閱額度
+
+Lody 在工作階段與設定中統一呈現三個維度的資源消耗：**工作階段內上下文視窗佔用**、**歷史 Token 與預估費用統計**，以及 **Provider 訂閱額度視窗**。
+
+## 1. 工作階段內上下文視窗與雙環指示器
+
+在活躍工作階段的輸入框旁，只要目前 Provider 回報了對應資料，**雙環指示器**就會同時展示兩項即時指標：
+
+- **上下文環**：目前模型上下文視窗的已用比例。點擊或游標懸停即可開啟 **工作階段內用量浮層**，檢視精確 Token 分佈與額度詳情。
+- **額度環**：目前 Provider 訂閱週期（例如 5 小時 / 7 天滾動視窗）的已用比例。
+
+### 行內 `/compact` 壓縮進度
+
+長對話接近上下文上限時，可執行 `/compact` 或等待執行環境自動壓縮。對於宣告了上下文壓縮能力的 Provider（包括 Claude Code、Codex、Kimi Code、Devin、Pi、DeepSeek Harness、Dimcode 與 MiniMax Code），Lody 會在對話時間軸中**即時展示壓縮中進度與完成狀態**。
+
+## 2. Token 用量與預估費用
+
+前往 **設定 → 用量與帳單 → AI 用量** 檢視工作區的 Token 消耗與預估費用：
+
+- 支援依 **24 小時**、**7 天**、**30 天** 與 **全部歷史** 切換統計區間。
+- 提供 **互動式日曆熱度圖**、**可分享用量卡片**，以及 **依模型** 與 **依成員** 的分項圖表（點擊圖例即可聚焦單一數列）。
+
+<UsagePreview locale="zh-hant" />
+
+### `Partial cost (USD)`（部分費用）說明
+
+沒有公開定價的模型所消耗的 Token 仍會完整計入 Token 總數：
+
+- 若所選區間內部分模型有單價、部分模型無單價，Lody 會將已知部分標為 **Partial cost (USD)**。
+- 若已知單價的小計為零，費用欄顯示 `-`，表示無法估算總費用。
+
+## 3. 訂閱額度（Quotas）
+
+Lody 基於能力協商自動展示訂閱額度視窗（如 5 小時與 7 天視窗及重設倒數計時），涵蓋 **Claude Code**、**Codex**、**Antigravity**、**Grok**、**Kimi Code**、**Dimcode** 以及實作 `_lody/rate_limits/update` 的相容 ACP 轉接器。
+
+你可以在三處隨時檢視訂閱額度：
+
+1. **設定 → 機器**：總覽你自己的機器與團隊共享機器上的各 Provider 額度條。
+2. **設定 → AI Providers**：檢視單個 Provider 的額度狀態，並支援點擊 **Refresh（重新整理）** 主動拉取最新快照。
+3. **工作階段內用量浮層**：直接在對話中點擊輸入框旁的雙環指示器檢視。
+
+<QuotaPreview locale="zh-hant" />
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/acp-feature-support" title="ACP 能力支援矩陣">
+    核對各 Provider 是否支援 Token 回報、訂閱額度與上下文壓縮提示。
+  </Card>
+  <Card href="/zh-hant/docs/device-resource-monitoring" title="裝置資源監控">
+    排查機器上常駐 Agent 處理程序的即時 CPU 與記憶體佔用，並安全釋放。
+  </Card>
+  <Card href="/zh-hant/docs/ai-providers" title="AI Providers">
+    管理多帳號 Profile 與手動重新整理 Provider 能力。
+  </Card>
+  <Card href="/zh-hant/docs/slash-commands" title="Slash Command Hub">
+    在輸入框中使用 `/compact` 與切換模型。
+  </Card>
+</Cards>

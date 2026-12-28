@@ -1,3 +1,4 @@
+import { PrivateSessions } from '@lody/e2ee-core';
 import {
   Bytes,
   accountIdFromUserId,
@@ -1087,6 +1088,16 @@ export const authorizeCliE2eeSessionTarget = (
       (row) => row.kind === 'machine' && row.machineId === target.machineId
     );
     if (!machine) return false;
+    if (target.rootSessionId.startsWith('ps1_')) {
+      const parsed = PrivateSessions.parseSessionId(target.rootSessionId);
+      if (
+        Result.isFailure(parsed) ||
+        source.kind !== 'personal' ||
+        Buffer.from(source.membershipId.toBytes()).toString('hex') !== parsed.success.member ||
+        Buffer.from(machine.deviceId.toBytes()).toString('hex') !== parsed.success.machine
+      )
+        return false;
+    }
     let policy: E2eeMachineSharingView | undefined;
     const check = Effect.fnUntraced(function* (userId: string) {
       const member = [...state.members.entries()].find(([, row]) => {

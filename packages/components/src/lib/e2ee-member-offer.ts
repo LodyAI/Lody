@@ -75,7 +75,7 @@ export function readMemberInviteLinkSecret(
   return entries[`${workspaceId}:${token}`]?.secret ?? null;
 }
 
-/** Remove the locally stored `#fragment` link secret once revoked, approved, or expired. */
+/** Remove the locally stored `#fragment` link secret once revoked or expired. */
 export function deleteMemberInviteLinkSecret(workspaceId: string, token: string): void {
   const entries = readStoredLinkSecrets();
   const key = `${workspaceId}:${token}`;

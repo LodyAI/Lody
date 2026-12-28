@@ -502,6 +502,17 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       /* A diagnostic sink never affects the work it observes. */
     }
   };
+  // Publication has already staged the envelopes. Reconcile mailboxes only on the
+  // publishing session, without making its committed result wait for delivery.
+  const distributeRotation = (publisher: Session | undefined) => {
+    if (!publisher) return;
+    const round = withSession(workspaceId, (session) =>
+      session === publisher ? installKeys(session, 'distribute') : Effect.void
+    );
+    void Promise.resolve()
+      .then(() => run(round))
+      .catch((cause: unknown) => report('e2ee-rotation-key-delivery', cause));
+  };
   const openRound = { running: false, due: 0 };
   const beginOpenKeyRound = (id: string, opened: E2eeRuntimeStatus) => {
     if (retired) return;
@@ -586,7 +597,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             )
           ),
         memberJoinRequests: (id) => run(withSession(id, (session) => session.members.pending())),
-        approveMemberJoin: (id, requestId, mode) =>
+        approveMemberJoin: (id, requestId, mode, keyPackageHex) =>
           run(
             withSession(id, (session) =>
               Effect.gen(function* () {
@@ -601,12 +612,12 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   device = resumedMemberAdmission(resumed.record, requestId);
                 }
                 if (device !== undefined && session.members.previewed(requestId)) {
-                  const verified = yield* session.members.admission(requestId, mode);
+                  const verified = yield* session.members.admission(requestId, mode, keyPackageHex);
                   if (verified.command || verified.device !== device)
                     return yield* fail('conflict');
                 }
                 if (device === undefined) {
-                  const verified = yield* session.members.admission(requestId, mode);
+                  const verified = yield* session.members.admission(requestId, mode, keyPackageHex);
                   if (verified.command) {
                     const result = yield* session.execute(verified.command, verified.evidence);
                     yield* session.acknowledge(result);
@@ -988,6 +999,46 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           })
         )
       ),
+    contentStreamGcToken: (id, rejectedToken) =>
+      run(
+        withSession(id, (session) =>
+          Effect.gen(function* () {
+            yield* hasKey(session);
+            if (
+              rejectedToken !== undefined &&
+              (typeof rejectedToken !== 'string' || rejectedToken.length > 16384)
+            )
+              return yield* fail('invalid-input');
+            const grant = yield* session.contentStreamGcToken({
+              ...(rejectedToken !== undefined ? { rejectedToken } : {}),
+            });
+            if (
+              !grant ||
+              typeof grant.token !== 'string' ||
+              !grant.token ||
+              grant.token.length > 16384 ||
+              typeof grant.bucketId !== 'string' ||
+              !grant.bucketId ||
+              grant.bucketId === 'lody' ||
+              grant.bucketId === 'default' ||
+              !Number.isFinite(grant.expiresIn) ||
+              grant.expiresIn <= 0 ||
+              grant.expiresIn > 900 ||
+              !Number.isFinite(grant.expiresAt) ||
+              grant.expiresAt <= 0 ||
+              (grant.shardHostSuffix !== undefined && typeof grant.shardHostSuffix !== 'string')
+            )
+              return yield* fail('invalid-input');
+            yield* Effect.try({
+              try: () => {
+                if (!isAllowedGatewayUrl(grant.gatewayBaseUrl)) throw new Error();
+              },
+              catch: () => fail('invalid-input'),
+            });
+            return { ...grant };
+          })
+        )
+      ),
     seal: async (id, source) => {
       const captured = captureSeal(source);
       // Capture owns cleanup before invoking an executor that may never enter
@@ -1079,9 +1130,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               const approvalOriginals = yield* session.approvalOriginals();
               const borrowed = yield* readLocalRecords(view);
               const rows: { position: number; record: Uint8Array }[] = [];
-              let previous = -1,
-                bytes = 0;
-              if (borrowed.length > 16384) return yield* fail('corrupt');
+              let previous = -1;
               let localPosition = -1;
               for (const row of borrowed) {
                 if (!Number.isSafeInteger(row.position) || row.position <= localPosition)
@@ -1095,15 +1144,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   position < view.length && !present.has(position) ? [{ position, record }] : []
                 ),
               ].sort((a, b) => a.position - b.position);
-              if (originals.length > 16384) return yield* fail('corrupt');
               for (const original of originals) {
                 const record = original.record,
                   position = original.position;
-                if (
-                  !(record instanceof Uint8Array) ||
-                  record.length > 8192 ||
-                  (bytes += record.length) > 32 * 1024 * 1024
-                )
+                if (!(record instanceof Uint8Array) || record.length > 8192)
                   return yield* fail('corrupt');
                 const row = { position, record: new Uint8Array(record) };
                 if (
@@ -1241,13 +1285,9 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       ),
     managementState: (id) => run(withSession(id, (session) => session.managementState())),
     updateKeys: (id) =>
-      run(withSession(id, (session) => session.updateKeys())).then(() => {
-        // The publication already staged every recipient's envelope. Mailbox
-        // reconciliation is owned by the existing session and may finish later.
-        void run(withSession(id, (session) => installKeys(session, 'distribute'))).catch(
-          (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
-        );
-      }),
+      run(withSession(id, (session) => Effect.as(session.updateKeys(), session))).then(
+        distributeRotation
+      ),
     revokeDevice: (id, key, confirmation) =>
       run(
         withSession(
@@ -1273,14 +1313,11 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           Effect.gen(function* () {
             if (!/^[0-9a-f]{64}$/.test(key)) return yield* fail('invalid-input');
             yield* session.revokeDeviceAndRotate(key);
-            return undefined;
+            return session;
           })
         )
-      ).then(() => {
-        void run(withSession(id, (session) => installKeys(session, 'distribute'))).catch(
-          (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
-        );
-      }),
+      ).then(distributeRotation),
+    ownerRemovalRotatesKey: true,
     removeMember: (id, membership) =>
       run(
         withSession(id, (session) =>
@@ -1301,10 +1338,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             const result = yield* session.removeMember(membershipId);
             yield* session.acknowledgeRotation(result);
             if (result.outcome !== 'Committed') return yield* fail('conflict');
-            return undefined;
+            return session;
           })
         )
-      ),
+      ).then(distributeRotation),
     setMemberRole: (id, membership, role) =>
       run(
         withSession(id, (session) =>
@@ -1350,6 +1387,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     ...joinRuntime,
     ...(host.capabilities.rpc
       ? ({
+          privateRole: (id, session) => run(withSession(id, (s) => s.privateRole(session))),
+          privateDirectory: (id) => run(withSession(id, (s) => s.privateDirectory())),
+          privateSharing: (id, session) => run(withSession(id, (s) => s.privateSharing(session))),
+          setPrivateSharing: (id, session, expected, audience) =>
+            run(withSession(id, (s) => s.setPrivateSharing(session, expected, audience))),
+          preparePrivateConversation: (id, machine) =>
+            run(withSession(id, (session) => session.preparePrivateConversation(machine))),
           prepareDispatch: (id, target, input) =>
             run(withSession(id, (session) => session.prepareDispatch(target, input))),
           acceptDispatchResponse: (id, target, input, frame) =>
@@ -1360,6 +1404,11 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             run(withSession(id, (session) => session.acceptFeatureResponse(input, frame))),
         } satisfies Pick<
           E2eeWorkspaceRuntime,
+          | 'privateRole'
+          | 'privateDirectory'
+          | 'privateSharing'
+          | 'setPrivateSharing'
+          | 'preparePrivateConversation'
           | 'prepareDispatch'
           | 'acceptDispatchResponse'
           | 'prepareFeatureRpc'

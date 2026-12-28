@@ -1,0 +1,60 @@
+---
+title: Files & Image Attachments
+description: Attach arbitrary files and images to Lody conversations with the unified Add attachment picker, drag-and-drop, clipboard paste, or Slash Hub, and receive agent-generated images and files directly in chat.
+---
+
+# Files & Image Attachments
+
+## Attach files or images
+
+Lody uses a single unified attachment flow — no separate upload menus for images vs. documents:
+
+- **Composer `+` menu:** Click `+` in the composer and choose **Add attachment** to pick one or more files or images.
+- **Drag and drop:** Drag files or images from your computer straight onto the session window.
+- **Clipboard paste:** Press `Cmd/Ctrl+V` in the composer to paste screenshots or copied files.
+- **Slash Command Hub:** Type `/` and trigger **Attach** without leaving the keyboard (see [Slash Command Hub](/docs/slash-commands)).
+- **Inline draft mentions:** Once files or images are attached to your draft, reference them inline with [`@` mentions](/docs/mention) so the agent knows exactly which note refers to which attachment.
+
+<ImageInputPreview locale="en" />
+
+## Files vs. Images vs. `@` Repo Files
+
+| Kind | Limits | How the agent receives it | Best for |
+| --- | --- | --- | --- |
+| **File attachments** | Up to **8 files** per message, **100 MiB** each; any file type | Materialized under `.lody/attachments/` in the session workspace before the turn starts; relay-stored files are retained for **90 days** | Logs, PDFs, CSVs, archives, design specs, or images larger than 5 MiB |
+| **Image attachments** | Up to **8 images** per message, **5 MiB** per image (larger images automatically fall back to a regular file attachment) | Passed directly as visual prompt context to vision-capable models | Screenshots, UI bug captures, diagrams, and design mocks |
+| **`@` Repo files** | No upload needed | Referenced by live workspace path via [`@` Mentions](/docs/mention) | Source files already inside your local project or repository |
+
+<Callout type="warn" title="Vision support depends on the active model">
+Direct image input requires a model with vision capability. If an image exceeds 5 MiB, Lody automatically attaches it as a regular file under `.lody/attachments/` so the agent can still inspect it with tools.
+</Callout>
+
+### Previewing and downloading attachments
+
+- **Text & Markdown files** open in an inline preview dialog where you can toggle rendered Markdown vs. raw source, copy text, or download the original file.
+- **Other file types** download directly on desktop and web, or open the native system share sheet on iOS and Android.
+- **Availability:** The owning machine must be able to fetch attached files before the agent reads them. If one upload fails, retry or remove it; other completed attachments can still be sent.
+
+## Agent-returned images & files
+
+Agents can also send visual outputs and artifacts straight back into the conversation — either via Lody's built-in `lody_upload` MCP tool or native ACP image/file output blocks (such as screenshots from a headless browser or Codex image generation).
+
+<ImageOutputPreview locale="en" />
+
+- Up to **8 images** can be returned inline per message.
+- Click any returned image to **zoom** in full view or **download** it.
+- Non-image outputs appear as downloadable attachment cards right inside the assistant reply, making it easy to review results from desktop, web, or [mobile](/docs/mobile).
+
+## Next
+
+<Cards>
+  <Card href="/docs/file-list" title="Files & Live Editor">
+    Browse the worktree, preview PDF/Office/CSV/SVG files, and send document selections to chat.
+  </Card>
+  <Card href="/docs/preview" title="Browser & Simulator Preview">
+    Preview web apps and mobile simulators live and attach screenshots directly to chat.
+  </Card>
+  <Card href="/docs/genui" title="GenUI & Visual Outputs">
+    Ask agents for interactive charts, timelines, wireframes, and Mermaid diagrams inline.
+  </Card>
+</Cards>

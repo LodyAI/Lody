@@ -190,8 +190,8 @@ impl MachineMonitorPlane {
     }
 
     async fn sample_and_publish(&self, workspace_id: &str) {
-        let sampler = Arc::clone(&self.sampler);
-        if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || sampler.sample()).await
+        let (sampler, ws) = (Arc::clone(&self.sampler), workspace_id.to_string());
+        if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || sampler.sample(&ws)).await
             && let Ok(val) = serde_json::to_value(&snapshot)
         {
             let key = get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);

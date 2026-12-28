@@ -65,6 +65,8 @@ type Session = {
 };
 
 const POLL_MS = 3000;
+/** Escape an unanswered offer-creation spinner so the user can retry. */
+const CREATING_TIMEOUT_MS = 15_000;
 /** A phone withdraws its own request just before the one under this code arrives. */
 const UNEXPECTED_MS = 30_000;
 
@@ -150,6 +152,17 @@ function useAddPhone({
     return retire;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, runtime]);
+
+  useEffect(() => {
+    if (!open || phase.kind !== 'creating') return undefined;
+    const timer = setTimeout(() => {
+      if (current.current?.live && !current.current.offer) {
+        end('e2ee.accountPair.error.unavailable');
+      }
+    }, CREATING_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, phase.kind]);
 
   // While asking, keep reading: a phone that cancelled must not be allowed afterwards.
   const reading = phase.kind === 'showing' || (phase.kind === 'confirm' && !busy && !refused);
@@ -482,8 +495,13 @@ function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
             {t(error)}
           </p>
         )}
-        {phase.kind !== 'creating' && phase.kind !== 'showing' && (
+        {phase.kind !== 'showing' && (
           <Dialog.Footer>
+            {phase.kind === 'creating' && (
+              <Button variant="secondary" data-testid="e2ee-add-phone-cancel" onClick={close}>
+                {t('common.cancel')}
+              </Button>
+            )}
             {phase.kind === 'confirm' && (
               <>
                 <Button

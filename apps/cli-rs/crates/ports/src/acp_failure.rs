@@ -169,7 +169,12 @@ pub enum AcpFailure {
     RuntimeMissing(MissingRuntime),
 
     #[error("failed to spawn ACP process '{command}': {detail}")]
-    ProcessSpawn { command: String, detail: String },
+    ProcessSpawn {
+        command: String,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        os_errno: Option<i32>,
+    },
 
     #[error("ACP process crashed during {phase} (exit={exit:?}): {stderr_tail}")]
     ProcessCrashed {
@@ -297,6 +302,83 @@ impl AcpFailure {
             message,
             data,
         }
+    }
+
+    pub fn is_codex_refresh_contention(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentRpc {
+                data: Some(val),
+                ..
+            } if val.get("kind").and_then(Value::as_str) == Some("codex_refresh_contention")
+        )
+    }
+
+    /// True when an agent rejected initial session model/config during
+    /// establishment so the client may retry once without initial config to
+    /// fall back to the agent default. Never matches auth, verification,
+    /// billing, quota, or non-RPC failures.
+    pub fn is_initial_session_config_rejection(&self) -> bool {
+        let Self::AgentRpc {
+            code,
+            message,
+            data,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *code == -32000 {
+            return false;
+        }
+        if let Some(err_code) = data
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            && (matches!(
+                err_code.as_str(),
+                "billing_exhausted" | "quota_exhausted" | "git_executable_not_found"
+            ) || err_code.ends_with("_verification_required"))
+        {
+            return false;
+        }
+        if *code == -32602 {
+            return true;
+        }
+        let matches_model_rejection = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            let mentions_model = lower
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .any(|tok| tok == "model");
+            mentions_model
+                && [
+                    "invalid",
+                    "unsupported",
+                    "unknown",
+                    "unavailable",
+                    "not found",
+                    "not offered",
+                    "retired",
+                    "deprecated",
+                    "does not exist",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle))
+        };
+        if matches_model_rejection(message) {
+            return true;
+        }
+        data.as_ref().is_some_and(|d| {
+            [
+                d.as_str(),
+                d.get("details").and_then(Value::as_str),
+                d.get("message").and_then(Value::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            .any(matches_model_rejection)
+        })
     }
 
     pub fn port_kind(&self) -> PortErrorKind {
@@ -482,6 +564,84 @@ mod tests {
         assert_eq!(
             attached.acp_failure().map(AcpFailure::user_action),
             Some(AcpUserAction::StartNewSession)
+        );
+    }
+
+    #[test]
+    fn initial_session_config_rejection_classifies_only_model_or_invalid_params_errors() {
+        let rpc = |code, message: &str, data: Option<serde_json::Value>| AcpFailure::AgentRpc {
+            method: "session/new".to_string(),
+            code,
+            message: message.to_string(),
+            data,
+        };
+        assert!(rpc(-32602, "Invalid params", None).is_initial_session_config_rejection());
+        assert!(
+            rpc(
+                -32603,
+                "Internal error",
+                Some(serde_json::json!({ "details": "Unsupported model: retired-model" })),
+            )
+            .is_initial_session_config_rejection()
+        );
+        assert!(
+            rpc(
+                -32603,
+                "Internal error",
+                Some(serde_json::json!({ "message": "model not found" })),
+            )
+            .is_initial_session_config_rejection()
+        );
+        assert!(
+            rpc(
+                -32603,
+                "Internal error",
+                Some(serde_json::json!("unknown model")),
+            )
+            .is_initial_session_config_rejection()
+        );
+        assert!(!rpc(-32603, "Internal error", None).is_initial_session_config_rejection());
+        assert!(!rpc(-32603, "Cannot remodel layout", None).is_initial_session_config_rejection());
+        assert!(
+            !rpc(-32000, "Authentication required", None).is_initial_session_config_rejection()
+        );
+        assert!(
+            !rpc(
+                -32603,
+                "Unsupported model",
+                Some(serde_json::json!({ "code": "account_verification_required" })),
+            )
+            .is_initial_session_config_rejection()
+        );
+        assert!(
+            !rpc(
+                -32603,
+                "Model quota unavailable",
+                Some(serde_json::json!({ "code": "quota_exhausted" })),
+            )
+            .is_initial_session_config_rejection()
+        );
+        assert!(
+            !rpc(
+                -32603,
+                "Model billing unavailable",
+                Some(serde_json::json!({ "code": "billing_exhausted" })),
+            )
+            .is_initial_session_config_rejection()
+        );
+        assert!(
+            !AcpFailure::AuthRequired {
+                method_hint: None,
+                detail: "login".to_string(),
+            }
+            .is_initial_session_config_rejection()
+        );
+        assert!(
+            !AcpFailure::Timeout {
+                operation: "session/new".to_string(),
+                timeout_ms: 1000,
+            }
+            .is_initial_session_config_rejection()
         );
     }
 }

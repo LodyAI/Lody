@@ -95,8 +95,13 @@ const styles = stylex.create({
   // `direction: rtl` keeps the file name visible when the path truncates;
   // this keeps the characters themselves in reading order.
   pathText: { direction: 'ltr', unicodeBidi: 'plaintext' },
-  lineNo: { flexShrink: 0, fontFamily: MONO, color: colors.tertiaryLabel },
-  count: { flexShrink: 0 },
+  lineNo: {
+    flexShrink: 0,
+    fontFamily: MONO,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.tertiaryLabel,
+  },
+  count: { flexShrink: 0, fontVariantNumeric: 'tabular-nums' },
   // The preview takes only what the path leaves, so the file name survives.
   preview: {
     flexGrow: 1,
@@ -164,7 +169,12 @@ const styles = stylex.create({
     fontWeight: 500,
     lineHeight: '20px',
   },
-  commentTime: { flexShrink: 0, fontSize: '0.8em', color: colors.tertiaryLabel },
+  commentTime: {
+    flexShrink: 0,
+    fontSize: '0.8em',
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.tertiaryLabel,
+  },
   commentLink: {
     display: 'inline-flex',
     alignSelf: 'center',

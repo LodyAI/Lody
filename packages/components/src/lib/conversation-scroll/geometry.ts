@@ -61,12 +61,11 @@ export class Geometry {
     const estimates = rows.map((row) => row.estimate);
     const keysChanged = this.layout.$setKeys(keys);
     let estimatesChanged = false;
-    if (!keysChanged) {
-      for (let index = 0; index < estimates.length; index += 1) {
-        if (estimates[index] !== this.estimates[index] && !this.hasCachedSize(index)) {
-          estimatesChanged = true;
-          break;
-        }
+    // A changed estimate can also precede a newly appended key.
+    for (let index = 0; index < Math.min(estimates.length, this.estimates.length); index += 1) {
+      if (estimates[index] !== this.estimates[index] && !this.hasCachedSize(index)) {
+        estimatesChanged = true;
+        break;
       }
     }
     this.keys = keys;

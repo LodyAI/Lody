@@ -1528,13 +1528,19 @@ describe('Today to-dos and the selection bar', () => {
     expect(ctx.bar()).not.toBeNull();
     await ctx.click(ctx.barButton('Turn into to-do'));
     expect(ctx.rows()[0]).toEqual(['write the spec', 'todo']);
+    expect(ctx.row(0).querySelector('[data-today-bullet]')).toBeNull();
     expect(ctx.row(0).querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe(
       'false'
     );
     await ctx.click(ctx.barButton('Mark as done'));
+    expect(ctx.row(0).querySelector('[data-today-bullet]')).toBeNull();
+    expect(ctx.row(0).querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe(
+      'true'
+    );
     await ctx.click(ctx.barButton('Back to plain text'));
     expect(ctx.rows()[0]).toEqual(['write the spec', undefined]);
     expect(ctx.row(0).querySelector('[role="checkbox"]')).toBeNull();
+    expect(ctx.row(0).querySelector('[data-today-bullet]')).not.toBeNull();
     await ctx.click(ctx.barButton('Convert to task'));
     expect(ctx.converted).toEqual([ctx.store.getSnapshot().visible[0]!.id]);
     await ctx.click(ctx.barButton('Delete'));
@@ -1591,6 +1597,75 @@ describe('Today to-dos and the selection bar', () => {
     ctx.done();
   });
 
+  it('replaces the bullet with a single checkbox on desktop to-dos while keeping selection-bar anchoring, context menu, and drag-to-reorder', async () => {
+    const ctx = await render('- [ ] first task\nplain note');
+    const [firstId, secondId] = ctx.store.getSnapshot().visible.map((node) => node.id);
+    const todoRow = ctx.row(0);
+    const plainRow = ctx.row(1);
+    const checkbox = todoRow.querySelector<HTMLElement>('[role="checkbox"]')!;
+    expect(todoRow.querySelector('[data-today-bullet]')).toBeNull();
+    expect(checkbox).not.toBeNull();
+    expect(plainRow.querySelector('[data-today-bullet]')).not.toBeNull();
+    expect(plainRow.querySelector('[role="checkbox"]')).toBeNull();
+
+    // Selection bar anchors to the checkbox rather than falling back to the outer row edge.
+    ctx.surface.getBoundingClientRect = () => new DOMRect(0, 0, 500, 400);
+    todoRow.getBoundingClientRect = () => new DOMRect(40, 100, 400, 28);
+    plainRow.getBoundingClientRect = () => new DOMRect(40, 128, 400, 28);
+    checkbox.getBoundingClientRect = () => new DOMRect(52, 100, 16, 28);
+    await act(async () => ctx.controller.selectBlocks(ctx.store, [firstId!]));
+    expect(ctx.bar()?.style.left).toBe('52px');
+
+    // Right-clicking the checkbox opens the node menu at the pointer coordinates.
+    const menus: Array<[string, unknown]> = [];
+    ctx.controller.onNodeMenu = (_store, nodeId, anchor) => menus.push([nodeId, anchor]);
+    await act(async () => {
+      checkbox.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          cancelable: true,
+          clientX: 60,
+          clientY: 112,
+        })
+      );
+    });
+    expect(menus).toEqual([[firstId!, { x: 60, y: 112 }]]);
+
+    // A non-drag pointer click on the checkbox toggles done without zooming or block-selecting.
+    const zoomed: string[] = [];
+    ctx.controller.onZoom = (_store, nodeId) => zoomed.push(nodeId);
+    await act(async () => ctx.controller.clearBlockSelection());
+    await act(async () => {
+      checkbox.dispatchEvent(pointer('pointerdown', { clientX: 56, clientY: 112, buttons: 1 }));
+      window.dispatchEvent(pointer('pointerup', { clientX: 56, clientY: 112, buttons: 0 }));
+      checkbox.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(ctx.store.outline.getNode(firstId!)?.todo).toBe('done');
+    expect(zoomed).toEqual([]);
+    expect(ctx.controller.getBlockSelection()).toBeNull();
+    await ctx.click(checkbox);
+    expect(ctx.store.outline.getNode(firstId!)?.todo).toBe('todo');
+
+    // Dragging the checkbox past the threshold reorders the to-do without toggling its checked state.
+    const day = ctx.surface.querySelector<HTMLElement>('[data-today-date]')!;
+    day.getBoundingClientRect = () => new DOMRect(0, 80, 500, 200);
+    const prevElementsFromPoint = document.elementsFromPoint;
+    document.elementsFromPoint = () => [plainRow, day];
+    try {
+      await act(async () => {
+        checkbox.dispatchEvent(pointer('pointerdown', { clientX: 56, clientY: 112, buttons: 1 }));
+        window.dispatchEvent(pointer('pointermove', { clientX: 56, clientY: 150, buttons: 1 }));
+        window.dispatchEvent(pointer('pointerup', { clientX: 56, clientY: 150, buttons: 0 }));
+        checkbox.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+    } finally {
+      document.elementsFromPoint = prevElementsFromPoint;
+    }
+    expect(ctx.store.getSnapshot().visible.map((node) => node.id)).toEqual([secondId, firstId]);
+    expect(ctx.store.outline.getNode(firstId!)?.todo).toBe('todo');
+    ctx.done();
+  });
+
   it('Mod+Enter while editing cycles the node, which stays in editing', async () => {
     const ctx = await render('abc');
     const id = ctx.store.getSnapshot().visible[0]!.id;
@@ -1613,6 +1688,42 @@ describe('Today to-dos and the selection bar', () => {
     expect(ctx.controller.isActive(ctx.store, id)).toBe(true);
     await press();
     expect(ctx.rows()).toEqual([['abc', undefined]]);
+    ctx.done();
+  });
+
+  it('Backspace at the start of a to-do or done node makes it plain text before merging', async () => {
+    const ctx = await render('a\n- [x] b\n- [ ] c');
+    const [, done, todo] = ctx.store.getSnapshot().visible.map((node) => node.id);
+    const backspace = async (id: string) => {
+      await act(async () => ctx.controller.activate(ctx.store, id, 0));
+      await act(async () => {
+        const editable = ctx.surface.querySelector<HTMLElement>('[contenteditable]')!;
+        window.getSelection()?.removeAllRanges();
+        editable.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true })
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+    await backspace(done!);
+    expect(ctx.rows()).toEqual([
+      ['a', undefined],
+      ['b', undefined],
+      ['c', 'todo'],
+    ]);
+    expect(ctx.controller.isActive(ctx.store, done!)).toBe(true);
+    await backspace(todo!);
+    expect(ctx.rows()).toEqual([
+      ['a', undefined],
+      ['b', undefined],
+      ['c', undefined],
+    ]);
+    await backspace(todo!);
+    expect(ctx.rows()).toEqual([
+      ['a', undefined],
+      ['bc', undefined],
+    ]);
     ctx.done();
   });
 });
@@ -1745,6 +1856,18 @@ describe('Today focus view', () => {
     expect(ctx.store.outline.getNode(ctx.id('b'))).toBeDefined();
     await block('ArrowLeft', { altKey: true });
     expect(ctx.events).toEqual(['out']);
+    ctx.done();
+  });
+
+  it('keeps an interactive checkbox (without a bullet) on a zoomed desktop to-do title', async () => {
+    const ctx = await zoomed('- [ ] launch checklist\n  subtask', 'launch checklist');
+    const titleRow = ctx.surface.querySelectorAll<HTMLElement>('[data-today-node]')[0]!;
+    const checkbox = titleRow.querySelector<HTMLElement>('[role="checkbox"]')!;
+    expect(titleRow.querySelector('[data-today-bullet]')).toBeNull();
+    expect(checkbox.getAttribute('aria-checked')).toBe('false');
+    await act(async () => checkbox.click());
+    expect(ctx.store.outline.getNode(ctx.id('launch checklist'))?.todo).toBe('done');
+    expect(checkbox.getAttribute('aria-checked')).toBe('true');
     ctx.done();
   });
 
@@ -1935,6 +2058,45 @@ describe('Today block selection on the surface', () => {
     ctx.surface.remove();
   });
 
+  it('a read-only page keeps block selection and copy but Delete, Cut, Paste and moves write nothing', async () => {
+    const ctx = await setup();
+    ctx.controller.readOnly = true;
+    ctx.controller.selectBlocks(ctx.store, ctx.ids);
+    expect(ctx.controller.getBlockSelection()?.ids).toEqual(ctx.ids);
+    const before = JSON.stringify(ctx.store.outline.getAllNodes());
+
+    ctx.press('Backspace');
+    ctx.press('Delete');
+    ctx.press('Tab');
+    ctx.press('Tab', { shiftKey: true });
+    ctx.press('ArrowUp', { altKey: true, shiftKey: true });
+
+    const written: Record<string, string> = {};
+    const clipboard = (type: 'cut' | 'paste') => {
+      const event = new Event(type, { cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(event, 'clipboardData', {
+        value: {
+          getData: (t: string) => (t === 'text/plain' ? 'pasted line' : ''),
+          setData: (t: string, value: string) => void (written[t] = value),
+          types: ['text/plain'],
+          files: [],
+          items: [],
+        },
+      });
+      return event;
+    };
+    expect(ctx.controller.onBlockClipboard(clipboard('cut'), true)).toBe(true);
+    expect(written['text/plain']).toContain('a');
+    ctx.controller.onBlockPaste(clipboard('paste'));
+    ctx.controller.deleteSelection();
+
+    expect(JSON.stringify(ctx.store.outline.getAllNodes())).toBe(before);
+    expect(ctx.texts()).toEqual(['a', 'b']);
+    expect(ctx.controller.getBlockSelection()?.ids).toEqual(ctx.ids);
+    ctx.controller.dispose();
+    ctx.surface.remove();
+  });
+
   it('clears the selection in the window that owns the outline', async () => {
     const ctx = await setup();
     const frame = document.createElement('iframe');
@@ -2099,6 +2261,150 @@ describe('Today block selection on the surface', () => {
     ctx.surface.remove();
   });
 
+  it('aligns the drop handle on an empty day, in blank space below it, and on a zoomed empty node', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+    const date = '2026-11-20' as never;
+    const rect = (left: number, top: number, right: number, bottom: number) =>
+      ({
+        left,
+        top,
+        right,
+        bottom,
+        width: right - left,
+        height: bottom - top,
+        x: left,
+        y: top,
+      }) as DOMRect;
+    const store = createTodayPageStore({
+      docId: 'today-u1-2026-11-20',
+      doc: new LoroDoc(),
+      registered: true,
+      join: async () => ({ room: { unsubscribe: () => {} }, synced: Promise.resolve() }),
+      register: async () => {},
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+    });
+    const cache = {
+      peek: () => store,
+      acquire: async () => store,
+      releaseRef: () => {},
+    } as unknown as TodayPageStoreCache;
+    const controller = new TodayEditorController(cache);
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const renderSurface = (
+      zoomRoot: ReturnType<typeof store.getSnapshot>['visible'][number]['id'] | null = null
+    ) =>
+      act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(
+              TodayEditorContext.Provider,
+              { value: controller },
+              createElement(TodayOutlineSurface, {
+                controller,
+                children: createElement(TodayDaySection, {
+                  cache,
+                  userId: 'u1',
+                  date,
+                  today: date,
+                  isTop: true,
+                  zoomRoot,
+                  onEmptyChange: () => {},
+                }),
+              })
+            ),
+            createTestI18n()
+          )
+        )
+      );
+    const elementsFromPoint = document.elementsFromPoint;
+    try {
+      await renderSurface();
+      const scroller = container.querySelector<HTMLElement>('[data-today-scroller]')!;
+      const section = container.querySelector<HTMLElement>('[data-today-date]')!;
+      const placeholder = container.querySelector<HTMLElement>('[data-today-empty-row]')!;
+      expect(placeholder).not.toBeNull();
+      expect(placeholder.hasAttribute('data-today-node')).toBe(false);
+      scroller.getBoundingClientRect = () => rect(400, 44, 1200, 800);
+      section.getBoundingClientRect = () => rect(440, 56, 1160, 140);
+      placeholder.getBoundingClientRect = () => rect(440 - 17, 92, 1160, 120);
+
+      // Over the empty day itself.
+      document.elementsFromPoint = () => [placeholder, section, scroller];
+      await act(async () => void controller.hoverExternal(500, 100));
+      expect(controller.getDropIndicator()).toEqual({
+        kind: 'line',
+        top: 92,
+        left: 443,
+        width: 717,
+        parentId: null,
+        depth: 0,
+      });
+      const line = [...scroller.querySelectorAll<HTMLElement>('div')].find(
+        (el) => el.style.top === '91px' && el.style.left === '443px'
+      );
+      expect(line).toBeDefined();
+      expect(line!.style.width).toBe('717px');
+
+      // Blank canvas below the last day inside the scroller snaps to the same line.
+      document.elementsFromPoint = () => [scroller];
+      await act(async () => void controller.hoverExternal(500, 400));
+      expect(controller.getDropIndicator()).toEqual({
+        kind: 'line',
+        top: 92,
+        left: 443,
+        width: 717,
+        parentId: null,
+        depth: 0,
+      });
+
+      // Dropping outside the scroller does nothing.
+      document.elementsFromPoint = () => [document.body];
+      await act(async () => void controller.hoverExternal(100, 400));
+      expect(controller.getDropIndicator()).toBeNull();
+
+      // Dropping in the blank area below the empty day inserts the session mention.
+      document.elementsFromPoint = () => [scroller];
+      await act(async () => controller.dropExternal('s1', 500, 400));
+      expect(store.getSnapshot().visible.map((node) => node.mentions[0]?.id)).toEqual(['s1']);
+
+      // Zoomed node with no children aligns with [data-today-add-child] and inserts a child.
+      const zoomRoot = store.getSnapshot().visible[0]!.id;
+      controller.setFocus({ date, rootId: zoomRoot });
+      await renderSurface(zoomRoot);
+      const zoomedSection = container.querySelector<HTMLElement>('[data-today-date]')!;
+      const addChild = container.querySelector<HTMLElement>('[data-today-add-child]')!;
+      expect(addChild).not.toBeNull();
+      zoomedSection.getBoundingClientRect = () => rect(440, 56, 1160, 140);
+      addChild.getBoundingClientRect = () => rect(440 - 17, 92, 1160, 120);
+      document.elementsFromPoint = () => [addChild, zoomedSection, scroller];
+      await act(async () => void controller.hoverExternal(500, 100));
+      expect(controller.getDropIndicator()).toEqual({
+        kind: 'line',
+        top: 92,
+        left: 443,
+        width: 717,
+        parentId: null,
+        depth: 0,
+      });
+      await act(async () => controller.dropExternal('s2', 500, 100));
+      const children = store.outline.childIds(zoomRoot);
+      expect(children).toHaveLength(1);
+      expect(store.outline.getNode(children[0]!)?.mentions[0]?.id).toBe('s2');
+    } finally {
+      document.elementsFromPoint = elementsFromPoint;
+      clearSessionMentionDrag();
+      act(() => root.unmount());
+      controller.dispose();
+      store.dispose();
+      container.remove();
+    }
+  });
+
   it('a page pinned and released before its acquire lands is not left held', async () => {
     const ctx = await setup();
     ctx.controller.selectBlocks(ctx.store, [ctx.ids[0]!]);
@@ -2221,6 +2527,40 @@ describe('Today moves between days', () => {
     return { cache, controller, yesterday, today, id, render, mod, press, pointer, drag, done };
   }
 
+  it('a read-only page moves nothing: selection moves, Move to Today, drags and menu to-dos are no-ops', async () => {
+    const ctx = await setup();
+    const before = { yesterday: ctx.render(ctx.yesterday), today: ctx.render(ctx.today) };
+    const todos = () => ctx.yesterday.outline.getAllNodes().map((node) => node.todo ?? null);
+    const todosBefore = todos();
+    ctx.controller.readOnly = true;
+    const wish = ctx.id(ctx.yesterday, 'wish');
+    ctx.controller.selectBlocks(ctx.yesterday, [wish]);
+
+    for (const type of ['indent', 'outdent', 'move-up', 'move-down'] as const) {
+      ctx.controller.runSelectionMove(type);
+    }
+    expect(ctx.controller.canMoveToToday(ctx.yesterday)).toBe(false);
+    expect(await ctx.controller.moveToToday(ctx.yesterday, [wish])).toEqual([]);
+    expect(await ctx.controller.moveSelectionToToday()).toEqual([]);
+    ctx.drag('wish', [
+      [450, 150],
+      [450, 10],
+    ]);
+    ctx.pointer('pointerup', 450, 10);
+    ctx.controller.cycleNodeTodo(ctx.yesterday, wish);
+    ctx.controller.cycleSelectionTodo();
+
+    expect(ctx.render(ctx.yesterday)).toBe(before.yesterday);
+    expect(ctx.render(ctx.today)).toBe(before.today);
+    expect(todos()).toEqual(todosBefore);
+
+    // Writable again, the same menu toggle writes the to-do.
+    ctx.controller.readOnly = false;
+    ctx.controller.cycleNodeTodo(ctx.yesterday, wish);
+    expect(ctx.yesterday.outline.getNode(wish)?.todo).toBe('todo');
+    ctx.done();
+  });
+
   it('drags a node with its children into another day, and one undo puts both days back', async () => {
     const ctx = await setup();
     ctx.drag('wish', [
@@ -2258,6 +2598,69 @@ describe('Today moves between days', () => {
     ctx.pointer('pointerup', 450, 70);
     expect(ctx.render(ctx.yesterday)).toBe('keep\nwish\n  detail');
     expect(ctx.render(ctx.today)).toBe('first');
+    ctx.done();
+  });
+
+  it('keeps the drop line at the row top when dragging the only node in a day', async () => {
+    const ctx = await setup();
+    ctx.today.outline.getAllNodes().forEach((node) => ctx.today.outline.deleteNodes([node.id]));
+    const first = ctx.today.outline.insertFirst('only');
+    const day = document.querySelector<HTMLElement>('[data-today-date="2026-11-20"]')!;
+    day.innerHTML = '';
+    day.getBoundingClientRect = () => rect(440, 100, 1160, 132);
+    const row = document.createElement('div');
+    row.dataset.todayNode = first!.nodeId;
+    row.getBoundingClientRect = () => rect(423, 100, 1160, 128);
+    const bullet = document.createElement('span');
+    row.append(bullet);
+    day.append(row);
+    // Keep yesterday away from the pointer so the drag stays over today.
+    const yesterdayDay = document.querySelector<HTMLElement>('[data-today-date="2026-11-19"]')!;
+    yesterdayDay.getBoundingClientRect = () => rect(440, 200, 1160, 300);
+
+    ctx.controller.beginNodeDrag(ctx.today, first!.nodeId, bullet, {
+      clientX: 443,
+      clientY: 114,
+    });
+    ctx.pointer('pointermove', 443, 122);
+    expect(ctx.controller.getDropIndicator()).toEqual({
+      kind: 'line',
+      top: 100,
+      left: 443,
+      width: 717,
+      parentId: null,
+      depth: 0,
+    });
+    ctx.pointer('pointerup', 443, 122);
+    ctx.done();
+  });
+
+  it('aligns the drop handle when dragging a node from another day into an empty day', async () => {
+    const ctx = await setup();
+    ctx.today.outline.getAllNodes().forEach((node) => ctx.today.outline.deleteNodes([node.id]));
+    const todayDay = document.querySelector<HTMLElement>('[data-today-date="2026-11-20"]')!;
+    todayDay.innerHTML = '';
+    todayDay.getBoundingClientRect = () => rect(440, 0, 1160, 84);
+    const placeholder = document.createElement('div');
+    placeholder.setAttribute('data-today-empty-row', '');
+    placeholder.getBoundingClientRect = () => rect(423, 36, 1160, 64);
+    todayDay.append(placeholder);
+
+    ctx.drag('wish', [
+      [450, 120],
+      [450, 50],
+    ]);
+    expect(ctx.controller.getDropIndicator()).toEqual({
+      kind: 'line',
+      top: 36,
+      left: 443,
+      width: 717,
+      parentId: null,
+      depth: 0,
+    });
+    ctx.pointer('pointerup', 450, 50);
+    expect(ctx.render(ctx.yesterday)).toBe('keep');
+    expect(ctx.render(ctx.today)).toBe('wish\n  detail');
     ctx.done();
   });
 
@@ -2641,6 +3044,19 @@ describe('Today mobile surface', () => {
     return { store, controller, host, events, done };
   }
 
+  it('a read-only page has no empty-area tap that appends a node', async () => {
+    const ctx = await renderMobile('first');
+    const zone = () => ctx.host.querySelector<HTMLElement>('[data-today-mobile-append]');
+    expect(zone()).not.toBeNull();
+    await act(async () => {
+      ctx.controller.readOnly = true;
+    });
+    const before = ctx.store.outline.getAllNodes().length;
+    zone()?.click();
+    expect(ctx.store.outline.getAllNodes()).toHaveLength(before);
+    ctx.done();
+  });
+
   it('a node selected for its menu leaves the page as it is; only multi-select puts every row in select mode', async () => {
     const ctx = await renderMobile('first\nsecond\nthird');
     const id = (text: string) => ctx.store.outline.getAllNodes().find((n) => n.text === text)!.id;
@@ -2665,7 +3081,7 @@ describe('Today mobile surface', () => {
     ctx.done();
   });
 
-  it('gives every row a tree slot (• leaf Focus, ▸/▾ parent fold) and to-dos a separate checkbox', async () => {
+  it('gives plain rows a bullet, parents a fold toggle, and leaf to-dos a single checkbox without a duplicate bullet', async () => {
     const ctx = await renderMobile(
       '- [ ] parent task\n  child one\n  child two\n- [ ] leaf task\nplain item'
     );
@@ -2678,7 +3094,7 @@ describe('Today mobile surface', () => {
     );
     expect(parent.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
     const leafTodo = rows()[3]!;
-    expect(leafTodo.querySelector('[data-today-bullet]')).not.toBeNull();
+    expect(leafTodo.querySelector('[data-today-bullet]')).toBeNull();
     expect(leafTodo.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
     expect(leafTodo.querySelector('[data-today-mobile-fold]')).toBeNull();
     const plain = rows()[4]!;
@@ -2701,10 +3117,17 @@ describe('Today mobile surface', () => {
     ).toBe('false');
     expect(ctx.events).toEqual([]);
 
-    await act(async () => rows()[1]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
+    await act(async () => rows()[1]!.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+    expect(ctx.store.getSnapshot().visible[1]?.todo).toBe('done');
     await act(async () => rows()[2]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
     const visible = ctx.store.getSnapshot().visible;
-    expect(ctx.events).toEqual([`zoom:${visible[1]!.id}`, `zoom:${visible[2]!.id}`]);
+    expect(ctx.events).toEqual([`zoom:${visible[2]!.id}`]);
+
+    // Multi-select keeps both the select circle and the to-do checkbox on leaf to-dos.
+    await act(async () => ctx.controller.beginMultiSelect(ctx.store, [visible[1]!.id]));
+    const selectedLeafTodo = rows()[1]!;
+    expect(selectedLeafTodo.querySelector('[data-today-mobile-select]')).not.toBeNull();
+    expect(selectedLeafTodo.querySelector('[role="checkbox"]')).not.toBeNull();
     ctx.done();
   });
 
@@ -2895,7 +3318,19 @@ describe('Today links and embeds', () => {
   function captureOpened() {
     const opened: string[] = [];
     const original = window.open;
-    window.open = ((url?: string | URL) => {
+    window.open = ((url?: string | URL, _target?: string, features?: string) => {
+      if (features?.includes('noopener') || features?.includes('noreferrer')) return null;
+      if (url === '' || url === 'about:blank') {
+        return {
+          opener: window as Window | null,
+          document: document.implementation.createHTMLDocument(''),
+          location: {
+            replace: (next: string) => {
+              opened.push(next);
+            },
+          },
+        } as unknown as Window;
+      }
       opened.push(String(url));
       return null;
     }) as typeof window.open;
@@ -3530,6 +3965,47 @@ describe('Today code blocks and node links in the editor', () => {
     ctx.done();
   });
 
+  it('a read-only controller writes no table, code language, block kind or image change', async () => {
+    const { parseTodayPaste } = await import('@lody/shared');
+    const ctx = await mount('x');
+    ctx.store.outline.paste(
+      { kind: 'page-end' },
+      parseTodayPaste('| a | b |\n| --- | --- |\n| 1 | 2 |')
+    );
+    const tableId = ctx.rows().find((row) => row.block?.kind === 'table')!.id;
+    const textId = ctx.rows()[0]!.id;
+    const imageRef = {
+      assetId: 'ta_01JRDVNYTESTAAAAAAAAAAAAAA',
+      transport: 'cloud' as const,
+      mime: 'image/jpeg' as const,
+      bytes: 1000,
+      width: 800,
+      height: 600,
+    };
+    ctx.store.outline.setImage(textId, imageRef as never);
+    const before = JSON.stringify(ctx.store.outline.getAllNodes());
+
+    ctx.controller.readOnly = true;
+    expect(ctx.controller.editTable(ctx.store, tableId, { type: 'insertColumn', index: 1 })).toBe(
+      false
+    );
+    expect(
+      ctx.controller.commitTableCell(ctx.store, tableId, { row: 1, col: 1 }, 'changed', 'next')
+    ).toBeNull();
+    ctx.controller.setCodeLang(ctx.store, tableId, 'ts');
+    ctx.controller.setNodeBlockKind(ctx.store, textId, 'code');
+    ctx.controller.setNodeImageWidth(ctx.store, textId, 320);
+    ctx.controller.setNodeImageAlt(ctx.store, textId, 'renamed');
+    ctx.controller.removeNodeImage(ctx.store, textId);
+    expect(JSON.stringify(ctx.store.outline.getAllNodes())).toBe(before);
+
+    // Writable again, the same calls change the page.
+    ctx.controller.readOnly = false;
+    ctx.controller.removeNodeImage(ctx.store, textId);
+    expect(ctx.store.outline.getNode(textId)?.image).toBeUndefined();
+    ctx.done();
+  });
+
   it('row and column actions each write one table edit and one undo step', async () => {
     const { parseTodayPaste } = await import('@lody/shared');
     const ctx = await mount('x');
@@ -3690,10 +4166,15 @@ describe('Today images in the editor', () => {
     await until(() => calls.length === 2);
     expect(list().map((upload) => upload.phase)).toEqual(['uploading', 'uploading']);
     expect(ctx.controller.uploads.count).toBe(2);
+    // Each image's digest runs on the thread pool, so the stores can start in either
+    // order; find the upload this call drives instead of assuming it is the first.
     calls[0]!.progress(0.426);
-    expect(list()[0]!.progress).toBe(0.42);
+    const driven = list().findIndex((upload) => upload.progress === 0.42);
+    expect(driven).not.toBe(-1);
+    expect(list()[1 - driven]!.progress).toBe(0);
+    const inPageOrder = driven === 0 ? [calls[0]!, calls[1]!] : [calls[1]!, calls[0]!];
     calls[0]!.succeed();
-    await until(() => list()[0]!.phase === 'stored');
+    await until(() => list()[driven]!.phase === 'stored');
     // The batch waits for its other image: still nothing in the page.
     expect(ctx.rows()).toHaveLength(1);
     expect(ctx.store.outline.getAllNodes().some((node) => node.image)).toBe(false);
@@ -3701,8 +4182,8 @@ describe('Today images in the editor', () => {
     await pending;
     expect(ctx.rows().map((row) => row.image?.assetId)).toEqual([
       undefined,
-      calls[0]!.assetId,
-      calls[1]!.assetId,
+      inPageOrder[0]!.assetId,
+      inPageOrder[1]!.assetId,
     ]);
     expect(list()).toEqual([]);
     expect(ctx.controller.uploads.count).toBe(0);

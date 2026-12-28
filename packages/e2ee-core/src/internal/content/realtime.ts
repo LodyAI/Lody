@@ -9,7 +9,6 @@ import {
   copyContentAdditionalData,
   encodeContentContext,
   encodeContentHeader,
-  MAX_CONTENT_BYTES,
   parseContentFrame,
   type ContentHeader,
   type ContentScope,
@@ -52,7 +51,6 @@ function seal(input: SealInput, purpose: RealtimePurpose): Effect.Effect<Uint8Ar
       yield* encodeContentContext(scope);
       const source = input.plaintext;
       if (!(source instanceof Uint8Array)) return yield* fail('invalid-content-plaintext');
-      if (source.byteLength > MAX_CONTENT_BYTES) return yield* fail('content-too-large');
       const binding = yield* copyContentAdditionalData(input.additionalData);
       const signer = input.signer;
       const deviceId = yield* Result.mapError(

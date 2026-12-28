@@ -50,7 +50,7 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: 'hsl(var(--sidebar-foreground-muted) / 0.3)',
     paddingInline: themeSpace[1.5],
-    fontSize: '10px',
+    fontSize: text.captionSize,
     fontWeight: 400,
     lineHeight: 1,
     letterSpacing: '0rem',

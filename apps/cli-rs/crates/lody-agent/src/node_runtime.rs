@@ -187,6 +187,14 @@ fn download(url: &str, proxy: Option<&str>, archive: &Path, sha: &str) -> PortRe
     })
 }
 
+/// Returns the verified already-installed embedded Node executable without performing network I/O.
+pub fn find_installed(install: &Path) -> Option<PathBuf> {
+    let (_, sha256) = distribution().ok()?;
+    let base = std::path::absolute(runtime_root(install).join("node")).ok()?;
+    let dest = base.join(sha256);
+    ready(&dest, sha256).then(|| executable(&dest))
+}
+
 pub fn ensure(
     install: &Path,
     source: &ManagedArtifactSource,
@@ -340,6 +348,7 @@ fn assets() -> &'static [(&'static str, &'static [u8])] {
     }
     embedded!(
         "lody-preview-worker.mjs",
+        "lody-plugin-worker.mjs",
         "cloudflared-worker.js",
         "codex-acp.js",
         "claude-acp.js",
@@ -350,7 +359,8 @@ fn assets() -> &'static [(&'static str, &'static [u8])] {
         "deepseek-agent-presets/ptc.yml",
         "deepseek-agent-presets/minimal.yml",
         "deepseek-agent-presets/cordis.yml",
-        "minimax-acp.js"
+        "minimax-acp.js",
+        "sorbet-control.js"
     )
 }
 #[cfg(not(feature = "embedded-js"))]
@@ -527,6 +537,7 @@ mod tests {
         let recovered = bundle(&install).unwrap();
         assert_eq!(recovered, expected_dir);
         assert!(recovered.join("lody-preview-worker.mjs").is_file());
+        assert!(recovered.join("lody-plugin-worker.mjs").is_file());
 
         // 2. Corrupt: empty directory without marker/assets.
         fs::remove_dir_all(&expected_dir).unwrap();
@@ -537,9 +548,16 @@ mod tests {
 
         // 3. Corrupt: marker exists, but an embedded asset was truncated to 0 bytes.
         fs::write(expected_dir.join("lody-preview-worker.mjs"), b"").unwrap();
+        fs::write(expected_dir.join("lody-plugin-worker.mjs"), b"").unwrap();
         let recovered = bundle(&install).unwrap();
         assert!(
             fs::metadata(recovered.join("lody-preview-worker.mjs"))
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert!(
+            fs::metadata(recovered.join("lody-plugin-worker.mjs"))
                 .unwrap()
                 .len()
                 > 0

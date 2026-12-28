@@ -113,7 +113,7 @@ function SpotlightOnboardingPreview({ defaultOpen = true }: { defaultOpen?: bool
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 2,
+        sorbetHostSettings: 4,
       },
       acpCapabilities: {
         [agentConfigId]: {

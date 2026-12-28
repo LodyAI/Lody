@@ -1,0 +1,176 @@
+---
+title: Automations
+description: 讓 Lody 工作階段自動感知任意真實狀態變化——監聽 HTTP 服務部署、本機指令與容器、Daemon 託管長任務、工作階段組收斂、模型額度恢復以及內建 PR/MR 自動交付。
+---
+
+# Automations
+
+Lody 的 **Automations** 讓工作階段能夠持續感知外部與本機的真實狀態變化，並在條件滿足時自動喚醒 Agent 繼續推進——即使目前輪次已結束、閒置工作階段已被回收，甚至本機 Daemon 重啟過。
+
+你不需要一直盯著終端機看建置日誌，也不需要自行搭建外部輪詢腳本：可以直接在對話中用自然語言告訴 Agent（例如「等預發環境 `/health` 回傳 200 後幫我跑一遍冒煙測試」），或透過工作階段選單與 `lody automation` CLI 管理。所有自動化任務都在**工作階段所屬機器的本機 Daemon** 上執行，並嚴格遵守包含**停止（Stop）**在內的常規安全邊界。
+
+<Callout type="info" title="Automations 與排程任務的差異">
+  **Automations** 回應的是**真實狀態變化**（服務就緒、耗時指令退出、部署完成、額度恢復、CI 結束）；依固定時間或週期觸發的任務（如「每個工作日 9:00」）請使用[排程任務](/zh-hant/docs/scheduled-tasks)。
+</Callout>
+
+## Automations 能做什麼
+
+| 使用場景 | Automations 的處理方式 | 對應能力 |
+| --- | --- | --- |
+| **等待部署上線、預覽環境或 API 就緒** | 輪詢任意本機、內網或公網 HTTP/HTTPS 端點，直到狀態正常或 JSON 欄位變為 `ready`，自動喚醒工作階段展開驗證 | `register` + `ctx.fetch` |
+| **監聽本機工具、容器或建置產物** | 在工作階段目錄執行無 Shell 指令（如 `kubectl`、`docker`、`gh`、`glab`、自訂腳本），觀察發佈進度、檔案產出或資料庫狀態 | `register` + `ctx.exec` |
+| **託管長耗時編譯、E2E 測試或資料遷移** | 將耗時指令交由本機 Daemon 執行，不受單輪逾時與閒置回收影響，結束時自動帶退出碼與日誌喚醒工作階段 | `run` |
+| **協調多分頁與關聯子工作階段** | 監聽 `session.group` 全部穩定或工作階段事件流 `events`，所有子任務收斂後自動喚醒主工作階段彙整結果 | `register` + `ctx.read` |
+| **額度恢復續跑與上下文維護** | 遇到額度耗盡或 Codex 過載後等待真實恢復自動續跑；閒置時自動壓縮上下文；PR 合併後自動封存並回收工作樹 | 內建 `configure` 策略 |
+| **PR / MR 自動交付** | Automations 針對 GitHub PR 與 GitLab MR 的一項內建應用：草稿轉正、修 CI、解衝突、追蹤 Merge Queue 並合併 | 內建**自動交付** |
+
+## 1. 自訂條件監聽（`register`）
+
+條件監聽是 Automations 最通用、可程式化的核心原語。工作階段註冊一個無狀態 JavaScript 檢查函式 `async ({ ctx }) => false | { resumeText, payload? }`，由本機 Daemon 按間隔（預設 **30 秒**，最短 **1 秒**，支援 `--expires-at` 截止時間）持續求值，命中後喚醒工作階段。
+
+檢查函式可自由組合三種觀測能力：
+
+<Tabs items={['HTTP 與服務狀態（ctx.fetch）', '本機指令與環境（ctx.exec）', 'Lody 內部狀態（ctx.read）']}>
+<Tab value="HTTP 與服務狀態（ctx.fetch）">
+
+存取該機器可達的任意 HTTP / HTTPS 位址——本機開發伺服器、預發環境、預覽連結或外部流水線狀態 API（僅 `GET`/`HEAD`、回應上限 64 KiB、禁止重新導向）：
+
+```js
+async ({ ctx }) => {
+  const res = await ctx.fetch('https://staging.example.com/health');
+  if (!res.ok) return false;
+  const data = await res.json();
+  if (data.status !== 'ready') return false;
+  return {
+    resumeText: '預發環境新版本已就緒，請執行冒煙測試並回報結果。',
+    payload: data,
+  };
+};
+```
+
+</Tab>
+<Tab value="本機指令與環境（ctx.exec）">
+
+在工作階段目錄中執行任意本機可執行檔（無 Shell 拼接、顯式精簡環境變數），適合檢查 Kubernetes 發佈、Docker 容器健康、建置產物或自訂腳本：
+
+```js
+async ({ ctx }) => {
+  const res = await ctx.exec({
+    command: 'kubectl',
+    args: ['rollout', 'status', 'deployment/api', '--timeout=5s'],
+  });
+  if (res.exitCode !== 0) return false;
+  return {
+    resumeText: 'API 滾動發佈完成，請確認監控指標並更新發佈紀錄。',
+    payload: { stdout: res.stdout.trim() },
+  };
+};
+```
+
+</Tab>
+<Tab value="Lody 內部狀態（ctx.read）">
+
+讀取本機 Lody Daemon 維護的可信狀態快照：
+
+| 資源名稱 | 可觀測內容 |
+| --- | --- |
+| `session` | 目前工作階段的輸入識別與 `stopped` / `archived` 狀態 |
+| `session.group` | 目前工作階段與關聯子分頁/子任務是否已全部穩定（`yes`、`no`、`unknown`） |
+| `github.pullRequests` | 關聯 PR 生命週期與含時間戳記的觀測紀錄 |
+| `github.workflowRuns` | 目前 PR HEAD 提交的可信 GitHub Actions 執行狀態 |
+| `provider.capacity` | 目前 Provider 綁定的去識別化額度視窗與可用狀態 |
+| `events` | 目前工作階段已持久化的事實事件流（支援 `since` 與 `limit`） |
+
+```js
+async ({ ctx }) => {
+  const { value: group } = await ctx.read('session.group');
+  if (group.value !== 'yes') return false;
+  return {
+    resumeText: '本組所有關聯任務已執行完畢，請彙整各分支改動結果。',
+  };
+};
+```
+
+</Tab>
+</Tabs>
+
+在對話中直接提出需求即可讓 Agent 呼叫 `lody_automation` 註冊，也能使用 CLI 管理：
+
+```bash
+lody automation register --file wait-deploy.js --key deploy --reason "等待預發環境部署就緒"
+lody automation list
+lody automation show <automation-id>
+lody automation cancel <automation-id>
+```
+
+### 核心可靠性保障
+
+- **必須基於真實觀測：** 每次喚醒前至少呼叫一次 `ctx.read`、`ctx.fetch` 或 `ctx.exec`；純時間等待請改用[排程任務](/zh-hant/docs/scheduled-tasks)。
+- **單次命中、原子提交：** 傳回 `{ resumeText, payload? }` 後即原子提交，腳本不會重複執行。
+- **依 `key` 槽位去重與覆蓋：** 同一槽位重新註冊會原子取代舊的未完成等待；不同 `key` 可並行獨立監聽。
+- **失敗顯式回報：** 連續錯誤或無效 `ctx` 呼叫會將錯誤喚醒回工作階段一次，不會靜默失敗。
+- **尊重停止：** 按下**停止（Stop）**會乾淨阻塞待投遞續跑，直到你手動恢復。
+
+## 2. Daemon 託管背景長任務（`run`）
+
+閒置工作階段可能被回收並終止一般子處理程序。**`run`** 將長耗時指令交給本機 Daemon 託管，跨過目前輪次與閒置回收，結束時自動喚醒工作階段：
+
+```bash
+lody automation run --reason "執行完整 E2E 測試" -- pnpm test:e2e
+```
+
+- **完整日誌落盤：** 標準輸出與錯誤輸出寫入 Daemon 日誌檔（上限 **16 MiB**，7 天自動清理）。
+- **結束自動喚醒：** 退出時投遞包含指令、退出碼或訊號、耗時、日誌路徑與末尾輸出的事實回執。
+- **乾淨取消與不靜默重跑：** 取消時終止整棵處理程序樹；若期間 Daemon 重啟，Lody 會回報任務中斷（附 PID），絕不靜默重跑具副作用的指令。
+
+## 3. 內建工作階段策略（零腳本一鍵開關）
+
+於工作階段選單開啟**自動化設定**（或執行 `lody automation configure`）即可獨立啟用以下策略（預設關閉）：
+
+| 策略 | 作用 |
+| --- | --- |
+| **容量恢復後繼續**（`recoverCapacity`） | 遇到額度耗盡或 Codex 過載時自動等待真實額度恢復並續跑（過載最多重試 3 次）。 |
+| **合併後自動封存**（`archiveAfterMerge`） | 監聽關聯 PR / MR，合併並等待整個工作階段組穩定後自動封存並回收工作樹。 |
+| **閒置時自動壓縮**（`compactWhenIdle`） | 工作階段閒置且上下文達門檻或臨近快取過期時自動壓縮上下文。 |
+| **自動交付**（`autoDeliver`） | 面向 PR / MR 交付流程的內建應用（見下節）。 |
+
+### 內建應用範例：PR / MR 自動交付（Auto Delivery）
+
+**自動交付**是 Automations 針對 [GitHub](/zh-hant/docs/github) PR 與 [GitLab](/zh-hant/docs/gitlab) MR 打造的內建應用。確認改動後，可從工作階段列 **`⋯`** 選單、**自動化設定**、**`/auto-delivery`** 或直接請 Agent 開啟。
+
+<SessionActionSpotlightPreview locale="zh-hant" target="auto-delivery" />
+
+開啟時可依需求勾選允許 Lody 發起的步驟（預設全選）：
+
+- **修 CI：** 偵測檢查失敗時請 Agent 排查並推送修復（每次啟用最多 **3 次**；若無任何 CI 上報會先等待 5 分鐘寬限期）。
+- **解衝突：** 偵測合併衝突時請 Agent 解決（每次啟用最多 **3 次**）。
+- **合併：** 檢查通過後依所選方式（`Default`、`Squash`、`Merge`、`Rebase`）請 Agent 合併（每個 HEAD 最多 **1 次**）。
+
+自動交付亦支援草稿轉為可審查（每次啟用最多 1 次）、**GitHub Merge Queue** 追蹤與修復、單工作階段多 PR/MR 依序交付；需人工介入時會立即停滯並顯示原因。Daemon 不直接修改 GitHub / GitLab，全程由閒置後的 Agent 執行。
+
+<Callout type="info" title="自動交付的適用範圍">
+  自動交付面向單儲存庫的 [GitHub](/zh-hant/docs/github) PR 與 [GitLab](/zh-hant/docs/gitlab) MR 工作階段。
+</Callout>
+
+## 在對話、介面或 CLI 中管理 Automations
+
+- **在對話中直接提出：** Agent 可透過內建 `lody_automation` MCP 工具（`register`、`run`、`configure`、`list`、`show`、`cancel`、`activities`、`settings`）自動完成。
+- **在介面中檢視：** 從工作階段**自動化設定**與內聯狀態卡片管理。
+- **在 CLI 中使用：** 完整參數與結構定義見 [CLI 自動化與腳本](/zh-hant/docs/cli-automation)。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/scheduled-tasks" title="排程任務">
+    依 Cron / 固定週期自動發起任務，或在對話中排程傳送單次訊息。
+  </Card>
+  <Card href="/zh-hant/docs/cli-automation" title="CLI 自動化與腳本">
+    查閱 `lody automation`、`lody schedule`、`lody today` 與 `lody agent-role` 完整參考。
+  </Card>
+  <Card href="/zh-hant/docs/agent-collaboration" title="多 Agent 協作與子工作階段">
+    搭配父子工作階段委派與跨工作階段協作編排複雜流程。
+  </Card>
+  <Card href="/zh-hant/docs/github" title="GitHub 整合">
+    設定儲存庫授權、PR 狀態同步、Merge Queue 與 Actions 檢查。
+  </Card>
+</Cards>

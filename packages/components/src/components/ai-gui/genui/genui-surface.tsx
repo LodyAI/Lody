@@ -26,9 +26,11 @@ import {
   type UiValue,
 } from '@lody/genui';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { CircleAlert } from 'lucide-react';
 import {
   Fragment,
+  isValidElement,
   useContext,
   useEffect,
   useMemo,
@@ -38,9 +40,11 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import { connectorCardCopy } from './connector-card-copy';
 import { GenuiCapabilitiesContext } from './genui-capabilities-context';
 import { GENUI_CATALOG } from './genui-catalog.js';
 import { GenuiDiagnosticsContext } from './genui-diagnostics-context';
+import { GenuiStateContext } from './genui-state-context';
 
 export const DEFAULT_MAX_GENUI_SURFACE_STATES = 256;
 
@@ -137,14 +141,46 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[2],
     marginBlock: space[2],
+    minWidth: 0,
+    maxWidth: '100%',
   },
   error: {
-    color: colors.destructive,
-    backgroundColor: colors.wellBackground,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+    minWidth: 0,
+    backgroundColor: `color-mix(in oklab, ${colors.destructive} 6%, ${colors.wellBackground})`,
     borderRadius: radius.medium,
-    padding: space[2],
-    fontSize: '0.85em',
+    cornerShape: corner.shape,
+    padding: space[3],
+    fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+  },
+  errorHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    color: colors.destructive,
+    fontWeight: 500,
+    minWidth: 0,
+  },
+  errorIcon: {
+    width: '14px',
+    height: '14px',
+    flexShrink: 0,
+  },
+  errorLines: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    minWidth: 0,
+  },
+  errorLine: {
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
   },
   unknownTag: {
     color: colors.tertiaryLabel,
@@ -156,12 +192,19 @@ function GenuiErrorView({ diagnostics }: { diagnostics: GenuiDiagnostic[] }) {
   const { t } = useTranslation();
   return (
     <div {...stylex.props(styles.error)} role="alert" data-genui-error="">
-      {t('sessions.genui.error', 'This block could not be rendered.')}
-      {diagnostics.map((diagnostic, index) => (
-        <div key={index}>
-          {diagnostic.phase}: {diagnostic.message}
+      <div {...stylex.props(styles.errorHeader)}>
+        <CircleAlert {...stylex.props(styles.errorIcon)} aria-hidden="true" />
+        <span>{t('sessions.genui.error', 'This block could not be rendered.')}</span>
+      </div>
+      {diagnostics.length > 0 ? (
+        <div {...stylex.props(styles.errorLines)}>
+          {diagnostics.map((diagnostic, index) => (
+            <div key={index} {...stylex.props(styles.errorLine)}>
+              {diagnostic.phase}: {diagnostic.message}
+            </div>
+          ))}
         </div>
-      ))}
+      ) : null}
     </div>
   );
 }
@@ -173,6 +216,8 @@ interface RenderContext {
   report: (diagnostic: GenuiDiagnostic) => void;
   /** Runs a surface event callback with host-capability invocation unlocked. */
   runEvent: <T>(fn: () => T) => T;
+  /** Depth counter guarding recursive local function components. */
+  componentDepth: number;
 }
 
 function evalUiValue(value: UiValue, ctx: RenderContext): unknown {
@@ -248,6 +293,8 @@ function dynamicChildKey(value: unknown, fallback: number): string | number {
   return fallback;
 }
 
+const MAX_LOCAL_COMPONENT_DEPTH = 16;
+
 function renderCatalogTag(
   tag: string,
   rawProps: Record<string, unknown>,
@@ -258,6 +305,37 @@ function renderCatalogTag(
   if (tag === '#fragment') return children;
   const renderer = GENUI_CATALOG[tag];
   if (!renderer) {
+    const localComponent = ctx.scope[tag];
+    if (isInterpretedFunction(localComponent)) {
+      if (ctx.componentDepth >= MAX_LOCAL_COMPONENT_DEPTH) {
+        ctx.diagnostics.push({
+          phase: 'eval',
+          message: `component recursion depth exceeded for '${tag}'`,
+        });
+        return null;
+      }
+      const componentProps: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rawProps)) {
+        if (k === 'key') continue;
+        componentProps[k] = v;
+      }
+      if (children.length === 1) componentProps.children = children[0];
+      else if (children.length > 1) componentProps.children = children;
+      try {
+        const rendered = callValue(localComponent, undefined, [componentProps]);
+        return renderDynamicValue(
+          rendered,
+          { ...ctx, componentDepth: ctx.componentDepth + 1 },
+          key
+        );
+      } catch (error) {
+        ctx.diagnostics.push({
+          phase: 'eval',
+          message: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }
+    }
     ctx.diagnostics.push({ phase: 'catalog', message: `unknown component '${tag}'` });
     return (
       <span key={key} {...stylex.props(styles.unknownTag)}>
@@ -277,6 +355,7 @@ function renderCatalogTag(
 function renderDynamicValue(value: unknown, ctx: RenderContext, key: number | string): ReactNode {
   if (value === undefined || value === null || typeof value === 'boolean') return null;
   if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (isValidElement(value)) return value;
   if (Array.isArray(value)) {
     return value.map((item, index) => {
       const itemKey = dynamicChildKey(item, index);
@@ -376,6 +455,7 @@ export function GenuiSurface({
   }
   const hostCapabilities = useContext(GenuiCapabilitiesContext);
   const reportFailure = useContext(GenuiDiagnosticsContext);
+  const reportState = useContext(GenuiStateContext);
   const eventDepthRef = useRef(0);
   const guardedCapabilities = useMemo(
     () =>
@@ -385,9 +465,19 @@ export function GenuiSurface({
       ),
     [hostCapabilities, capabilities]
   );
-  const scope = surfaceScope(surface, {
-    lody: guardedCapabilities,
-  });
+  const { t } = useTranslation();
+  // Keep translations out of persisted surface state and skip unrelated GenUI blocks.
+  const lody = useMemo(() => {
+    let labels: ReturnType<typeof connectorCardCopy> | undefined;
+    return {
+      ...guardedCapabilities,
+      get connectorCopy() {
+        return (labels ??= connectorCardCopy(t));
+      },
+    };
+  }, [guardedCapabilities, t]);
+  const derivedDiagnostics: GenuiDiagnostic[] = [];
+  const scope = surfaceScope(surface, { lody }, derivedDiagnostics);
   const ctx: RenderContext = {
     scope,
     diagnostics: [],
@@ -403,9 +493,59 @@ export function GenuiSurface({
         eventDepthRef.current -= 1;
       }
     },
+    componentDepth: 0,
   };
   const body = renderUiNode(surface.program.view, ctx, 0);
-  const diagnostics = [...surface.diagnostics, ...ctx.diagnostics, ...eventDiagnostics.current];
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const intervalSpecs = surface.program.intervals.map((entry) => {
+    let rawDelay: unknown = null;
+    try {
+      rawDelay = evaluate(entry.delay, scope);
+    } catch {
+      rawDelay = null;
+    }
+    const ms =
+      typeof rawDelay === 'number' && Number.isFinite(rawDelay) && rawDelay > 0
+        ? Math.max(50, Math.min(60_000, Math.round(rawDelay)))
+        : null;
+    return { callback: entry.callback, ms };
+  });
+  const intervalKey = intervalSpecs.map((spec) => String(spec.ms ?? 'off')).join(',');
+  useEffect(() => {
+    if (streaming || intervalSpecs.length === 0) return;
+    const timers: ReturnType<typeof setInterval>[] = [];
+    for (const spec of intervalSpecs) {
+      if (spec.ms === null) continue;
+      timers.push(
+        setInterval(() => {
+          try {
+            const cb = evaluate(spec.callback, scopeRef.current);
+            if (isInterpretedFunction(cb)) {
+              callValue(cb, undefined, []);
+            }
+          } catch (error) {
+            eventDiagnostics.current.push({
+              phase: 'eval',
+              message: error instanceof Error ? error.message : String(error),
+            });
+            reportEvent();
+          }
+        }, spec.ms)
+      );
+    }
+    return () => {
+      for (const timer of timers) clearInterval(timer);
+    };
+    // `intervalSpecs` derives from `surface.program.intervals` and `intervalKey`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [streaming, surface.program, intervalKey]);
+  const diagnostics = [
+    ...surface.diagnostics,
+    ...derivedDiagnostics,
+    ...ctx.diagnostics,
+    ...eventDiagnostics.current,
+  ];
   // Only a settled fence reports: a streaming fence is still being written, and
   // its partial compile is not a failure the model should hear about.
   const diagnosticsSignature = diagnostics
@@ -417,6 +557,14 @@ export function GenuiSurface({
     // `diagnostics` is rebuilt every render; the signature stands in for it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reportFailure, streaming, surfaceId, code, diagnosticsSignature]);
+  const stateVersion = surface.state.version;
+  useEffect(() => {
+    if (!reportState || streaming || !surface.state.isDirty) return;
+    reportState({
+      surfaceKey: surfaceId ?? 'genui',
+      state: surface.state.dirtySnapshot(),
+    });
+  }, [reportState, streaming, surfaceId, surface.state, stateVersion]);
   const empty =
     (surface.program.view.kind === 'text' && (surface.program.view.parts?.length ?? 0) === 0) ||
     (surface.program.view.kind === 'element' && surface.program.view.children.length === 0);

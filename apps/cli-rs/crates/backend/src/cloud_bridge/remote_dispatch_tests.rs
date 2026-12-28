@@ -63,170 +63,20 @@ fn presence_transitions_between_unknown_offline_online_and_ttl_expired() {
 #[tokio::test(flavor = "current_thread")]
 async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shutdown() {
     use super::super::CloudSyncHandle;
-    use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
-    use crate::cloud_link::{SecretString, TokenSnapshot};
-    use crate::cloud_monitor::CloudMachineMonitor;
-    use crate::convex_client::ConvexAsyncClient;
-    use crate::loro_streams::StreamsHttpClient;
-    use lody_ports::{
-        BackendNetworkPolicy, DataPlaneDelta, DataPlanePushSink, DataPlaneSyncPort,
-        DataPlaneSyncResult, RemoteCatalogBootstrap, RemoteSyncContext, SequentialIdGenerator,
-        VirtualClock, WorkspaceId,
-    };
-    use parking_lot::Mutex;
-    use serde_json::Value;
-    use std::collections::BTreeSet;
-    use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
-    use tokio_util::sync::CancellationToken;
+    use super::super::test_support::{NoData, context, coordinator, token};
 
-    struct NoopSync;
-    impl DataPlaneSyncPort for NoopSync {
-        fn export_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-        ) -> PortResult<DataPlaneSyncResult> {
-            Ok(DataPlaneSyncResult {
-                payload: None,
-                server_version: None,
-            })
-        }
-
-        fn import_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: DataPlaneDelta,
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-    }
-
-    struct NoopSink;
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-    }
-
-    fn snap(gen_num: u64) -> TokenSnapshot {
-        TokenSnapshot {
-            token: SecretString::new(format!("tok_synth_{gen_num}")),
-            gateway_base_url: "http://127.0.0.1:1/gw".to_string(),
-            generation: gen_num,
-            exp_ms: 9_999_999_999,
-        }
-    }
-
-    let cfg = CloudSessionConfig {
-        auth_base_url: "http://127.0.0.1:1".to_string(),
-        convex_base_url: "http://127.0.0.1:1".to_string(),
-        api_base_url: "http://127.0.0.1:1".to_string(),
-        ws_enabled: false,
-        credentials: CloudCredentials {
-            token: "tok_synth".to_string(),
-            user_id: Some("u_synth".to_string()),
-            machine_id: Some("m_synth".to_string()),
-            machine_name: None,
-        },
-        network: BackendNetworkPolicy::default(),
-    };
-    let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
-    let streams = StreamsHttpClient::new(&cfg.network).unwrap();
-    let clock = Arc::new(VirtualClock::new(1_000));
-    let root_cancel = CancellationToken::new();
-    let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-    let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-    let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
-    let roost = Arc::new(
-        crate::roost_transport::RoostTransportCoordinator::new(
-            Arc::new(NoopSync),
-            Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
-            Arc::new(|_, _| {}),
-            Arc::new(NoopSink),
-            streams.clone(),
-            &cfg.network,
-            Arc::clone(&convex),
-            "m_synth".to_string(),
-        )
-        .unwrap(),
+    let coord = coordinator(
+        context(Arc::new(NoData)),
+        &crate::fake_rooms::FakeRooms::default(),
     );
-    let coord = Arc::new(CloudCoordinator {
-        ctx: RemoteSyncContext {
-            host_type: lody_ports::MachineHostType::User,
-            session_control: None,
-            preview_control: None,
-            provider_check: None,
-            code_collab_rpc: None,
-            code_collab_streams_auth: None,
-            data_dir: PathBuf::from("/nonexistent-synth-dir"),
-            machine_id: "m_synth".to_string(),
-            default_machine_name: "SynthHost".to_string(),
-            cli_version: "0.0.0-test".to_string(),
-            os: "macos".to_string(),
-            bootstrap: RemoteCatalogBootstrap {
-                user_id: "u_synth".to_string(),
-                machine_name: None,
-                workspaces: Vec::new(),
-            },
-            sync_port: Arc::new(NoopSync),
-            local_push_sink: Arc::new(NoopSink),
-            room_changed_notifier: Arc::new(|_, _| {}),
-            machine_monitor_sampler: None,
-            clock: Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
-            ids: Arc::new(SequentialIdGenerator::new(1)),
-        },
-        session: super::super::CloudSessionRuntime::new(
-            convex,
-            cfg.clone(),
-            None,
-            None,
-            PathBuf::from("/nonexistent-synth-dir"),
-        ),
-        streams,
-        roost,
-        monitor: CloudMachineMonitor::new(
-            "m_synth".to_string(),
-            None,
-            clock,
-            StreamsHttpClient::new(&cfg.network).unwrap(),
-        ),
-        presence_instance_id: "inst_synth".to_string(),
-        root_cancel: root_cancel.clone(),
-        auth_revoked: Arc::new(AtomicBool::new(false)),
-        e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
-        cloud_user_id: Mutex::new("u_synth".to_string()),
-        workspace_links: Mutex::new(BTreeMap::new()),
-        sync_machines: Mutex::new(BTreeMap::new()),
-        rooms: Mutex::new(BTreeMap::new()),
-        synced_schedules: Mutex::new(BTreeSet::new()),
-        room_sync_generations: Mutex::new(BTreeMap::new()),
-        synced_remote_flocks: Mutex::new(BTreeSet::new()),
-        session_watchers: Mutex::new(BTreeMap::new()),
-        pending_offline_rooms: Mutex::new(BTreeMap::new()),
-        retained_observers: Mutex::new(BTreeMap::new()),
-        bootstrap_inflight: Mutex::new(BTreeSet::new()),
-        known_cloud_workspaces: Mutex::new(BTreeMap::new()),
-        e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
-        active_session_presence: Mutex::new(BTreeMap::new()),
-        presence_states: Mutex::new(BTreeMap::new()),
-        registration: super::super::registration::CloudRegistrationTracker::default(),
-        registration_wakeup_tx,
-        _registration_wakeup_rx,
-        catalog_wakeup_tx,
-        _catalog_wakeup_rx,
-        link_ready_tx,
-        _link_ready_rx,
-    });
     let handle = CloudSyncHandle {
         coordinator: Arc::clone(&coord),
-        root_cancel,
+        root_cancel: coord.root_cancel.clone(),
         rt: tokio::runtime::Handle::current(),
     };
 
     // 1. Pre-existing update before wait resolves immediately.
-    let pre_link = coord.get_or_create_workspace_link("ws_pre", snap(1));
+    let pre_link = coord.get_or_create_workspace_link("ws_pre", token(1));
     let got_pre = coord.wait_for_workspace_link("ws_pre").await.unwrap();
     assert!(Arc::ptr_eq(&got_pre, &pre_link));
 
@@ -257,7 +107,7 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
     assert!(!h1.is_finished());
     assert!(!h2.is_finished());
 
-    let link_v1 = coord.get_or_create_workspace_link("ws_rebuilt", snap(2));
+    let link_v1 = coord.get_or_create_workspace_link("ws_rebuilt", token(2));
     let (r1, r2) = tokio::join!(h1, h2);
     assert!(Arc::ptr_eq(&r1.unwrap().unwrap(), &link_v1));
     assert!(Arc::ptr_eq(&r2.unwrap().unwrap(), &link_v1));
@@ -274,14 +124,14 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
     });
     rx3.await.unwrap();
     tokio::task::yield_now().await;
-    let link_v2 = coord.get_or_create_workspace_link("ws_rebuilt", snap(3));
+    let link_v2 = coord.get_or_create_workspace_link("ws_rebuilt", token(3));
     assert_ne!(link_v1.link_id, link_v2.link_id);
     assert!(Arc::ptr_eq(&h3.await.unwrap().unwrap(), &link_v2));
 
     // 4. Subscribe-before-update records dirty state and updates observed version once.
     let mut obs_rx = coord.link_ready_tx.subscribe();
     assert!(!obs_rx.has_changed().unwrap());
-    let _direct = coord.get_or_create_workspace_link("ws_direct", snap(4));
+    let _direct = coord.get_or_create_workspace_link("ws_direct", token(4));
     assert!(obs_rx.has_changed().unwrap());
     obs_rx.changed().await.unwrap();
     assert!(!obs_rx.has_changed().unwrap());
@@ -319,4 +169,114 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
     };
     assert_eq!(e2.kind, PortErrorKind::Unavailable);
     assert_eq!(e2.code, lody_ports::ErrorCode::UpstreamUnavailable);
+}
+
+#[tokio::test]
+async fn idle_roost_owner_pulls_unseen_queue_hints_even_with_empty_local_control() {
+    use lody_ports::{LoroMetaSessionInfo, VirtualClock};
+    let ws = WorkspaceId("ws".into());
+    let link = WorkspaceCloudLink::new(
+        "ws",
+        super::super::test_support::token(1),
+        Arc::new(VirtualClock::new(0)),
+        &tokio_util::sync::CancellationToken::new(),
+        &crate::fake_rooms::FakeRooms::default(),
+        crate::cloud_link::no_refresher(),
+    );
+    let demand = |info: &LoroMetaSessionInfo| {
+        CloudCoordinator::owner_sync_demand(
+            &super::super::test_support::NoData,
+            &ws,
+            &link,
+            info.clone(),
+        )
+    };
+    let mut info: LoroMetaSessionInfo = serde_json::from_value(serde_json::json!({
+        "sessionId":"s", "machineId":"m", "cliType":"cli", "agentType":"agent",
+        "isArchived":false, "historyBackend":"roost",
+        "latestUserMsgId":"handled", "lastHandledUserMsgId":"handled"
+    }))
+    .unwrap();
+    assert_eq!(demand(&info), None);
+    info.message_queue_updated_at = Some(7);
+    assert_eq!(demand(&info), Some(("s".into(), true, Some(7))));
+    link.queue_bootstraps.write().insert("s".into(), 7);
+    assert_eq!(demand(&info), None);
+    info.message_queue_updated_at = Some(8);
+    assert_eq!(demand(&info), Some(("s".into(), true, Some(8))));
+    info.is_archived = true;
+    assert_eq!(demand(&info), None);
+    info.is_archived = false;
+    info.latest_user_msg_id = Some("pending".into());
+    assert_eq!(demand(&info), Some(("s".into(), true, None)));
+}
+
+#[test]
+fn desktop_foreground_presence_matches_fresh_synced_entry_across_workspaces() {
+    use loro::LoroValue;
+    use std::collections::{BTreeMap, HashMap};
+
+    let now_ms: i128 = 1_800_000_000_000;
+    let mut map = BTreeMap::new();
+
+    // Unsynced workspace with a fresh entry must NOT suppress (positive evidence only).
+    let mut unsynced = WorkspacePresenceState::default();
+    let mut fields: HashMap<String, LoroValue> = HashMap::new();
+    fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64(now_ms as i64 - 1_000),
+    );
+    unsynced.store.set("desktop:1", LoroValue::from(fields));
+    unsynced.synced = false;
+    map.insert("ws-unsynced".to_string(), unsynced);
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+
+    // Synced workspace with a stale entry must NOT suppress.
+    let mut stale = WorkspacePresenceState::default();
+    let mut stale_fields: HashMap<String, LoroValue> = HashMap::new();
+    stale_fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    stale_fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    stale_fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64((now_ms - LODY_PRESENCE_TTL_MS - 1) as i64),
+    );
+    stale.store.set("desktop:2", LoroValue::from(stale_fields));
+    stale.synced = true;
+    map.insert("ws-stale".to_string(), stale);
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+
+    // Synced workspace with a fresh entry for user-1 suppresses for user-1 only.
+    let mut fresh = WorkspacePresenceState::default();
+    let mut fresh_fields: HashMap<String, LoroValue> = HashMap::new();
+    fresh_fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    fresh_fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    fresh_fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64(now_ms as i64 - 2_000),
+    );
+    fresh.store.set("desktop:3", LoroValue::from(fresh_fields));
+    fresh.synced = true;
+    map.insert("ws-other".to_string(), fresh);
+
+    assert!(has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-2", now_ms
+    ));
 }

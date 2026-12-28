@@ -40,6 +40,9 @@ export const loadHarness = settingsCodeLoader(() =>
     default: module.WorkspaceHarness,
   }))
 );
+export const loadBotSetting = settingsCodeLoader(() =>
+  import('./bot-setting').then((module) => ({ default: module.BotSetting }))
+);
 export const loadIntegrationsSettingsComponent = settingsCodeLoader(() =>
   import('./integrations-setting').then((module) => ({
     default: module.IntegrationsSettingsComponent,
@@ -52,6 +55,9 @@ export const loadKeyboardShortcutsSetting = settingsCodeLoader(() =>
 );
 export const loadPluginsSettings = settingsCodeLoader(() =>
   import('./plugin-inspector').then((module) => ({ default: module.PluginsSettings }))
+);
+export const loadFeedbackSettingsComponent = settingsCodeLoader(() =>
+  import('./feedback-setting').then((module) => ({ default: module.FeedbackSettingsComponent }))
 );
 export const loadAboutSettingsComponent = settingsCodeLoader(() =>
   import('./about-setting').then((module) => ({ default: module.AboutSettingsComponent }))
@@ -90,6 +96,7 @@ const panels = {
   agents: loadMachineAgentSettings,
   machines: loadMachineAgentSettings,
   'lody-agent': loadHarness,
+  bot: loadBotSetting,
   memory: loadMemorySetting,
   'agent-roles': loadAgentRolesSetting,
   'prompt-shortcuts': loadPromptShortcutsSetting,
@@ -99,6 +106,7 @@ const panels = {
   'keyboard-shortcuts': loadKeyboardShortcutsSetting,
   data: loadWorkspaceDataSetting,
   plugins: loadPluginsSettings,
+  feedback: loadFeedbackSettingsComponent,
   about: loadAboutSettingsComponent,
 } satisfies Record<SettingsTabId, () => Promise<unknown>>;
 export const loadSettingsModal = settingsCodeLoader(() =>

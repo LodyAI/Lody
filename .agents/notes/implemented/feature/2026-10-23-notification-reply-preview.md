@@ -16,7 +16,7 @@ not redacted or model-generated summaries. Native display remains unverified.
 
 ## Ownership and trade-offs
 
-This extends the [notification design](../../proposed/architecture/2026-10-13-agent-native-attention.md)'s
+This extends the [notification design](../architecture/2026-10-13-agent-native-attention.md)'s
 presentation, including its earlier names-only mobile payload decision. The
 execution fact carries an optional `assistantTurnId`; it changes no eligibility,
 recipient, delivery identity, cancellation or lifecycle behavior. MessageHandler

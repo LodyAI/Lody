@@ -11,7 +11,8 @@ struct Reply {
 }
 
 // Decode the required WorkspaceRepository fields, but never expose configuration
-// scripts, private metadata or arbitrary response fields through discovery.
+// scripts, private metadata or arbitrary response fields through discovery. Only
+// `worktree_script` returns a script, to the machine that is about to run it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Repository {
@@ -22,6 +23,10 @@ struct Repository {
     private: bool,
     full_name: String,
     default_branch: Option<String>,
+    #[serde(default)]
+    worktree_setup: Option<serde_json::Value>,
+    #[serde(default)]
+    worktree_cleanup: Option<serde_json::Value>,
 }
 
 async fn enabled_repositories(
@@ -125,6 +130,25 @@ pub(crate) async fn authorize_checkout(
         repository: selected.full_name,
         token: secret.to_owned(),
     }))
+}
+
+pub(crate) async fn worktree_script(
+    client: &ConvexAsyncClient,
+    token: &str,
+    workspace: &WorkspaceId,
+    requester: &UserId,
+    repo: &str,
+    phase: &str,
+) -> PortResult<Option<serde_json::Value>> {
+    Ok(enabled_repositories(client, token, workspace, requester)
+        .await?
+        .into_iter()
+        .find(|row| row.full_name.eq_ignore_ascii_case(repo))
+        .and_then(|row| match phase {
+            "setup" => row.worktree_setup,
+            "cleanup" => row.worktree_cleanup,
+            _ => None,
+        }))
 }
 
 pub(crate) async fn list_github_repositories(

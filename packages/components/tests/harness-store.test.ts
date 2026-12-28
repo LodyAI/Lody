@@ -53,17 +53,20 @@ it('merges and clears Host settings patches identically to the daemon store', ()
       allowedDomains: ['api.example.com'],
       allowLocalBinding: true,
     },
+    defaultModel: { providerId: 'anthropic', modelId: 'claude-sonnet' },
     approvalReviewer: { providerId: 'anthropic', modelId: 'claude-haiku' },
     defaultChildModel: { providerId: 'openai', modelId: 'gpt-5-mini' },
     harnessFeedback: { enabled: false },
   };
   const updated = applySorbetHostSettingsPatch(initial, {
     sandboxMode: 'workspace-read',
+    defaultModel: null,
     approvalReviewer: null,
     defaultChildModel: null,
     harnessFeedback: { enabled: true },
   });
   expect(updated.sandboxMode).toBe('workspace-read');
+  expect(updated.defaultModel).toBeUndefined();
   expect(updated.approvalReviewer).toBeUndefined();
   expect(updated.defaultChildModel).toBeUndefined();
   expect(updated.harnessFeedback).toEqual({ enabled: true });

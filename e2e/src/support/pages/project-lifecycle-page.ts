@@ -80,17 +80,15 @@ export class ProjectLifecyclePage {
       .getByRole('button')
       .filter({ has: this.page.getByText(this.fixture.projectName, { exact: true }) })
       .click();
-    const dialog = this.page.getByRole('dialog', { name: this.fixture.projectName, exact: true });
-    await expect(dialog).toBeVisible();
-    await expect(
-      dialog.getByText(
-        /^(Lody never deletes the original project folder or its files\.|Lody 永远不会删除原项目目录或其中的文件。)$/u
-      )
-    ).toBeVisible();
+    const safetyNote = settings.getByText(
+      /^(Lody never deletes the original project folder or its files\.|Lody 永远不会删除原项目目录或其中的文件。)$/u
+    );
+    await expect(safetyNote).toBeVisible();
     const originalPath = this.requireRegisteredProject().rootPath;
-    await expect(dialog.getByTitle(originalPath, { exact: true })).toHaveText(originalPath);
-    await dialog.getByRole('button', { name: /^(Delete project|删除项目)$/u }).click();
-    await expect(dialog).toBeHidden({ timeout: 30_000 });
+    await expect(settings.getByTitle(originalPath, { exact: true })).toHaveText(originalPath);
+    const deleteButton = settings.getByRole('button', { name: /^(Delete project|删除项目)$/u });
+    await deleteButton.click();
+    await expect(safetyNote).toBeHidden({ timeout: 30_000 });
     await this.page.keyboard.press('Escape');
     await expect(settings).toBeHidden();
   }

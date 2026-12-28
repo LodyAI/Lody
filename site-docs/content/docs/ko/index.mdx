@@ -1,55 +1,39 @@
 ---
-title: "소개"
-description: "Lody 문서 안내 지도입니다. Lody 설치 방법, 첫 번째 세션 실행, Codex 또는 Claude Code에서 전환하기, 각종 가이드와 기능 페이지를 어디서 찾을 수 있는지 안내합니다."
+title: 소개
+description: 3분 만에 Lody를 시작해 보세요. 설치, 첫 번째 세션 실행, Codex 또는 Claude Code에서 전환하기, 워크플로 및 레퍼런스 가이드를 안내합니다.
 ---
 
 # Lody
 
-Lody.ai를 사용하면 데스크톱, 모바일, 그리고 모든 브라우저에서 코딩 에이전트를 병렬로 실행하고 팀과
-컨텍스트를 공유할 수 있습니다. Claude Code, Codex, Grok, Kimi Code, Devin, Pi, DeepSeek Harness,
-Bub, Dimcode 등 Lody의 모든 내장 프로바이더는 물론, 커스텀 ACP 에이전트와
-[ACP Registry](https://agentclientprotocol.com/get-started/registry)에 등록된 모든 CLI도 실행할 수 있습니다.
+Lody는 노트북, 원격 서버, 브라우저, 모바일에서 코딩 에이전트를 병렬로 실행하고 실시간 diff, 시각적 미리보기, 실시간 팀 핸드오프까지 제공하는 로컬 우선 워크스페이스입니다.
 
-## 여기서 시작하기
+## 시작 경로 선택하기
 
 <Cards>
-  <Card href="/ko/docs/quickstart" title="설치 및 로그인">
-    데스크톱 앱, 모바일 앱, 브라우저 또는 원격 머신의 CLI를 설정합니다.
+  <Card href="/ko/docs/quickstart" title="설치 및 빠른 시작">
+    macOS, Windows, Linux 또는 헤드리스 원격 서버에서 3분 만에 실행할 수 있습니다.
   </Card>
   <Card href="/ko/docs/first-session" title="첫 번째 세션 실행하기">
-    프롬프트 입력부터 결과 리뷰까지 작은 작업 하나를 끝까지 진행해 봅니다. GitHub 연동이나 병렬 에이전트 없이도 시작할 수 있습니다.
-  </Card>
-  <Card href="/ko/docs/concepts" title="핵심 구조 이해하기">
-    모든 Lody 화면을 구성하는 몇 가지 핵심 객체와 이해하기 쉬운 용어집을 확인합니다.
+    프롬프트 입력부터 diff 리뷰, PR 생성까지 로컬 작업 하나를 단계별로 끝까지 진행해 봅니다.
   </Card>
   <Card href="/ko/docs/from-codex-claude-code" title="Codex 또는 Claude Code에서 전환하기">
-    그대로 유지되는 요소, Lody가 추가하는 기능, 그리고 마이그레이션 체크리스트를 살펴봅니다.
+    기존 구독과 CLI 습관을 그대로 유지하면서 기록을 가져오고 병렬 워크트리를 더해 보세요.
+  </Card>
+  <Card href="/ko/docs/team" title="팀 워크스페이스 설정하기">
+    팀원을 초대하고, 머신을 선택적으로 공유하며, 진행 중인 에이전트 세션을 핸드오프합니다.
   </Card>
 </Cards>
 
-## Lody의 강점
+## Lody의 전체 구조
 
-- **작업을 병렬로 실행할 수 있습니다.** 각 세션마다 독립된 Git worktree가 할당되므로 에이전트들이 서로의 작업을 덮어쓰지
-  않습니다. 자세한 내용은 [병렬 코딩 에이전트](/ko/docs/parallel-agents)를 참고하세요.
-- **이미 신뢰하는 에이전트를 그대로 사용할 수 있습니다.** Lody는 Claude Code와 Codex뿐만 아니라 다양한 프로바이더를 기본으로
-  제공하며, ACP Registry의 모든 런타임과 커스텀 ACP 명령어도 지원합니다. 자세한 내용은
-  [Agent Config](/ko/docs/quickstart) 및 [CLI 런타임 유형](/ko/docs/cli-runtimes)을 참고하세요.
-- **에이전트가 작업하는 동안 실시간으로 리뷰할 수 있습니다.** 라운드 단위 diff, 줄 단위 코멘트, GitHub PR 리뷰 동기화를 지원합니다.
-  자세한 내용은 [Diff 뷰어](/ko/docs/diff-viewer) 및 [Diff 코멘트](/ko/docs/diff-comments)를 참고하세요.
-- **하나의 에이전트가 다른 에이전트들을 조율하게 할 수 있습니다.**
-  [에이전트 세션 제어](/ko/docs/session-orchestration)와
-  [멀티 에이전트 협업](/ko/docs/agent-collaboration)을 통해 작업을 나누고, 위임하고, 결과를 수집할 수 있습니다.
-- **팀원들과 진행 상황을 공유할 수 있습니다.** 대화 기록을 복사해 전달하는 대신
-  [세션 핸드오프](/ko/docs/session-handoff)로 실시간 세션을 공유하고, [팀 기능](/ko/docs/team)에서 작업 현황을 한눈에 파악할 수 있습니다.
-- **자리에서 벗어나서도 작업할 수 있습니다.** [모바일 액세스](/ko/docs/mobile)를 통해 iOS, Android 또는
-  모든 브라우저에서 결과를 리뷰하고 방향을 지시할 수 있습니다.
-- **CLI를 계속 실행 상태로 유지할 수 있습니다.** [데몬 모드](/ko/docs/cli#데몬-모드)로 오래 걸리는 작업을
-  백그라운드에서 실행하고 안전하게 복구할 수 있습니다.
+각 블록을 클릭해 핵심 객체들이 어떻게 연결되는지 확인하고 해당 가이드로 바로 이동할 수 있습니다.
 
-## 다음 단계
+<ConceptMapPreview locale="ko" />
 
-<Cards>
-  <Card href="/ko/docs/quickstart" title="Lody 설치하기" />
-  <Card href="/ko/docs/first-session" title="첫 번째 세션 실행하기" />
-  <Card href="/ko/docs/concepts" title="개념 및 용어집 읽기" />
-</Cards>
+## Lody가 기본으로 제공하는 기능
+
+- **격리된 병렬 작업.** GitHub 및 GitLab 세션은 각각 독립된 [워크트리](/ko/docs/worktrees)에서 실행되고 로컬 Git 프로젝트에서도 켤 수 있으므로 여러 에이전트가 서로의 파일을 덮어쓰지 않습니다.
+- **신뢰하는 모든 코딩 에이전트 지원.** 11개의 내장 [AI 프로바이더](/ko/docs/ai-providers)(Claude Code, Codex, Antigravity, Kimi Code, Pi, DeepSeek Harness, Grok, Devin, MiniMax Code 등), 38개 이상의 ACP Registry 런타임, 커스텀 ACP 명령어를 연결할 수 있습니다.
+- **내장 리뷰와 실시간 미리보기.** 라운드별 [diff 및 줄 단위 코멘트](/ko/docs/diff-viewer)를 검토하고, [Lody 미리보기](/ko/docs/preview)에서 웹 앱과 모바일 시뮬레이터에 주석을 남기며, [GitHub](/ko/docs/github) 또는 [GitLab](/ko/docs/gitlab)과 리뷰를 동기화합니다.
+- **속도와 자동화.** [`/` 슬래시 명령어 허브](/ko/docs/slash-commands)로 설정을 빠르게 제어하고, [Today](/ko/docs/today-notes)에 아이디어를 기록하며, [에이전트 역할](/ko/docs/agent-roles)로 작업을 위임하고, [자동화](/ko/docs/automations)와 [예약 작업](/ko/docs/scheduled-tasks)으로 CI나 장시간 검사를 자동화합니다.
+- **항상 실행되는 머신.** 내 컴퓨터나 원격 서버에서 [데몬 모드](/ko/docs/cli#데몬-모드)로 에이전트를 백그라운드에 유지하고, [iOS 또는 Android](/ko/docs/mobile)에서 작업을 이어갈 수 있습니다.

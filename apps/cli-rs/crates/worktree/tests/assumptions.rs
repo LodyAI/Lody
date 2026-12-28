@@ -497,7 +497,7 @@ fn project_fs_enforces_root_containment_atomic_directory_creation_branch_guards_
     .unwrap();
 
     let skills_first = mgr
-        .list_project_skills(&repo, &[".agents/skills".to_string()], None)
+        .list_project_skills(&repo, &[".agents/skills".to_string()], None, false)
         .unwrap();
     assert_eq!(skills_first.unchanged, None);
     assert_eq!(skills_first.groups.len(), 1);
@@ -508,7 +508,7 @@ fn project_fs_enforces_root_containment_atomic_directory_creation_branch_guards_
     );
     let fp = skills_first.content_fingerprint.clone().unwrap();
     let skills_cached = mgr
-        .list_project_skills(&repo, &[".agents/skills".to_string()], Some(&fp))
+        .list_project_skills(&repo, &[".agents/skills".to_string()], Some(&fp), false)
         .unwrap();
     assert_eq!(skills_cached.unchanged, Some(true));
     assert!(skills_cached.groups.is_empty());
@@ -972,6 +972,7 @@ fn project_skills_ignore_gitignore_while_preserving_git_symlink_and_file_browse_
                 ".git/skills".to_string(),
             ],
             None,
+            false,
         )
         .unwrap();
 

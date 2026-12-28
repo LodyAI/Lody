@@ -367,6 +367,7 @@ fn doctor_daemon_workspace_report(state: Value, messages: &[&str]) -> Value {
             token: Some(ipc_token.into()),
             data_plane_socket_path: None,
             terminal_socket_path: None,
+            paired_workspace: None,
         })
         .expect("serialize metadata"),
     )

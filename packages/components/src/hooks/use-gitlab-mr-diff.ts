@@ -33,11 +33,11 @@ export function useGitLabMrDiff(input: {
   const normalizedRepoPath = input.repoPath?.trim() ?? '';
   const enabled = Boolean(
     (input.enabled ?? true) &&
-      runtime &&
-      input.machineId &&
-      normalizedRepoPath &&
-      input.mrNumber &&
-      input.headSha
+    runtime &&
+    input.machineId &&
+    normalizedRepoPath &&
+    input.mrNumber &&
+    input.headSha
   );
 
   const remoteRepo = useMemo<GitLabRepoRef | null>(

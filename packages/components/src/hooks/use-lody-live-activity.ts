@@ -47,7 +47,6 @@ export type LodyLiveActivitySyncResult = {
 
 export type LodyLiveActivityPermissionActionsConfig = {
   authToken?: string;
-  permissionActionsEnabled?: boolean;
   convexSiteUrl: string;
 };
 

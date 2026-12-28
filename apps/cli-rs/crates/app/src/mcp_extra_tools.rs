@@ -52,7 +52,7 @@ fn opt_trimmed_nonempty_str(
     key: &str,
     max_chars: Option<usize>,
 ) -> Result<Option<String>, McpStructuredError> {
-    let Some(val) = obj.get(key) else {
+    let Some(val) = obj.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let raw = val
@@ -77,6 +77,9 @@ fn req_trimmed_nonempty_str(
     key: &str,
     max_chars: Option<usize>,
 ) -> Result<String, McpStructuredError> {
+    if obj.get(key).is_some_and(Value::is_null) {
+        return Err(invalid_input(format!("{key} must be a string")));
+    }
     opt_trimmed_nonempty_str(obj, key, max_chars)?
         .ok_or_else(|| invalid_input(format!("{key} is required")))
 }
@@ -750,16 +753,26 @@ pub fn parse_lody_session_manage_call(
     reject_unknown_keys(top, &["action", "arguments"], "lody_session_manage")?;
     let action_name = req_trimmed_nonempty_str(top, "action", None)?;
     let empty_obj = serde_json::Map::new();
-    let sub = match top.get("arguments") {
+    let sub = match top.get("arguments").filter(|v| !v.is_null()) {
         Some(v) => require_object(v, "lody_session_manage.arguments")?,
-        None if action_name == "pr_list" => &empty_obj,
         None => &empty_obj,
     };
 
     let action = match action_name.as_str() {
         "rename" => {
-            if sub.contains_key("items") {
-                reject_unknown_keys(sub, &["items"], "lody_session_manage.rename")?;
+            reject_unknown_keys(
+                sub,
+                &["sessionId", "title", "items"],
+                "lody_session_manage.rename",
+            )?;
+            if sub.get("items").is_some_and(|v| !v.is_null()) {
+                for key in ["sessionId", "title"] {
+                    if sub.get(key).is_some_and(|v| !v.is_null()) {
+                        return Err(invalid_input(format!(
+                            "unknown lody_session_manage.rename parameter '{key}'"
+                        )));
+                    }
+                }
                 let items_val = sub
                     .get("items")
                     .ok_or_else(|| invalid_input("items is required"))?;
@@ -793,7 +806,6 @@ pub fn parse_lody_session_manage_call(
                 }
                 McpSessionManageAction::RenameMany { items }
             } else {
-                reject_unknown_keys(sub, &["sessionId", "title"], "lody_session_manage.rename")?;
                 let session_id = opt_trimmed_nonempty_str(sub, "sessionId", None)?;
                 let title =
                     req_trimmed_nonempty_str(sub, "title", Some(MAX_MCP_SESSION_TITLE_CHARS))?;
@@ -806,8 +818,8 @@ pub fn parse_lody_session_manage_call(
                 &["sessionId", "sessionIds"],
                 "lody_session_manage.archive",
             )?;
-            let has_single = sub.contains_key("sessionId");
-            let has_many = sub.contains_key("sessionIds");
+            let has_single = sub.get("sessionId").is_some_and(|v| !v.is_null());
+            let has_many = sub.get("sessionIds").is_some_and(|v| !v.is_null());
             if has_single == has_many {
                 return Err(invalid_input(
                     "Provide exactly one of sessionId or sessionIds",
@@ -862,8 +874,8 @@ pub fn parse_lody_session_manage_call(
                 &["sessionId", "sessionIds"],
                 "lody_session_manage.settle",
             )?;
-            let has_single = sub.contains_key("sessionId");
-            let has_many = sub.contains_key("sessionIds");
+            let has_single = sub.get("sessionId").is_some_and(|v| !v.is_null());
+            let has_many = sub.get("sessionIds").is_some_and(|v| !v.is_null());
             if has_single && has_many {
                 return Err(invalid_input(
                     "Provide at most one of sessionId or sessionIds",
@@ -900,7 +912,7 @@ pub fn parse_lody_session_manage_call(
                 return Err(invalid_input("purpose must be at most 280 characters"));
             }
             let mut session_ids = vec![invoking_session_id.0.clone()];
-            if let Some(raw) = sub.get("sessionIds") {
+            if let Some(raw) = sub.get("sessionIds").filter(|v| !v.is_null()) {
                 let others = raw
                     .as_array()
                     .filter(|ids| ids.len() <= 31)
@@ -948,4 +960,125 @@ pub fn parse_lody_session_manage_call(
         invoking_session_id,
         action,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn session_manage_ignores_null_optional_fields_while_keeping_mutual_exclusion_and_nullable_detach()
+     {
+        let ws = WorkspaceId("ws-1".into());
+        let sid = SessionId("sess-caller".into());
+
+        // Single rename with items: null does not switch to batch mode.
+        let renamed = parse_lody_session_manage_call(
+            ws.clone(),
+            sid.clone(),
+            &json!({
+                "action": "rename",
+                "arguments": { "sessionId": null, "title": "New Title", "items": null }
+            }),
+        )
+        .expect("single rename with null optionals");
+        assert!(matches!(
+            renamed.action,
+            McpSessionManageAction::RenameSingle {
+                session_id: None,
+                title,
+            } if title == "New Title"
+        ));
+
+        // Batch rename with null single-mode fields succeeds, while non-null conflict fails.
+        let batch_renamed = parse_lody_session_manage_call(
+            ws.clone(),
+            sid.clone(),
+            &json!({
+                "action": "rename",
+                "arguments": {
+                    "sessionId": null,
+                    "title": null,
+                    "items": [{ "sessionId": "sess-2", "title": "Batch Title" }]
+                }
+            }),
+        )
+        .expect("batch rename with null single fields");
+        assert!(matches!(
+            batch_renamed.action,
+            McpSessionManageAction::RenameMany { items } if items.len() == 1
+        ));
+        assert!(
+            parse_lody_session_manage_call(
+                ws.clone(),
+                sid.clone(),
+                &json!({
+                    "action": "rename",
+                    "arguments": {
+                        "title": "Conflict",
+                        "items": [{ "sessionId": "sess-2", "title": "Batch Title" }]
+                    }
+                }),
+            )
+            .is_err()
+        );
+
+        // Archive/settle with null sibling selector succeeds; real conflict fails.
+        let archived = parse_lody_session_manage_call(
+            ws.clone(),
+            sid.clone(),
+            &json!({
+                "action": "archive",
+                "arguments": { "sessionId": "sess-2", "sessionIds": null }
+            }),
+        )
+        .expect("archive single with null sessionIds");
+        assert!(matches!(
+            archived.action,
+            McpSessionManageAction::ArchiveSingle { session_id } if session_id == "sess-2"
+        ));
+        assert!(
+            parse_lody_session_manage_call(
+                ws.clone(),
+                sid.clone(),
+                &json!({
+                    "action": "archive",
+                    "arguments": { "sessionId": "sess-2", "sessionIds": ["sess-3"] }
+                }),
+            )
+            .is_err()
+        );
+
+        // set_parent strips optional sessionId: null while preserving nullable parentConversationId: null.
+        let detached = parse_lody_session_manage_call(
+            ws.clone(),
+            sid.clone(),
+            &json!({
+                "action": "set_parent",
+                "arguments": { "sessionId": null, "parentConversationId": null }
+            }),
+        )
+        .expect("set_parent detach with null parentConversationId");
+        assert!(matches!(
+            detached.action,
+            McpSessionManageAction::SetParent {
+                session_id: None,
+                parent_conversation_id: None,
+            }
+        ));
+
+        // Null on required string field still fails closed.
+        assert!(
+            parse_lody_session_manage_call(
+                ws,
+                sid,
+                &json!({
+                    "action": "pr_link",
+                    "arguments": { "url": null }
+                }),
+            )
+            .is_err()
+        );
+    }
 }

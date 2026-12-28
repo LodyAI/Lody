@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { arrayMove } from '@dnd-kit/sortable';
 import {
   getServerNow,
+  getSessionRoomId,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
   type MessageQueueItem,
@@ -15,7 +16,10 @@ import {
 } from '@lody/shared';
 import type { SessionHistory, SessionHistoryInput, SessionId, SessionMeta } from '@lody/shared';
 import { v4 as uuidv4 } from 'uuid';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useStore } from 'jotai';
+import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
+import { usePostHog } from '@/lib/posthog-context';
+import { captureSessionChatEvent } from '@/lib/session-chat-analytics';
 import {
   activeWorkspaceRuntimeAtom,
   type SessionDocInput,
@@ -92,7 +96,7 @@ export type UseSessionDocResult = {
     patch: QueuedMessageEditPatch,
     options?: { attachments?: SessionAttachmentDraft[]; onAccepted?: () => void }
   ) => Promise<void>;
-  removeMessageQueueItem: (cid: string) => Promise<void>;
+  removeMessageQueueItem: (cid: string, reason?: 'after-send') => Promise<void>;
   updateMessageQueueItem: (
     cid: string,
     updater: (item: MessageQueueItem) => MessageQueueItem
@@ -145,6 +149,8 @@ export function useSessionDoc(
 ): UseSessionDocResult {
   const enabled = options.enabled ?? true;
   const syncEnabled = options.syncEnabled ?? enabled;
+  const store = useStore();
+  const postHog = usePostHog();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const browserOnline = useAtomValue(browserOnlineAtom);
   const fallbackDoc = useMemo<SessionDocInput>(
@@ -160,6 +166,8 @@ export function useSessionDoc(
       preview: undefined,
       externalHistoryCursor: undefined,
       acpRuntimeConfig: undefined,
+      workItems: {},
+      botConfig: undefined,
     }),
     [sessionId]
   );
@@ -335,6 +343,15 @@ export function useSessionDoc(
           writeOptions?.attachments,
           writeOptions?.onAccepted
         );
+        const sessionMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+        captureSessionChatEvent(postHog, {
+          meta: sessionMeta,
+          workspaceId: runtime.workspaceId,
+          sessionId,
+          isFirstMessage: false,
+          items: entry.items,
+          fallbackUserId: entry.userId,
+        });
         return { entry, accepted };
       }
       if (delivery.kind === 'dispatch') {
@@ -355,7 +372,7 @@ export function useSessionDoc(
       }
       return { entry };
     },
-    [runtime, sessionId]
+    [postHog, runtime, sessionId, store]
   );
 
   const pushMessageQueue = useCallback(
@@ -407,8 +424,17 @@ export function useSessionDoc(
         attachments,
         writeOptions?.onAccepted
       );
+      const sessionMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+      captureSessionChatEvent(postHog, {
+        meta: sessionMeta,
+        workspaceId: runtime.workspaceId,
+        sessionId,
+        isFirstMessage: false,
+        items: pendingTurn.items,
+        fallbackUserId: entry.userId,
+      });
     },
-    [runtime, sessionId]
+    [postHog, runtime, sessionId, store]
   );
 
   const saveMessageQueueEdit = useCallback<UseSessionDocResult['saveMessageQueueEdit']>(
@@ -450,11 +476,11 @@ export function useSessionDoc(
   );
 
   const removeMessageQueueItem = useCallback(
-    async (cid: string) => {
+    async (cid: string, reason?: 'after-send') => {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      await runtime.writer.removeSessionMessage(sessionId, cid);
+      await runtime.writer.removeSessionMessage(sessionId, cid, reason);
     },
     [runtime, sessionId]
   );
@@ -465,8 +491,7 @@ export function useSessionDoc(
       // skip the CRDT write AND the messageQueueUpdatedAt bump so the dispatch
       // watcher isn't woken for a write that didn't change anything. The updater
       // is a function that can't cross the intent wire, so we apply it against the
-      // current snapshot renderer-side and send the resulting full item as a
-      // replacement patch.
+      // current snapshot renderer-side and send only the fields it changed.
       const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
       const idx = mq.findIndex((item) => item.$cid === cid);
       if (idx < 0) {

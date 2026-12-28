@@ -1,0 +1,74 @@
+---
+title: Raccourcis de prompt
+description: Créez des Prompt Shortcuts réutilisables dans votre espace de travail avec des /commandes dédiées, une portée Projet/Machine/Agent facultative et des références intégrées @fichier, @rôle, $skill et #issue — synchronisés sur bureau, web, iOS et Android.
+---
+
+# Raccourcis de prompt
+
+Les **Raccourcis de prompt (Prompt Shortcuts)** sont des modèles de prompts réutilisables enregistrés dans votre espace de travail et appelés directement avec `/` dans le compositeur. Rédigez une instruction récurrente une seule fois — avec ses références `@fichier`, `@rôle`, `$skill` et `#issue` / `#pr` intégrées — et développez-la dans toute conversation compatible sur bureau, web, iOS ou Android.
+
+## Raccourcis de prompt vs Rôles d'agent vs Skills
+
+| Fonctionnalité | Idéal pour | Comment l'invoquer |
+| --- | --- | --- |
+| **Raccourcis de prompt** | Modèles de prompts réutilisables à la demande avec portée Projet / Machine / Agent facultative et mentions intégrées | Tapez `/<commande>` (ou `、<commande>` / `/prompts`) dans le compositeur — insère un texte éditable et ses puces de mention dans votre brouillon |
+| **[Rôles d'agent](/fr/docs/agent-roles)** | Préréglages réutilisables machine + fournisseur d'IA + modèle + permissions + instructions (et cibles de délégation multi-agents) | Choix au démarrage d'un chat, `/role:<nom>` ou `@rôle` |
+| **[Skills](/fr/docs/skills)** | Guides `SKILL.md` suivis dans Git ou installés en global sur la machine | Tapez `$skill` ou `@` → **Skills** |
+
+## Créer et gérer vos Raccourcis de prompt
+
+Ouvrez **Paramètres → Prompts** (disponible sur bureau, web, iOS et Android) et cliquez sur **Nouveau Prompt** :
+
+<SettingsSpotlightPreview locale="fr" target="prompts" />
+
+| Champ | Règles et comportement |
+| --- | --- |
+| **Nom** | Nom affiché dans les Paramètres et la recherche (jusqu'à 60 caractères). |
+| **Commande slash (`/slug`)** | Lettres minuscules, chiffres et tirets, commençant par une lettre ou un chiffre (jusqu'à 40 caractères). À la création, la commande suit automatiquement le nom jusqu'à ce que vous la modifiiez ; renommer un Prompt existant ne change jamais son `/slug` silencieusement. |
+| **Description** *(facultative)* | Courte indication affichée à côté de la commande dans le menu `/` (jusqu'à 240 caractères). |
+| **S'applique à (Portée)** | Trois axes facultatifs dans l'ordre fixe **Projet → Machine → Agent**. Laissez les trois sur **Tous** pour un usage partout dans l'espace, ou ciblez un dépôt GitHub / projet local, une machine ou un fournisseur d'IA précis. |
+| **Prompt** | Corps du modèle (jusqu'à 256 Kio et 50 mentions intégrées). Prend en charge `@` pour fichiers, dossiers et Rôles d'agent, `$` pour les Skills et `#` pour les Issues / PR GitHub. |
+
+<Callout type="info" title="Comment la portée débloque les mentions intégrées">
+Définir **S'applique à** agit à deux niveaux : cela filtre où la `/commande` apparaît dans le chat et débloque les complétions `@`, `$` et `#` correspondantes dans l'éditeur :
+
+- **`@rôle`** fonctionne dans toute portée.
+- **`@fichier` / dossiers** nécessitent une portée **Projet** correspondante.
+- **`#issue` / `#pr`** nécessitent une portée **dépôt GitHub** correspondante.
+- **`$skill`** nécessite une portée **Agent** correspondante (plus **Projet** pour les skills de projet, ou **Machine** pour les skills globaux).
+
+Si vous retirez ou modifiez ensuite un axe requis par une mention intégrée, l'éditeur met en évidence la mention concernée et bloque l'enregistrement jusqu'à correction.
+</Callout>
+
+## Invoquer dans le compositeur
+
+1. Tapez **`/`** (ou **`、`**) dans le compositeur et recherchez par `/slug`, nom ou description — ou accédez à **`/prompts`**.
+2. Sélectionnez un raccourci pour développer son texte complet et ses mentions intégrées directement dans votre brouillon.
+3. Relisez, ajoutez du contexte si nécessaire, puis appuyez sur **Entrée** pour envoyer.
+
+- **Filtrage contextuel :** Le menu `/` n'affiche que les raccourcis compatibles avec le projet, la machine et l'agent de la session active. Si vous saisissez exactement un `/slug` indisponible ici, Lody affiche la raison (par exemple *Nécessite un autre projet* ou *Machine requise hors ligne*).
+- **Tout reste visible dans Paramètres :** Contrairement au menu `/`, **Paramètres → Prompts** liste tous les raccourcis de l'espace — même lorsque la machine cible est hors ligne — afin que vous puissiez les inspecter ou les corriger.
+- **Préchargement en arrière-plan :** Lody précharge les contenus visibles dans le stockage local pendant les temps morts pour que l'insertion soit instantanée.
+
+## Partage d'espace et permissions
+
+- **Partagés dans l'espace de travail :** Chaque raccourci appartient à l'espace et devient automatiquement visible pour tous les membres sur bureau, web, iOS et Android.
+- **Modification réservée à l'auteur :** Tout membre peut ouvrir, lire et invoquer un raccourci partagé, mais seul son auteur peut le modifier ou le supprimer (vue en lecture seule pour les autres membres).
+- **Suppression sans impact :** Supprimer un raccourci le retire des futurs menus `/` sans altérer les brouillons ni les messages déjà envoyés.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/slash-commands" title="Hub de commandes slash (/)">
+    Combinez les Raccourcis de prompt avec /model, /role, les actions de conversation et les commandes ACP.
+  </Card>
+  <Card href="/fr/docs/mention" title="Mentions (@ et $)">
+    Découvrez les 6 types de mentions intégrables dans vos modèles et vos messages.
+  </Card>
+  <Card href="/fr/docs/agent-roles" title="Rôles d'agent">
+    Enregistrez des préréglages complets machine + fournisseur + modèle + permissions.
+  </Card>
+  <Card href="/fr/docs/skills" title="Skills">
+    Maintenez des guides SKILL.md versionnés dans votre dépôt ou vos dossiers globaux.
+  </Card>
+</Cards>

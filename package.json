@@ -10,6 +10,7 @@
     "dev:site-docs": "pnpm --filter @lody/site-docs dev",
     "dev:local": "pnpm --dir apps/electron dev:local",
     "start:local": "pnpm --dir apps/electron start:local",
+    "demo": "node --no-use-env-proxy --import ./apps/electron/scripts/node-test-ts-resolve.mjs ./demos/run-demo.mts",
     "storybook": "pnpm --filter @lody/components storybook",
     "clean": "pnpm -r run clean",
     "format": "pnpm -r --workspace-concurrency=4 --filter \"!{**/acp-extension-*}\" run format",
@@ -85,12 +86,12 @@
   },
   "devDependencies": {
     "@better-auth/utils": "0.5.1",
-    "@typescript/native-preview": "7.0.0-dev.20251217.1",
     "oxfmt": "^0.65.0",
     "oxlint": "^1.61.0",
     "oxlint-tsgolint": "^0.22.0",
     "proxy-from-env": "^1.1.0",
     "tar": "^7.5.7",
+    "tsrs": "7.1.0",
     "typescript": "^5.9.2",
     "undici": "catalog:",
     "zstd-stream": "^1.1.0"

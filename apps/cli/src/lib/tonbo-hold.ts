@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 
 export const DEFAULT_TONBO_HOLD_SOCKET = '/run/tonbo-hold.sock';
-export const DEFAULT_TONBO_HOLD_TTL_SECONDS = 300;
+export const DEFAULT_TONBO_HOLD_TTL_SECONDS = 600;
 export const MIN_TONBO_HOLD_TTL_SECONDS = 60;
 export const MAX_TONBO_HOLD_TTL_SECONDS = 3_600;
-export const DEFAULT_TONBO_HOLD_IDLE_MS = 300_000;
+export const DEFAULT_TONBO_HOLD_IDLE_MS = 600_000;
 export const DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS = 60_000;
 export const MIN_TONBO_HOLD_RENEW_INTERVAL_MS = 15_000;
 export const DEFAULT_TONBO_HOLD_REQUEST_TIMEOUT_MS = 5_000;
@@ -397,6 +397,8 @@ export class TonboHoldManager implements TonboHoldHandle {
     if (ok) {
       this.remoteHold = 'present';
       this.hasLoggedSocketError = false;
+    } else {
+      this.remoteHold = 'unknown';
     }
   }
 

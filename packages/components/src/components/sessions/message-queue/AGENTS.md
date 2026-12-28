@@ -19,6 +19,10 @@ While working, native steering serves every row. Without it, unpaused rows keep
 only the first-row interrupt fallback; a paused row can explicitly submit its new
 input and interrupt the current turn without releasing its paused siblings.
 
+A native removal keeps the row visible and busy until the local engine removes it.
+Natural completion may take the head without Stop. Track the pending action by
+user turn across container ID assignment and leave siblings usable.
+
 The queue intentionally stays OUT of the composer info bar's items
 ([.agents/docs/sessions-info-bar.md](../../../../../../.agents/docs/sessions-info-bar.md)).
 It renders through the bar's `queue` slot as an inset sheet (composer fill, rounded
@@ -59,7 +63,8 @@ held save renews it from the runtime until it lands. A vanished row turns the ed
 into a draft. Untouched saves cancel and preserve any external author; real changes clear `author` so the editor becomes the author and
 keep a frozen Role revision when the run config is unchanged. Local writes never
 wait for remote synchronization. One row is edited at a time, and the edited row
-offers no drag, steer, move or delete.
+offers no drag, steer, move or delete. The composer confirms deletion by row id,
+keeps the lock through removal and restores the previous draft on success.
 [Decision](../../../../../../.agents/notes/implemented/feature/2026-11-27-queued-message-composer-edit.md).
 
 Details show the full message and frozen run config. External-origin rows show their source tag and details origin without a human sender avatar. Avatars appear only when

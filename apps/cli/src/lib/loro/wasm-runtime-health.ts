@@ -1,10 +1,16 @@
 import * as loro from 'loro-crdt';
 import {
+  configureLoroWasmBudget,
+  getActiveLoroWasmBudget,
+  LORO_WASM_HIGH_WATERMARK_BYTES,
   LORO_WASM_MAX_HEAP_BYTES,
   LORO_WASM_MAX_LINEAR_BYTES,
+  LORO_WASM_TARGET_WATERMARK_BYTES,
+  type LoroWasmBudget,
 } from '@lody/shared/loro-wasm-budget';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
+import { getEffectiveMemoryLimitBytes } from '@/utils/memory';
 
 /**
  * Process-wide health of the WebAssembly runtimes the daemon depends on, chiefly
@@ -177,15 +183,104 @@ const defaultHeapMonitorDeps: WasmHeapMonitorDeps = {
   clearInterval: (timer) => clearInterval(timer as ReturnType<typeof setInterval>),
 };
 
+const MIB = 1024 * 1024;
+const CLI_HEAP_FRACTION = 0.25;
+const CLI_MAX_HEAP_BYTES = 2560 * MIB;
+const CLI_LINEAR_HEADROOM_BYTES = 512 * MIB;
+const MIN_HEAP_OVERRIDE_MIB = 256;
+const MAX_HEAP_OVERRIDE_MIB = 3072;
+const MIN_LINEAR_OVERRIDE_MIB = 512;
+const MAX_LINEAR_OVERRIDE_MIB = 3584;
+
+/** Operator override for the CLI daemon's Loro WASM live-heap limit, in MiB. */
+export const LORO_WASM_MAX_HEAP_ENV = 'LODY_LORO_WASM_MAX_HEAP_MB';
+/** Operator override for the CLI daemon's Loro WASM linear-memory ceiling, in MiB. */
+export const LORO_WASM_MAX_LINEAR_ENV = 'LODY_LORO_WASM_MAX_LINEAR_MB';
+
+function parseBoundedMiBOverride(
+  value: string | undefined,
+  minMiB: number,
+  maxMiB: number
+): number | undefined {
+  if (value === undefined || !/^\d+$/.test(value.trim())) return undefined;
+  const mib = Number(value.trim());
+  return mib >= minMiB && mib <= maxMiB ? mib * MIB : undefined;
+}
+
+/**
+ * Resolve the CLI daemon's Loro WASM memory budget from effective host/cgroup memory
+ * and optional operator overrides. Large hosts scale up to 2.5 GiB live heap / 3.0 GiB
+ * linear memory (leaving 1 GiB below WASM32's 4 GiB trap ceiling for the 5-minute drain),
+ * while small containers stay near the 512 MiB / 2 GiB floor.
+ */
+export function resolveCliLoroWasmBudget(
+  env: Record<string, string | undefined> = process.env,
+  effectiveMemoryBytes: number = getEffectiveMemoryLimitBytes()
+): LoroWasmBudget {
+  const defaultMaxHeapBytes =
+    Number.isFinite(effectiveMemoryBytes) && effectiveMemoryBytes > 0
+      ? Math.max(
+          LORO_WASM_MAX_HEAP_BYTES,
+          Math.min(
+            CLI_MAX_HEAP_BYTES,
+            Math.floor((effectiveMemoryBytes * CLI_HEAP_FRACTION) / MIB) * MIB
+          )
+        )
+      : LORO_WASM_MAX_HEAP_BYTES;
+  const maxHeapBytes =
+    parseBoundedMiBOverride(
+      env[LORO_WASM_MAX_HEAP_ENV],
+      MIN_HEAP_OVERRIDE_MIB,
+      MAX_HEAP_OVERRIDE_MIB
+    ) ?? defaultMaxHeapBytes;
+
+  const defaultLinearBytes = Math.min(
+    MAX_LINEAR_OVERRIDE_MIB * MIB,
+    Math.max(LORO_WASM_MAX_LINEAR_BYTES, maxHeapBytes + CLI_LINEAR_HEADROOM_BYTES)
+  );
+  const linearOverride = parseBoundedMiBOverride(
+    env[LORO_WASM_MAX_LINEAR_ENV],
+    MIN_LINEAR_OVERRIDE_MIB,
+    MAX_LINEAR_OVERRIDE_MIB
+  );
+  const maxWasmLinearBytes = Math.max(maxHeapBytes, linearOverride ?? defaultLinearBytes);
+
+  const highWatermarkBytes = Math.min(
+    Math.floor(maxHeapBytes * 0.75),
+    Math.max(LORO_WASM_HIGH_WATERMARK_BYTES, Math.floor((maxHeapBytes * 0.5) / MIB) * MIB)
+  );
+  const targetWatermarkBytes = Math.min(
+    Math.max(1, highWatermarkBytes - MIB),
+    Math.max(LORO_WASM_TARGET_WATERMARK_BYTES, Math.floor((maxHeapBytes * 0.4) / MIB) * MIB)
+  );
+
+  return {
+    maxHeapBytes,
+    maxWasmLinearBytes,
+    highWatermarkBytes,
+    targetWatermarkBytes,
+  };
+}
+
+export function configureCliLoroWasmBudget(
+  env: Record<string, string | undefined> = process.env,
+  effectiveMemoryBytes: number = getEffectiveMemoryLimitBytes()
+): LoroWasmBudget {
+  return configureLoroWasmBudget(resolveCliLoroWasmBudget(env, effectiveMemoryBytes));
+}
+
 const toMiB = (bytes: number): number => Math.round(bytes / 1024 / 1024);
 const percentOf = (bytes: number, limit: number): number => Math.round((bytes / limit) * 100);
 
-export function describeLoroWasmMemory(stats: LoroWasmMemoryStats): string {
+export function describeLoroWasmMemory(
+  stats: LoroWasmMemoryStats,
+  budget: Pick<LoroWasmBudget, 'maxHeapBytes' | 'maxWasmLinearBytes'> = getActiveLoroWasmBudget()
+): string {
   return (
-    `live heap ${toMiB(stats.liveHeapBytes)}MiB of ${toMiB(LORO_WASM_MAX_HEAP_BYTES)}MiB ` +
-    `(${percentOf(stats.liveHeapBytes, LORO_WASM_MAX_HEAP_BYTES)}%), ` +
-    `linear ${toMiB(stats.linearBytes)}MiB of ${toMiB(LORO_WASM_MAX_LINEAR_BYTES)}MiB ` +
-    `(${percentOf(stats.linearBytes, LORO_WASM_MAX_LINEAR_BYTES)}%)`
+    `live heap ${toMiB(stats.liveHeapBytes)}MiB of ${toMiB(budget.maxHeapBytes)}MiB ` +
+    `(${percentOf(stats.liveHeapBytes, budget.maxHeapBytes)}%), ` +
+    `linear ${toMiB(stats.linearBytes)}MiB of ${toMiB(budget.maxWasmLinearBytes)}MiB ` +
+    `(${percentOf(stats.linearBytes, budget.maxWasmLinearBytes)}%)`
   );
 }
 
@@ -221,22 +316,23 @@ export function startWasmHeapMonitor(
   intervalMs = WASM_HEAP_LOG_INTERVAL_MS,
   onSample?: (stats: LoroWasmMemoryStats) => void
 ): { sample: () => void; stop: () => void } {
+  const budget = getActiveLoroWasmBudget();
   const warnHeap = thresholdWarner(
     logger,
     'live heap',
-    LORO_WASM_MAX_HEAP_BYTES,
+    budget.maxHeapBytes,
     'operations are rejected past it'
   );
   const warnLinear = thresholdWarner(
     logger,
     'linear memory',
-    LORO_WASM_MAX_LINEAR_BYTES,
+    budget.maxWasmLinearBytes,
     'never shrinks; the daemon restarts past it'
   );
   const sample = () => {
     const stats = readStats();
     if (stats === null) return;
-    logger.debug(`[wasm-heap] loro ${describeLoroWasmMemory(stats)}`);
+    logger.debug(`[wasm-heap] loro ${describeLoroWasmMemory(stats, budget)}`);
     warnHeap(stats.liveHeapBytes);
     warnLinear(stats.linearBytes);
     onSample?.(stats);

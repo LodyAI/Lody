@@ -101,27 +101,65 @@ describe('encrypted ACP interaction owner', () => {
     ).toBe(false);
   });
 
-  it('carries progress and input up to the v1 plaintext limit (12,272 bytes) under v2', async () => {
+  it('delivers a probe result and accepts input of any size', async () => {
+    // Real agents advertise their command list twice; the largest seen locally was about 72 KB.
+    const response = { availableCommands: 'x'.repeat(200_000) };
+    const input = JSON.stringify({ action: 'submit-input', padding: 'x'.repeat(100_000) });
     const initiator = await createV2Recipient();
-    const target = await createV2Recipient();
-    const plaintext = JSON.stringify({ padding: 'x'.repeat(12_272 - 14) });
-    expect(new TextEncoder().encode(plaintext).byteLength).toBe(12_272);
-    const result = E2eeAcpInteractionResultSchema.parse({
-      type: 'machine/acp-interaction',
-      interactionRequestId: id,
-      state: 'running',
-      inputPublicKey: target.publicKey,
-      responseEnvelope: await encryptV2(initiator.publicKey, plaintext, 'response-context'),
+    const received: string[] = [];
+    let finish: (value: unknown) => void = () => {};
+    const raw = new Promise<unknown>((resolve) => {
+      finish = resolve;
     });
-    expect(await initiator.decrypt(result.responseEnvelope!, 'response-context')).toBe(plaintext);
-    const submit = E2eeAcpInteractionParamsSchema.parse({
-      action: 'submit',
-      interactionRequestId: id,
-      interactionId: 'input',
-      inputEnvelope: await encryptV2(target.publicKey, plaintext, 'input-context'),
+    const owner = createAcpInteractionOwner({
+      workspaceId: 'workspace',
+      machineId: 'machine',
+      createRecipient: createV2Recipient,
+      encrypt: encryptV2,
+      submit: async (args) => {
+        received.push(args.input);
+      },
+      start: () => ({ result: raw, cancel: () => {} }),
     });
-    if (submit.action !== 'submit') throw new Error('unexpected action');
-    expect(await target.decrypt(submit.inputEnvelope, 'input-context')).toBe(plaintext);
+    const started = await owner.handle(
+      {
+        action: 'start',
+        kind: 'authenticate',
+        configId: 'config' as never,
+        responseKey: initiator.publicKey,
+      },
+      context()
+    );
+    await owner.handle(
+      E2eeAcpInteractionParamsSchema.parse({
+        action: 'submit',
+        interactionRequestId: id,
+        interactionId: 'input',
+        inputEnvelope: await encryptV2(
+          started.inputPublicKey!,
+          input,
+          e2eeAcpInteractionInputContext({ ...identity, interactionId: 'input' })
+        ),
+      }),
+      context('2'.repeat(32))
+    );
+    expect(received).toEqual([input]);
+    finish(response);
+    await raw;
+    const requestId = '3'.repeat(32);
+    const reply = E2eeAcpInteractionResultSchema.parse(
+      await owner.handle({ action: 'poll', interactionRequestId: id }, context(requestId))
+    );
+    expect(reply.state).toBe('completed');
+    expect(
+      JSON.parse(
+        await initiator.decrypt(
+          reply.responseEnvelope!,
+          e2eeAcpInteractionResponseContext({ ...identity, requestId })
+        )
+      )
+    ).toEqual({ result: { kind: 'authenticate', response } });
+    await owner.close();
   });
 
   it('reserves without work, fences cancellation and refuses old activation after restart', async () => {
@@ -337,14 +375,14 @@ describe('encrypted ACP interaction owner', () => {
     await owner.close();
   });
 
-  it('cancels on progress overflow without discarding queued events', async () => {
+  it('drops old display-only progress on overflow and keeps working', async () => {
     const initiator = await createV2Recipient();
     let finish: (value: unknown) => void = () => {};
     const raw = new Promise<unknown>((resolve) => {
       finish = resolve;
     });
     let progress: (value: unknown) => void = () => {};
-    let aborted = false;
+    let signal: AbortSignal | undefined;
     const owner = createAcpInteractionOwner({
       workspaceId: 'workspace',
       machineId: 'machine',
@@ -353,48 +391,56 @@ describe('encrypted ACP interaction owner', () => {
       submit: async () => {},
       start: (args) => {
         progress = args.onProgress;
-        args.signal.addEventListener('abort', () => {
-          aborted = true;
-        });
+        signal = args.signal;
         return { result: raw, cancel: () => {} };
       },
     });
     await owner.handle(
       {
         action: 'start',
-        kind: 'probe',
+        kind: 'authenticate',
         configId: 'config' as never,
         responseKey: initiator.publicKey,
       },
       context()
     );
-    for (let n = 0; n < 33; n++) progress({ n });
-    expect(aborted).toBe(true);
-    for (let n = 0; n < 32; n++) {
+    const poll = async (n: number, progressAck: number) => {
       const requestId = (n + 2).toString(16).padStart(32, '0');
       const reply = await owner.handle(
-        { action: 'poll', interactionRequestId: id, progressAck: n },
+        { action: 'poll', interactionRequestId: id, progressAck },
         context(requestId)
       );
-      expect(
-        JSON.parse(
-          await initiator.decrypt(
-            reply.responseEnvelope!,
-            e2eeAcpInteractionResponseContext({ ...identity, requestId })
-          )
+      return JSON.parse(
+        await initiator.decrypt(
+          reply.responseEnvelope!,
+          e2eeAcpInteractionResponseContext({ ...identity, requestId })
         )
-      ).toEqual({ progress: { n }, progressCursor: n + 1 });
-    }
-    expect(
-      (
-        await owner.handle(
-          { action: 'poll', interactionRequestId: id, progressAck: 32 },
-          context('f'.repeat(32))
-        )
-      ).state
-    ).toBe('cancelled');
-    finish({});
+      ) as { progress?: Record<string, unknown>; progressCursor?: number; result?: unknown };
+    };
+    const authorization = { status: 'authorization', authorizationUrl: 'https://example.test' };
+    progress({ status: 'output', stream: 'stdout', output: 'first' });
+    // Sent but unacknowledged: it must be repeated unchanged, not dropped.
+    expect((await poll(0, 0)).progressCursor).toBe(1);
+    progress(authorization);
+    for (let n = 0; n < 100; n++)
+      progress({ status: 'output', stream: n % 2 ? 'stdout' : 'stderr', output: String(n) });
+    expect(signal?.aborted).toBe(false);
+    finish({ success: true });
     await raw;
+
+    const seen: Record<string, unknown>[] = [];
+    let reply = await poll(1, 0);
+    while (reply.progress) {
+      seen.push(reply.progress);
+      // Clients refuse a gap in the cursors.
+      expect(reply.progressCursor).toBe(seen.length);
+      reply = await poll(seen.length + 1, seen.length);
+    }
+    expect(seen).toHaveLength(32);
+    expect(seen[0]).toMatchObject({ output: 'first' });
+    expect(seen[1]).toEqual(authorization);
+    expect(seen.at(-1)).toMatchObject({ output: '99' });
+    expect(reply.result).toEqual({ kind: 'authenticate', response: { success: true } });
     await owner.close();
   });
 

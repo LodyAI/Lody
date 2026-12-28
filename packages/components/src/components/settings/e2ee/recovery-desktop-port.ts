@@ -50,14 +50,29 @@ export function desktopRecoveryPort(e2ee: IpcServices['e2ee']): RecoveryPort {
         ? { outcome: 'created', vaultId: created.vaultId }
         : { outcome: 'cancelled' };
     },
-    createWithPasskey: async (label) => {
+    createWithPasskey: async (label, backupWorkspaceId, options) => {
       const created = await e2ee.createRecoveryVault({
         method: 'passkey',
+        ...(options?.allowOtherDevice ? { allowOtherDevice: true as const } : {}),
         ...(label ? { label } : {}),
+        ...(backupWorkspaceId ? { backupWorkspaceId } : {}),
       });
-      return created.outcome === 'created'
-        ? { outcome: 'created', vaultId: created.vaultId }
-        : { outcome: 'cancelled' };
+      if (created.outcome !== 'created') return { outcome: 'cancelled' };
+      // Main backed up This workspace with the vault it had just opened (two passkey
+      // prompts, not three). A missing row means it could not, and the section offers it.
+      const backup = 'backup' in created ? created.backup : undefined;
+      const row = backup?.results.find((entry) => entry.workspaceId === backupWorkspaceId);
+      return {
+        outcome: 'created',
+        vaultId: created.vaultId,
+        ...(backupWorkspaceId && backup
+          ? {
+              backup: row
+                ? { outcome: row.outcome, recoverable: row.recoverable }
+                : { outcome: 'Failed', recoverable: false },
+            }
+          : {}),
+      };
     },
     createWithPassword: async (password) => {
       const created = await e2ee.createRecoveryVault({ method: 'password', password });
@@ -204,7 +219,10 @@ export function desktopRecoveryPort(e2ee: IpcServices['e2ee']): RecoveryPort {
                 : {}),
               ...('step' in abandoned && abandoned.step ? { step: abandoned.step } : {}),
             }
-          : { outcome: abandoned.outcome };
+          : {
+              outcome: abandoned.outcome,
+              ...('unconfirmed' in abandoned && abandoned.unconfirmed ? { unconfirmed: true } : {}),
+            };
       },
     },
   };

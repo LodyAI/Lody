@@ -1,9 +1,18 @@
+import {
+  McpSendAttentionDialog,
+  type McpSendAttentionRequest,
+} from '@/components/chat/mcp-send-attention';
+import { summarizeMcpSelection } from '@/components/settings/mcp-row-state';
+import { useMcpTargetAvailability } from '@/hooks/use-mcp-target-availability';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
+import { useOrganization } from '@/hooks/useOrganization';
+import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { ScheduleMentionForm } from './schedule-mention-form';
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
+import { settingsSurface } from '../settings/surface';
 import { ScheduledMessageEditor } from './scheduled-message-editor';
 import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
@@ -108,6 +117,7 @@ import { ScheduleAgentControls } from './schedule-agent-controls';
 import { FieldIssueMark } from './schedule-field-issue-mark';
 import { useScheduleAgentState } from './use-schedule-agent-state';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { AgentRoleEditorDialog } from '@/components/settings/agent-role-editor-dialog';
 import {
   inspectBoundSessionBeforeRun,
@@ -132,32 +142,21 @@ const styles = stylex.create({
       '@media (min-width: 640px)': '24px',
     },
     paddingTop: '16px',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   blockedMessage: {
     display: 'flex',
-    maxWidth: '672px',
+    width: { default: 'calc(100% - 2rem)', '@media (min-width: 40rem)': 'calc(100% - 3rem)' },
+    maxWidth: '39rem',
     alignItems: 'flex-start',
     columnGap: '8px',
-    marginLeft: 'auto',
-    marginRight: 'auto',
+    marginInline: 'auto',
     marginTop: '16px',
-    borderWidth: '0.5px',
-    borderStyle: 'solid',
-    borderColor: 'hsl(var(--status-warning) / 0.4)',
-    borderRadius: 'var(--radius-lg)',
-    paddingLeft: {
-      default: '12px',
-      '@media (min-width: 640px)': '16px',
-    },
-    paddingRight: {
-      default: '12px',
-      '@media (min-width: 640px)': '16px',
-    },
-    paddingTop: '8px',
-    paddingBottom: '8px',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    overflowWrap: 'anywhere',
   },
   warningIcon: {
     marginTop: '2px',
@@ -178,7 +177,9 @@ const styles = stylex.create({
     paddingRight: '20px',
     paddingTop: '8px',
     paddingBottom: '8px',
-    fontSize: '1em',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    overflowWrap: 'anywhere',
     color: 'hsl(var(--destructive))',
   },
   content: { minHeight: 0, flex: '1 1 0%' },
@@ -209,6 +210,7 @@ function SupportedSchedulesWorkspace({
   const scope = useResolvedWorkspaceScope();
   const runtime =
     scope.enabled && scope.workspaceId === activeRuntime?.workspaceId ? activeRuntime : null;
+  const canWriteWorkspace = useStatusViewWritable(useOrganization().role);
   const user = useAtomValue(userAtom);
   const { members } = useWorkspaceMembers();
   const slug = useAtomValue(currentWorkspaceSlugAtom);
@@ -245,6 +247,8 @@ function SupportedSchedulesWorkspace({
     setPendingDesktopModal(null);
   }, [mobile, pendingDesktopModal, setPendingDesktopModal, slug]);
   const activeScheduleId = mobile ? scheduleId : (desktopModalId ?? undefined);
+  const activeScheduleIdRef = useRef(activeScheduleId);
+  activeScheduleIdRef.current = activeScheduleId;
   const openSession = (id: string) => {
     if (!mobile) {
       setDesktopModalId(null);
@@ -262,13 +266,11 @@ function SupportedSchedulesWorkspace({
   const [confirmation, setConfirmation] = useState<{
     title: string;
     description: string;
-    accept: () => Promise<void | 'escalated'>;
+    accept: () => Promise<void>;
     /** Red answer for an irreversible action. */
     destructive?: boolean;
     confirmLabel?: string;
   }>();
-  const [confirming, setConfirming] = useState(false);
-  const confirmingRef = useRef(false);
   const inFlightRunsRef = useRef(new Set<string>());
   const [inFlightRunIds, setInFlightRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const runGenerationRef = useRef(0);
@@ -343,7 +345,9 @@ function SupportedSchedulesWorkspace({
     },
     { enabled: Boolean(mobile && activeScheduleId), layer: 'page' }
   );
-  if (createScheduleRef) createScheduleRef.current = () => open('new');
+  if (createScheduleRef) {
+    createScheduleRef.current = canWriteWorkspace ? () => open('new') : null;
+  }
   useEffect(() => {
     if (!createScheduleRef) return undefined;
     return () => {
@@ -372,6 +376,7 @@ function SupportedSchedulesWorkspace({
     }
   };
   const toggle = (row: ScheduleRegistryRow) => {
+    if (!canWriteWorkspace) return;
     const apply = async () => {
       if (!repository || !user || !runtime) return;
       const savedWorkspaceId = runtime.workspaceId;
@@ -637,7 +642,7 @@ function SupportedSchedulesWorkspace({
     };
   };
   const startManualRun = (item: ScheduleRegistryRow, source: 'list' | 'detail') => {
-    if (!currentRunnableRow(item)) return;
+    if (!canWriteWorkspace || !currentRunnableRow(item)) return;
     if (!beginRunAttempt(item.scheduleId)) return;
     const generation = runGenerationRef.current;
     void (async () => {
@@ -675,7 +680,7 @@ function SupportedSchedulesWorkspace({
                       'detail'
                     )
                   );
-                  return 'escalated';
+                  return;
                 }
               }
               await dispatchManualRun(latest, { notify: false });
@@ -728,10 +733,11 @@ function SupportedSchedulesWorkspace({
       }
       throw err;
     }
-    if (activeScheduleId === id) open();
+    // The person kept working meanwhile; only the deleted schedule's own page closes.
+    if (activeScheduleIdRef.current === id) open();
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
-    if (!repository || !user || !runtime) return;
+    if (!canWriteWorkspace || !repository || !user || !runtime) return;
     const savedWorkspaceId = runtime.workspaceId;
     const isEncrypted = runtime.contentMode === 'e2ee';
     const targetMachine = machines.get(row.machineId as never);
@@ -780,7 +786,8 @@ function SupportedSchedulesWorkspace({
   // From the list, idle or new-chat schedules start at once with a toast;
   // bound chats that are running (or whose live status is unknown) confirm first.
   const runFromList = (item: ScheduleRegistryRow) => startManualRun(item, 'list');
-  const confirmDelete = (item: ScheduleRegistryRow) =>
+  const confirmDelete = (item: ScheduleRegistryRow) => {
+    if (!canWriteWorkspace) return;
     setConfirmation({
       title: t('schedules.deleteTitle', 'Delete “{{title}}”?', { title: displayTitle(item) }),
       description: item.scheduledMessage
@@ -796,6 +803,7 @@ function SupportedSchedulesWorkspace({
       destructive: true,
       confirmLabel: t('schedules.delete', 'Delete'),
     });
+  };
   const confirmClearEnded = (items: ScheduleRegistryRow[]) =>
     setConfirmation({
       title: t('schedules.clearEndedTitle', 'Clear {{count}} finished scheduled messages?', {
@@ -884,14 +892,16 @@ function SupportedSchedulesWorkspace({
         ? 'offline'
         : 'unknown',
     canRun:
+      canWriteWorkspace &&
       item.ownerId === user?.id &&
       canMachineRunSchedules({
         machine: machines.get(item.machineId as never),
         workspaceId: runtime?.workspaceId,
         cloudMachinesById,
       }),
-    canDelete: item.ownerId === user?.id,
+    canDelete: canWriteWorkspace && item.ownerId === user?.id,
     canToggle:
+      canWriteWorkspace &&
       item.ownerId === user?.id &&
       (item.enabled ||
         canMachineRunSchedules({
@@ -903,8 +913,11 @@ function SupportedSchedulesWorkspace({
   });
   const row = registry.rows.find((r) => r.scheduleId === activeScheduleId);
   const isOwner = !!row && row.ownerId === user?.id;
+  // Ownership alone never authorizes a write: a demoted Guest still owns its schedules.
+  const canMutateOwned = canWriteWorkspace && isOwner;
   const rowMachine = row ? machines.get(row.machineId as never) : undefined;
   const canManage =
+    canWriteWorkspace &&
     isOwner &&
     canMachineRunSchedules({
       machine: rowMachine,
@@ -918,7 +931,7 @@ function SupportedSchedulesWorkspace({
     title: t('commands.schedules.pause', 'Pause Schedule'),
     category: 'Workspace',
     keybindings: [],
-    when: () => isOwner && row?.enabled === true && !row.scheduledMessage,
+    when: () => canMutateOwned && row?.enabled === true && !row.scheduledMessage,
     run: () => {
       if (row) toggle(row);
     },
@@ -936,7 +949,7 @@ function SupportedSchedulesWorkspace({
   const confirmRun = (item: ScheduleRegistryRow) => startManualRun(item, 'detail');
   const detailActions: ScheduleAction[] = [];
   if (row && rowContext) {
-    if (!row.scheduledMessage && row.trigger.kind !== 'manual')
+    if (canWriteWorkspace && !row.scheduledMessage && row.trigger.kind !== 'manual')
       detailActions.push({
         key: 'run',
         label: t('schedules.runNow', 'Run now'),
@@ -957,7 +970,7 @@ function SupportedSchedulesWorkspace({
         key: 'cancel',
         label: t('scheduledMessage.cancel', 'Cancel scheduled message'),
         icon: Square,
-        disabled: !isOwner,
+        disabled: !canMutateOwned,
         onClick: () => void mutate(cancelMessage(row)),
       });
     detailActions.push({
@@ -965,10 +978,18 @@ function SupportedSchedulesWorkspace({
       label: t('schedules.delete', 'Delete'),
       icon: Trash2,
       destructive: true,
-      disabled: !isOwner,
+      disabled: !canMutateOwned,
       onClick: () => confirmDelete(row),
     });
   }
+  const showTabs = !!row && !row.scheduledMessage;
+  const blockedMessage =
+    detail.ready && detail.document && rowRuntime?.blockedCode && (!showTabs || tab === 'settings')
+      ? t(
+          `schedules.errors.${rowRuntime.blockedCode}`,
+          'Check the target machine, Agent and Project, then save the schedule again.'
+        )
+      : undefined;
   const header = (
     <ScheduleDetailHeader
       kind={row?.scheduledMessage ? 'message' : 'task'}
@@ -979,18 +1000,22 @@ function SupportedSchedulesWorkspace({
             ? t('schedules.new', 'New schedule')
             : ''
       }
-      status={status}
+      status={
+        blockedMessage && status?.detail === blockedMessage
+          ? { ...status, detail: undefined }
+          : status
+      }
       enabled={
         !row || row.scheduledMessage || row.trigger.kind === 'manual'
           ? undefined
           : {
               value: row.enabled,
-              disabled: !(row.enabled ? isOwner : canManage),
+              disabled: !(row.enabled ? canMutateOwned : canManage),
               onChange: () => toggle(row),
             }
       }
       run={
-        row && !row.scheduledMessage && row.trigger.kind === 'manual'
+        canWriteWorkspace && row && !row.scheduledMessage && row.trigger.kind === 'manual'
           ? {
               disabled: !canManage || inFlightRunIds.has(row.scheduleId),
               onRun: () => confirmRun(row),
@@ -1002,15 +1027,23 @@ function SupportedSchedulesWorkspace({
       mobile={mobile}
     />
   );
-  const showTabs = !!row && !row.scheduledMessage;
   // Saving and closing return to the full list.
   const settings = !activeScheduleId ? null : activeScheduleId === 'new' ? (
-    <ScheduleEditor
-      key={`${runtime?.workspaceId}:new`}
-      onSaved={() => open()}
-      onCancel={() => open()}
-      onOpenSession={openSession}
-    />
+    canWriteWorkspace ? (
+      <ScheduleEditor
+        key={`${runtime?.workspaceId}:new`}
+        onSaved={() => open()}
+        onCancel={() => open()}
+        onOpenSession={openSession}
+      />
+    ) : (
+      <p {...stylex.props(styles.readOnlyMessage)}>
+        {t(
+          'schedules.readOnly',
+          'Only the owner can edit this schedule, using a machine with Schedule support.'
+        )}
+      </p>
+    )
   ) : !detail.ready ? (
     <p {...stylex.props(styles.loadingMessage)}>{t('schedules.loading', 'Loading schedules…')}</p>
   ) : !detail.document || !row ? (
@@ -1019,23 +1052,10 @@ function SupportedSchedulesWorkspace({
     </p>
   ) : (
     <>
-      {!canManage ? (
-        <p {...stylex.props(styles.readOnlyMessage)}>
-          {t(
-            'schedules.readOnly',
-            'Only the owner can edit this schedule, using a machine with Schedule support.'
-          )}
-        </p>
-      ) : null}
-      {rowRuntime?.blockedCode ? (
-        <p {...stylex.props(styles.blockedMessage)}>
-          <AlertTriangle {...stylex.props(styles.warningIcon)} />
-          <span>
-            {t(
-              `schedules.errors.${rowRuntime.blockedCode}`,
-              'Check the target machine, Agent and Project, then save the schedule again.'
-            )}
-          </span>
+      {blockedMessage ? (
+        <p {...stylex.props(settingsSurface.formBlock, styles.blockedMessage)}>
+          <AlertTriangle {...stylex.props(styles.warningIcon)} aria-hidden="true" />
+          <span>{blockedMessage}</span>
         </p>
       ) : null}
       {detail.document.message ? (
@@ -1043,7 +1063,7 @@ function SupportedSchedulesWorkspace({
           key={`${runtime?.workspaceId}:${activeScheduleId}:${row.activationId}`}
           document={detail.document}
           disabledReason={
-            !isOwner
+            !canMutateOwned
               ? t('schedules.ownerOnly')
               : !canMachineRunScheduledMessages({
                     machine: rowMachine,
@@ -1066,14 +1086,14 @@ function SupportedSchedulesWorkspace({
           sent={!!rowRuntime?.lastDispatch}
           state={rowRuntime?.messageState}
           onCancel={cancelMessage(row)}
-          onSaved={() => open()}
+          onClose={() => open()}
         />
       ) : (
         <ScheduleEditor
           key={`${runtime?.workspaceId}:${activeScheduleId}:${row.activationId}`}
           document={detail.document}
           disabledReason={
-            !isOwner
+            !canMutateOwned
               ? t('schedules.ownerOnly', 'Only the schedule owner can save changes.')
               : !canManage
                 ? rowMachine &&
@@ -1111,12 +1131,15 @@ function SupportedSchedulesWorkspace({
       currentUserId={user?.id}
       {...registry}
       selectedId={activeScheduleId}
+      canCreate={canWriteWorkspace}
       onOpen={open}
-      onNew={() => open('new')}
-      onToggle={toggle}
-      onRun={runFromList}
-      onDelete={confirmDelete}
-      onClearEnded={confirmClearEnded}
+      onNew={() => {
+        if (canWriteWorkspace) open('new');
+      }}
+      onToggle={canWriteWorkspace ? toggle : undefined}
+      onRun={canWriteWorkspace ? runFromList : undefined}
+      onDelete={canWriteWorkspace ? confirmDelete : undefined}
+      onClearEnded={canWriteWorkspace ? confirmClearEnded : undefined}
       onOpenSession={openSession}
       insetSafeArea={mobile && insetSafeArea}
       hideHeader={hideHeader}
@@ -1130,7 +1153,7 @@ function SupportedSchedulesWorkspace({
       <AlertDialog.Root
         open={!!confirmation}
         onOpenChange={(isOpen) => {
-          if (!isOpen && !confirmingRef.current) setConfirmation(undefined);
+          if (!isOpen) setConfirmation(undefined);
         }}
       >
         <AlertDialog.Content>
@@ -1139,29 +1162,14 @@ function SupportedSchedulesWorkspace({
             <AlertDialog.Description>{confirmation?.description}</AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={confirming}>
-              {t('schedules.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('schedules.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
               type="button"
               variant={confirmation?.destructive ? 'destructive' : 'primary'}
-              disabled={confirming}
               onClick={() => {
-                const current = confirmation;
-                if (!current || confirmingRef.current) return;
-                confirmingRef.current = true;
-                setConfirming(true);
-                void (async () => {
-                  try {
-                    const outcome = await mutate(() => current.accept());
-                    if (outcome !== 'escalated') {
-                      setConfirmation((active) => (active === current ? undefined : active));
-                    }
-                  } finally {
-                    confirmingRef.current = false;
-                    setConfirming(false);
-                  }
-                })();
+                const accept = confirmation?.accept;
+                setConfirmation(undefined);
+                if (accept) void mutate(accept);
               }}
             >
               {confirmation?.confirmLabel ?? t('schedules.confirm', 'Confirm')}
@@ -1190,6 +1198,7 @@ function SupportedSchedulesWorkspace({
       {mobile ? null : (
         <ScheduleDetailModal
           open={!!activeScheduleId}
+          tabbed={showTabs}
           title={row ? displayTitle(row) : t('schedules.new', 'New schedule')}
           onClose={() => open()}
         >
@@ -1202,7 +1211,7 @@ function SupportedSchedulesWorkspace({
 
 function ScheduleEditor({
   document,
-  disabledReason,
+  disabledReason: disabledReasonProp,
   onSaved,
   onCancel,
   onOpenSession,
@@ -1219,6 +1228,12 @@ function ScheduleEditor({
   const scope = useResolvedWorkspaceScope();
   const runtime =
     scope.enabled && scope.workspaceId === activeRuntime?.workspaceId ? activeRuntime : null;
+  const canWriteWorkspace = useStatusViewWritable(useOrganization().role);
+  const disabledReason =
+    disabledReasonProp ??
+    (canWriteWorkspace
+      ? undefined
+      : t('schedules.ownerOnly', 'Only the schedule owner can save changes.'));
   const user = useAtomValue(userAtom);
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
@@ -1351,6 +1366,12 @@ function ScheduleEditor({
     () => getMissingScheduleMcpIds(mcpServerIds, mcpCatalog.servers, mcpCatalog.synced),
     [mcpCatalog.servers, mcpCatalog.synced, mcpServerIds]
   );
+  const mcpTarget = useMcpTargetAvailability(mcpCatalog.servers, machineId);
+  /** The servers a run will select: explicit, or the defaults; a chat's own selection is not ours to judge. */
+  const effectiveMcpIds = mcpServerIds ?? (inheritsChatMcp ? [] : defaultMcpIds);
+  const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+    (McpSendAttentionRequest & { value: ScheduleFormValue; ids: McpServerId[] }) | null
+  >(null);
   const mcpMenu = useMemo(
     () =>
       buildScheduleMcpMenu({
@@ -1364,9 +1385,11 @@ function ScheduleEditor({
         catalogFailed: mcpCatalog.failed,
         disabled: !!disabledReason,
         onManageMcp: () => openSettings('mcp', { machineId: machineId ?? undefined }),
+        ...(mcpTarget ? { target: mcpTarget } : {}),
         t,
       }),
     [
+      mcpTarget,
       defaultMcpIds,
       disabledReason,
       inheritsChatMcp,
@@ -1432,8 +1455,26 @@ function ScheduleEditor({
         : newScheduleFormValue(),
     [document]
   );
-  const save = async (value: ScheduleFormValue) => {
+  const save = async (
+    value: ScheduleFormValue,
+    mcpChoice: { acknowledged?: boolean; ids?: McpServerId[] } = {}
+  ) => {
     if (saving || issues.length || !runtime || !user || !selected || !agent) return;
+    if (!mcpChoice.acknowledged && mcpTarget) {
+      const ids = [...effectiveMcpIds];
+      const blocked = summarizeMcpSelection(mcpCatalog.servers, ids, mcpTarget.availability).issues;
+      if (blocked.length > 0) {
+        setMcpAttentionRequest({
+          machineName: mcpTarget.machineName,
+          remote: mcpTarget.remote,
+          issues: blocked,
+          value,
+          ids,
+        });
+        return;
+      }
+    }
+    const savedMcpServerIds = mcpChoice.ids ?? mcpServerIds;
     const savedWorkspaceId = runtime.workspaceId;
     const isEncrypted = runtime.contentMode === 'e2ee';
     const targetMachine = machines.get(selected.machineId as never);
@@ -1498,7 +1539,7 @@ function ScheduleEditor({
                 machineId: selected.machineId,
                 agent: savedAgent,
                 ...(project && destination.kind === 'new_session' ? { project } : {}),
-                ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
+                ...(savedMcpServerIds !== undefined ? { mcpServerIds: savedMcpServerIds } : {}),
                 destination,
                 misfirePolicy: { kind: value.misfire },
                 overlapPolicy: value.overlap,
@@ -1595,6 +1636,33 @@ function ScheduleEditor({
               : undefined;
   return (
     <>
+      <McpSendAttentionDialog
+        mode="schedule"
+        scheduleMachine={machine}
+        request={mcpAttentionRequest}
+        onCancel={() => setMcpAttentionRequest(null)}
+        onOpenSettings={(serverId) => {
+          setMcpAttentionRequest(null);
+          openSettings('mcp', {
+            machineId: machineId ?? undefined,
+            action: { kind: 'settings', tab: 'mcp', serverId: serverId as McpServerId },
+          });
+        }}
+        onWithout={() => {
+          const request = mcpAttentionRequest;
+          setMcpAttentionRequest(null);
+          if (!request) return;
+          const blocked = new Set(request.issues.map((issue) => issue.serverId));
+          const ids = request.ids.filter((id) => !blocked.has(id));
+          setMcpServerIds(ids);
+          void save(request.value, { acknowledged: true, ids });
+        }}
+        onContinue={() => {
+          const request = mcpAttentionRequest;
+          setMcpAttentionRequest(null);
+          if (request) void save(request.value, { acknowledged: true });
+        }}
+      />
       <ScheduleMentionForm
         mentionSource={
           mentionProject?.kind === 'github'

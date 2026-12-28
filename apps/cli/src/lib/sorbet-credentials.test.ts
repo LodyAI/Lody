@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import {
+  SorbetCredentialsResultSchema,
   SorbetHostSettingsSchema,
   SorbetProvidersResultSchema,
 } from '@lody/shared/local-machine-rpc';
@@ -28,6 +29,10 @@ function control(overrides: Record<string, unknown> = {}) {
       deleteCustom: vi.fn(async () => {}),
       refresh: vi.fn(async () => ({ refreshed: [], errors: new Map() })),
       availableModels: vi.fn(async () => []),
+      listConfigurable: vi.fn(async () => []),
+      setEndpoint: vi.fn(async () => {}),
+      resetEndpoint: vi.fn(async () => {}),
+      probeLocal: vi.fn(async () => []),
     },
     hostSettings: {
       get: vi.fn(async () => ({})),
@@ -190,14 +195,16 @@ describe('daemon Sorbet credentials', () => {
     expect(second.close).toHaveBeenCalledOnce();
   });
 
-  it('lists the persisted custom Providers through Control', async () => {
+  it('lists the persisted custom Providers through Control and strips internal Sorbet metadata', async () => {
     const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
     const document = { getAgentConfigForMachineLaunch: async () => config as never };
     const provider = {
       name: 'Example',
       protocol: 'openai-completions' as const,
       baseUrl: 'https://example.com/v1',
-      models: [],
+      models: [{ id: 'm-1', name: 'Model 1', reasoning: true, contextWindow: 200_000 }],
+      catalogRefs: ['example'],
+      modelsSource: 'configured' as const,
     };
     const list = control({
       providers: {
@@ -211,8 +218,103 @@ describe('daemon Sorbet credentials', () => {
     openSorbetControl.mockResolvedValueOnce(list);
     const handler = createSorbetCredentialsHandler(document, machine);
 
-    expect(await handler.listProviders(id)).toEqual([{ ...provider, id: 'custom' }]);
+    const providers = await handler.listProviders(id);
+    expect(SorbetProvidersResultSchema.parse({ type: 'sorbet/providers-list', providers })).toEqual(
+      {
+        type: 'sorbet/providers-list',
+        providers: [
+          {
+            id: 'custom',
+            name: 'Example',
+            protocol: 'openai-completions',
+            baseUrl: 'https://example.com/v1',
+            models: [{ id: 'm-1', name: 'Model 1' }],
+          },
+        ],
+      }
+    );
     expect(list.providers.listCustom).toHaveBeenCalledWith({ signal: undefined });
+  });
+
+  it('strips unexpected metadata from credentials, auth catalog, models, and host settings', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    const instance = control({
+      credentials: {
+        list: vi.fn(async () => [{ providerId: 'anthropic', type: 'oauth', extra: 'ignore' }]),
+        logout: vi.fn(async () => {}),
+      },
+      authentication: {
+        methods: vi.fn(async () => [
+          {
+            providerId: 'anthropic',
+            providerName: 'Anthropic',
+            type: 'oauth',
+            name: 'Claude subscription',
+            extraField: true,
+          },
+        ]),
+      },
+      providers: {
+        listCustom: vi.fn(async () => []),
+        availableModels: vi.fn(async () => [
+          {
+            selector: 'anthropic/claude',
+            providerId: 'anthropic',
+            modelId: 'claude',
+            displayName: 'Claude',
+            contextWindow: 200_000,
+          },
+        ]),
+      },
+      hostSettings: {
+        get: vi.fn(async () => ({
+          sandboxMode: 'workspace-write',
+          futureSetting: { enabled: true },
+        })),
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    expect(
+      SorbetCredentialsResultSchema.parse({
+        type: 'sorbet/credentials-list',
+        ...(await handler.listWithCatalog(id)),
+      })
+    ).toEqual({
+      type: 'sorbet/credentials-list',
+      credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+      authenticationMethods: [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Claude subscription',
+          isCustom: false,
+        },
+      ],
+    });
+    expect(
+      SorbetProvidersResultSchema.parse({
+        type: 'sorbet/models-list',
+        models: await handler.listModels(id),
+      })
+    ).toEqual({
+      type: 'sorbet/models-list',
+      models: [
+        {
+          selector: 'anthropic/claude',
+          providerId: 'anthropic',
+          modelId: 'claude',
+          displayName: 'Claude',
+        },
+      ],
+    });
+    expect(SorbetHostSettingsSchema.parse(await handler.getHostSettings(false))).toEqual({
+      sandboxMode: 'workspace-write',
+    });
   });
 
   it('edits an endpoint over its stored definition, keeping what Sorbet discovered', async () => {
@@ -354,7 +456,9 @@ describe('daemon Sorbet credentials', () => {
       { getAgentConfigForMachineLaunch: vi.fn() },
       machine
     );
-    expect(await handler.getHostSettings(true)).toEqual({ harnessFeedback: { enabled: false } });
+    expect(await handler.getHostSettings(true)).toEqual({
+      harnessFeedback: { enabled: false },
+    });
     expect(await handler.getHostSettings(false)).toEqual({});
   });
 
@@ -375,7 +479,11 @@ describe('daemon Sorbet credentials', () => {
 
     expect(await handler.getHostSettings(false)).toEqual({ sandboxMode: 'workspace-write' });
     expect(await handler.updateHostSettings({})).toEqual({ sandboxMode: 'workspace-write' });
-    expect(SorbetHostSettingsSchema.parse(await handler.getHostSettings(true))).toEqual(settings);
+    expect(
+      SorbetHostSettingsSchema.parse(
+        await handler.getHostSettings({ includeHarnessFeedback: true })
+      )
+    ).toEqual(settings);
     const patch = SorbetHostSettingsSchema.parse({ harnessFeedback: { enabled: false } });
     expect(SorbetHostSettingsSchema.parse(await handler.updateHostSettings(patch))).toEqual({
       sandboxMode: 'workspace-write',
@@ -451,12 +559,14 @@ describe('daemon Sorbet credentials', () => {
     ).toEqual({
       locale: 'zh',
       sandboxMode: 'disabled',
+      harnessFeedback: { enabled: false },
     });
 
     expect(
       await handler.updateHostSettings({ locale: null }, undefined, { includeLocale: true })
     ).toEqual({
       sandboxMode: 'disabled',
+      harnessFeedback: { enabled: false },
     });
     expect('locale' in patches[1]).toBe(true);
     expect(patches[1].locale).toBeUndefined();
@@ -517,6 +627,103 @@ describe('daemon Sorbet credentials', () => {
     expect(failing.close).toHaveBeenCalledOnce();
   });
 
+  it('projects Sorbet 0.1.0-alpha.50 degraded Pi scan entries onto the strict wire schema', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const warning = {
+      severity: 'warning' as const,
+      code: 'pi_degraded_ui',
+      message: 'Pi extension uses TUI surface that degrades in headless ACP mode',
+      sourceId: 'pi-user',
+      entryId: 'pi:user:tui-ext',
+      path: '/home/user/.pi/agent/extensions/tui-ext/index.ts',
+    };
+    const instance = control({
+      plugins: {
+        scan: vi.fn(async () => ({
+          dataDirectory: '/tmp/sorbet',
+          config: { discovery: { piUser: true } },
+          sources: [
+            {
+              id: 'pi-user',
+              kind: 'pi-user' as const,
+              ecosystem: 'pi' as const,
+              entryPrefix: 'pi:user',
+              path: '/home/user/.pi/agent/extensions',
+              canonicalPath: '/home/user/.pi/agent/extensions',
+              enabled: true,
+              exists: true,
+            },
+          ],
+          entries: [
+            {
+              entryId: 'pi:user:tui-ext',
+              sourceId: 'pi-user',
+              ecosystem: 'pi' as const,
+              format: 'pi-bare-directory' as const,
+              name: 'tui-ext',
+              version: '1.0.0',
+              path: '/home/user/.pi/agent/extensions/tui-ext',
+              entrypoints: ['index.ts'],
+              skillDirectories: [],
+              hasLocalNodeModules: false,
+              effectiveEnabled: true,
+              status: 'degraded' as const,
+              compatibility: {
+                source: 'static' as const,
+                degradedSurfaces: [
+                  {
+                    namespace: 'ctx.ui',
+                    member: 'setWidget',
+                    surface: 'ctx.ui.setWidget',
+                    code: 'pi_degraded_ui',
+                    message: warning.message,
+                  },
+                ],
+                unverifiedReasons: [],
+              },
+              diagnostics: [warning],
+            },
+          ],
+          diagnostics: [warning],
+        })),
+        getConfig: vi.fn(),
+        updateConfig: vi.fn(),
+        configureEntry: vi.fn(),
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    const projected = await handler.scanPlugins();
+    expect(projected.entries).toHaveLength(1);
+    expect(projected.entries[0]?.status).toBe('ready');
+    expect(projected.entries[0]?.effectiveEnabled).toBe(true);
+    expect(projected.entries[0]?.diagnostics).toEqual([warning]);
+    expect('compatibility' in (projected.entries[0] ?? {})).toBe(false);
+
+    const projectedV2 = await handler.scanPlugins({ includeCompatibility: true, locale: 'zh_CN' });
+    expect(instance.plugins.scan).toHaveBeenLastCalledWith({
+      locale: 'zh_CN',
+      signal: undefined,
+    });
+    expect(projectedV2.entries).toHaveLength(1);
+    expect(projectedV2.entries[0]?.status).toBe('degraded');
+    expect(projectedV2.entries[0]?.compatibility).toEqual({
+      source: 'static',
+      degradedSurfaces: [
+        {
+          namespace: 'ctx.ui',
+          member: 'setWidget',
+          surface: 'ctx.ui.setWidget',
+          code: 'pi_degraded_ui',
+          message: warning.message,
+        },
+      ],
+      unverifiedReasons: [],
+    });
+    expect(instance.close).toHaveBeenCalledTimes(2);
+  });
+
   it('closes control after an operation failure', async () => {
     const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
     const document = { getAgentConfigForMachineLaunch: async () => config as never };
@@ -560,5 +767,140 @@ describe('daemon Sorbet credentials', () => {
     await expect(handler.refreshProviders(id)).rejects.toThrow('configuration unavailable');
     await expect(handler.listModels(id)).rejects.toThrow('configuration unavailable');
     expect(openSorbetControl).not.toHaveBeenCalled();
+  });
+
+  it('lists, overrides, and resets official provider endpoints and delegates local probing to Sorbet control', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    const listConfigurable = vi.fn(async () => [
+      {
+        providerId: 'anthropic',
+        supported: ['anthropic'],
+        required: false,
+        current: { apiType: 'anthropic', baseUrl: 'http://127.0.0.1:3425' },
+        defaultConfiguration: { apiType: 'anthropic', baseUrl: 'https://api.anthropic.com' },
+        overridden: true,
+      },
+    ]);
+    const setEndpoint = vi.fn(async () => {});
+    const resetEndpoint = vi.fn(async () => {});
+    const probeLocal = vi.fn(async () => [
+      {
+        presetId: 'magpie',
+        name: 'Magpie',
+        category: 'gateway' as const,
+        defaultProtocol: 'openai-responses' as const,
+        defaultBaseUrl: 'http://127.0.0.1:3425/v1',
+        protocolOptions: [
+          { protocol: 'openai-responses' as const, baseUrl: 'http://127.0.0.1:3425/v1' },
+          { protocol: 'anthropic-messages' as const, baseUrl: 'http://127.0.0.1:3425' },
+        ],
+        defaultAuthMode: 'optional' as const,
+        status: 'online' as const,
+        discoveredModelCount: 4,
+        sampleModels: ['claude-sonnet-4-5'],
+      },
+    ]);
+    const instance = control({
+      providers: {
+        listConfigurable,
+        setEndpoint,
+        resetEndpoint,
+        probeLocal,
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+
+    const handler = createSorbetCredentialsHandler(document, machine);
+    const endpoints = await handler.listProviderEndpoints(id);
+    expect(
+      SorbetProvidersResultSchema.parse({ type: 'sorbet/provider-endpoints-list', endpoints })
+    ).toEqual({
+      type: 'sorbet/provider-endpoints-list',
+      endpoints: [
+        {
+          providerId: 'anthropic',
+          supported: ['anthropic'],
+          required: false,
+          current: { apiType: 'anthropic', baseUrl: 'http://127.0.0.1:3425' },
+          defaultConfiguration: { apiType: 'anthropic', baseUrl: 'https://api.anthropic.com' },
+          overridden: true,
+        },
+      ],
+    });
+
+    await handler.setProviderEndpoint(id, 'anthropic', 'anthropic', 'http://127.0.0.1:3425');
+    expect(setEndpoint).toHaveBeenCalledWith(
+      'anthropic',
+      { apiType: 'anthropic', baseUrl: 'http://127.0.0.1:3425' },
+      { signal: undefined }
+    );
+
+    await handler.resetProviderEndpoint(id, 'anthropic');
+    expect(resetEndpoint).toHaveBeenCalledWith('anthropic', { signal: undefined });
+
+    const probeResults = await handler.probeLocalProviders();
+    expect(
+      SorbetProvidersResultSchema.parse({
+        type: 'sorbet/local-providers-probe',
+        results: probeResults,
+      })
+    ).toEqual({
+      type: 'sorbet/local-providers-probe',
+      results: [
+        expect.objectContaining({
+          presetId: 'magpie',
+          status: 'online',
+          discoveredModelCount: 4,
+        }),
+      ],
+    });
+  });
+
+  it('preserves authMode, kind, and presetId across listProviders and updateProvider', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    const stored = {
+      id: 'local-ollama-1',
+      name: 'Ollama',
+      protocol: 'openai-completions' as const,
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      authMode: 'none' as const,
+      kind: 'local' as const,
+      presetId: 'ollama',
+      models: [{ id: 'qwen2.5:14b', name: 'Qwen 2.5 14B' }],
+    };
+    const instance = control();
+    instance.providers.listCustom = vi.fn(async () => [stored]);
+    openSorbetControl.mockResolvedValue(instance);
+
+    const handler = createSorbetCredentialsHandler(document, machine);
+    const listed = await handler.listProviders(id);
+    expect(listed).toEqual([stored]);
+
+    updateLocalSorbetProvider.mockImplementationOnce(async (input) => ({
+      id: input.providerId,
+      name: input.name,
+      protocol: input.protocol,
+      baseUrl: input.baseUrl,
+      authMode: input.authMode,
+      kind: input.kind,
+      presetId: input.presetId,
+      models: input.models,
+    }));
+
+    const updated = await handler.updateProvider(id, 'local-ollama-1', {
+      name: 'Ollama LAN',
+      protocol: 'openai-completions',
+      baseUrl: 'http://192.168.1.5:11434/v1',
+      authMode: 'none',
+    });
+    expect(updated).toMatchObject({
+      id: 'local-ollama-1',
+      name: 'Ollama LAN',
+      authMode: 'none',
+      kind: 'local',
+      presetId: 'ollama',
+    });
   });
 });

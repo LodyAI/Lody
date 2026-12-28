@@ -238,6 +238,7 @@ async function renderPanel(opts: {
   androidControl?: WorkspaceRuntime['requestAndroidEmulatorControl'];
   platform?: 'ios' | 'android';
   contentMode?: 'plaintext' | 'e2ee';
+  protectedCodeCollabRole?: 'read' | 'write';
   meta?: MachineMeta;
   presence?: 'synced' | 'idle';
   localMachine?: boolean;
@@ -251,6 +252,12 @@ async function renderPanel(opts: {
     workspaceId: WORKSPACE,
     workspaceSlug: 'sim',
     contentMode: opts.contentMode,
+    protectedCodeCollabRole: opts.protectedCodeCollabRole
+      ? {
+          get: () => opts.protectedCodeCollabRole!,
+          subscribe: () => () => {},
+        }
+      : undefined,
     requestIosSimulatorControl: opts.iosControl ?? opts.machine?.requestIosSimulatorControl,
     requestAndroidEmulatorControl: opts.androidControl,
   } as unknown as WorkspaceRuntime);
@@ -392,6 +399,29 @@ it.each([false, true])(
       androidControl: makeAndroidControl({}),
     });
     expect(text()).toContain('Pixel A');
+    const disclosure = container?.querySelector('[data-testid="device-preview-tunnel-disclosure"]');
+    if (localMachine) expect(disclosure).toBeNull();
+    else expect(disclosure?.textContent).toContain('not end-to-end encrypted');
+  }
+);
+
+it.each(['ios', 'android'] as const)(
+  'blocks E2EE guest read-only access and hides tunnel disclosure for %s preview',
+  async (platform) => {
+    const iosControl = vi.fn(async () => answer());
+    const androidControl = vi.fn(makeAndroidControl({}));
+    await renderPanel({
+      platform,
+      contentMode: 'e2ee',
+      protectedCodeCollabRole: 'read',
+      meta: macMeta(platform === 'ios' ? { iosSimulator: 1 } : { androidEmulator: 1 }),
+      iosControl,
+      androidControl,
+    });
+    expect(text()).toContain('cannot create, renew or revoke remote previews');
+    expect(container?.querySelector('[data-testid="device-preview-tunnel-disclosure"]')).toBeNull();
+    expect(iosControl).not.toHaveBeenCalled();
+    expect(androidControl).not.toHaveBeenCalled();
   }
 );
 
@@ -569,6 +599,34 @@ describe('SessionIosSimulatorPanel', () => {
     expect(copied).toContain('error=environment');
     expect(copied).not.toContain('alice');
     expect(copied).not.toContain('relay.example');
+  });
+
+  it('renders localized generic copy for failed and unknown simulator errors without leaking i18n keys', async () => {
+    const failedPreview = createFakeMachine({
+      devices: [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })],
+      preview: preview({ phase: 'failed', message: 'simctl io exited with status 1' }),
+    });
+    await renderPanel({ machine: failedPreview });
+    expect(text()).toContain('The preview stopped with an error');
+    expect(text()).toContain('Try again, or copy the diagnostics for a bug report.');
+    expect(text()).toContain('simctl io exited with status 1');
+    expect(text()).not.toContain('sessions.iosSimulator.error.');
+    unmountPanel();
+    clearAllDevicePreviewCaches();
+
+    const unknownCatalog = createFakeMachine({
+      devices: [],
+      list: answer({
+        success: false,
+        // Simulate an unrecognized runtime error code from a newer daemon.
+        error: 'unexpected-code' as NonNullable<IosSimulatorResponse['error']>,
+        message: 'Unexpected daemon failure',
+      }),
+    });
+    await renderPanel({ machine: unknownCatalog });
+    expect(text()).toContain('The preview stopped with an error');
+    expect(text()).toContain('Try again, or copy the diagnostics for a bug report.');
+    expect(text()).not.toContain('sessions.iosSimulator.error.');
   });
 });
 
@@ -1039,6 +1097,111 @@ describe('SessionDevicePreviewPanel cache & shutdown', () => {
         expect(container!.querySelector('iframe')).toBeNull();
         expect(frameA.isConnected).toBe(false);
         expect(portA.peer?.closed).toBe(true);
+      } finally {
+        if (orig) proto.moveBefore = orig;
+        else delete proto.moveBefore;
+      }
+    }
+  );
+
+  it.each(['ios', 'android'] as const)(
+    'destroys cached %s preview iframe and MessagePort when demoted to E2EE guest',
+    async (platform) => {
+      testDom.reconfigure({ url: 'file:///app/index.html' });
+      const proto = HTMLElement.prototype as HTMLElement & {
+        moveBefore?: (n: Node, c: Node | null) => void;
+      };
+      const orig = proto.moveBefore;
+      proto.moveBefore = function (n: Node, c: Node | null) {
+        this.insertBefore(n, c);
+      };
+      stubMessageChannel();
+      try {
+        let role: 'write' | 'read' = 'write';
+        const listeners = new Set<() => void>();
+        const store = createStore();
+        store.set(userAtom, { id: 'user-1', name: 'Sim User', email: 'sim@example.com' } as never);
+        store.set(runtimeAtom, {
+          workspaceId: WORKSPACE,
+          workspaceSlug: 'sim',
+          contentMode: 'e2ee',
+          protectedCodeCollabRole: {
+            get: () => role,
+            subscribe: (listener: () => void) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+          },
+          requestIosSimulatorControl: async ({ sessionId, command }) =>
+            answer({
+              sessionId,
+              devices:
+                command.action === 'list'
+                  ? [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })]
+                  : undefined,
+              preview:
+                command.action !== 'list'
+                  ? preview({ operationId: 'op-demote', phase: 'ready', viewerUrl: VIEWER_URL })
+                  : undefined,
+            }),
+          requestAndroidEmulatorControl: makeAndroidControl({
+            devices: [androidDevice({ id: 'Pixel_9', name: 'Pixel 9' })],
+            onCommand: (_sid, cmd) =>
+              cmd.action !== 'list'
+                ? {
+                    operationId: 'op-demote',
+                    id: 'Pixel_9',
+                    phase: 'ready',
+                    viewerUrl: VIEWER_URL,
+                    transport: 'remote',
+                  }
+                : undefined,
+          }),
+        } as unknown as WorkspaceRuntime);
+        store.set(machineMetaCacheAtom, {
+          [getMachineRoomId(MACHINE)]: macMeta({
+            iosSimulator: 1,
+            iosSimulatorControls: 2,
+            androidEmulator: 1,
+          }),
+        });
+        store.set(lodyPresenceSyncStateAtom, 'idle');
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+          root?.render(
+            <Provider store={store}>
+              <SessionDevicePreviewPanel platform={platform} session={SESSION} active />
+            </Provider>
+          );
+        });
+        await flush();
+        const frame = container.querySelector('iframe')!;
+        const ports: MockPort[] = [];
+        vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((
+          msg: unknown,
+          _t: string,
+          tr?: MockPort[]
+        ) => {
+          if ((msg as { type?: string })?.type === 'lody:ios-simulator:init' && tr?.[0]) {
+            ports.push(tr[0]);
+          }
+        }) as never);
+        await act(async () => frame.dispatchEvent(new Event('load')));
+        const port = ports[0]!;
+        expect(frame.isConnected).toBe(true);
+        expect(port.peer?.closed).not.toBe(true);
+
+        await act(async () => {
+          role = 'read';
+          for (const listener of listeners) listener();
+        });
+        await flush();
+        expect(container.querySelector('iframe')).toBeNull();
+        expect(frame.isConnected).toBe(false);
+        expect(port.peer?.closed).toBe(true);
+        expect(text()).toContain('cannot create, renew or revoke remote previews');
       } finally {
         if (orig) proto.moveBefore = orig;
         else delete proto.moveBefore;

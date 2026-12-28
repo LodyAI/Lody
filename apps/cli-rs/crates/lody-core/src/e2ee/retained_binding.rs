@@ -156,6 +156,21 @@ pub fn identity_directory(
     Ok(data_dir.join("e2ee").join(account_hash).join(workspace_id))
 }
 
+/// Separate device-signed routing record when the TS CLI owns the original.
+pub const RUST_REMOTE_BOOTSTRAP_FILE: &str = "rust-remote-bootstrap.json";
+pub const REMOTE_BOOTSTRAP_FILE: &str = "remote-bootstrap.json";
+
+/// Select the Rust record before parsing. A damaged record must never retry with
+/// the TS device's signature. Older and Rust-only directories use the original name.
+pub fn remote_bootstrap_path(directory: &Path) -> PathBuf {
+    let rust = directory.join(RUST_REMOTE_BOOTSTRAP_FILE);
+    if matches!(rust.symlink_metadata(), Err(err) if err.kind() == ErrorKind::NotFound) {
+        directory.join(REMOTE_BOOTSTRAP_FILE)
+    } else {
+        rust
+    }
+}
+
 /// Computes `<data_dir>/e2ee/<sha256(account_id)>/<workspace_id>/binding.json`.
 pub fn binding_path(data_dir: &Path, account_id: &str, workspace_id: &str) -> PortResult<PathBuf> {
     Ok(identity_directory(data_dir, account_id, workspace_id)?.join("binding.json"))

@@ -89,8 +89,10 @@ export function useVisibleMachineMetas(
         queryResult: queriedAccessRows,
       }));
 
-  // Encrypted workspaces skip ordinary access rows. Other members' machines come only
-  // from verified owner-signed policy views; they never enter the Convex-backed set.
+  // Encrypted workspaces skip ordinary access rows. Verified owner-signed policy views
+  // supply sharedWithTeam for both owned and other members' machines; they never enter
+  // the Convex-backed set. Only other members' machines populate sharedProjectIdsByMachineId
+  // so owned machines remain in management surfaces and keep their unshared local projects.
   const encryptedShared = useEncryptedSharedMachines({
     workspaceId: workspaceId ?? null,
     currentUserId: enabled ? currentUserId : null,
@@ -106,13 +108,14 @@ export function useVisibleMachineMetas(
     }
     return [...rawAccessRows, ...shared];
   }, [encryptedShared, rawAccessRows, rawMachines]);
-  const sharedProjectIdsByMachineId = useMemo(
-    () =>
-      new Map(
-        [...encryptedShared].map(([machineId, value]) => [machineId, value.projects] as const)
-      ),
-    [encryptedShared]
-  );
+  const sharedProjectIdsByMachineId = useMemo(() => {
+    const next = new Map<MachineId, readonly string[]>();
+    for (const [machineId, value] of encryptedShared) {
+      const ownerUserId = rawMachines.get(machineId)?.ownerUserId;
+      if (ownerUserId && ownerUserId !== currentUserId) next.set(machineId, value.projects);
+    }
+    return next;
+  }, [currentUserId, encryptedShared, rawMachines]);
 
   const baseVisibleIndex = useMemo(
     () =>

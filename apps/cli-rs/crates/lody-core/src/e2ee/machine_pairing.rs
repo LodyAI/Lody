@@ -1239,12 +1239,18 @@ pub enum RemoteMachinePairingState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RemoteMachineLocation {
     pub country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     pub city: Option<String>,
 }
 
 impl RemoteMachineLocation {
     fn validate(&self) -> PortResult<()> {
-        for (name, val) in [("country", &self.country), ("city", &self.city)] {
+        for (name, val) in [
+            ("country", &self.country),
+            ("region", &self.region),
+            ("city", &self.city),
+        ] {
             if let Some(s) = val
                 && s.encode_utf16().count() > MAX_LOCATION_FIELD_UTF16
             {
@@ -1265,9 +1271,22 @@ impl<'de> Deserialize<'de> for RemoteMachineLocation {
             _ => return Err(serde::de::Error::custom("location must be a JSON object")),
         };
         let country = take_required_nullable_str(&mut obj, "country").map_err(serde_err)?;
+        let region = match obj.remove("region") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s),
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "location.region must be a string or null",
+                ));
+            }
+        };
         let city = take_required_nullable_str(&mut obj, "city").map_err(serde_err)?;
         reject_unknown_keys(&obj, "location").map_err(serde_err)?;
-        let loc = Self { country, city };
+        let loc = Self {
+            country,
+            region,
+            city,
+        };
         loc.validate().map_err(serde_err)?;
         Ok(loc)
     }
@@ -1739,6 +1758,21 @@ impl<'de> Deserialize<'de> for RemoteMachineStatusV2 {
                 ));
             }
         };
+
+        // Optional `reported` display object returned when `includeDetails: true` is sent.
+        if let Some(reported) = obj.remove("reported")
+            && !reported.is_null()
+        {
+            let Value::Object(mut rep_obj) = reported else {
+                return Err(serde::de::Error::custom(
+                    "reported must be a JSON object or null",
+                ));
+            };
+            let _hostname =
+                take_required_nullable_str(&mut rep_obj, "hostname").map_err(serde_err)?;
+            let _os = take_required_nullable_str(&mut rep_obj, "os").map_err(serde_err)?;
+            reject_unknown_keys(&rep_obj, "reported").map_err(serde_err)?;
+        }
 
         reject_unknown_keys(&obj, "RemoteMachineStatusV2").map_err(serde_err)?;
 
@@ -2325,6 +2359,7 @@ pub struct E2eeMachinePairingClaimRequest {
     pub token: [u8; 32],
     pub material: LocalE2eePrepareResponseV2,
     pub claim_mac: Option<[u8; 32]>,
+    pub include_details: Option<bool>,
 }
 
 impl fmt::Debug for E2eeMachinePairingClaimRequest {
@@ -2335,6 +2370,7 @@ impl fmt::Debug for E2eeMachinePairingClaimRequest {
             .field("token", &"[REDACTED]")
             .field("material", &self.material)
             .field("claim_mac", &self.claim_mac.as_ref().map(|_| "[REDACTED]"))
+            .field("include_details", &self.include_details)
             .finish()
     }
 }
@@ -2348,6 +2384,8 @@ struct ClaimRequestWire<'a> {
     material: &'a LocalE2eePrepareResponseV2,
     #[serde(skip_serializing_if = "Option::is_none")]
     claim_mac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_details: Option<bool>,
 }
 
 impl Serialize for E2eeMachinePairingClaimRequest {
@@ -2358,6 +2396,7 @@ impl Serialize for E2eeMachinePairingClaimRequest {
             token: hex::encode(self.token),
             material: &self.material,
             claim_mac: self.claim_mac.map(hex::encode),
+            include_details: self.include_details,
         }
         .serialize(serializer)
     }
@@ -2399,6 +2438,15 @@ impl<'de> Deserialize<'de> for E2eeMachinePairingClaimRequest {
                 ));
             }
         };
+        let include_details = match obj.remove("includeDetails") {
+            None => None,
+            Some(Value::Bool(flag)) => Some(flag),
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "includeDetails must be a boolean when present",
+                ));
+            }
+        };
         reject_unknown_keys(&obj, "E2eeMachinePairingClaimRequest").map_err(serde_err)?;
         Ok(Self {
             workspace_id,
@@ -2406,6 +2454,7 @@ impl<'de> Deserialize<'de> for E2eeMachinePairingClaimRequest {
             token,
             material,
             claim_mac,
+            include_details,
         })
     }
 }
@@ -2438,6 +2487,91 @@ impl E2eeMachinePairingClaimRequest {
             token: command.offer.token,
             material,
             claim_mac,
+            include_details: None,
+        })
+    }
+
+    /// Requests extended location details (`region`) from relays that support `includeDetails: true`.
+    #[must_use]
+    pub fn with_details(mut self) -> Self {
+        self.include_details = Some(true);
+        self
+    }
+}
+
+/// Wire body for `POST /api/e2ee/machine-pairing/describe`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct E2eeMachinePairingDescribeRequest {
+    pub workspace_id: String,
+    pub pairing_session_id: [u8; 16],
+    pub token: [u8; 32],
+}
+
+impl fmt::Debug for E2eeMachinePairingDescribeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("E2eeMachinePairingDescribeRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("pairing_session_id", &hex::encode(self.pairing_session_id))
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DescribeRequestWire<'a> {
+    workspace_id: &'a str,
+    pairing_session_id: String,
+    token: String,
+}
+
+impl Serialize for E2eeMachinePairingDescribeRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        DescribeRequestWire {
+            workspace_id: &self.workspace_id,
+            pairing_session_id: hex::encode(self.pairing_session_id),
+            token: hex::encode(self.token),
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Best-effort display summary returned by `POST /api/e2ee/machine-pairing/describe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteMachineDescribeResponse {
+    pub pairing_session_id: [u8; 16],
+    pub account_email: Option<String>,
+    pub workspace_name: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RemoteMachineDescribeResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut obj = match Value::deserialize(deserializer)? {
+            Value::Object(map) => map,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "machine pairing describe response must be a JSON object",
+                ));
+            }
+        };
+        let pairing_session_id =
+            decode_hex_array(&take_required_str(&mut obj, "pairingSessionId").map_err(serde_err)?)
+                .map_err(serde_err)?;
+        let account_email =
+            take_required_nullable_str(&mut obj, "accountEmail").map_err(serde_err)?;
+        let workspace_name =
+            take_required_nullable_str(&mut obj, "workspaceName").map_err(serde_err)?;
+        reject_unknown_keys(&obj, "RemoteMachineDescribeResponse").map_err(serde_err)?;
+        if account_email.as_ref().is_some_and(|s| s.len() > 320) {
+            return Err(serde::de::Error::custom("accountEmail exceeds 320 bytes"));
+        }
+        if workspace_name.as_ref().is_some_and(|s| s.len() > 200) {
+            return Err(serde::de::Error::custom("workspaceName exceeds 200 bytes"));
+        }
+        Ok(Self {
+            pairing_session_id,
+            account_email,
+            workspace_name,
         })
     }
 }

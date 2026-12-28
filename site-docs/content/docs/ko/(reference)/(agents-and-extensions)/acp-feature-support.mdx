@@ -1,0 +1,83 @@
+---
+title: ACP 기능 지원
+description: 내장 프로바이더별 표준 ACP 기능과 Lody 확장 기능을 대화형으로 비교하고, 어댑터 개발자를 위한 프로토콜 세부 정보를 확인하세요.
+---
+
+# ACP 기능 지원
+
+Lody는 [Agent Client Protocol(ACP)](https://agentclientprotocol.com/) 클라이언트입니다. 세션이 시작되면 Lody는 프로바이더의 ACP 어댑터를 실행해 `initialize` 단계에서 기능을 협상하고, 해당 런타임이 실제로 지원하는 항목에 맞춰 대화 UI를 구성합니다.
+
+모든 내장 프로바이더는 동일한 **ACP 기본 기능**을 공유합니다. 텍스트 프롬프트, 스트리밍 업데이트, 도구 호출, 대화형 권한 요청, 취소, 그리고 Lody의 파일 시스템 및 터미널 콜백이 기본 제공됩니다. 선택적 ACP 기능과 Lody 확장 기능은 프로바이더마다 다릅니다.
+
+## 대화형 기능 비교
+
+아래에서 원하는 프로바이더 조합을 선택하고 **ACP** 표준 기능과 **Lody 확장 기능**(`_meta.lody`)을 필터링해 비교해 보세요.
+
+<AcpSupportMatrixPreview locale="ko" />
+
+### 전체 11개 내장 프로바이더 및 어댑터 저장소
+
+- **위 매트릭스에 포함된 프로바이더 (10종):**
+  - Lody 유지 관리 어댑터 및 호환성 프록시: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh), [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code)(로컬 `mcode` CLI 래핑).
+  - Lody가 실행하는 외부 ACP 서버: [Bub](https://github.com/bubbuild/bub), [Dimcode](https://github.com/arcships/dimcode).
+- **추가 내장 프로바이더 (1종):**
+  - **Antigravity:** 이미지 입력, 컨텍스트, 구독 할당량 등의 기능이 `initialize` 시점에 동적으로 협상되는 Lody 관리형 런타임입니다.
+
+생태계 전반의 표준 ACP 구현체를 버전별로 독립 비교한 자료는 [ACP Wall](https://github.com/wibus-wee/acp-wall)에서 확인할 수 있습니다.
+
+## 기능별 참고 사항
+
+- **백그라운드 작업 vs 예약 작업:** **Claude Code, Codex, Kimi Code, DeepSeek Harness**는 **백그라운드 작업(background tasks)**을 선언하고, **Grok**은 **예약 작업(scheduled tasks)**을 선언합니다. 둘 다 선언하는 내장 프로바이더는 없습니다. 자세한 내용은 [고급 세션 기능](/ko/docs/claude-codex-capabilities#백그라운드-작업-및-후속-제안)을 참고하세요.
+- **하위 에이전트 제어 (`◐`):** **Claude Code**와 **Codex**는 목록 조회, 취소, 출력 조회 없이 하위 에이전트 수명 주기 이벤트만 보고합니다. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Dimcode**, **MiniMax Code**는 전체 하위 에이전트 제어를 노출합니다.
+- **Kimi Code 세션 제목:** 설치된 Kimi 엔진이 네이티브 제목 생성을 지원할 때만 선언되며, 그렇지 않으면 Lody가 직접 세션 제목을 생성합니다.
+- **DeepSeek Harness 이미지 입력 (`◐`):** 모델 의존 기능으로, 선택한 모델이 이미지 입력 지원을 선언할 때만 자동 활성화됩니다.
+- **MCP 전송 방식:** `stdio` MCP는 **Dimcode**를 제외한 모든 프로바이더의 표준 ACP 기본 기능입니다. **Dimcode**는 Streamable HTTP와 SSE를 선언하며 `stdio` MCP는 미지원으로 보고합니다. Lody 자체에서 구성하는 커스텀 서버는 [MCP 서버](/ko/docs/mcp)를 참고하세요.
+- **프록시 vs 외부 서버:** **Devin**, **Grok**, **MiniMax Code**의 표준 ACP 기능은 업스트림 런타임을 반영하며 Lody 확장 행은 Lody 호환성 프록시가 추가하는 기능을 나타냅니다. **Bub**과 **Dimcode**는 선언된 Lody 확장을 직접 구현합니다.
+
+Lody는 세션이 시작될 때마다 협상된 기능 응답을 읽어 오므로, 프로바이더 런타임을 업그레이드하면 문서 업데이트를 기다리지 않고도 새 UI 기능이 즉시 활성화될 수 있습니다.
+
+## 어댑터 개발자를 위한 와이어 프로토콜 세부 정보
+
+<Accordions>
+  <Accordion title="_meta.lody 협상 동작 방식 (acp-extension-core)">
+
+Lody의 프로바이더 중립 확장 계약은 ACP v1 위에 [`acp-extension-core`](https://github.com/LodyAI/acp-extension-core)로 공개되어 있습니다. 각 기능은 `_meta.lody` 아래에서 개별적으로 버전 관리 및 선언됩니다.
+
+- **에이전트**는 `InitializeResponse.agentCapabilities._meta.lody`에 지원 기능을 선언합니다.
+- **클라이언트**는 `InitializeRequest.clientCapabilities._meta.lody`에 지원 기능을 선언합니다.
+- 키가 없으면 미지원을 의미하며, 하나의 확장을 선언한다고 다른 확장이 암묵적으로 포함되지 않습니다.
+
+모든 커스텀 ACP 또는 Registry 에이전트가 동일한 키를 구현하면 똑같은 네이티브 Lody UI 제어를 사용할 수 있습니다. 정확한 JSON-RPC 스키마는 [`acp-extension-core` 기능 카탈로그](https://github.com/LodyAI/acp-extension-core#capability-catalog)를 참고하세요.
+
+  </Accordion>
+  <Accordion title="Lody 확장 메서드 및 알림 키">
+
+| 확장 기능 | 와이어 메서드 / 메타데이터 키 |
+| --- | --- |
+| **하위 에이전트 이벤트** | `_lody/subagents/event`로 하위 에이전트 스냅샷, 진행률, 출력 스트리밍 |
+| **세션 제목** | `_meta.lody.titleSource` 태그가 포함된 표준 `session_info_update` |
+| **사용량 (Usage)** | 표준 `usage_update`를 통한 컨텍스트 및 모델별 토큰 합계 |
+| **속도 제한 (Rate limits)** | `_lody/rate_limits/update` 할당량 스냅샷 및 선택적 `_lody/rate_limits/get` 조회 |
+| **특정 턴에서 포크** | 이전 완료 턴을 지정해 분기하는 `session/fork` |
+| **방향 전환 (Steering)** | `_lody/session/steer` 또는 `_meta.lody.steer`를 통한 턴 중 지침 주입 |
+| **작업 (Tasks)** | `_meta.lody.task`를 통해 도구 호출 수명 주기에 실리는 백그라운드·예약 작업 메타데이터 |
+| **하위 에이전트 (Subagents)** | 하위 에이전트 수명 주기 및 선택적 목록·취소·출력 RPC |
+| **목표 (Goal)** | 설정, 일시 중지, 재개, 초기화 작업을 지원하는 지속형 다중 턴 목표 상태 |
+| **압축 (Compaction)** | `_meta.lody.activity`를 통해 도구 수명 주기로 보고되는 컨텍스트 압축 및 재시도 진행률 |
+
+  </Accordion>
+</Accordions>
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/ai-providers" title="AI 프로바이더">
+    내장 프로바이더, 관리형 런타임, 프리셋, 커스텀 ACP 명령어를 구성합니다.
+  </Card>
+  <Card href="/ko/docs/claude-codex-capabilities" title="고급 세션 기능">
+    방향 전환(Steer), AskUserQuestion, Fast/Ultrafast 모드, Goal 모드, 작업 패널의 실제 동작을 알아봅니다.
+  </Card>
+  <Card href="/ko/docs/from-codex-claude-code" title="Codex 또는 Claude Code에서 전환하기">
+    기존 Claude Code나 Codex 구독과 기록을 Lody로 가져옵니다.
+  </Card>
+</Cards>

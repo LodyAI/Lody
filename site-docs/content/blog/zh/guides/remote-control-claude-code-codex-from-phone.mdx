@@ -1,0 +1,267 @@
+---
+title: 用手机远程控制 Claude Code 和 Codex（iOS 与 Android）
+date: 2026-12-28
+description: 对比 Claude Code Remote Control、ChatGPT 桌面端配对、SSH + tmux over Tailscale、Happy 与 Lody，看如何在 iOS 和 Android 上查看 Agent 运行状态、审阅 diff 以及配置安全的无人值守权限。
+image: /_docs-assets/mobile-remote/cover.jpg
+imageAlt: 笔记本电脑与智能手机相连，手机屏幕上显示代码 diff 和工具审批勾选图标。
+tag: 指南
+---
+
+*最后核对：2026 年 12 月。Lody 是我们自己做的产品，请带着这个前提来看。*
+
+如果你只在一台机器上用付费订阅跑 Claude Code，直接执行 `claude --rc`（或在已有会话中输入 `/rc`），然后打开 Claude 手机 App 就行，大概率不需要装别的工具。如果你只在 Mac 或 Windows 上用 Codex，在 ChatGPT 桌面端打开 **Settings → Connections → Control this Mac or PC** 配对，再用 ChatGPT 手机 App 里的 Codex 标签页即可。
+
+但只要你同时跑 Claude Code 和 Codex、靠 API Key 付费，或者把 Agent 放在无界面 Linux 服务器上，厂商自带 App 就覆盖不到了。到这一步，你的选择基本就是 Tailscale 上跑 SSH + `tmux`、开源移动端工具 Happy，或者 Lody 这类桌面加移动一体工作区。
+
+### 快速对比
+
+| | 厂商自带远程控制 | SSH + tmux + Tailscale | Happy (MIT) | Lody（Apache 2.0 客户端） |
+| --- | --- | --- | --- | --- |
+| **Agent** | Claude App → Claude Code；ChatGPT App → Codex | 任意 CLI | Claude Code、Codex、Gemini 等 | Claude Code、Codex、Antigravity、[ACP Agent](/zh/docs/ai-providers/) |
+| **宿主机系统** | Mac、Linux、Win（Claude）；仅 Mac/Win 桌面端（Codex） | Mac、Linux、WSL2 | Mac、Linux、Win | Mac、Linux、Win、无界面 CLI |
+| **接管运行中 TTY** | 仅 Claude `/rc` | 支持（需在 `tmux` 内） | 不支持（需通过 `happy` 包装启动） | 不支持（在 Lody 中启动或导入 CLI 历史） |
+| **认证方式** | 付费 Claude.ai 或 ChatGPT 订阅（不支持 API Key） | 宿主机原有凭证 | 宿主机订阅或 API Key | Lody 账号 + 宿主机订阅或 API Key |
+| **隐私 / 中继** | Anthropic / OpenAI 服务器 | 直连 WireGuard + SSH | 端到端加密（TweetNaCl；服务端可自托管） | 托管 TLS 中继（服务器可读） |
+| **推送与状态** | 厂商推送提醒 | 需自行接 Hook | 移动端推送 | 推送、iOS 实时活动、Android 16 Live Updates |
+| **Diff 查看** | 对话内嵌块 / 文件 diff | 折行终端（约 48 列） | 彩色移动端 diff | 支持行级评论的 diff 查看器 |
+| **费用** | 包含在厂商订阅内 | 免费（SSH 客户端另算） | 免费 | 免费（200 个会话，单会话 30 次用户提问）或 [Plus](/zh/price/)（$8–10/月） |
+
+**按需求直达：**
+- 单机只用付费 Claude Code → 直接看**第 1 节**。
+- 不经过任何第三方服务器，或要接管已有终端 TTY → 看**第 2 节**。
+- 同时用 Claude Code 和 Codex、免费、且要端到端加密或自托管中继 → 看**第 4 节（Happy）**。
+- 多台机器混用两个 Agent，需要原生 iOS 实时活动和关联 PR 的行级 diff 评论，且能接受托管 TLS 中继 → 看**第 4 节（Lody）**。
+
+表里所有方案都跑在你自己的硬件上。好处是未提交的文件、本地数据库和本地 MCP 服务器都能照常工作；代价是宿主机必须保持唤醒。MacBook 用电池时合上盖子就会休眠，本地任务随之暂停。如果你需要笔记本合盖装进背包后任务还能继续跑，手头又没有常开台式机或 Linux VPS，直接用 Claude Code on the web 或 Codex Cloud 更省事。
+
+## 1. 厂商内置远程控制
+
+### Claude Code（`/rc` 与 `claude remote-control`）
+
+对已经启动的终端会话，直接用 `claude --rc` 启动或在会话里输入 `/rc`。如果是常驻宿主机，想随时从手机端拉起全新的 worktree，可以跑服务模式：
+
+```bash
+claude remote-control --spawn worktree --capacity 4 --name "dev-box"
+```
+
+按空格键会弹出二维码，也可以直接打开 Claude iOS/Android App 的 **Code** 标签页或访问 `claude.ai/code`。按 `w` 可在 `same-dir` 与 `worktree` 隔离之间切换。流量全部走主动出站 HTTPS，不需要折腾路由器端口转发。如果你想在 Telegram 或 Discord 里顺手催一下会话，Anthropic 还提供了基于 MCP 的 **Claude Code Channels**。
+
+用之前有三个坑值得提前知道：
+
+1. **不支持 API Key。** Remote Control 强制要求通过 `/login` 登录付费 `claude.ai` 账号。如果当前 shell 里导出了 `ANTHROPIC_API_KEY`，得先 `unset`。Bedrock 和 Vertex 同样不支持，Team/Enterprise 工作区有时还需要组织管理员先开启 Remote Control 开关才会显示。
+2. **无界面 Linux 得自己配进程守护。** `/config` 里的选项只是让新启动的会话默认带上 `--rc`。在 Linux 主机上，建议把 `claude remote-control` 写成用户级 `systemd` 服务（`~/.config/systemd/user/claude-rc.service`），避免 SSH 断开或崩溃后掉线：
+
+```ini
+[Unit]
+Description=Claude Code Remote Control
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/claude remote-control --spawn worktree --capacity 4 --name dev-box
+WorkingDirectory=%h/code/my-repo
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+执行 `systemctl --user enable --now claude-rc.service` 和 `loginctl enable-linger "$USER"` 启用并保活。
+
+3. **空闲断连。** 桌面端长时间卡在等待提示时，手机上的对话偶尔会停止刷新。下拉刷新或重启服务一般能恢复。
+
+### 通过 ChatGPT 手机 App 控制 Codex
+
+Codex 没有独立的手机 App，移动端入口直接做在常规的 ChatGPT iOS 和 Android App 里。在 macOS 或 Windows 的 ChatGPT 桌面端打开 **Settings → Connections → Control this Mac or PC**，用同一个 Plus/Pro/Business/Enterprise 账号扫码配对，就能远程操控本地任务。
+
+由于配对入口绑在 macOS/Windows 桌面端里，无界面 Linux 服务器用不了。它也不能接管你已经在终端里单独启动的 `codex` CLI 会话，同样不接受独立的 OpenAI API Key。
+
+## 2. SSH + tmux + Tailscale
+
+如果你不想让任何第三方应用服务器接触到对话记录，在 Tailscale 里用 SSH 连 `tmux` 依然是最稳的基准方案。Windows 上直接把 `tmux` 跑在 WSL2 里就行。
+
+iOS 装 **Blink** 或 **Termius**，Android 装 **Termux**（配 `openssh` + `mosh`）。宿主机开启 `tailscale ssh` 后，连把 SSH 私钥拷到手机上这一步都能省掉。
+
+用 `mosh` 有个常见坑：它的 SSH 握手阶段经常会在用户态 `tailscale ssh` 上卡死。如果你想在高铁或地铁切换 Wi-Fi 和 5G 时靠 `mosh` 保活，老老实实把标准 `sshd` 绑在 Tailscale IP 上，放行 UDP `60000-61000`，再连进 `tmux new -A -s agents`。哪怕 Tailscale 走了 DERP 中继，流量外面依然包着 WireGuard 和 SSH 两层加密。
+
+纯 `tmux` 不会在 Agent 跑完或卡住等你确认时唤醒手机，所以需要给 CLI 接上 `ntfy.sh` 或 Pushover。`ntfy.sh` 的 topic 默认是公开的，记得起一个足够长的随机 topic 名或配上鉴权 Token，同时每次调用都加上 `--max-time 5`，免得网络一抖把 Hook 卡死。
+
+Claude Code（`~/.claude/settings.json`）把 `Notification`（等待输入或审批）和 `Stop`（本轮完成）都接上：
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s --max-time 5 -d 'Claude needs input' https://ntfy.sh/<random-topic>"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s --max-time 5 -d 'Claude finished' https://ntfy.sh/<random-topic>"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex 在 `~/.codex/config.toml` 里配完工提醒时，必须用 `sh -c` 把 `curl` 包起来。因为 Codex 会把 JSON 事件负载作为最后一个位置参数传给命令，直接写 `curl` 会让它把那段 JSON 当成第二个 URL，直接报 malformed URL 失败：
+
+```toml
+notify = ["sh", "-c", "curl -s --max-time 5 -d 'Codex finished' https://ntfy.sh/<random-topic>"]
+```
+
+如果还想在 Codex 卡在权限弹窗时收到提醒，在 `~/.codex/config.toml` 里开启 `[features] hooks = true`，并在 `~/.codex/hooks.json` 中加上 `PermissionRequest`：
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "Bash|apply_patch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s --max-time 5 -d 'Codex waiting for approval' https://ntfy.sh/<random-topic>"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex 会校验 `~/.codex/hooks.json` 的哈希，不会静默执行新 Hook；改完后需要打开一次 Codex TUI，运行 `/hooks` 确认并信任该文件。
+
+我们在写自己的手机 App 之前，用 Blink + Mosh + `tmux` 撑了好几个月，现在也依然留着 SSH 处理卡死的容器。真正让人受不了的是手机屏幕上被强行折成 48 列的 diff、iOS 自动纠错老把文件路径改乱，以及 TUI 一旦开启鼠标捕获或切进 alternate screen，触屏回滚就直接废掉（`Ctrl-b [` 也翻不到备用屏幕之前的输出）。
+
+## 3. 无人值守的安全权限配置（无需 `--dangerously-skip-permissions`）
+
+没人想每过 20 秒手机就震一下，只为批准一条 `git diff` 或 `pnpm test`。但反过来，在一台存着 `~/.ssh`、`~/.aws` 和 kubeconfig 的主力笔记本上开 `--dangerously-skip-permissions` 或全权限模式，无异于裸奔。
+
+更稳妥的做法是把内置的 OS 沙盒和精细白名单搭配起来：只读检查和测试自动放行，碰到凭证目录或工作区外路径照样停下来等你批。
+
+在 **Claude Code**（`~/.claude/settings.json`）里开启 OS 沙盒、封禁凭证目录，然后切到 `auto` 权限模式（Claude Code 内置的安全分类器，会自动放行常规编辑和命令）或像下面这样显式放行安全的 git 和测试命令：
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "filesystem": {
+      "denyRead": ["~/.ssh", "~/.aws", "~/.config/gcloud"]
+    }
+  },
+  "permissions": {
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff*)",
+      "Bash(pnpm test*)"
+    ]
+  }
+}
+```
+
+在 **Codex**（`~/.codex/config.toml`）里把写入范围锁在工作区内，并关闭沙盒网络访问：
+
+```toml
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+[sandbox_workspace_write]
+network_access = false
+```
+
+## 4. 专用移动端客户端：Happy、VibeTunnel 与 Lody
+
+### Happy（`slopus/happy`）
+
+如果你想在一个手机 App 里同时管 Claude Code 和 Codex，*并且*要求零知识加密，优先试试 [Happy](https://happy.engineering)（MIT）。和 Lody 一样，Happy 没法接管已经在裸终端里跑着的进程：你需要通过 `happy claude` 或 `happy codex`（或其桌面端）启动会话，再扫码配对。
+
+Happy 在数据离开设备前会先用 TweetNaCl 加密，而且 `happy-server` 直接就在 `slopus/happy` 仓库里，想自托管中继可以自己部署。开箱即得彩色移动端 diff、推送提醒和权限审批，全部免费。
+
+Happy 的定位刻意做得很聚焦：用端到端加密和可自托管的方式包装单个 CLI 会话，不包含多 worktree 桌面加移动控制台、iOS 实时活动或关联 GitHub PR 的行级 diff 评论。
+
+### VibeTunnel 与 Omnara
+
+[VibeTunnel](https://github.com/amantus-ai/vibetunnel)（开源）不做原生手机 App 也不走云端中继，而是通过局域网或 Tailscale 把 Mac 本地终端直接代理到 Safari 或 Chrome。手机浏览器一眼就能看到跑着的 shell，代价依然是原始终端折行，且没有推送提醒。如果你不在乎原生移动端 App，[Omnara](https://github.com/omnara-ai/omnara) 走的则是浏览器优先的指挥台路线。
+
+### Lody
+
+Lody 在 macOS、Linux 或 Windows 上运行一个本地守护进程，直接驱动本机的 `claude` 和 `codex` 二进制程序，把结构化的对话轮次同步到原生的 [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)（Swift）和 [Android](https://play.google.com/store/apps/details?id=ai.lody.android)（Kotlin/Compose）App。
+
+离开工位时，我们基本不会在手机上写大段补丁。大多数时候只是扫一眼哪几个并行分支跑完了，Agent 卡住时回一句澄清，在某行 diff 上留条评论，然后把下一轮跑起来。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/mobile-remote/ios-live-activity-real.webp"
+    width="1600"
+    height="1100"
+    alt="iPhone 锁屏界面左侧显示 Lody 实时活动追踪的四个并行会话，右侧显示紧凑型灵动岛胶囊，标注 26 个活跃会话。"
+  />
+  <figcaption>
+    锁屏实时活动追踪四个并行任务（左），以及显示 26 个活跃会话的紧凑型灵动岛计数胶囊（右）。
+  </figcaption>
+</figure>
+
+在 iOS 上，进行中的任务会常驻在灵动岛和锁屏实时活动中，搭配主屏幕小组件查看会话进度以及剩余的 5 小时 / 7 天服务商配额。Android 16 使用 Live Updates，Android 14 和 15 回退到标准通知。如果会话停在工具审批，点开推送就能先看完整命令和 diff 再决定放行与否。
+
+分支跑完后，可以直接在 [diff 查看器](/zh/docs/diff-viewer/)里逐文件审阅，把行级评论直接塞进下一轮提问（或点 **Sync to GitHub** 同步成 GitHub PR 审阅评论）；如果撞上 [Claude 的 5 小时限额](/zh/blog/guides/switch-claude-code-codex-antigravity/)，也能在同一台宿主机上把对话直接转交给 Codex。
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/landing/continuation-zh.webp"
+      width="680"
+      height="1479"
+      alt="Lody iOS App 显示 fix/windows-startup 分支上正在进行的 Codex 会话，包含测试结果与上下文占用指示。"
+    />
+    <figcaption>在 iOS 上跟进 fix/windows-startup 分支的 Codex 会话。</figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/20260413-diff-comment.webp"
+      width="1440"
+      height="956"
+      alt="Lody diff 查看器中第 31 行的行内评论直接附带到了下方的 Agent 输入框中。"
+    />
+    <figcaption>把第 31 行的行内 diff 评论直接附带进下一轮提问。</figcaption>
+  </figure>
+</div>
+
+Lody 目前很现实的几个限制：
+- 它不是裸 shell，处理挂掉的容器或改宿主机配置还是得备着 SSH。
+- 和 Happy 一样，它没法实时接管已经在终端里跑起来的 `claude` 或 `codex` TTY；需要在 Lody 里启动会话，或者先导入已有的 CLI 历史。
+- **同步隐私：** 你的代码目录、API Key 和 OAuth 令牌都留在宿主机本地，我们也不会拿你的数据训练模型（[隐私政策](/zh/privacy/)）。但同步后的对话记录和拉取的 diff 会经 TLS 传输并以**服务器可读**的方式存放在 Lody 托管服务器上，同步后端目前还不支持自托管。如果你们的安全规范禁止任何服务器可读的中继，用 Tailscale + SSH，或者配自托管 `happy-server` 的 Happy。
+
+## 想试用 Lody 的快速上手步骤
+
+**macOS / Windows：** 安装 [Lody 桌面端](/zh/download/)（内置本地守护进程），打开 **设置 → AI 服务商** 指向本机的 Claude Code 或 Codex，然后在 **设置 → 项目** 中添加仓库（或在项目目录执行 `lody app .`）。想把以前的 CLI 对话拉进来，打开项目的 **对话** 标签页点 **同步** 按需导入即可（[文档](/zh/docs/local-project/#同步已有-agent-历史)）。记得让宿主机保持唤醒：macOS 上 `caffeinate -i` 能在开盖状态下阻止*空闲*休眠，但电池模式下合上 MacBook 盖子还是会睡（想合盖跑需要插电接外接显示器的合盖模式、Mac mini 或 Linux 主机）。Windows 在 **系统 → 电源和电池** 里把插电睡眠设为 **从不**。
+
+**无界面 Linux：** 在 **设置 → 机器 → 添加机器 → 命令行** 生成一个 30 分钟有效的配对令牌，SSH 上去执行一次即可：
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' \
+  | sh -s -- --channel 'stable' --auth '<pairing-token>'
+loginctl enable-linger "$USER"
+```
+
+如果 polkit 要求提权，给 `loginctl` 前面加上 `sudo`，然后跑 `lody daemon status` 确认状态。想先审查安装脚本或用 `npm` 安装，可以看 [CLI 安装文档](/zh/docs/cli/#安装-cli)。
+
+**手机端：** 安装 [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) 或 [Android](https://play.google.com/store/apps/details?id=ai.lody.android) App（[下载页](/zh/download/)也提供签名 APK），在 **设置 → 偏好设置** 里打开推送提醒，再存一两个 [Agent 角色](/zh/docs/agent-roles/)，手机上一点就能开新会话。
+
+### 开源范围与价格
+
+Lody 的桌面端、CLI、iOS 和 Android 客户端均以 Apache 2.0 协议开源。仓库里自带纯本地桌面/CLI 模式，不需要云账号，也不受免费版会话数或轮数限制；目前只有手机远程同步需要走托管后端。托管工作区的免费版包含 2 个工作区、每工作区最多 200 个现有会话、单会话 30 次用户提问以及移动端访问（删除旧会话会释放 200 个名额）。**Plus**（年付 $8/席位/月或月付 $10/月）解除这些限制（[价格页](/zh/price/)）。

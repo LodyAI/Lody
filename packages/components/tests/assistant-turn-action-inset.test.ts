@@ -15,6 +15,7 @@ import { toggleMobileMessageActions } from '../src/components/ai-gui/mobile-mess
 import { EDGE_ZONE_PX } from '../src/components/mobile/mobile-edge-back-swipe';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
+import { createTestI18n } from './test-i18n';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -344,19 +345,39 @@ describe('desktop live-turn duration', () => {
 });
 
 describe('assistant turn permission mode labels', () => {
+  const t = createTestI18n().t;
+
   it('humanizes kebab-case accept-edits consistently with acceptEdits', () => {
-    expect(buildAssistantTurnConfigRows(null, { modeId: 'accept-edits' })).toEqual(
-      buildAssistantTurnConfigRows(null, { modeId: 'acceptEdits' })
+    expect(buildAssistantTurnConfigRows(null, { modeId: 'accept-edits' }, t)).toEqual(
+      buildAssistantTurnConfigRows(null, { modeId: 'acceptEdits' }, t)
     );
-    expect(buildAssistantTurnConfigRows(null, { modeId: 'accept-edits' })).toEqual([
+    expect(buildAssistantTurnConfigRows(null, { modeId: 'accept-edits' }, t)).toEqual([
       { label: 'Mode', value: 'Accept edits' },
     ]);
-    expect(buildAssistantTurnConfigRows(null, { modeId: 'default' })).toEqual([
+    expect(buildAssistantTurnConfigRows(null, { modeId: 'default' }, t)).toEqual([
       { label: 'Mode', value: 'Default' },
     ]);
-    expect(buildAssistantTurnConfigRows(null, { modeId: 'plan' })).toContainEqual({
+    expect(buildAssistantTurnConfigRows(null, { modeId: 'plan' }, t)).toContainEqual({
       label: 'Mode',
       value: 'Plan',
     });
+  });
+
+  it('names rows and values through translation keys', () => {
+    const keys = createTestI18n({ keyLabels: true }).t;
+    expect(
+      buildAssistantTurnConfigRows(
+        null,
+        { modeId: 'acceptEdits', configOptionValues: { 'fast-mode': true, effort: 'xhigh' } },
+        keys
+      )
+    ).toEqual([
+      {
+        label: 'chat.runConfig.modeLabel',
+        value: 'chat.runConfig.permissionMode.acceptEdits.label',
+      },
+      { label: 'chat.runConfig.config.fastMode.label', value: 'chat.runConfig.value.on' },
+      { label: 'chat.runConfig.reasoningLabel', value: 'chat.runConfig.effort.xhigh' },
+    ]);
   });
 });

@@ -99,7 +99,7 @@ unchanged. These client checks do not replace hosted metadata/body authorization
   worktrees. VS Code family uses `-n` (it de-dupes by folder, so re-opening focuses
   the existing window). Zed gets NO flag: `zed <path>` focuses an already-open
   worktree else opens a new window; its `-n`/`--new` forces a duplicate window
-  every time (per editor `newWindowFlag` in `session-path-launchers.ts`). Warp is
+  every time (per editor `newWindowFlag` in `packages/shared/src/path-launchers.ts`). Warp is
   url-only (`warp://…new_tab`, via `shell.openExternal`).
   ACP selectors on existing sessions and child-tab drafts must go through
   `useSessionAcpSelectorContext()`. Session UI that reads ACP capabilities must
@@ -114,8 +114,7 @@ unchanged. These client checks do not replace hosted metadata/body authorization
   most rendering changes land there, not here. `chat_failed` system notices render
   as compact left-aligned Coding Agent errors with no divider or persistent card;
   raw details live in a whole-row hover/focus tooltip, and the trigger uses a subtle
-  error-tinted hover background. Keep the dedicated `SessionChatStream` story aligned
-  with production. Its outer Virtua `VList` is vertical-only (`overflow-x-hidden`):
+  error-tinted hover background. Its outer Virtua `VList` is vertical-only (`overflow-x-hidden`):
   wide markdown, tool output, and user content own their nested horizontal scrollers
   and must never make the whole conversation pane pan sideways.
 - Pending share requests sit below the message viewport in a bounded scroll area,
@@ -155,17 +154,26 @@ driven by `useSessionForkController` and `useOptimisticForkChatSurface` in
   holds `runtime.acquireSessionStore(sourceSessionId)` / `releaseSessionStoreRef` so
   navigating away (worktree fork) cannot let reconnect GC dispose the source view mid-preview.
 - **Two-barrier settlement**: A fork leaves `optimisticForkRegistryAtom` only after BOTH
-  `docReady` (`sessionDocReady && !forkOperation && hasForkOriginNotice(rawView, targetId)`)
+  `docReady` (`sessionDocReady && !forkOperation && hasForkOriginNotice(rawConversationView, targetId)`)
   AND `metaReady` (real Repo meta synced) pass, in either order. Never drop the preview on
   `turnCount > 0` alone before `session-fork-origin:<targetId>` lands.
 - **Abortable Send Gate**: Typing and sending during a fork awaits
   `waitForOptimisticForkSettlement(store, targetId, signal)` plus an abortable doc-ready
   waiter. Unmount, session switch, dismiss, or failure resolves `false` immediately so no
   dispatch fires on an unmounted or failed surface.
-- **Worktree-saga retry**: A failed worktree saga leaves a durable `forkOperation.state === 'failed'`
-  receipt on the old target doc, so retrying `origin === 'worktree-saga'` must mint a fresh
-  `targetSessionId`, migrate any composer draft in `sessionTextDraftsCache`, and navigate to
-  the new route. RPC-only failures (`origin === 'rpc'`) reuse `targetSessionId` idempotently.
+- **Worktree-saga retry & sync-error recovery**: Terminal creation failures (`status.kind === 'failed'`,
+  strictly `'rpc' | 'worktree-saga'`) retry `session/fork`: a failed worktree saga leaves a durable
+  `forkOperation.state === 'failed'` receipt on the old target doc, so retrying `'worktree-saga'`
+  must mint a fresh `targetSessionId`, migrate any composer draft in `sessionTextDraftsCache`, and
+  navigate to the new route; RPC-only failures reuse `targetSessionId` idempotently. Recoverable
+  post-commit room-sync stalls live on `awaiting-ready.syncError` (keeping `metaReady` intact and
+  `useSessionDoc` mounted): transient `'error'` states wait through
+  `OPTIMISTIC_FORK_SYNC_ERROR_GRACE_MS` (3s) before surfacing `sessions.forkOpenFailed`, resolve
+  `waitForOptimisticForkSettlement` with `false` while errored, auto-clear when sync leaves `'error'`
+  or `session-fork-origin:<targetId>` lands, and retry via `runtime.retrySessionSync` (disposal-tracked,
+  room-scoped `rejoin()` on the already-open store after `prepareSessionTarget`) without resending
+  `session/fork` (which would collide with `TARGET_SESSION_CONFLICT`). `startFork` also calls
+  `prepareSessionTarget` before `acceptOptimisticFork` mounts `useSessionDoc`.
 - **Close and navigation guards**: Tab `×` (`handleTabClose`) and side-panel `×`
   (`handleCloseSideSession`) intercept optimistic targets before invoking durable close/delete
   mutations. Worktree fork navigation checks `activeRouteSessionIdRef` so a slow RPC never

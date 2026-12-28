@@ -34,8 +34,8 @@ Four independent sources were found by ranking `DEBUG=vite-node:*` requests:
   whole icon directory — 324 SVG modules — into every consumer of `FileIcon`.
   That is correct for a bundle, which has to emit the assets anyway, so the two
   calls moved to `file-icons/asset-url.ts` and the test config aliases only that
-  module to a stub. Stubbing the whole `file-icons` entry was rejected because
-  `file-tree-virtual-rows.test.tsx` exercises its component cache for real.
+  module to a stub. Stubbing the whole `file-icons` entry was rejected because a test,
+  since removed, exercised its component cache for real.
 - The test config dropped `vite-plugin-top-level-await` (Node and Vitest support
   top-level await natively; the loro WASM suites pass without it) and replaced
   `vite-tsconfig-paths` with explicit aliases, because `tsconfig`'s catch-all

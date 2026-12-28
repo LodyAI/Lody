@@ -1,0 +1,147 @@
+---
+title: Machines et connexions
+description: Connectez des ordinateurs locaux, des serveurs Linux/macOS/Windows distants et des machines partagées par vos coéquipiers à Lody, puis gérez votre parc depuis Paramètres → Machines.
+---
+
+# Machines et connexions
+
+Une **Machine** est l'endroit où vos agents de code s'exécutent réellement — lecture de fichiers, compilation, exécution des tests, gestion des [worktrees](/fr/docs/worktrees) et ouverture des [aperçus](/fr/docs/preview). Lody sépare la surface de contrôle (ordinateur, web, mobile) de la machine d'exécution afin que vous puissiez piloter des tâches sur n'importe quel ordinateur connecté, où que vous soyez.
+
+## Les trois types de machines
+
+| Type | Où elle s'exécute | Idéal pour | Mise en place |
+| --- | --- | --- | --- |
+| **Daemon intégré à l'application de bureau** | Votre propre ordinateur portable ou poste de travail | Développement local quotidien | Automatique au lancement de Lody Desktop |
+| **CLI autonome sur serveur distant** | Serveur ou VM Linux, macOS ou Windows | Builds lourds, postes de dev persistants, serveurs accessibles uniquement en SSH | Installeur en une ligne avec un jeton d'association `--auth` valable 30 minutes |
+| **Machine partagée en équipe** | L'ordinateur ou serveur connecté d'un coéquipier | Machines de build partagées ou projets d'équipe hors GitHub | Le propriétaire active **Partager la machine** |
+
+## Choisissez votre commande d'installation
+
+<QuickstartInstallPreview locale="fr" />
+
+## 1. Daemon intégré à l'application de bureau
+
+<SettingsSpotlightPreview locale="fr" target="this-computer" />
+
+Lorsque vous vous connectez à Lody Desktop, l'application démarre automatiquement son daemon local intégré en arrière-plan. Votre ordinateur apparaît immédiatement en ligne dans **Paramètres → Machines** — aucune installation CLI séparée n'est requise.
+
+<Callout type="info" title="Utiliser l'application de bureau comme simple contrôleur distant">
+  Si vous préférez exécuter vos agents exclusivement sur des serveurs distants ou des machines partagées en équipe, ouvrez **Paramètres → Préférences → Cet ordinateur** et désactivez **Exécuter l'agent local**. Votre ordinateur portable cessera d'exécuter des agents locaux tout en restant un client complet pour les autres machines de l'espace de travail.
+</Callout>
+
+## 2. CLI autonome sur serveur distant
+
+Connectez des serveurs Linux sans interface graphique, des machines de build macOS distantes ou des postes Windows sans installer l'application de bureau.
+
+<Steps>
+<Step>
+
+### Générer une commande d'association
+
+<SettingsSpotlightPreview locale="fr" target="machines" />
+
+Dans Lody, ouvrez **Paramètres → Machines → Ajouter une machine → Ligne de commande**. Lody génère une commande d'installation sur une ligne contenant un jeton d'association `--auth` à usage unique.
+
+<Callout type="warn" title="Expiration du jeton après 30 minutes">
+  Le jeton `--auth` généré expire au bout de **30 minutes**. Ne le partagez jamais avec une machine non fiable ; s'il expire avant la fin de l'installation, générez une nouvelle commande depuis la même fenêtre.
+</Callout>
+
+</Step>
+<Step>
+
+### Exécuter l'installeur sur la machine cible
+
+<Tabs items={['macOS / Linux', 'Windows (PowerShell)']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable' --auth '<pairing-token>'
+```
+
+Sur les serveurs Linux sans interface utilisant `systemd`, activez la persistance utilisateur afin que le daemon continue de fonctionner après la fermeture de votre session SSH :
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+</Tab>
+<Tab value="Windows (PowerShell)">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable' -Auth '<pairing-token>'
+```
+
+</Tab>
+</Tabs>
+
+L'installeur vérifie les sommes de contrôle, installe `lody` dans `~/.local/bin`, associe la machine, démarre le daemon (`lody daemon start`) et configure le démarrage automatique à la connexion. Consultez la [Référence CLI](/fr/docs/cli) pour l'installation via `npm`/`npx` et les options du daemon.
+
+</Step>
+</Steps>
+
+## 3. Machines partagées en équipe
+
+<SettingsSpotlightPreview locale="fr" target="machines-share" />
+
+Chaque ordinateur personnel et serveur distant que vous connectez est **privé par défaut** — vos coéquipiers ne peuvent ni le voir ni y lancer de sessions, même au sein d'un espace de travail partagé.
+
+- **Partager une machine :** Le propriétaire de la machine peut ouvrir **Paramètres → Machines**, sélectionner la machine et activer **Partager la machine** (ou utiliser **Partager l'appareil avec l'équipe…** depuis le menu de partage de session). Les coéquipiers peuvent alors sélectionner la machine pour les dépôts Git autorisés et les dossiers partagés.
+- **Les dossiers privés restent privés :** Partager une machine n'expose jamais vos répertoires locaux personnels. Chaque dossier local reste privé tant que vous n'activez pas également **Partager le projet avec l'équipe…** dans [Projets locaux](/fr/docs/local-project).
+
+Consultez [Équipe et permissions](/fr/docs/team) pour connaître les rôles et règles de visibilité de l'espace de travail.
+
+## Gérer votre parc dans Paramètres → Machines
+
+Ouvrez **Paramètres → Machines** pour inspecter et piloter chaque machine connectée à l'espace de travail :
+
+- **Recherche et filtrage :** Filtrez le parc par nom de machine, propriétaire ou système d'exploitation (`Rechercher par nom, propriétaire ou OS…`) pour retrouver rapidement un serveur dans une grande équipe.
+- **Mises à jour par lot :** Cliquez sur **Mettre à jour toutes mes machines** pour déployer en une seule étape la dernière version correspondant au canal de chaque machine. Chaque daemon géré vérifie son démarrage et revient automatiquement à la version précédente en cas d'échec.
+- **Utilisation des ressources en direct :** Inspectez le CPU, la mémoire et les sessions d'agent résidentes depuis la vue machine — voir [Surveillance des ressources des appareils](/fr/docs/device-resource-monitoring).
+
+### Contrôles par machine
+
+| Action | Effet |
+| --- | --- |
+| **Ping** | Mesure la connectivité aller-retour et la latence entre Lody et le daemon de la machine. |
+| **Redémarrer le daemon** | Redémarre à distance le daemon `lody` en arrière-plan sans accès SSH. |
+| **Mettre à jour dès inactivité** | Planifie une mise à jour du daemon qui attend la fin de toutes les conversations actives avant de redémarrer proprement. |
+| **Mettre à jour maintenant** | Met à jour immédiatement (interrompt les tours en cours ; vous pouvez reprendre chaque conversation ensuite). |
+| **Renommage direct** | Cliquez sur le nom de la machine dans l'en-tête détaillé pour lui donner un libellé clair tel que `mac-studio` ou `eu-build-01`. |
+| **Restaurer une ancienne identité de machine** | Reconnecte un daemon réinstallé à une ancienne identité de machine hors ligne afin de conserver le lien avec les sessions précédentes. Également disponible hors ligne via `lody machine restore-id <machineId>`. |
+| **Révoquer l'accès de la machine** | Déconnecte immédiatement la machine de **tous** les espaces de travail. Une nouvelle association est nécessaire pour la reconnecter. |
+| **Retirer de l'espace de travail** | Supprime une entrée de machine hors ligne de la liste de l'espace de travail courant sans effacer aucun fichier sur cette machine. |
+
+<Callout type="info" title="Quand utiliser Restaurer l'ID">
+  Utilisez **Restaurer une ancienne identité de machine** (ou `lody machine restore-id <machineId>`) uniquement après une réinstallation ou la perte de l'état local `~/.lody`, lorsqu'aucune machine ne tourne plus sous cet ancien ID. Cela reconnecte l'historique des conversations ; les fichiers locaux supprimés et configurations de fournisseurs ne sont pas restaurés.
+</Callout>
+
+## Questions fréquentes
+
+### Dois-je installer la CLI séparément sur mon Mac ou mon PC ?
+
+Non. Lody Desktop embarque et gère automatiquement le daemon local. Vous n'avez besoin de l'installeur autonome que sur des serveurs sans interface graphique ou des machines sur lesquelles vous n'utilisez pas l'application de bureau.
+
+### Un coéquipier peut-il parcourir mes fichiers locaux si je partage ma machine ?
+
+Non. Activer **Partager la machine** permet aux coéquipiers de lancer des sessions sur les dépôts Git de l'espace de travail et sur les projets locaux que vous avez explicitement marqués comme partagés. Vos autres dossiers locaux restent strictement privés.
+
+### Que se passe-t-il si une mise à jour distante du daemon échoue ?
+
+Les mises à jour gérées du daemon vérifient que la nouvelle version démarre correctement avant de finaliser la bascule. En cas d'échec au démarrage, Lody revient automatiquement à la version précédente du daemon.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/device-resource-monitoring" title="Surveillance des ressources des appareils">
+    Surveillez le CPU, la mémoire et les sessions résidentes sur vos machines.
+  </Card>
+  <Card href="/fr/docs/ai-providers" title="Fournisseurs d'IA">
+    Configurez Claude Code, Codex et les runtimes ACP sur chaque machine connectée.
+  </Card>
+  <Card href="/fr/docs/team" title="Équipe et permissions">
+    Découvrez comment le partage de machines, la visibilité des projets et les rôles d'espace de travail fonctionnent ensemble.
+  </Card>
+  <Card href="/fr/docs/cli" title="Référence CLI">
+    Toutes les options de l'installeur, la gestion du daemon et les commandes pour serveurs sans interface.
+  </Card>
+</Cards>

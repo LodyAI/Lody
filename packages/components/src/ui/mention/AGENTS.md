@@ -5,12 +5,11 @@ Shared mention primitive used by composer autocomplete surfaces.
 The input is one Lexical contenteditable that edits and paints text, caret,
 selection, IME preedit and chips; it replaced a textarea under a painted mirror
 ([decision](../../../../../.agents/notes/implemented/architecture/2026-11-10-composer-lexical-editor.md)).
-It keeps textarea semantics: an owner-assigned value puts the caret at the end
-and clears the editor's own undo history,
-focus keeps the caret, `rows` sets the height, and the placeholder takes a
-textarea's colour. Code outside the primitive reads and writes text and caret
-only through `composer-input.ts`, which also serves the plain textarea of a
-composer without mention sources.
+Bounded `@lexical/history` is the single undo/redo owner: all programmatic edits
+(mentions, chip deletion, hydration) run as typed `ComposerTransaction`s in
+`composer-document.ts`, while only external resets clear history and immediately
+re-anchor `history.current`. Node `meta` holds only immutable pure JS payloads.
+Code outside reads and writes text and caret only through `composer-input.ts`.
 
 ## Invariants
 
@@ -33,13 +32,11 @@ composer without mention sources.
 - Navigation items may use `onMentionNavigate` to synchronously start work for
   their destination. It fires for mouse and keyboard navigation, but never for
   a forced commit of the same item.
-- Backspace/ArrowLeft pop a `<namespace>:` drill-down prefix back to the bare
-  trigger in one keystroke (`isMentionNavigationPrefix`); path drill-downs are
-  excluded so Backspace still walks a path one character at a time.
-  Tab/ArrowRight descend into a highlighted navigation item. Tab also
-  commits a highlighted non-navigation item the same way Enter does.
-  Shift+Tab still closes the menu so the composer mode-cycle binding
-  is not stolen.
+- Backspace pops a bare `<namespace>:` prefix (`isMentionNavigationPrefix`)
+  while walking paths character-by-character. Unmodified ArrowLeft pops that
+  prefix, recorded drill-down steps, or caller-resolved steps; unmodified
+  ArrowRight descends or confirms at token end. Tab descends or commits;
+  Shift+Tab closes so composer mode-cycle is not stolen.
 - A committed mention is one inline decorator node, so a caret cannot rest
   inside it; a requested offset inside snaps to the nearer edge. Non-collapsed
   selections stay native so copy and whole-region edits can span mentions; only a
@@ -117,7 +114,7 @@ composer without mention sources.
   Rows, group headings and status messages keep `flexShrink: 0` so wrapped text
   determines their height; the capped list scrolls instead of letting one block
   paint over its neighbour.
-  The entrance rises from the side the menu landed on (`--mention-rise`).
+  Desktop motion runs on an inner surface via Motion.
 
 ## Files
 

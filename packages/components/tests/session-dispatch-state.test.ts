@@ -5,6 +5,7 @@ import {
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
 } from '../src/lib/session-dispatch-state';
 import {
+  resolvePendingSendQueueCid,
   resolveQueuedItemPrimaryAction,
   shouldRequestNativeQueueSteer,
   shouldShowQueuedItemSteer,
@@ -68,6 +69,12 @@ describe('session-dispatch-state', () => {
       ).toBe(false);
     });
 
+    it('does not hold the composer busy for a future-dated send', () => {
+      expect(
+        isUnstartedTrailingDispatchPreStart([userTurnAt('2026-07-24T00:00:00Z')], dispatchedAt)
+      ).toBe(false);
+    });
+
     it('never shows pre-start for a turn without a usable timestamp', () => {
       expect(isUnstartedTrailingDispatchPreStart([userTurn('pending')], dispatchedAt)).toBe(false);
     });
@@ -107,6 +114,74 @@ describe('queued-message-steer', () => {
       ],
     ] as const)('resolves %s: %s', (_label, options, expected) => {
       expect(resolveQueuedItemPrimaryAction(options)).toBe(expected);
+    });
+  });
+
+  describe('resolvePendingSendQueueCid', () => {
+    const head = { $cid: 'cid-0', paused: false };
+    const pausedHead = { $cid: 'cid-0', paused: true };
+
+    it('keeps the interrupted unpaused head in sending state across working and finalizing', () => {
+      expect(
+        resolvePendingSendQueueCid({
+          headItem: head,
+          activeAssistantTurnId: 'turn-1',
+          isSessionWorking: true,
+          isFinalizing: false,
+          interrupting: { cid: 'cid-0', turnId: 'turn-1' },
+        })
+      ).toBe('cid-0');
+      expect(
+        resolvePendingSendQueueCid({
+          headItem: head,
+          activeAssistantTurnId: undefined,
+          isSessionWorking: true,
+          isFinalizing: true,
+          interrupting: { cid: 'cid-0', turnId: 'turn-1' },
+        })
+      ).toBe('cid-0');
+    });
+
+    it('marks the unpaused head as sending while finalizing after assistant finished', () => {
+      expect(
+        resolvePendingSendQueueCid({
+          headItem: head,
+          activeAssistantTurnId: undefined,
+          isSessionWorking: true,
+          isFinalizing: true,
+          interrupting: null,
+        })
+      ).toBe('cid-0');
+      expect(
+        resolvePendingSendQueueCid({
+          headItem: pausedHead,
+          activeAssistantTurnId: undefined,
+          isSessionWorking: true,
+          isFinalizing: true,
+          interrupting: null,
+        })
+      ).toBeNull();
+    });
+
+    it('clears the pending interrupt once the session goes idle or a successor turn begins', () => {
+      expect(
+        resolvePendingSendQueueCid({
+          headItem: head,
+          activeAssistantTurnId: undefined,
+          isSessionWorking: false,
+          isFinalizing: false,
+          interrupting: { cid: 'cid-0', turnId: 'turn-1' },
+        })
+      ).toBeNull();
+      expect(
+        resolvePendingSendQueueCid({
+          headItem: head,
+          activeAssistantTurnId: 'turn-2',
+          isSessionWorking: true,
+          isFinalizing: false,
+          interrupting: { cid: 'cid-0', turnId: 'turn-1' },
+        })
+      ).toBeNull();
     });
   });
 

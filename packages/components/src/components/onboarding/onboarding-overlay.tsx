@@ -2,12 +2,17 @@ import { MotionConfig } from 'framer-motion';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import { usePlatformCapability } from '@lody/platform/react';
+import {
+  usePlatformCapability,
+  usePlatformSession,
+  usePlatformWorkspaces,
+} from '@lody/platform/react';
 import type {
   AgentConfigMeta,
   MachineId,
   ManagedBuiltinAgentType,
   ProviderSetupTask,
+  WorkspaceId,
 } from '@lody/shared';
 import {
   desktopOnboardingDraftAtom,
@@ -21,14 +26,22 @@ import {
   getAllProviderSetupsAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { currentWorkspaceIdAtom, setWorkspaceContextAtom } from '@/atoms/workspace-context';
+import { isListedEncryptedWorkspace } from '@/components/e2ee/encrypted-workspace-mark';
 import { lodyAgentSpotlightEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
-import { getDesktopOnboardingSteps, OnboardingStepsProvider } from './onboarding-steps';
+import { signInRequestStore } from '@/lib/app-composition';
+import { StartChoiceScreen } from './screens/start-choice-screen';
+import {
+  getDesktopOnboardingSteps,
+  OnboardingStepsProvider,
+  resolveSoleOnboardingWorkspace,
+} from './onboarding-steps';
 import { OnboardingCeremony } from './ceremony/ceremony';
 import { useOnboardingAudio } from './ceremony/use-onboarding-audio';
 import { OnboardingShellHost } from './onboarding-shell';
 import { LoginScreen } from './screens/login-screen';
-import { WorkspaceScreen } from './screens/workspace-screen';
+import { hasLocalEncryptedEvidence, WorkspaceScreen } from './screens/workspace-screen';
 import { ProvidersScreen } from './screens/providers-screen';
 import { ProjectsScreen } from './screens/projects-screen';
 import { FirstTaskScreen } from './screens/first-task-screen';
@@ -93,10 +106,16 @@ export function resolveDesktopOnboardingSummaryAgent(
 
 export function resolveDesktopOnboardingPhase(
   phase: DesktopOnboardingResumePhase | null,
-  input: { cloudAccount: boolean; multiWorkspace: boolean; hasAgent: boolean; hasProject: boolean }
+  input: {
+    cloudAccount: boolean;
+    multiWorkspace: boolean;
+    localWorkspaces: boolean;
+    hasAgent: boolean;
+    hasProject: boolean;
+  }
 ): DesktopOnboardingResumePhase {
   if (!phase) return 'ceremony';
-  if (phase === 'login' && !input.cloudAccount) return 'providers';
+  if (phase === 'login' && !input.cloudAccount && !input.localWorkspaces) return 'providers';
   if (phase === 'workspace' && !input.multiWorkspace) return 'providers';
   if (phase === 'firstTask' && (!input.hasAgent || !input.hasProject)) return 'projects';
   return phase;
@@ -110,6 +129,28 @@ export function OnboardingOverlay({
 }) {
   const cloudAccount = usePlatformCapability('cloudAccount');
   const multiWorkspace = usePlatformCapability('multiWorkspace');
+  const localWorkspaces = usePlatformCapability('localWorkspaces');
+  const hasLoginStep = cloudAccount || localWorkspaces;
+  const session = usePlatformSession();
+  const accountId = session.status === 'authenticated' ? session.user.id : null;
+  const workspaceState = usePlatformWorkspaces();
+  const soleWorkspace = useMemo(
+    () =>
+      multiWorkspace
+        ? resolveSoleOnboardingWorkspace(
+            workspaceState,
+            (workspace) =>
+              isListedEncryptedWorkspace(workspace) ||
+              accountId === null ||
+              hasLocalEncryptedEvidence(accountId, workspace.id)
+          )
+        : null,
+    [accountId, multiWorkspace, workspaceState]
+  );
+  // Only an already active workspace is entered without the step; otherwise the step activates it.
+  const enteredSoleWorkspace = soleWorkspace?.active ? soleWorkspace : null;
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const setWorkspaceContext = useSetAtom(setWorkspaceContextAtom);
   const [persistedPhase, setPersistedPhase] = useAtom(desktopOnboardingPhaseAtom);
   const [draft, setDraft] = useAtom(desktopOnboardingDraftAtom);
   const [preferredBuiltinRuntime, setPreferredBuiltinRuntime] =
@@ -122,12 +163,19 @@ export function OnboardingOverlay({
   useOnboardingBuiltinRuntimePrefetch(preferredBuiltinRuntime);
 
   const steps = useMemo(
-    () => getDesktopOnboardingSteps({ cloudAccount, multiWorkspace }),
-    [cloudAccount, multiWorkspace]
+    () =>
+      getDesktopOnboardingSteps({
+        cloudAccount,
+        multiWorkspace,
+        localWorkspaces,
+        soleWorkspace: enteredSoleWorkspace !== null && persistedPhase !== 'workspace',
+      }),
+    [cloudAccount, enteredSoleWorkspace, localWorkspaces, multiWorkspace, persistedPhase]
   );
   const phase = resolveDesktopOnboardingPhase(persistedPhase, {
     cloudAccount,
     multiWorkspace,
+    localWorkspaces,
     hasAgent: draft.provider?.kind === 'agentConfig',
     hasProject: draft.project !== null,
   });
@@ -168,19 +216,45 @@ export function OnboardingOverlay({
     },
     [captureStepExit, setPersistedPhase]
   );
+  // A signed-in account would only flash the login step, which advances itself.
+  const visitsLogin = hasLoginStep && !(cloudAccount && session.status === 'authenticated');
+  const workspaceStepAhead = multiWorkspace && enteredSoleWorkspace === null;
   const goAfterCeremony = useCallback(
     () =>
-      advanceTo(cloudAccount ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
-    [advanceTo, cloudAccount, multiWorkspace]
+      advanceTo(visitsLogin ? 'login' : workspaceStepAhead ? 'workspace' : 'providers', 'continue'),
+    [advanceTo, visitsLogin, workspaceStepAhead]
   );
   const goAfterLogin = useCallback(
-    () => advanceTo(multiWorkspace ? 'workspace' : 'providers', 'authenticated'),
-    [advanceTo, multiWorkspace]
+    () => advanceTo(workspaceStepAhead ? 'workspace' : 'providers', 'authenticated'),
+    [advanceTo, workspaceStepAhead]
   );
+  const startWithoutAccount = useCallback(() => {
+    advanceTo('providers', 'skip');
+    signInRequestStore.set('none');
+  }, [advanceTo]);
   const goBeforeProviders = useCallback(
-    () => advanceTo(multiWorkspace ? 'workspace' : cloudAccount ? 'login' : 'ceremony', 'back'),
-    [advanceTo, cloudAccount, multiWorkspace]
+    () =>
+      advanceTo(
+        multiWorkspace && soleWorkspace === null ? 'workspace' : visitsLogin ? 'login' : 'ceremony',
+        'back'
+      ),
+    [advanceTo, multiWorkspace, soleWorkspace, visitsLogin]
   );
+  // The onboarding route publishes no workspace context, and a reload loses it. Mounted
+  // steps stay mounted while it is restored; the Workspace step commits its own choice.
+  const soleContextMissing =
+    enteredSoleWorkspace !== null &&
+    phase !== 'ceremony' &&
+    phase !== 'login' &&
+    phase !== 'workspace' &&
+    currentWorkspaceId !== enteredSoleWorkspace.id;
+  useEffect(() => {
+    if (!soleContextMissing || enteredSoleWorkspace === null) return;
+    setWorkspaceContext({
+      slug: enteredSoleWorkspace.slug,
+      workspaceId: enteredSoleWorkspace.id as WorkspaceId,
+    });
+  }, [enteredSoleWorkspace, setWorkspaceContext, soleContextMissing]);
 
   // The summary must tell the truth about a pending setup: a failed task is
   // not "still progressing", and a deleted one is no longer pending at all.
@@ -332,14 +406,31 @@ export function OnboardingOverlay({
         onFinish={goAfterCeremony}
       />
     ),
-    login: (
-      <LoginScreen key="login" onBack={() => advanceTo('ceremony', 'back')} onNext={goAfterLogin} />
+    login: cloudAccount ? (
+      <LoginScreen
+        key="login"
+        onBack={() => {
+          // Back to the choice, which the local tree shows.
+          if (localWorkspaces) signInRequestStore.set('none');
+          else advanceTo('ceremony', 'back');
+        }}
+        onNext={goAfterLogin}
+        onUseLocally={localWorkspaces ? startWithoutAccount : undefined}
+      />
+    ) : (
+      <StartChoiceScreen
+        key="start"
+        onBack={() => advanceTo('ceremony', 'back')}
+        onSignIn={() => signInRequestStore.set('requested')}
+        onUseLocally={startWithoutAccount}
+      />
     ),
     workspace: (
       <WorkspaceScreen
         key="workspace"
-        onBack={() => advanceTo(cloudAccount ? 'login' : 'ceremony', 'back')}
+        onBack={() => advanceTo(cloudAccount && visitsLogin ? 'login' : 'ceremony', 'back')}
         onNext={() => advanceTo('providers')}
+        autoConfirmWorkspaceId={soleWorkspace?.id ?? null}
       />
     ),
     providers: (

@@ -395,6 +395,7 @@ describe('Lody command help over MCP', () => {
             items: { type: 'object' },
           },
         },
+        required: [],
         additionalProperties: false,
       });
       expect(await help({ command: 'lody_session_create' })).toEqual({
@@ -584,6 +585,188 @@ describe('Lody command help over MCP', () => {
       expect(received).toEqual([
         { kind: 'chat', wait: true, options: { mode: 'fast', enabled: true } },
       ]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it('publishes explicit required: [] without $schema on lody_help and ignores null optional fields without dropping nullable values or strict checks', async () => {
+    const server = new McpServer({ name: 'lody-null-optional-test', version: '1' });
+    const tools = createToolHelpServer(server);
+    const handlers: SessionToolHandlers = new Map();
+    const register = createSessionToolRegistrar(
+      tools,
+      async (_name, _args, execute) => execute(),
+      handlers
+    );
+    const calls: unknown[] = [];
+    const manageCalls: unknown[] = [];
+    register(
+      'lody_mode_probe',
+      {
+        summary: 'Probe optional null compatibility.',
+        sections: { batch: 'Batch rules.' },
+        inputSchema: z
+          .object({
+            sessionId: z.string().min(1).optional(),
+            cursor: z.string().nullable().optional(),
+            workContext: z
+              .discriminatedUnion('kind', [
+                z.object({ kind: z.literal('chat') }).strict(),
+                z
+                  .object({
+                    kind: z.literal('github'),
+                    repo: z.string().min(1),
+                    branch: z.string().min(1).optional(),
+                  })
+                  .strict(),
+              ])
+              .optional(),
+            items: z
+              .array(
+                z.object({ sessionId: z.string().min(1), label: z.string().optional() }).strict()
+              )
+              .optional()
+              .meta(batch),
+          })
+          .strict()
+          .superRefine((value, ctx) => {
+            if (value.sessionId !== undefined && value.items !== undefined) {
+              ctx.addIssue({ code: 'custom', message: 'sessionId conflicts with items' });
+            }
+          }),
+      },
+      async (args) => {
+        calls.push(args);
+        return { content: [{ type: 'text', text: JSON.stringify(args) }] };
+      }
+    );
+    const actions = {
+      set_parent: defineToolAction({
+        summary: 'Set parent.',
+        description: 'Attach or detach.',
+        inputSchema: z
+          .object({
+            sessionId: z.string().min(1).optional(),
+            parentConversationId: z.string().min(1).nullable(),
+          })
+          .strict(),
+        run: async (args) => {
+          manageCalls.push(args);
+          return { content: [{ type: 'text', text: JSON.stringify(args) }] };
+        },
+      }),
+    };
+    register(
+      'lody_action_probe',
+      {
+        summary: 'Probe action nullable compatibility.',
+        inputSchema: actionToolInputSchema(actions),
+        actions,
+      },
+      (input) => runToolAction(actions, input)
+    );
+
+    const client = new Client({ name: 'null-optional-client', version: '1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const help = async (args: Record<string, unknown>) => {
+      const result = CallToolResultSchema.parse(
+        await client.callTool({ name: 'lody_help', arguments: args })
+      );
+      const block = result.content.find((entry) => entry.type === 'text');
+      if (!block || block.type !== 'text') throw new Error('Missing help');
+      return { isError: result.isError === true, text: block.text };
+    };
+    try {
+      const catalog = (await client.listTools()).tools;
+      const helpTool = catalog.find(({ name }) => name === 'lody_help');
+      expect(helpTool?.inputSchema).toMatchObject({ type: 'object', required: [] });
+      expect(helpTool?.inputSchema).not.toHaveProperty('$schema');
+
+      const probeTool = catalog.find(({ name }) => name === 'lody_mode_probe');
+      expect(probeTool?.inputSchema).toMatchObject({ type: 'object', required: [] });
+
+      // Clients filling every schema field with null still resolve index, detail, and section cleanly.
+      const index = await help({ command: null, action: null, detail: null, section: null });
+      expect(index.isError).toBe(false);
+      expect(JSON.parse(index.text).commands.map((c: { name: string }) => c.name)).toContain(
+        'lody_mode_probe'
+      );
+      expect(
+        (await help({ command: 'lody_mode_probe', action: null, detail: 'full', section: null }))
+          .isError
+      ).toBe(false);
+      expect(
+        (await help({ command: 'lody_mode_probe', action: null, detail: null, section: 'batch' }))
+          .isError
+      ).toBe(false);
+      // Real mutual exclusion and unknown keys (even null) still fail closed.
+      expect(await help({ command: 'lody_mode_probe', detail: 'full', section: 'batch' })).toEqual({
+        isError: true,
+        text: 'Pass detail or section, not both.',
+      });
+      expect((await help({ command: 'lody_mode_probe', extra: null })).isError).toBe(true);
+
+      // Single mode with explicit nulls on optional fields and nested union optionals succeeds,
+      // while preserving explicitly nullable `cursor: null`.
+      const single = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_mode_probe',
+          arguments: {
+            sessionId: 'sess-1',
+            cursor: null,
+            workContext: { kind: 'github', repo: 'owner/repo', branch: null },
+            items: null,
+          },
+        })
+      );
+      expect(single.isError).not.toBe(true);
+      expect(calls[0]).toEqual({
+        sessionId: 'sess-1',
+        cursor: null,
+        workContext: { kind: 'github', repo: 'owner/repo' },
+      });
+
+      // Batch mode with null single-mode field and null item optional field succeeds via daemon IPC too.
+      const daemonHandler = handlers.get('lody_mode_probe');
+      if (!daemonHandler) throw new Error('Missing daemon handler');
+      await daemonHandler({
+        sessionId: null,
+        items: [{ sessionId: 'sess-2', label: null }],
+      });
+      expect(calls[1]).toEqual({ items: [{ sessionId: 'sess-2' }] });
+
+      // Real conflict and unknown null key remain rejected.
+      expect(
+        CallToolResultSchema.parse(
+          await client.callTool({
+            name: 'lody_mode_probe',
+            arguments: { sessionId: 'sess-1', items: [{ sessionId: 'sess-2' }] },
+          })
+        ).isError
+      ).toBe(true);
+      expect(
+        CallToolResultSchema.parse(
+          await client.callTool({
+            name: 'lody_mode_probe',
+            arguments: { sessionId: 'sess-1', unknownKey: null },
+          })
+        ).isError
+      ).toBe(true);
+
+      // Action tool strips optional null (`sessionId: null`) while preserving nullable `parentConversationId: null`.
+      const detached = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_action_probe',
+          arguments: {
+            action: 'set_parent',
+            arguments: { sessionId: null, parentConversationId: null },
+          },
+        })
+      );
+      expect(detached.isError).not.toBe(true);
+      expect(manageCalls).toEqual([{ parentConversationId: null }]);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

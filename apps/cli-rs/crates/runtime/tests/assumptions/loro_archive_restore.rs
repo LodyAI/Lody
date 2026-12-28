@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::NoopArtifacts;
 use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, DataPlaneRoom, DataPlaneSyncPort, ErrorCode, LoroPendingUserTurn,
@@ -123,36 +124,6 @@ impl AcpSessionPort for RecordingAcpSession {
     }
 }
 
-struct StubArtifacts;
-
-impl lody_ports::ArtifactRegistryPort for StubArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &ManagedArtifactSource::Disabled
-    }
-
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        mcp_mounts: Vec<McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts,
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-    }
-}
-
 struct RecordingAcpLauncher {
     state: Arc<RecordingAcpState>,
 }
@@ -267,37 +238,22 @@ fn build_real_loro_runtime_with_hub_and_dp(
     let push_sink = Arc::new(WatchPushSink::default());
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
             history,
             inbox,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecordingAcpLauncher { state: acp_state }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
     .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(dp);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
         .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
     (runtime, repo, push_sink)
@@ -345,7 +301,9 @@ fn seed_loro_session_with_agent(
         "machineId": mid.0,
         "cliType": "custom",
         "agentType": "ok",
-        "name": "Ok"
+        "name": "Ok",
+        "customAcp": { "command": "/bin/ok-acp", "args": [] },
+        "env": {}
     });
     hub.flock_put_batch(ws, &mf_room, &[(&["agentConfig", "cfg-1"], &cfg_val)])
         .expect("seed agentConfig");
@@ -828,6 +786,9 @@ async fn app_command_archive_then_loro_restore_allows_new_send_chat_on_fresh_act
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor turn 1".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1099,41 +1060,27 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
             agent_env_builder: Arc::new(move |_| {
                 BTreeMap::from([("HOME".to_string(), home_str.clone())])
             }),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(projects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: worktree_mgr as Arc<dyn WorktreePort>,
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
     .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
         .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
 
@@ -1281,6 +1228,7 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
         tool_call_id: "tc-child-1".to_string(),
         title: "Child perm?".to_string(),
         options: vec![json!({"optionId":"allow","kind":"allow_once","name":"Allow"})],
+        meta: None,
     });
     wait_until_live_state(&runtime, &caller, &ws, &child_sid, "waiting", &push_sink).await;
 
@@ -1429,6 +1377,7 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
         tool_call_id: "tc-p3".to_string(),
         title: "Run tool on restored worktree?".to_string(),
         options: options.clone(),
+        meta: None,
     });
     wait_until_live_state(&runtime, &caller, &ws, &parent_sid, "waiting", &push_sink).await;
     hub.mutate_loro_session_doc(
@@ -1570,41 +1519,27 @@ async fn loro_restore_recycled_worktree_attaches_recorded_ts_branch_at_original_
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
             agent_env_builder: Arc::new(move |_| {
                 BTreeMap::from([("HOME".to_string(), home_str.clone())])
             }),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(projects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: worktree_mgr as Arc<dyn WorktreePort>,
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
     .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
         .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
 
@@ -1857,36 +1792,21 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
             agent_env_builder: Arc::new(move |_| {
                 BTreeMap::from([("HOME".to_string(), home_str.clone())])
             }),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(projects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: worktree_mgr as Arc<dyn WorktreePort>,
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1910,6 +1830,9 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor turn 1".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1990,6 +1913,9 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor restored turn 2".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2033,6 +1959,9 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor prepare race".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2787,6 +2716,8 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     wait_until_loro_handled(&hub, &ws, &sid.0, "t_c2", &push_sink).await;
 
     // 3. Same-batch Doc arrival containing pending `t_c_batch` + matching `cancelRequest(turnId: t_c_batch)` never launches ACP.
+    // A drain still finishing `t_c2` could read the turn before its cancel is written.
+    wait_until_runtime_idle(&runtime).await;
     let mut doc_rx = push_sink.doc_notify.subscribe();
     append_doc_pending_user_turn(&hub, &ws, &sid.0, "t_c_batch", "same batch canceled");
     write_doc_cancel_request(&hub, &ws, &sid.0, "doc-same-batch", Some("t_c_batch"), true);
@@ -3504,6 +3435,14 @@ impl BlockingReadHistoryDataPlane {
             .collect()
     }
 
+    /// The session's writes, without the drain loop's promotion attempt (a no-op with nothing
+    /// queued), which can land before or after a test observes the repair.
+    fn repair_mutations_for_session(&self, session_id: &str) -> Vec<String> {
+        let mut mutations = self.mutations_for_session(session_id);
+        mutations.retain(|desc| !desc.starts_with("PromoteFirstQueuedMessage"));
+        mutations
+    }
+
     fn maybe_wait_history_gate(&self, session_id: &str) {
         let gate = {
             let mut guard = self.history_gate.lock().expect("history_gate");
@@ -3562,16 +3501,6 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         payload: lody_ports::DataPlaneDelta,
     ) -> lody_ports::PortResult<Option<String>> {
         self.inner.import_room_delta(workspace_id, room, payload)
-    }
-
-    fn merge_imported_delta_versions(
-        &self,
-        room: &DataPlaneRoom,
-        have_version: Option<&str>,
-        payloads: &[lody_ports::DataPlaneDelta],
-    ) -> lody_ports::PortResult<Option<String>> {
-        self.inner
-            .merge_imported_delta_versions(room, have_version, payloads)
     }
 
     fn flock_get_value(
@@ -3776,6 +3705,15 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .list_machine_sessions_needing_dispatch(workspace_id, machine_id)
     }
 
+    fn scan_machine_session_lifecycle(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner
+            .scan_machine_session_lifecycle(workspace_id, machine_id)
+    }
+
     fn read_local_project_root(
         &self,
         workspace_id: &WorkspaceId,
@@ -3868,15 +3806,6 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .push((session_id.to_string(), format!("{mutation:?}")));
         self.inner
             .mutate_loro_session_doc(workspace_id, session_id, is_roost, mutation)
-    }
-
-    fn drain_machine_flock_session_commands(
-        &self,
-        workspace_id: &WorkspaceId,
-        machine_id: &str,
-    ) -> lody_ports::PortResult<Vec<lody_ports::MachineFlockSessionCommand>> {
-        self.inner
-            .drain_machine_flock_session_commands(workspace_id, machine_id)
     }
 
     fn discard_legacy_machine_flock_session_commands(
@@ -5135,7 +5064,7 @@ async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
         "conditional repair must reject already-canceled row even when Meta ownership stayed on rust_mid"
     );
     assert!(
-        dp_wrap.mutations_for_session(sid).is_empty(),
+        dp_wrap.repair_mutations_for_session(sid).is_empty(),
         "must apply zero repair writes for canceled same-owner row: {:?}",
         dp_wrap.mutations_for_session(sid)
     );
@@ -5325,10 +5254,20 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
 
     // Phase 2: concurrent cancel during blocked `roost_read_raw_entries` rejects write without
     // emitting repaired Doc notification or overwriting canceled row.
+    // A second session: the first one's drain is still finishing, and could take the gated read.
+    let race_sid = "s-roost-late-repair-race";
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, race_sid, false);
+    hub_rust
+        .update_loro_session_meta_fields(
+            &ws,
+            race_sid,
+            &BTreeMap::from([("historyBackend".to_string(), json!("roost"))]),
+        )
+        .expect("set roost historyBackend");
     hub_rust
         .mutate_loro_session_doc(
             &ws,
-            sid,
+            race_sid,
             true,
             &lody_ports::LoroSessionDocMutation::AppendUserTurn {
                 turn_id: "t_roost_race".to_string(),
@@ -5350,7 +5289,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
     hub_rust
         .mutate_loro_session_doc(
             &ws,
-            sid,
+            race_sid,
             true,
             &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
                 assistant_id: "asst_roost_race".to_string(),
@@ -5364,7 +5303,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
     hub_rust
         .mutate_loro_session_doc(
             &ws,
-            sid,
+            race_sid,
             true,
             &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
                 assistant_id: "asst_roost_race".to_string(),
@@ -5374,11 +5313,11 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         )
         .expect("finish second roost assistant");
 
-    let (entered_roost, release_roost) = dp_wrap.arm_history_gate(sid);
+    let (entered_roost, release_roost) = dp_wrap.arm_history_gate(race_sid);
     runtime_rust.notify_data_plane_room_changed(
         &ws,
         &DataPlaneRoom::Doc {
-            doc_id: format!("session-{sid}"),
+            doc_id: format!("session-{race_sid}"),
         },
     );
     tokio::time::timeout(Duration::from_secs(3), entered_roost)
@@ -5389,7 +5328,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
     hub_rust
         .mutate_loro_session_doc(
             &ws,
-            sid,
+            race_sid,
             true,
             &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
                 turn_id: "t_roost_race".to_string(),
@@ -5400,8 +5339,8 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         .expect("cancel roost row while blocked");
 
     dp_wrap.clear_mutations();
-    let repair_race_watch = dp_wrap.arm_repair_attempt_watch(sid);
-    let pending_after_race = dp_wrap.arm_pending_turns_watch(sid);
+    let repair_race_watch = dp_wrap.arm_repair_attempt_watch(race_sid);
+    let pending_after_race = dp_wrap.arm_pending_turns_watch(race_sid);
     let doc_signals_before_race = *push_sink_rust.doc_notify.subscribe().borrow();
     release_roost.send(()).expect("release roost gate");
 
@@ -5418,9 +5357,9 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         "canceled Roost row must not be repaired"
     );
     assert!(
-        dp_wrap.mutations_for_session(sid).is_empty(),
+        dp_wrap.repair_mutations_for_session(race_sid).is_empty(),
         "rejected Roost repair must record zero applied mutations: {:?}",
-        dp_wrap.mutations_for_session(sid)
+        dp_wrap.mutations_for_session(race_sid)
     );
     assert_eq!(
         *push_sink_rust.doc_notify.subscribe().borrow(),
@@ -5428,7 +5367,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         "rejected Roost repair must not fire repaired Doc notification"
     );
     let after_race_entries = hub_rust
-        .roost_read_raw_entries(&ws, sid)
+        .roost_read_raw_entries(&ws, race_sid)
         .expect("re-read roost entries");
     let race_entry = after_race_entries
         .iter()

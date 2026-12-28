@@ -130,11 +130,13 @@ function useCachedMachineGitHostQuery<T>(args: {
           const started = fetcherRef.current();
           cache.inFlight.set(cacheKey, started);
           flight = started;
-          void started.finally(() => {
-            if (cache.inFlight.get(cacheKey) === started) {
-              cache.inFlight.delete(cacheKey);
-            }
-          });
+          void started
+            .finally(() => {
+              if (cache.inFlight.get(cacheKey) === started) {
+                cache.inFlight.delete(cacheKey);
+              }
+            })
+            .catch(() => {});
         }
         const res = await flight;
         if (generationRef.current !== gen) return;
@@ -261,12 +263,36 @@ export function useGitLabProjects() {
     },
     [scope, setStored]
   );
-  return { forMachine, update };
+  return { forMachine, update, scope, scopeReady: Boolean(user || workspace) };
 }
 
 export function useSelectedGitLabProjects(machineId: MachineId | null | undefined) {
   const { forMachine } = useGitLabProjects();
   return useMemo(() => forMachine(machineId), [forMachine, machineId]);
+}
+
+/**
+ * Returns the device-stored GitLab projects for `machineId` together with the
+ * opaque storage scope key and whether the user/workspace scope has hydrated
+ * (in E2EE workspaces `user` may remain null, so `isE2eeWorkspace` settles it).
+ */
+export function useSelectedGitLabProjectsState(
+  machineId: MachineId | null | undefined,
+  isE2eeWorkspace: boolean
+): {
+  projects: GitHostRepositorySummary[];
+  scopeKey: string | null;
+  scopeReady: boolean;
+} {
+  const user = useAtomValue(userAtom);
+  const { forMachine, scope } = useGitLabProjects();
+  const projects = useMemo(() => forMachine(machineId), [forMachine, machineId]);
+  const scopeKey = useMemo(() => (machineId ? scope(machineId) : null), [machineId, scope]);
+  return {
+    projects,
+    scopeKey,
+    scopeReady: Boolean(user || isE2eeWorkspace),
+  };
 }
 
 export function useGitLabMachineRepos(input: {

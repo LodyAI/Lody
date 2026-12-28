@@ -32,7 +32,8 @@ export function getInitialDesktopPath(): InitialDesktopPath {
   return resolveInitialDesktopPath({
     isPackaged: app.isPackaged,
     onboardingCompleted: isOnboardingCompleted(),
-    forceOnboarding: process.env['LODY_ELECTRON_FORCE_ONBOARDING'] === '1'
+    forceOnboarding: process.env['LODY_ELECTRON_FORCE_ONBOARDING'] === '1',
+    initialPath: process.env['LODY_ELECTRON_INITIAL_PATH']
   })
 }
 

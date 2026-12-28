@@ -3914,6 +3914,37 @@ describe('LoroStreamsMachineRpcServer', () => {
     server.stop();
   });
 
+  it('backs off rate-limited reads, resets on ordinary failures and cancels the wait on stop', async () => {
+    vi.useFakeTimers({ now: 0 });
+    const reads: number[] = [];
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId: 'workspace-1' as WorkspaceId,
+      machineId: 'machine-1' as MachineId,
+      streamClient: {
+        ensureJsonStream: async () => {},
+        appendJson: async () => 'next-offset',
+        readJsonLive: async () => {
+          reads.push(Date.now());
+          if (reads.length === 3) throw new Error('connection reset');
+          throw new LoroStreamsGatewayError('rate limited', 429);
+        },
+      },
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+    });
+    try {
+      await server.start();
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(reads).toEqual([0, 5_000, 15_000, 16_000, 21_000]);
+      server.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      server.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('stops the request loop and notifies on a non-retriable token auth failure', async () => {
     const workspaceId = 'workspace-1' as WorkspaceId;
     const machineId = 'machine-1' as MachineId;
@@ -5049,6 +5080,146 @@ describe('rpc-secret (X-Wing) in ordinary workspaces', () => {
     } finally {
       client.stop();
       server.stop();
+    }
+  });
+
+  it('Git host control prepares, executes and returns the sealed result', async () => {
+    const { sent, replies, serverStream, clientStream } = wire();
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+      controlGitHost: async (operation) => ({
+        type: 'machine/git-host-control',
+        ok: true,
+        hosts: [],
+        ...(operation.action === 'list' ? {} : { error: 'unexpected' }),
+      }),
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      const requestId = crypto.randomUUID();
+      const prepared = await client.requestMachineGitHostControl({
+        action: 'prepare',
+        requestId,
+        rpcSecretVersion: 2 as const,
+      });
+      if (prepared?.success !== true || prepared.action !== 'prepare') {
+        throw new Error('not prepared');
+      }
+      const context = JSON.stringify([
+        'machine/git-host-control',
+        workspaceId,
+        machineId,
+        requestId,
+        prepared.runtimeNonce,
+      ]);
+      const responseRecipient = await createRpcSecretRecipient();
+      const executed = await client.requestMachineGitHostControl({
+        action: 'execute',
+        requestId,
+        runtimeNonce: prepared.runtimeNonce,
+        operationEnvelope: await encryptRpcSecret(
+          prepared.operationPublicKey,
+          JSON.stringify({ action: 'list' }),
+          context
+        ),
+        responseKey: responseRecipient.publicKey,
+      });
+      if (executed?.success !== true || executed.action !== 'execute') {
+        throw new Error('not executed');
+      }
+      expect(JSON.parse(await responseRecipient.decrypt(executed.resultEnvelope, context))).toEqual(
+        { result: { type: 'machine/git-host-control', ok: true, hosts: [] } }
+      );
+      expect(JSON.stringify([sent, replies])).not.toContain('"action":"list"');
+    } finally {
+      client.stop();
+      server.stop();
+    }
+  });
+
+  it('Git host control keeps the machine error readable when the machine refuses it', async () => {
+    const { serverStream, clientStream } = wire();
+    // An encrypted-workspace daemon has no ordinary Git host handler.
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      await expect(
+        client.requestMachineGitHostControl({
+          action: 'prepare',
+          requestId: crypto.randomUUID(),
+          rpcSecretVersion: 2 as const,
+        })
+      ).resolves.toEqual({
+        type: 'machine/git-host-control_response',
+        machineId,
+        success: false,
+        error: 'internal_error',
+        message: 'Git host remote control unavailable.',
+      });
+    } finally {
+      client.stop();
+      server.stop();
+    }
+  });
+
+  it('Git host control reports a missing request stream as an unavailable machine', async () => {
+    const { clientStream } = wire();
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: {
+        ...clientStream,
+        // A cloud machine asleep past the stream's retention has no request stream.
+        appendJson: async () => {
+          throw new LoroStreamsGatewayError('stream not found', 404);
+        },
+      },
+    });
+    try {
+      await expect(
+        client.requestMachineSorbetControl({
+          action: 'prepare',
+          requestId: crypto.randomUUID(),
+          rpcSecretVersion: 2 as const,
+        })
+      ).resolves.toMatchObject({ success: false, error: 'machine_rpc_unavailable' });
+      await expect(
+        client.requestMachineGitHostControl({
+          action: 'prepare',
+          requestId: crypto.randomUUID(),
+          rpcSecretVersion: 2 as const,
+        })
+      ).resolves.toEqual({
+        type: 'machine/git-host-control_response',
+        machineId,
+        success: false,
+        error: 'machine_rpc_unavailable',
+        message: 'Machine RPC request stream is missing; the CLI is not accepting RPC requests.',
+      });
+    } finally {
+      client.stop();
     }
   });
 

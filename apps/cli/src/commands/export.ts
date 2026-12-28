@@ -105,7 +105,13 @@ export const exportCommand = new Command('export')
       let totalSessions = 0;
       const warnings: string[] = [];
       for (const workspace of workspaces) {
+        const isEncrypted = workspace.contentMode === 'e2ee';
         const workspaceOutputDir = path.join(outputDir, toWorkspaceDirName(workspace));
+        if (isEncrypted) {
+          console.error(
+            `Warning: Exporting decrypted plaintext data from encrypted workspace "${workspace.name}" to ${workspaceOutputDir} (directories 0700, files 0600). Anyone with access to these files can read them, and later workspace revocation cannot take them back.`
+          );
+        }
         const result = await withWorkspaceManager(
           auth,
           workspace,

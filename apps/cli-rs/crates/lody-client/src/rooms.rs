@@ -1,8 +1,11 @@
-use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+use crate::e2ee::VerifiedNamespaceEncryption;
+use lody_ports::{
+    MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+};
 use loro_repo_client::loro_repo_types::{
     DocNodeKind, DocRootContainerKind, DocSchema, EphemeralEntryWire, EphemeralOrigin, FlockEntry,
-    FlockKey, FlockOp, RepoError, RoomKey, RoomKind, RouteTail, StreamRouteRule, WirePatch,
-    WirePath, WirePatternSeg, WireValue,
+    FlockKey, FlockOp, RemoteConfig, RepoError, RoomKey, RoomKind, RouteTail, StreamRouteRule,
+    WirePatch, WirePath, WirePatternSeg, WireValue,
 };
 use loro_repo_client::{ClientError, DocHandle, Namespace, Observed};
 use serde_json::Value;
@@ -282,6 +285,33 @@ pub(crate) fn lody_workspace_routes(workspace_id: &str) -> Vec<StreamRouteRule> 
         reject_rest_contains: Some(":".to_string()),
     });
     rules
+}
+
+/// The one engine remote of a cloud workspace, on every client and on the standalone daemon.
+///
+/// Changing the id, bucket or routes makes the engine upload every room again, and a second
+/// remote for the same workspace would upload everything twice.
+pub(crate) fn workspace_remote_config(
+    workspace_id: &WorkspaceId,
+    security_mode: &WorkspaceSecurityMode,
+    base_url: String,
+    auth_token: Option<String>,
+) -> PortResult<RemoteConfig> {
+    let verified = VerifiedNamespaceEncryption::from_security_mode(workspace_id, security_mode)?;
+    let (encrypted, bucket, aad_domain) = verified.remote_security_config();
+    Ok(RemoteConfig {
+        remote_id: DEFAULT_REMOTE_ID.to_string(),
+        base_url,
+        encrypted,
+        bucket: Some(bucket.to_string()),
+        space: None,
+        snapshot_zstd: true,
+        paused: false,
+        auth_token,
+        routes: lody_workspace_routes(&workspace_id.0),
+        shard_urls: None,
+        aad_domain,
+    })
 }
 
 /// Canonical session ephemeral presence room key.

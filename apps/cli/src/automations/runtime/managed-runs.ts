@@ -11,6 +11,7 @@ import type {
   AutomationWait,
 } from '@lody/shared/automations';
 import { getCachedLoginShellEnvSyncLegacy } from '@/agent/login-shell-env';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import { automationCommandEnvironment, resolveAutomationCwd } from '../context/exec';
 import type { AutomationLedger } from '../storage/ledger';
 
@@ -80,12 +81,23 @@ export const makeManagedRuns = Effect.fnUntraced(function* (options: {
   readonly onStarted: (id: string, pid: number) => Effect.Effect<void>;
   readonly onExit: (id: string, exit: AutomationRunExit) => Effect.Effect<void>;
   readonly report: (cause: unknown) => Effect.Effect<void>;
+  readonly tonboHold?: TonboHoldHandle;
 }) {
   const fibers = yield* FiberMap.make<string>();
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const supervise = (id: string, run: ManagedRunStart) =>
     Effect.scoped(
       Effect.gen(function* () {
+        const workHoldId = `managed-run:${id}`;
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            options.tonboHold?.beginWork(workHoldId);
+          }),
+          () =>
+            Effect.sync(() => {
+              options.tonboHold?.endWork(workHoldId);
+            })
+        );
         const directory = path.dirname(run.logPath);
         yield* Effect.sync(() => mkdirSync(directory, { recursive: true }));
         yield* pruneLogs(directory, yield* Clock.currentTimeMillis);

@@ -1,0 +1,64 @@
+---
+title: Contexte, consommation de tokens et quotas
+description: Surveillez les fenêtres de contexte en session et la progression en ligne de /compact, inspectez la consommation de tokens et les coûts estimés, et suivez les quotas d'abonnement de chaque fournisseur.
+---
+
+# Contexte, consommation de tokens et quotas
+
+Lody suit trois dimensions complémentaires d'utilisation sur vos sessions, vos machines et votre espace de travail : **la capacité de la fenêtre de contexte en session**, **l'analyse historique des tokens et coûts estimés**, et **les quotas d'abonnement des fournisseurs**.
+
+## 1. Fenêtre de contexte en session et indicateur à double anneau
+
+Dans chaque session active, l'**indicateur à double anneau** du compositeur affiche côte à côte deux jauges en direct dès que votre fournisseur les communique :
+
+- **Anneau de contexte :** part déjà consommée de la fenêtre de contexte du modèle actif. Cliquez sur l'indicateur ou survolez-le pour ouvrir la **fenêtre contextuelle d'utilisation en session** avec les décomptes exacts de tokens et les détails de quota.
+- **Anneau de quota :** utilisation courante par rapport à la fenêtre d'abonnement de votre fournisseur actif (par exemple des limites glissantes de 5 heures ou 7 jours).
+
+### Progression en ligne de `/compact`
+
+Lorsque le contexte devient serré au cours d'une longue session, exécutez `/compact` (ou laissez le runtime déclencher une compaction automatique). Sur les fournisseurs qui déclarent la compaction de contexte — dont Claude Code, Codex, Kimi Code, Devin, Pi, DeepSeek Harness, Dimcode et MiniMax Code — Lody affiche **en direct dans la chronologie de la conversation l'avancement et la fin de la compaction**, afin que vous sachiez exactement quand elle commence et se termine.
+
+## 2. Consommation de tokens et coût estimé
+
+Ouvrez **Paramètres → Utilisation et facturation → Utilisation de l'IA** pour examiner la consommation de tokens et les dépenses estimées dans votre espace de travail :
+
+- Alternez entre **24 heures**, **7 jours**, **30 jours** et **Tout l'historique**.
+- Explorez la **carte de chaleur calendaire interactive**, générez une **carte d'utilisation partageable** et ventilez la consommation **par modèle** et **par membre** (cliquez sur n'importe quel élément de la légende pour isoler cette série).
+
+<UsagePreview locale="fr" />
+
+### Fonctionnement du `Coût partiel (USD)`
+
+Les tokens provenant de modèles dont le tarif n'est pas connu restent comptabilisés dans vos totaux de tokens :
+
+- Si certains modèles de la période sélectionnée ont une tarification connue et d'autres non, Lody affiche le sous-total connu sous le libellé **Coût partiel (USD)**.
+- Si aucun token tarifé n'existe sur la période (sous-total nul), l'estimation affiche `-` car le total réel est inconnu.
+
+## 3. Quotas d'abonnement
+
+Lody affiche dynamiquement les fenêtres de quota d'abonnement restantes (telles que les fenêtres de 5 heures et 7 jours) et les comptes à rebours de réinitialisation pour tout fournisseur exposant la télémétrie des limites de débit — dont **Claude Code**, **Codex**, **Antigravity**, **Grok**, **Kimi Code**, **Dimcode** et les adaptateurs ACP personnalisés compatibles.
+
+Vous pouvez consulter les quotas d'abonnement à trois endroits :
+
+1. **Paramètres → Machines :** consultez les barres de quota par machine pour vos propres machines et les machines d'équipe partagées.
+2. **Paramètres → Fournisseurs d'IA :** consultez les fenêtres de quota au niveau de chaque fournisseur et cliquez sur **Actualiser** pour récupérer un instantané à jour à la demande.
+3. **Fenêtre contextuelle d'utilisation en session :** cliquez sur l'indicateur à double anneau du compositeur sans quitter votre conversation.
+
+<QuotaPreview locale="fr" />
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/acp-feature-support" title="Matrice de prise en charge ACP">
+    Vérifiez quels fournisseurs annoncent l'utilisation de tokens, les quotas de débit et la compaction de contexte.
+  </Card>
+  <Card href="/fr/docs/device-resource-monitoring" title="Surveillance des ressources des appareils">
+    Inspectez en direct le CPU et la mémoire des processus d'agent résidents sur n'importe quelle machine.
+  </Card>
+  <Card href="/fr/docs/ai-providers" title="Fournisseurs d'IA">
+    Gérez les comptes fournisseurs, les profils isolés et les actualisations manuelles de capacités.
+  </Card>
+  <Card href="/fr/docs/slash-commands" title="Hub de commandes slash">
+    Lancez `/compact` et changez de modèle en ligne depuis le compositeur.
+  </Card>
+</Cards>

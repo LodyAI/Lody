@@ -1,6 +1,9 @@
+import { assistantSource, activityEdits } from '../lib/assistant-item-index';
+import { displayRevision, type MessageContent } from '@lody/shared';
 import type { SessionRef, ObservedToolCall } from '@lody/plugin-sdk';
 import { clientDiagnostics } from './client-diagnostics';
 import { Fragment, useEffect, useSyncExternalStore, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   ClientHostProvider,
   type ClientHostBindings,
@@ -34,7 +37,10 @@ export function createTranscriptSurfaces(
   entry: Scope,
   signal: AbortSignal,
   bindings: ClientHostBindings
-): { tools: ClientPluginRegistry['tools']; messages: Pick<ClientPluginRegistry['messages'], 'renderBlock'> } {
+): {
+  tools: ClientPluginRegistry['tools'];
+  messages: Pick<ClientPluginRegistry['messages'], 'renderBlock'>;
+} {
   const owned = new Set<Slot>();
   const add = (slot: Slot) => {
     signal.throwIfAborted();
@@ -111,11 +117,12 @@ export function TranscriptSurface({
   label: string;
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
   const [show, set] = useState(false);
   return (
     <>
       <button type="button" onClick={() => set(!show)}>
-        {show ? 'View rendered' : label}
+        {show ? t('plugins.transcript.viewRendered', 'View rendered') : label}
       </button>
       {show ? (
         raw
@@ -161,6 +168,27 @@ export function fences(text: string) {
   }
   return parts;
 }
+// Reuse only counts proven unchanged by the exact predecessor,
+// and only scan as far as a block renderer actually needs.
+const fencePrefixes = new WeakMap<readonly unknown[], number[]>();
+export function fenceOrdinal(items: readonly MessageContent[], index: number): number {
+  const source = assistantSource(items);
+  let prefix = fencePrefixes.get(source);
+  if (!prefix) {
+    const revision = displayRevision(source);
+    const previous = revision?.previous?.deref();
+    const prior = previous && fencePrefixes.get(previous);
+    const unchanged = activityEdits(source) ? source.length : (revision?.unchanged ?? 0);
+    prefix = prior ? prior.slice(0, unchanged + 1) : [0];
+    fencePrefixes.set(source, prefix);
+  }
+  for (let i = prefix.length - 1; i < index; i++) {
+    const item = items[i];
+    prefix.push(prefix[i]! + (item?.type === 'text' ? fences(item.text).length : 0));
+  }
+  return prefix[index]!;
+}
+
 type Target = { session: SessionRef; project?: MessageBlockRenderProps['project'] };
 function BlockContent({
   slot,
@@ -184,20 +212,21 @@ export function TranscriptMarkdown({
   target?: Target;
   text: string;
   turnId: string;
-  ordinal: number;
+  ordinal: number | (() => number);
   streaming: boolean;
   render: (text: string, prose: boolean) => ReactNode;
 }) {
+  const { t } = useTranslation();
   const available = useTranscriptSlots().filter(
     (s) => s.kind === 'block' && s.entry.workspaceId === target?.session.workspaceId
   );
   if (!target || !available.length) return render(text, true);
   let last = 0;
   const nodes: ReactNode[] = [];
-  for (const f of fences(text)) {
-    const blockId = `${turnId}:block:${ordinal++}`;
+  for (const [offset, f] of fences(text).entries()) {
     const slot = available.find((s) => s.kind === 'block' && s.spec.languages.includes(f.language));
     if (slot?.kind !== 'block') continue;
+    const blockId = `${turnId}:block:${(typeof ordinal === 'function' ? ordinal() : ordinal) + offset}`;
     if (f.start > last)
       nodes.push(
         <Fragment key={'before:' + blockId}>{render(text.slice(last, f.start), true)}</Fragment>
@@ -214,7 +243,7 @@ export function TranscriptMarkdown({
         ])}
         slot={slot}
         raw={<pre>{text.slice(f.start, f.end)}</pre>}
-        label="View Raw Markdown"
+        label={t('plugins.transcript.viewRawMarkdown', 'View Raw Markdown')}
       >
         <BlockContent
           slot={slot}
@@ -272,6 +301,7 @@ export function TranscriptTool({
   call: ObservedToolCall;
   raw: ReactNode;
 }) {
+  const { t } = useTranslation();
   const slots = useTranscriptSlots();
   const [rawKey, setRaw] = useState('');
   const matches = slots.filter((s) => {
@@ -299,35 +329,64 @@ export function TranscriptTool({
       return false;
     }
   });
-  const replacements = matches.filter(s => s.kind !== 'match' || s.spec.mode !== 'enhance');
-  const enhancements = matches.filter(s => s.kind === 'match' && s.spec.mode === 'enhance');
+  const replacements = matches.filter((s) => s.kind !== 'match' || s.spec.mode !== 'enhance');
+  const enhancements = matches.filter((s) => s.kind === 'match' && s.spec.mode === 'enhance');
   const slot = replacements[0];
   useEffect(() => {
     if (!slot) return;
     for (const loser of replacements.slice(1)) {
-      clientDiagnostics.report(loser.entry, 'matcher_shadowed',
-        `${loser.id}: ${slot.entry.pluginId}:${slot.id} priority ${slot.priority}`);
+      clientDiagnostics.report(
+        loser.entry,
+        'matcher_shadowed',
+        `${loser.id}: ${slot.entry.pluginId}:${slot.id} priority ${slot.priority}`
+      );
     }
   }, [replacements, slot]);
   if (!target || !matches.length) return raw;
-  const key = JSON.stringify([target.session.workspaceId, target.session.sessionId, call.toolCallId]);
-  if (rawKey === key) return <><button onClick={() => setRaw('')}>View rendered</button>{raw}</>;
+  const key = JSON.stringify([
+    target.session.workspaceId,
+    target.session.sessionId,
+    call.toolCallId,
+  ]);
+  if (rawKey === key)
+    return (
+      <>
+        <button onClick={() => setRaw('')}>
+          {t('plugins.transcript.viewRendered', 'View rendered')}
+        </button>
+        {raw}
+      </>
+    );
   const content = (item: Slot, fallback: ReactNode) => (
     <SurfaceErrorBoundary
-      key={JSON.stringify([key, item.entry.sourceKey, item.entry.pluginId, item.id, item.entry.digest])}
+      key={JSON.stringify([
+        key,
+        item.entry.sourceKey,
+        item.entry.pluginId,
+        item.id,
+        item.entry.digest,
+      ])}
       fallback={fallback}
       onCrash={(stack) => clientDiagnostics.report(item.entry, 'surface_render_crashed', stack)}
     >
       <ClientHostProvider value={item.bindings}>
-        <ToolContent slot={item} target={target} call={call} raw={fallback} showRaw={() => setRaw(key)} />
+        <ToolContent
+          slot={item}
+          target={target}
+          call={call}
+          raw={fallback}
+          showRaw={() => setRaw(key)}
+        />
       </ClientHostProvider>
     </SurfaceErrorBoundary>
   );
   return (
     <>
-      <button onClick={() => setRaw(key)}>View Raw Output</button>
+      <button onClick={() => setRaw(key)}>
+        {t('plugins.transcript.viewRawOutput', 'View Raw Output')}
+      </button>
       {slot ? content(slot, raw) : raw}
-      {enhancements.map(item => content(item, null))}
+      {enhancements.map((item) => content(item, null))}
     </>
   );
 }

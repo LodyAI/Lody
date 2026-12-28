@@ -12,6 +12,27 @@ import type { PulseRange } from './preferences';
 
 export type Interval = readonly [startMs: number, endMs: number];
 
+/** Fallback names the models print when a session or step carries none. */
+export interface PulseModelLabels {
+  readonly unknownModel: string;
+  readonly contextCompacted: string;
+  readonly runtimeRetry: string;
+  readonly waitingOnAnswer: string;
+  readonly delegatedSession: string;
+  readonly agent: string;
+  readonly subagent: string;
+}
+
+export const DEFAULT_PULSE_MODEL_LABELS: PulseModelLabels = {
+  unknownModel: 'Unknown model',
+  contextCompacted: 'Context compacted',
+  runtimeRetry: 'Runtime retry',
+  waitingOnAnswer: 'Waiting on your answer',
+  delegatedSession: 'Delegated session',
+  agent: 'Agent',
+  subagent: 'Subagent',
+};
+
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const NOTABLE_TOOL_MIN_DURATION_MS = 3_000;
@@ -161,9 +182,7 @@ export function computeMedian(values: readonly number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[mid]!
-    : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
 }
 
 export type TraceStepKind =
@@ -248,14 +267,17 @@ function summarizeCommandLabel(command: string): string {
   return clean.length > 40 ? `${clean.slice(0, 39)}…` : clean;
 }
 
-function resolveModelDisplay(session: SessionSummary | undefined): string {
-  if (!session) return 'Unknown model';
+function resolveModelDisplay(
+  session: SessionSummary | undefined,
+  labels: PulseModelLabels
+): string {
+  if (!session) return labels.unknownModel;
   return (
     session.lastModel?.name?.trim() ||
     session.lastModel?.modelId?.trim() ||
     session.agentType?.trim() ||
     session.cliType?.trim() ||
-    'Unknown model'
+    labels.unknownModel
   );
 }
 
@@ -264,8 +286,10 @@ export function buildSessionTrace(input: {
   readonly turns: readonly SessionTurnRecord[];
   readonly childSessions: readonly SessionSummary[];
   readonly nowMs: number;
+  readonly labels?: PulseModelLabels;
 }): SessionTraceModel {
   const { session, turns, childSessions, nowMs } = input;
+  const labels = input.labels ?? DEFAULT_PULSE_MODEL_LABELS;
   const chronologicalTurns = [...turns]
     .filter((t) => Number.isFinite(t.createdAt))
     .sort((a, b) => a.createdAt - b.createdAt);
@@ -335,7 +359,7 @@ export function buildSessionTrace(input: {
           id: `compaction:${turn.turnId}:${call.toolCallId}`,
           turnId: turn.turnId,
           kind: 'compaction',
-          label: 'Context compacted',
+          label: labels.contextCompacted,
           detail: call.title || undefined,
           status: 'neutral',
           startedAt: at,
@@ -356,7 +380,7 @@ export function buildSessionTrace(input: {
           id: `retry:${turn.turnId}:${call.toolCallId}`,
           turnId: turn.turnId,
           kind: 'retry',
-          label: call.title || 'Runtime retry',
+          label: call.title || labels.runtimeRetry,
           status: 'waiting',
           startedAt: at,
           endedAt: call.endedAt ?? at,
@@ -419,11 +443,7 @@ export function buildSessionTrace(input: {
         command: call.command,
         mcpServer: call.mcpServer,
         status:
-          call.status === 'failed'
-            ? 'failed'
-            : call.status === 'running'
-              ? 'running'
-              : 'completed',
+          call.status === 'failed' ? 'failed' : call.status === 'running' ? 'running' : 'completed',
         startedAt: stepStart,
         endedAt: stepEnd,
         durationMs,
@@ -455,11 +475,7 @@ export function buildSessionTrace(input: {
         detail: sub.latestStepPreview,
         modelLabel: sub.modelId,
         status:
-          sub.status === 'failed'
-            ? 'failed'
-            : sub.status === 'running'
-              ? 'running'
-              : 'completed',
+          sub.status === 'failed' ? 'failed' : sub.status === 'running' ? 'running' : 'completed',
         startedAt: subStart,
         endedAt: Math.max(subStart, subEnd),
         durationMs: Math.max(0, subEnd - subStart),
@@ -478,7 +494,7 @@ export function buildSessionTrace(input: {
         id: `wait:${turn.turnId}`,
         turnId: turn.turnId,
         kind: 'waiting',
-        label: 'Waiting on your answer',
+        label: labels.waitingOnAnswer,
         status: 'waiting',
         startedAt: waitStart,
         endedAt: waitEnd,
@@ -503,7 +519,7 @@ export function buildSessionTrace(input: {
     draftSteps.push({
       id: `live-wait:${session.session.sessionId}`,
       kind: 'waiting',
-      label: session.pendingInteraction?.title || 'Waiting on your answer',
+      label: session.pendingInteraction?.title || labels.waitingOnAnswer,
       status: 'waiting',
       startedAt: liveWaitStart,
       endedAt: liveWaitEnd,
@@ -526,8 +542,8 @@ export function buildSessionTrace(input: {
     draftSteps.push({
       id: `delegation:${child.session.sessionId}`,
       kind: 'delegation',
-      label: child.title || 'Delegated session',
-      modelLabel: resolveModelDisplay(child),
+      label: child.title || labels.delegatedSession,
+      modelLabel: resolveModelDisplay(child, labels),
       status: child.failedLatestTurn
         ? 'failed'
         : child.status === 'waiting'
@@ -785,8 +801,10 @@ export function buildWorkspacePulse(input: {
   readonly schedules: readonly ScheduleSummary[];
   readonly range: PulseRange;
   readonly nowMs: number;
+  readonly labels?: PulseModelLabels;
 }): WorkspacePulseModel {
   const { sessions, sampledTurnsBySessionId, machines, roles, range, nowMs } = input;
+  const labels = input.labels ?? DEFAULT_PULSE_MODEL_LABELS;
   const rawStart = resolveRangeStartMs(range, nowMs);
   const byId = new Map(sessions.map((s) => [s.session.sessionId, s]));
   const machineNames = new Map(machines.map((m) => [m.machine.machineId, m.name]));
@@ -804,7 +822,8 @@ export function buildWorkspacePulse(input: {
   for (const s of inRange) {
     if (s.createdAt < earliestInRange) earliestInRange = s.createdAt;
   }
-  const windowStartMs = range === 'all' ? (inRange.length > 0 ? earliestInRange : nowMs - 7 * DAY_MS) : rawStart;
+  const windowStartMs =
+    range === 'all' ? (inRange.length > 0 ? earliestInRange : nowMs - 7 * DAY_MS) : rawStart;
   const windowEndMs = nowMs;
 
   let fromYou = 0;
@@ -845,11 +864,7 @@ export function buildWorkspacePulse(input: {
     if (!s.archived && s.isWorktree && s.settledAt !== undefined && s.status === 'idle') {
       settledUnarchivedWorktrees.push(s);
     }
-    if (
-      !s.archived &&
-      s.contextWindowUsage?.maxTokens &&
-      s.contextWindowUsage.maxTokens > 0
-    ) {
+    if (!s.archived && s.contextWindowUsage?.maxTokens && s.contextWindowUsage.maxTokens > 0) {
       const pct = Math.round(
         (s.contextWindowUsage.usedTokens / s.contextWindowUsage.maxTokens) * 100
       );
@@ -913,11 +928,11 @@ export function buildWorkspacePulse(input: {
   let cancelledTurns = 0;
 
   const actorLabel = (s: SessionSummary | undefined): string => {
-    if (!s) return 'Agent';
+    if (!s) return labels.agent;
     if (s.agentRoleId && roleNames.has(s.agentRoleId)) {
       return roleNames.get(s.agentRoleId)!;
     }
-    return resolveModelDisplay(s);
+    return resolveModelDisplay(s, labels);
   };
 
   let totalHandoffs = 0;
@@ -951,7 +966,7 @@ export function buildWorkspacePulse(input: {
   }
 
   for (const s of inRange) {
-    const modelLabel = resolveModelDisplay(s);
+    const modelLabel = resolveModelDisplay(s, labels);
     const modelEntry = modelStats.get(modelLabel) ?? {
       label: modelLabel,
       runtimeMs: 0,
@@ -1017,11 +1032,7 @@ export function buildWorkspacePulse(input: {
 
       // Split the span at midnight boundaries so each day gets only the
       // wall-clock segment that ran inside it.
-      for (
-        let segStart = localDayStartMs(turnStart);
-        segStart < turnEnd;
-        segStart += DAY_MS
-      ) {
+      for (let segStart = localDayStartMs(turnStart); segStart < turnEnd; segStart += DAY_MS) {
         if (turnTotalMs > 0) {
           let spans = daySpans.get(segStart);
           if (!spans) {
@@ -1092,7 +1103,7 @@ export function buildWorkspacePulse(input: {
       }
 
       for (const sub of turn.subagentRuns) {
-        const toLabel = sub.modelId || sub.title || 'Subagent';
+        const toLabel = sub.modelId || sub.title || labels.subagent;
         const key = `${modelLabel}→${toLabel}`;
         totalHandoffs += 1;
         const existing = handoffStats.get(key) ?? {
@@ -1135,7 +1146,10 @@ export function buildWorkspacePulse(input: {
         ? 7
         : range === '30d'
           ? 28
-          : Math.min(28, Math.max(7, Math.ceil((todayStart - localDayStartMs(windowStartMs)) / DAY_MS) + 1));
+          : Math.min(
+              28,
+              Math.max(7, Math.ceil((todayStart - localDayStartMs(windowStartMs)) / DAY_MS) + 1)
+            );
   const rawBuckets: Array<{ dayStartMs: number; agentMs: number; sessionCount: number }> = [];
   for (let i = bucketDaysCount - 1; i >= 0; i -= 1) {
     const dayStartMs = todayStart - i * DAY_MS;
@@ -1268,7 +1282,7 @@ export function buildWorkspacePulse(input: {
       session: s,
       machineName: machineNames.get(s.session.machineId) ?? s.session.machineId.slice(0, 8),
       roleName: s.agentRoleId ? roleNames.get(s.agentRoleId) : undefined,
-      modelLabel: resolveModelDisplay(s),
+      modelLabel: resolveModelDisplay(s, labels),
       waitingDurationMs,
       contextPct,
       children: kids,

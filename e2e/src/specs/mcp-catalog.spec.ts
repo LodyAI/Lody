@@ -12,6 +12,7 @@ const RESPONSE_TEXT = 'Synthetic MCP selection received.';
 const INITIAL_NAME = 'Synthetic workspace MCP';
 const EDITED_NAME = 'Synthetic workspace MCP v2';
 const SERVER_DESCRIPTION = 'Deterministic stdio MCP fixture for desktop E2E.';
+const SHARED_CONFIGURATION = /^(Shared configuration \(all machines\)|共享配置（所有机器）)$/u;
 
 type McpProcessEvent = { pid: number; event: string };
 
@@ -91,7 +92,7 @@ async function selectMcpInComposer(
 ) {
   await desktop.page.getByRole('button', { name: /^(Add attachment|添加附件)$/u }).click();
   const mcpMenu = desktop.page.getByRole('menuitem', {
-    name: /^(No MCP servers loaded|未加载 MCP)$/u,
+    name: /^(No MCP servers selected|未选择 MCP)$/u,
   });
   await mcpMenu.hover();
   const server = desktop.page.getByRole('menuitemcheckbox', { name: new RegExp(serverName, 'u') });
@@ -230,6 +231,9 @@ test(
     const editor = desktop.page.getByRole('dialog', {
       name: /^(Edit MCP server|编辑 MCP 服务器)$/u,
     });
+    await expect(editor.locator('[data-mcp-current-machine]')).toBeVisible();
+    await expect(editor.getByLabel(/^(Server name|服务器名称)$/u)).toBeHidden();
+    await editor.getByRole('button', { name: SHARED_CONFIGURATION }).click();
     await editor.getByLabel(/^(Server name|服务器名称)$/u).fill(EDITED_NAME);
     const argumentsField = editor
       .getByText(/^(Arguments|参数)$/u)

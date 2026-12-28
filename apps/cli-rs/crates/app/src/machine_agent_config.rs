@@ -49,10 +49,12 @@ pub fn authorize_machine_agent_config_caller(
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
 ) -> PortResult<()> {
-    if !caller.has_local_host_authority() {
+    if !caller.has_local_host_authority()
+        && !matches!(caller, VerifiedPrincipal::EncryptedMember { .. })
+    {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
-            "machine/agent-config requires local host authority",
+            "machine/agent-config requires local host or verified encrypted owner authority",
         ));
     }
     let ws = workspace_id.0.trim();

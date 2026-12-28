@@ -1,0 +1,118 @@
+const copy = lody.connectorCopy || {}
+const [enableDm, setEnableDm] = useState(Boolean(CTX.channel.enableDm))
+const [enableGroupAt, setEnableGroupAt] = useState(Boolean(CTX.channel.enableGroupAt))
+const [replyToMessage, setReplyToMessage] = useState(Boolean(CTX.channel.replyToMessage))
+const fallbackScope = CTX.defaultGroupSessionScope || (CTX.supportsThreads ? 'per_thread' : 'per_chat')
+const initialScope =
+  !CTX.supportsThreads && CTX.channel.groupSessionScope === 'per_thread'
+    ? 'per_chat'
+    : (CTX.channel.groupSessionScope || fallbackScope)
+const [scope, setScope] = useState(initialScope)
+const [selectedIds, setSelectedIds] = useState(
+  Array.isArray(CTX.channel.allowedGroupIds) ? CTX.channel.allowedGroupIds : []
+)
+
+const scopeOptions = CTX.supportsThreads
+  ? [
+      { value: 'per_thread', label: copy.scopePerThread || "Per Thread" },
+      { value: 'per_chat', label: copy.scopePerChat || "Per Chat" },
+      { value: 'per_user', label: copy.scopePerUser || "Per User" },
+    ]
+  : [
+      { value: 'per_chat', label: copy.scopePerChat || "Per Chat" },
+      { value: 'per_user', label: copy.scopePerUser || "Per User" },
+    ]
+
+const toggleGroup = (chatId, checked) => {
+  if (checked) {
+    if (!selectedIds.includes(chatId)) setSelectedIds([...selectedIds, chatId])
+  } else {
+    setSelectedIds(selectedIds.filter((id) => id !== chatId))
+  }
+}
+
+const canApply = Boolean(CTX.connectionId)
+const targetBotSuffix = CTX.targetBotId ? `, botId=${CTX.targetBotId}` : ''
+const applyPrompt =
+  `${copy.apply || 'Apply Channel Policy'} (${CTX.displayName}, connectionId=${CTX.connectionId}${targetBotSuffix}): ` +
+  `enableDm=${enableDm}, enableGroupAt=${enableGroupAt}, replyToMessage=${replyToMessage}, ` +
+  `groupSessionScope=${scope}, allowedGroupIds=${JSON.stringify(selectedIds)}.`
+
+<Card
+  title={`${copy.policy || 'Step 3 · Configure Routing & Isolation'} · ${CTX.displayName}`}
+  subtitle={copy.policyHint || "Choose how this Bot handles DMs, group @mentions, conversation isolation, and authorized chats."}
+>
+  <Column gap={10}>
+    {!canApply ? (
+      <Alert tone="info" title={copy.required || "Connection required"}>
+        {copy.connectFirst || "Connect your credentials first before applying channel routing settings."}
+      </Alert>
+    ) : null}
+
+    <Switch checked={enableDm} onChange={setEnableDm}>
+      {copy.enableDm || "Allow Direct Messages (DM)"}
+    </Switch>
+    <Switch checked={enableGroupAt} onChange={setEnableGroupAt}>
+      {copy.enableGroupAt || "Respond to @mentions in groups & channels"}
+    </Switch>
+    <Switch checked={replyToMessage} onChange={setReplyToMessage}>
+      {copy.replyInOriginal || "Anchor replies to the triggering message"}
+    </Switch>
+
+    {enableGroupAt ? (
+      <Column gap={8}>
+        <Text weight="medium">{copy.groupSessionScopeLabel || "Group conversation scope"}</Text>
+        <SegmentedControl block value={scope} onChange={setScope} options={scopeOptions} />
+        {CTX.supportsThreads ? (
+          <Text muted size="sm">
+            {copy.threadHint || "Per Thread isolates each thread into its own Bot context while inheriting parent-channel allowlists."}
+          </Text>
+        ) : null}
+      </Column>
+    ) : null}
+
+    {enableGroupAt && CTX.knownGroups.length > 0 ? (
+      <Box variant="subtle" padding={10} radius="md">
+        <Column gap={6}>
+          <Text weight="medium">{copy.allow || "Allow all members to @mention in:"}</Text>
+          {CTX.knownGroups.map((group) => (
+            <Checkbox
+              key={group.chatId}
+              checked={selectedIds.includes(group.chatId)}
+              onChange={(checked) => toggleGroup(group.chatId, checked)}
+            >
+              {group.title}
+            </Checkbox>
+          ))}
+        </Column>
+      </Box>
+    ) : null}
+
+    <Divider />
+    <Row justify="between" align="center" gap={8}>
+      <Button
+        variant="ghost"
+        size="small"
+        disabled={!canApply}
+        onClick={() =>
+          lody.openConnectorSetup({
+            pluginId: CTX.pluginId,
+            mode: 'manage',
+            ...(CTX.connectionId ? { connectionId: CTX.connectionId } : {}),
+            ...(CTX.targetBotId ? { botId: CTX.targetBotId } : {}),
+          })
+        }
+      >
+        {copy.fullSettings || "Open Full Settings"}
+      </Button>
+      <Button
+        variant="primary"
+        size="small"
+        disabled={!canApply}
+        onClick={() => lody.sendPrompt(applyPrompt)}
+      >
+        {copy.apply || "Apply Channel Policy"}
+      </Button>
+    </Row>
+  </Column>
+</Card>

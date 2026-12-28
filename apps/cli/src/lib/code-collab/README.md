@@ -78,7 +78,9 @@ See the [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-c
   scanning and full file-index state refresh. For Git worktrees with a resolved commit the
   worker computes Git-backed All Changes; for non-Git or unborn workspaces it requests
   service-provided All Changes, then `code-collab-v2-service.ts` supplies diff-store
-  state for the second worker call.
+  state for the second worker call. A scan waits for every `git ls-files` child to finish
+  before it returns or falls back to the filesystem
+  ([decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-12-file-index-git-zombie.md)).
 - `workspace-watch-coordinator.ts` / `workspace-watch-worker.ts` /
   `workspace-watch-worker-core.ts` — Fleet-level best-effort invalidation: the
   coordinator shares one child and one recursive watcher per canonical root, and

@@ -1,0 +1,67 @@
+---
+title: Files & Live Editor
+description: Browse project and session files, search and quick-open source code, preview Markdown, SVG, CSV, PDF, Office, and media files, send document selections to chat, and edit live.
+---
+
+# Files & Live Editor
+
+Lody provides two file surfaces:
+
+- **Session files** show the active session's worktree or project directory, with files modified in the session highlighted.
+- **Project files** let you browse a local project or connected repository directly (including from mobile) without starting a session first.
+
+## Browse Files & Changes
+
+Press `Cmd/Ctrl+Alt+B` (or click the sidebar button in the top-right corner of a session) to open the right explorer sidebar:
+
+- **Files:** Browse the full directory tree for the session. Files touched during the session are highlighted so you can spot them immediately.
+- **Changes:** Jump straight to the list of modified files and open their diffs (see [Diff Viewer & Line Comments](/docs/diff-viewer)).
+
+<SessionFilesPreview locale="en" />
+
+## Quick Open & search
+
+- **Quick Open:** Use the file search box in the session file viewer to fuzzy-find indexed files by name or path without expanding folders manually.
+- **In-file search:** With a text file open, click the search icon in the file toolbar to search within the file. Long lines wrap automatically so logs and compact bundles stay readable.
+
+## Rendered previews & document selection
+
+Lody renders rich file types inline inside the session tab:
+
+- **Markdown & SVG:** Open in source mode by default. Click the **eye icon** in the file toolbar to toggle between the rendered preview and raw source.
+- **CSV & TSV:** Automatically render in a structured table view so wide datasets are easy to scan.
+- **PDF, Office & Media:** Open PDFs, Office documents (`DOCX`, `XLSX`, `PPTX`), images, audio recordings, and videos directly from the session file tree.
+- **Document Selection:** While previewing a **PDF, Office document, or Image**, select a text passage or drag a region to send that exact excerpt straight into the chat composer as context for the agent.
+
+### Remote binary preview size limits
+
+| File category / Plan | Max preview size | Notes |
+| --- | --- | --- |
+| Free workspace remote binary | **2 MiB** | Applies to remote binary file previews on Free plans. |
+| Chunked download threshold | **5 MiB** | Files over 5 MiB require a host running a CLI version that supports chunked downloads. |
+| Office documents (`DOCX`, `XLSX`, `PPTX`) | **25 MiB** | Supported on Web and desktop. |
+| Paid workspace media & PDF (Image, Audio, Video, PDF) | **100 MiB** | Wait for transfer to complete before playing audio or video; closing the preview cancels an in-flight transfer. |
+
+## Realtime editing
+
+When you open a text file inside an active session and your workspace role has write access while the owning machine is online, the viewer switches to a live editor:
+
+- Press `Cmd/Ctrl+S` to save changes straight back to the session worktree.
+- Edits sync in real time to collaborators viewing the same session file.
+- Read-only, historical, oversized, or binary files — and files whose host machine is offline — remain safely read-only with their current availability shown in the file status bar.
+
+On desktop local sessions, you can also click **Open in** in the session header to launch the worktree in VS Code, Zed, Xcode, Sublime Text, or a custom editor configured under **Settings → Preferences**.
+
+## Next
+
+<Cards>
+  <Card href="/docs/diff-viewer" title="Diff Viewer & Line Comments">
+    Inspect per-round and full-session diffs and sync line comments with GitHub or GitLab.
+  </Card>
+  <Card href="/docs/terminal" title="Embedded Terminal">
+    Run tests, Git commands, and build tools inside the session worktree on desktop.
+  </Card>
+  <Card href="/docs/mention" title="Mentions (@ & $)">
+    Inject exact file paths into prompts with @ mentions.
+  </Card>
+</Cards>

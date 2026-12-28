@@ -1,3 +1,5 @@
+import { scoreFuzzy } from '@lody/views/mentions/fuzzy';
+
 export type SlashMatchFields = {
   /** The canonical text committed to the composer, without the slash. */
   token: string;
@@ -6,29 +8,41 @@ export type SlashMatchFields = {
 };
 
 export type SlashMatchRank = {
-  /** Exact, prefix, word prefix, substring, subsequence, description. */
+  /** Exact, prefix, word prefix, substring, fuzzy, description. */
   tier: number;
   /** Canonical token wins a tie against a display name. */
   field: number;
   position: number;
   gaps: number;
   extraLength: number;
+  fuzzyScore: number;
 };
 
 const WORD_BOUNDARY_CHARS = new Set([' ', '\t', '\n', '\r', '-', '_', '/', ':', '.']);
 
+export function cleanSlashSearchTerm(value: string): string {
+  return value.trim().replace(/^[/、]+/, '');
+}
+
 export function normalizeSlashSearchTerm(value: string): string {
-  return value
-    .trim()
-    .replace(/^[/、]+/, '')
-    .toLowerCase();
+  return cleanSlashSearchTerm(value).toLowerCase();
 }
 
 export function compareSlashMatchRanks(a: SlashMatchRank, b: SlashMatchRank): number {
+  if (a.tier !== b.tier) return a.tier - b.tier;
+  if (a.tier === 4) {
+    return (
+      b.fuzzyScore - a.fuzzyScore ||
+      a.field - b.field ||
+      a.position - b.position ||
+      a.gaps - b.gaps ||
+      a.extraLength - b.extraLength
+    );
+  }
   return (
-    a.tier - b.tier ||
     a.field - b.field ||
     a.position - b.position ||
+    b.fuzzyScore - a.fuzzyScore ||
     a.gaps - b.gaps ||
     a.extraLength - b.extraLength
   );
@@ -43,39 +57,81 @@ function findWordPrefixIndex(text: string, term: string): number {
   return -1;
 }
 
-function subsequenceMatch(text: string, term: string): { position: number; gaps: number } | null {
-  let searchFrom = 0;
-  let firstIndex = -1;
-  let previousIndex = -1;
+export function scoreSlashFuzzy(
+  target: string,
+  rawQuery: string,
+  normalizedTerm: string
+): { fuzzyScore: number; position: number; gaps: number } | null {
+  const targetLower = target.toLowerCase();
+  const fuzzyTarget = target.length === targetLower.length ? target : targetLower;
+  const fuzzyQuery = rawQuery.length === normalizedTerm.length ? rawQuery : normalizedTerm;
+  const [fuzzyScore, positions] = scoreFuzzy(fuzzyTarget, fuzzyQuery, normalizedTerm, true);
+  if (fuzzyScore <= 0 || positions.length === 0) return null;
+  const position = positions[0]!;
   let gaps = 0;
-  for (const char of term) {
-    const index = text.indexOf(char, searchFrom);
-    if (index === -1) return null;
-    if (firstIndex === -1) firstIndex = index;
-    if (previousIndex !== -1) gaps += index - previousIndex - 1;
-    previousIndex = index;
-    searchFrom = index + 1;
+  for (let index = 1; index < positions.length; index += 1) {
+    gaps += positions[index]! - positions[index - 1]! - 1;
   }
-  return { position: firstIndex, gaps };
+  return { fuzzyScore, position, gaps };
 }
 
-function rankName(text: string | undefined, term: string, field: number): SlashMatchRank | null {
-  const normalized = text?.trim().replace(/^\/+/, '').toLowerCase();
-  if (!normalized) return null;
-  const extraLength = normalized.length - term.length;
-  if (normalized === term) return { tier: 0, field, position: 0, gaps: 0, extraLength };
-  if (normalized.startsWith(term)) {
-    return { tier: 1, field, position: 0, gaps: 0, extraLength };
+function rankName(
+  text: string | undefined,
+  rawQuery: string,
+  normalizedTerm: string,
+  field: number
+): SlashMatchRank | null {
+  const cleanedOriginal = text?.trim().replace(/^\/+/, '');
+  if (!cleanedOriginal) return null;
+  const normalized = cleanedOriginal.toLowerCase();
+  const extraLength = normalized.length - normalizedTerm.length;
+  if (normalized === normalizedTerm) {
+    const fuzzy = scoreSlashFuzzy(cleanedOriginal, rawQuery, normalizedTerm);
+    return {
+      tier: 0,
+      field,
+      position: 0,
+      gaps: 0,
+      extraLength,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
   }
-  const wordIndex = findWordPrefixIndex(normalized, term);
+  if (normalized.startsWith(normalizedTerm)) {
+    const fuzzy = scoreSlashFuzzy(cleanedOriginal, rawQuery, normalizedTerm);
+    return {
+      tier: 1,
+      field,
+      position: 0,
+      gaps: 0,
+      extraLength,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
+  }
+  const wordIndex = findWordPrefixIndex(normalized, normalizedTerm);
   if (wordIndex !== -1) {
-    return { tier: 2, field, position: wordIndex, gaps: 0, extraLength };
+    const fuzzy = scoreSlashFuzzy(cleanedOriginal, rawQuery, normalizedTerm);
+    return {
+      tier: 2,
+      field,
+      position: wordIndex,
+      gaps: 0,
+      extraLength,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
   }
-  const substringIndex = normalized.indexOf(term);
+  const substringIndex = normalized.indexOf(normalizedTerm);
   if (substringIndex !== -1) {
-    return { tier: 3, field, position: substringIndex, gaps: 0, extraLength };
+    const fuzzy = scoreSlashFuzzy(cleanedOriginal, rawQuery, normalizedTerm);
+    return {
+      tier: 3,
+      field,
+      position: substringIndex,
+      gaps: 0,
+      extraLength,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
   }
-  const fuzzy = subsequenceMatch(normalized, term);
+  const fuzzy = scoreSlashFuzzy(cleanedOriginal, rawQuery, normalizedTerm);
   return fuzzy ? { tier: 4, field, ...fuzzy, extraLength } : null;
 }
 
@@ -84,9 +140,13 @@ export function rankSlashMatch(
   fields: SlashMatchFields,
   searchTerm: string
 ): SlashMatchRank | null {
-  const term = normalizeSlashSearchTerm(searchTerm);
-  if (!term) return { tier: 0, field: 0, position: 0, gaps: 0, extraLength: 0 };
-  const matches = [rankName(fields.token, term, 0), rankName(fields.name, term, 1)];
+  const rawQuery = cleanSlashSearchTerm(searchTerm);
+  const term = rawQuery.toLowerCase();
+  if (!term) return { tier: 0, field: 0, position: 0, gaps: 0, extraLength: 0, fuzzyScore: 0 };
+  const matches = [
+    rankName(fields.token, rawQuery, term, 0),
+    rankName(fields.name, rawQuery, term, 1),
+  ];
   const description = fields.description?.trim().toLowerCase();
   const descriptionIndex = description?.indexOf(term) ?? -1;
   if (description && descriptionIndex !== -1) {
@@ -96,6 +156,7 @@ export function rankSlashMatch(
       position: descriptionIndex,
       gaps: 0,
       extraLength: description.length - term.length,
+      fuzzyScore: 0,
     });
   }
   return (
@@ -113,7 +174,7 @@ export function rankSlashItems<T>(
 ): Array<{ item: T; rank: SlashMatchRank }> {
   const term = normalizeSlashSearchTerm(searchTerm);
   return items
-    .map((item, index) => ({ item, index, rank: rankSlashMatch(fields(item), term) }))
+    .map((item, index) => ({ item, index, rank: rankSlashMatch(fields(item), searchTerm) }))
     .filter(
       (entry): entry is { item: T; index: number; rank: SlashMatchRank } => entry.rank !== null
     )

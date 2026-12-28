@@ -22,7 +22,10 @@ import type { ElectronIpcServices } from '../../../../apps/electron/src/main/ipc
 export type IpcServices = ElectronIpcServices;
 
 export type LodyIpcInvokeBridge = {
+  privateSessions?: boolean;
+  readonly ownerRemovalRotatesKey?: boolean;
   nativeWorkspaceMeta?: boolean;
+  appServerStreams?: boolean;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
   on?: (channel: string, listener: (payload: unknown) => void) => () => void;
   send?: (channel: string, payload?: unknown) => void;
@@ -119,6 +122,9 @@ const getIpcPushSchemas = (): Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPu
     'app.activatePreparedWindow': PreparedWindowTargetSchema,
     'e2ee.accessLost': z
       .object({ workspaceId: z.string().min(1), reason: z.literal('reader-dropped').optional() })
+      .passthrough(),
+    'e2ee.sealingHeld': z
+      .object({ workspaceId: z.string().min(1), held: z.boolean() })
       .passthrough(),
   };
   return ipcPushSchemas;

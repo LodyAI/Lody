@@ -3,17 +3,14 @@
 use clap::Parser;
 use lody_app_protocol::APP_PROTOCOL_VERSION;
 use lody_app_server::cli::{AppServerCli, AppServerCommand};
-use lody_app_server::lock::DataDirLock;
 use lody_app_server::transport::{
     AppServerEndpointMetadata, ListenTarget, RunningAppServer, start_named_pipe_server,
     start_uds_server,
 };
-use lody_app_server::{
-    APP_SERVER_VERSION, AppServerAssemblyConfig, build_assembled_server_state,
-    run_generate_json_schema, run_generate_ts,
-};
+use lody_app_server::{APP_SERVER_VERSION, AppServerAssemblyConfig, build_assembled_server_state};
 use lody_env::{AppServerEnv, HostEnv};
 use lody_ports::{ClockPort, IdGeneratorPort};
+use lody_runtime::lock::DataDirLock;
 use lody_runtime::{SystemClock, SystemIdGenerator};
 use lody_telemetry::{TelemetryConfig, append_daily_jsonl_sync, init_telemetry};
 use sha2::{Digest, Sha256};
@@ -25,16 +22,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
-fn default_socket_path(data_dir: &std::path::Path) -> PathBuf {
+fn default_socket_path(
+    data_dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> io::Result<PathBuf> {
     let candidate = data_dir.join("run").join("app-server.sock");
     if candidate.as_os_str().as_encoded_bytes().len()
         < lody_app_server::transport::max_sun_path_bytes()
     {
-        return candidate;
+        return Ok(candidate);
     }
-    let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
-    let short_dir = std::env::temp_dir().join(format!("lody-{}", &digest[..12]));
-    short_dir.join("app.sock")
+    let runtime_dir = lody_env::xdg_runtime_dir();
+    let temp_dir = std::env::temp_dir();
+    let short_dir = lody_entry::resolve_private_short_socket_dir(
+        data_dir,
+        "app.sock",
+        runtime_dir.as_deref(),
+        Some(temp_dir.as_path()),
+        home_dir,
+    )?;
+    Ok(short_dir.join("app.sock"))
 }
 
 #[cfg_attr(unix, allow(dead_code))]
@@ -43,14 +50,20 @@ fn default_windows_pipe_endpoint(data_dir: &std::path::Path) -> String {
     format!(r"pipe://\\.\pipe\lody-app-server-{}", &digest[..16])
 }
 
-fn default_listen_endpoint(data_dir: &std::path::Path) -> String {
+fn default_listen_endpoint(
+    data_dir: &std::path::Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] home_dir: Option<&std::path::Path>,
+) -> io::Result<String> {
     #[cfg(unix)]
     {
-        format!("unix://{}", default_socket_path(data_dir).display())
+        Ok(format!(
+            "unix://{}",
+            default_socket_path(data_dir, home_dir)?.display()
+        ))
     }
     #[cfg(not(unix))]
     {
-        default_windows_pipe_endpoint(data_dir)
+        Ok(default_windows_pipe_endpoint(data_dir))
     }
 }
 
@@ -191,37 +204,29 @@ async fn run_server_until_exit(
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// The desktop E2EE dispatch has large frames in unoptimized builds, and approving
+/// a machine pairing overflowed tokio's 2 MiB worker default there.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> std::io::Result<ExitCode> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_STACK_BYTES)
+        .build()?;
+    let exit_code = runtime.block_on(run_command());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    Ok(exit_code)
+}
+
+async fn run_command() -> ExitCode {
     let cli = AppServerCli::parse();
 
     match cli.command {
-        AppServerCommand::GenerateTs { out } => match run_generate_ts(out.as_deref()) {
-            Ok(output) => {
-                println!("{output}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
-            }
-        },
-        AppServerCommand::GenerateJsonSchema { out } => {
-            match run_generate_json_schema(out.as_deref()) {
-                Ok(output) => {
-                    println!("{output}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         AppServerCommand::Serve {
             listen,
             data_dir,
             host_secret_stdin,
+            defer_agent_subsystem,
             runner_token,
         } => {
             let host_env = match HostEnv::from_process() {
@@ -231,6 +236,10 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            lody_engine::configure_daemon_loro_memory_budget(
+                host_env.loro_max_heap_mb,
+                lody_runtime::machine_monitor::effective_host_memory_bytes(),
+            );
             let app_env = AppServerEnv::from_process();
             let effective_data_dir = data_dir.unwrap_or(host_env.data_dir.clone());
             let locks_dir = host_env.locks_dir(&effective_data_dir);
@@ -252,9 +261,19 @@ async fn main() -> ExitCode {
             };
             let _telemetry_guard = init_telemetry(telemetry_cfg);
 
-            let listen_str = listen
-                .or(app_env.listen_endpoint)
-                .unwrap_or_else(|| default_listen_endpoint(&effective_data_dir));
+            let listen_str = match listen.or(app_env.listen_endpoint) {
+                Some(endpoint) => endpoint,
+                None => {
+                    match default_listen_endpoint(&effective_data_dir, host_env.home_dir.as_deref())
+                    {
+                        Ok(endpoint) => endpoint,
+                        Err(err) => {
+                            eprintln!("failed to resolve default listen endpoint: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            };
             let target = match ListenTarget::parse(&listen_str) {
                 Ok(t) => t,
                 Err(err) => {
@@ -311,6 +330,11 @@ async fn main() -> ExitCode {
             assembly_cfg.reverse_rpc_timeout = Duration::from_secs(10);
             assembly_cfg.daemon_config.host_env = Some(host_env.clone());
             assembly_cfg.daemon_config.e2ee_remote_control_enabled = false;
+            if defer_agent_subsystem {
+                assembly_cfg.initial_agent_subsystem_enabled = false;
+                assembly_cfg.desktop_host_managed = true;
+                assembly_cfg.daemon_config.desktop_host_managed = true;
+            }
             let state = match build_assembled_server_state(assembly_cfg).await {
                 Ok(st) => st,
                 Err(err) => {
@@ -497,5 +521,38 @@ mod tests {
             }
             other => panic!("expected NamedPipe target, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_default_socket_path_uses_private_short_dir_when_data_dir_exceeds_sun_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let short_data = dir.path().join("d");
+        let short_sock = default_socket_path(&short_data, Some(dir.path())).expect("short path");
+        assert_eq!(short_sock, short_data.join("run").join("app-server.sock"));
+
+        let long_data = dir.path().join("x".repeat(120));
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod home");
+        let fallback_sock =
+            default_socket_path(&long_data, Some(&home_dir)).expect("private fallback path");
+        assert_eq!(
+            fallback_sock.file_name().and_then(|s| s.to_str()),
+            Some("app.sock")
+        );
+        assert!(
+            fallback_sock.as_os_str().as_encoded_bytes().len()
+                < lody_app_server::transport::max_sun_path_bytes()
+        );
+        let parent_mode = std::fs::metadata(fallback_sock.parent().expect("parent"))
+            .expect("stat parent")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o700);
     }
 }

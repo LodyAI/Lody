@@ -1,3 +1,5 @@
+import { DEFAULT_PULSE_MODEL_LABELS, type PulseModelLabels } from './model';
+
 export interface PulseCopy {
   readonly title: string;
   readonly subtitle: string;
@@ -114,7 +116,11 @@ export interface PulseCopy {
     readonly subagentSteps: (count: number) => string;
     readonly unreportedNote: (count: number) => string;
     readonly emptySteps: string;
+    readonly stepsListLabel: string;
+    readonly idleBadge: string;
   };
+  readonly close: string;
+  readonly modelLabels: PulseModelLabels;
   readonly methodology: {
     readonly title: string;
     readonly body: (sampled: number, total: number, isSampling: boolean) => string;
@@ -252,7 +258,11 @@ const EN_COPY: PulseCopy = {
     unreportedNote: (count) =>
       `${count} older tool steps predated per-tool timestamps and are placed across their owning turn.`,
     emptySteps: 'No tool calls, subagents, or delegations recorded in this conversation yet.',
+    stepsListLabel: 'Execution steps',
+    idleBadge: 'Idle',
   },
+  close: 'Close',
+  modelLabels: DEFAULT_PULSE_MODEL_LABELS,
   methodology: {
     title: 'How this is counted',
     body: (sampled, total, isSampling) =>
@@ -318,8 +328,7 @@ const ZH_COPY: PulseCopy = {
     idle: '轮次间隔',
     idleDesc: '同一会话相邻轮次之间的停留间隙',
     waitingTitle: '人工等待瓶颈 (Waiting on You)',
-    waitingStats: (asks, typical, longest) =>
-      `${asks} 次等待 · 中位 ${typical} · 最长 ${longest}`,
+    waitingStats: (asks, typical, longest) => `${asks} 次等待 · 中位 ${typical} · 最长 ${longest}`,
     noWaits: '该时间窗内没有记录到权限审批阻塞。',
   },
   models: {
@@ -349,8 +358,7 @@ const ZH_COPY: PulseCopy = {
     contextTitle: '上下文压力与压缩拐点',
     contextSummary: (compactions, highCount) =>
       `${compactions} 次上下文压缩 · ${highCount} 个会话超过 85% 水位`,
-    contextHint:
-      '接近满载或多次压缩后模型容易遗忘约束；建议在腐化前及时 Fork 或拆分子会话。',
+    contextHint: '接近满载或多次压缩后模型容易遗忘约束；建议在腐化前及时 Fork 或拆分子会话。',
     noContextPressure: '当前所有活跃会话均处于健康的上下文水位内。',
     hygieneTitle: '结束归因与工作区卫生',
     hygieneSummary: (completed, failed, cancelled) =>
@@ -377,9 +385,7 @@ const ZH_COPY: PulseCopy = {
     filterNotable: '关键节点',
     filterAll: '全部步骤',
     summaryLine: (turns, steps, failed) =>
-      failed > 0
-        ? `${turns} 轮 · ${steps} 步 · ${failed} 步失败`
-        : `${turns} 轮 · ${steps} 步`,
+      failed > 0 ? `${turns} 轮 · ${steps} 步 · ${failed} 步失败` : `${turns} 轮 · ${steps} 步`,
     routineFolded: (count, duration) => `已折叠 ${count} 个常规快速步骤（共 ${duration}）`,
     remoteTag: '跨机器',
     compactionLabel: '上下文压缩',
@@ -393,6 +399,18 @@ const ZH_COPY: PulseCopy = {
     unreportedNote: (count) =>
       `有 ${count} 个旧历史工具步骤早于精细时间戳埋点，已按所属轮次区间对齐展示。`,
     emptySteps: '该会话目前还没有工具调用、子代理或跨会话委派记录。',
+    stepsListLabel: '执行步骤',
+    idleBadge: '空闲',
+  },
+  close: '关闭',
+  modelLabels: {
+    unknownModel: '未知模型',
+    contextCompacted: '上下文已压缩',
+    runtimeRetry: '运行时重试',
+    waitingOnAnswer: '等待你的回复',
+    delegatedSession: '委派的会话',
+    agent: 'Agent',
+    subagent: '子 Agent',
   },
   methodology: {
     title: '统计口径说明',

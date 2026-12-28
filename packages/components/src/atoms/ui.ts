@@ -41,14 +41,10 @@ export type MobileTodayBaseTarget = {
   focus?: import('@lody/shared').TodayFocus;
 };
 
-export type MobileWorkspaceBaseContext = {
-  context?: 'local' | 'github' | 'chat' | 'group';
-  machine?: string;
-  project?: string;
-  repo?: string;
-  group?: string;
-  returnToToday?: MobileTodayBaseTarget;
-};
+export type MobileWorkspaceBaseContext =
+  import('@/components/chat/chat-landing-derived').ChatLandingSelectionParams & {
+    returnToToday?: MobileTodayBaseTarget;
+  };
 
 export const mobileWorkspaceBaseContextAtom = atom<MobileWorkspaceBaseContext>({});
 

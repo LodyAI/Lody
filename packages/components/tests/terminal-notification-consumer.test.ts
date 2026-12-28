@@ -1,6 +1,12 @@
-import { describe, expect, it, afterEach, vi } from 'vitest';
+import { describe, expect, it, afterEach, beforeEach, vi } from 'vitest';
 import type { SessionId } from '@lody/shared';
-import { createTerminalNotificationConsumer } from '../src/lib/terminal-notification-consumer';
+import {
+  createTerminalNotificationConsumer,
+  TERMINAL_NOTIFICATION_MAX_AGE_MS,
+  TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS,
+  TERMINAL_NOTIFICATION_READ_TIMEOUT_MS,
+  type TerminalNotificationStore,
+} from '../src/lib/terminal-notification-consumer';
 import { applyKeyboardSelection } from '../src/components/terminal/terminal-keyboard-selection';
 import {
   TERMINAL_PREVIEW_MAX_BYTES,
@@ -15,6 +21,51 @@ import {
 } from '../src/components/terminal/terminal-clipboard-shortcuts';
 import { __resetPlatformCacheForTests } from '../src/lib/commands/platform';
 
+function createFakeNotificationStore(
+  initialNotification?: unknown,
+  options: { waitUntilSynced?: (signal?: AbortSignal) => Promise<void> } = {}
+) {
+  let state: { readonly notification?: unknown } = { notification: initialNotification };
+  const listeners = new Set<(next: { readonly notification?: unknown }) => void>();
+  let activeLeases = 0;
+
+  const store: TerminalNotificationStore = {
+    acquireSync: () => {
+      activeLeases += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        activeLeases -= 1;
+      };
+    },
+    waitUntilSynced: options.waitUntilSynced ?? (async () => {}),
+    getState: () => state,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  return {
+    store,
+    emit(notification: unknown) {
+      state = { notification };
+      for (const listener of [...listeners]) {
+        listener(state);
+      }
+    },
+    get activeLeases() {
+      return activeLeases;
+    },
+    get listenerCount() {
+      return listeners.size;
+    },
+  };
+}
+
 describe('terminal-notification-consumer', () => {
   const sessionId = 'session-1' as SessionId;
   const first = 'a42f1111-1111-4111-8111-111111111111';
@@ -26,32 +77,42 @@ describe('terminal-notification-consumer', () => {
     outcome: 'failed',
     createdAt: 100,
   };
-  function setup(read: () => Promise<unknown> = async () => fact) {
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setup(fakeStore = createFakeNotificationStore(fact)) {
     const shown: string[] = [];
     const errors: unknown[] = [];
     const consumer = createTerminalNotificationConsumer({
       recipientId: 'user-1',
       now: () => 200,
-      read,
+      withStore: (_sessionId, fn) => fn(fakeStore.store),
       show: async (_, notification) => {
-        shown.push(notification.outcome);
+        shown.push(`${notification.id}:${notification.outcome}`);
       },
       onError: (error) => {
         errors.push(error);
       },
     });
-    return { consumer, shown, errors };
+    return { consumer, fakeStore, shown, errors };
   }
+
   describe('desktop terminal consumer', () => {
     it('baselines startup and new/restored rows, consumes changed sources once', async () => {
       const { consumer, shown } = setup();
       await consumer.observe([{ id: sessionId }]);
       await consumer.observe([{ id: sessionId, notificationId: first }]);
       await consumer.observe([{ id: sessionId, notificationId: first }]);
-      expect(shown).toEqual(['failed']);
+      expect(shown).toEqual([`${first}:failed`]);
       await consumer.observe([]);
       await consumer.observe([{ id: sessionId, notificationId: first }]);
-      expect(shown).toEqual(['failed']);
+      expect(shown).toEqual([`${first}:failed`]);
       consumer.dispose();
       const restart = setup();
       await restart.consumer.observe([{ id: sessionId, notificationId: first }]);
@@ -61,32 +122,110 @@ describe('terminal-notification-consumer', () => {
 
     it.each([
       { ...fact, recipientId: 'someone-else' },
-      { ...fact, id: second },
       { ...fact, outcome: 'cancelled' },
-      { ...fact, createdAt: -60_000 },
-      { ...fact, createdAt: 300 },
-      undefined,
-    ])('skips unauthorized, stale, malformed or mismatched projections', async (value) => {
-      const { consumer, shown } = setup(async () => value);
+      { ...fact, createdAt: 200 - TERMINAL_NOTIFICATION_MAX_AGE_MS - 1 },
+      { ...fact, createdAt: 200 + TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS + 1 },
+    ])('skips unauthorized, stale, malformed or far-future projections', async (value) => {
+      const { consumer, fakeStore, shown } = setup(createFakeNotificationStore(value));
       await consumer.observe([{ id: sessionId }]);
       await consumer.observe([{ id: sessionId, notificationId: first }]);
       expect(shown).toEqual([]);
+      expect(fakeStore.activeLeases).toBe(0);
+      expect(fakeStore.listenerCount).toBe(0);
       consumer.dispose();
     });
 
-    it('fences an in-flight read on account/workspace teardown', async () => {
-      let release!: (value: unknown) => void;
-      const { consumer, shown } = setup(
-        () =>
-          new Promise((resolve) => {
-            release = resolve;
-          })
-      );
+    it('tolerates minor negative clock skew from independent CLI/desktop server-time calibration', async () => {
+      for (const createdAt of [300, 200 + TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS]) {
+        const { consumer, shown } = setup(createFakeNotificationStore({ ...fact, createdAt }));
+        await consumer.observe([{ id: sessionId }]);
+        await consumer.observe([{ id: sessionId, notificationId: first }]);
+        expect(shown).toEqual([`${first}:failed`]);
+        consumer.dispose();
+      }
+    });
+
+    it('waits event-driven on store.subscribe when DocMeta notificationId arrives before the session control doc syncs', async () => {
+      const fakeStore = createFakeNotificationStore({ ...fact, id: second });
+      const { consumer, shown } = setup(fakeStore);
+
+      await consumer.observe([{ id: sessionId }]);
+      const pending = consumer.observe([{ id: sessionId, notificationId: first }]);
+      await Promise.resolve();
+      expect(shown).toEqual([]);
+      expect(fakeStore.activeLeases).toBe(1);
+      expect(fakeStore.listenerCount).toBe(1);
+
+      fakeStore.emit(fact);
+      await pending;
+
+      expect(shown).toEqual([`${first}:failed`]);
+      expect(fakeStore.activeLeases).toBe(0);
+      expect(fakeStore.listenerCount).toBe(0);
+      consumer.dispose();
+    });
+
+    it('bounds waiting to the read timeout and releases lease/listener if the matching projection never lands', async () => {
+      const fakeStore = createFakeNotificationStore(undefined);
+      const { consumer, shown } = setup(fakeStore);
+
+      await consumer.observe([{ id: sessionId }]);
+      const pending = consumer.observe([{ id: sessionId, notificationId: first }]);
+      await Promise.resolve();
+      expect(fakeStore.activeLeases).toBe(1);
+      expect(fakeStore.listenerCount).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(TERMINAL_NOTIFICATION_READ_TIMEOUT_MS);
+      await pending;
+
+      expect(shown).toEqual([]);
+      expect(fakeStore.activeLeases).toBe(0);
+      expect(fakeStore.listenerCount).toBe(0);
+      consumer.dispose();
+    });
+
+    it('aborts an in-flight store wait when a newer notificationId supersedes it', async () => {
+      const fakeStore = createFakeNotificationStore(undefined);
+      const { consumer, shown } = setup(fakeStore);
+
+      await consumer.observe([{ id: sessionId }]);
+      const firstAttempt = consumer.observe([{ id: sessionId, notificationId: first }]);
+      await Promise.resolve();
+      expect(fakeStore.activeLeases).toBe(1);
+      expect(fakeStore.listenerCount).toBe(1);
+
+      const secondFact = { ...fact, id: second, outcome: 'succeeded' };
+      const secondAttempt = consumer.observe([{ id: sessionId, notificationId: second }]);
+      await Promise.resolve();
+      // Only the newer wait holds a lease/listener; the superseded wait cleaned up.
+      expect(fakeStore.activeLeases).toBe(1);
+      expect(fakeStore.listenerCount).toBe(1);
+
+      fakeStore.emit(secondFact);
+      await Promise.all([firstAttempt, secondAttempt]);
+
+      expect(shown).toEqual([`${second}:succeeded`]);
+      expect(fakeStore.activeLeases).toBe(0);
+      expect(fakeStore.listenerCount).toBe(0);
+      consumer.dispose();
+    });
+
+    it('fences an in-flight read and releases its sync lease on teardown', async () => {
+      const fakeStore = createFakeNotificationStore(undefined);
+      const { consumer, shown } = setup(fakeStore);
+
       await consumer.observe([{ id: sessionId }]);
       const attempt = consumer.observe([{ id: sessionId, notificationId: first }]);
+      await Promise.resolve();
+      expect(fakeStore.activeLeases).toBe(1);
+      expect(fakeStore.listenerCount).toBe(1);
+
       consumer.dispose();
-      release(fact);
       await attempt;
+      expect(fakeStore.activeLeases).toBe(0);
+      expect(fakeStore.listenerCount).toBe(0);
+
+      fakeStore.emit(fact);
       expect(shown).toEqual([]);
     });
   });

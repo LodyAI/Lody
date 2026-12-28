@@ -1,18 +1,34 @@
 'use client';
 
-import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { AlertCircle, ArrowRight, ChevronDown, FileDiff, ExternalLink, Search } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import type { GitHubPullRequestCommit, GitHubPullRequestFile } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
+import { Spinner } from '@lody/ui/spinner';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
 import { DiffViewer } from '@/ui/diff-viewer/diff-viewer';
 import type { GitHubPrDiffState, GitHubPrFileContent } from '@/hooks/use-github-pr-diff';
 import { sumPrFileStats, type PrCommitSelection } from '@/lib/github-pr-diff';
+
+const FOCUS_RING = `0 0 0 ${focus.ringWidth} ${colors.accent}`;
+const MAX_CONCURRENT_FILES = 4;
+const EMPTY_OPEN_PATHS: ReadonlySet<string> = new Set();
+
+function commitSelectionKey(selection: PrCommitSelection): string {
+  switch (selection.type) {
+    case 'all':
+      return 'all';
+    case 'commit':
+      return `commit:${selection.sha}`;
+    case 'range':
+      return `range:${selection.startSha}:${selection.endSha}`;
+  }
+}
 
 const styles = stylex.create({
   root: { display: 'flex', flexDirection: 'column', gap: space[3], minWidth: 0 },
@@ -23,8 +39,10 @@ const styles = stylex.create({
     gap: space[2],
     paddingBlock: space[2],
   },
-  select: { minWidth: '12rem', maxWidth: '100%' },
-  commitSelect: { flex: '1 1 100%', minWidth: 0 },
+  commitSelect: {
+    flex: { default: '0 1 18rem', '@container pr-tab (width < 33rem)': '1 1 100%' },
+    minWidth: 0,
+  },
   rangeGroup: {
     display: 'flex',
     flex: '1 1 100%',
@@ -32,23 +50,25 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
     minWidth: 0,
-    paddingInline: space[2],
-    paddingBlock: space[1],
-    borderRadius: radius.mini,
+    padding: space[2],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 4%)`,
   },
   rangeFields: {
     display: 'flex',
+    flexDirection: { default: 'row', '@container pr-tab (width < 420px)': 'column' },
     flex: '1 1 24rem',
     alignItems: 'center',
-    gap: space[1.5],
+    gap: space[2],
     minWidth: 0,
   },
   rangeField: {
     display: 'flex',
-    flex: '1 1 0',
+    flex: { default: '1 1 0', '@container pr-tab (width < 420px)': '0 0 auto' },
+    width: { default: null, '@container pr-tab (width < 420px)': '100%' },
     alignItems: 'center',
-    gap: space[1],
+    gap: space[1.5],
     minWidth: 0,
   },
   rangeFieldLabel: {
@@ -58,39 +78,53 @@ const styles = stylex.create({
     fontWeight: 500,
   },
   rangeSelect: { flex: '1 1 0', minWidth: 0, maxWidth: '100%' },
-  rangeArrow: { flexShrink: 0, color: colors.tertiaryLabel },
-  filter: { flex: '1 1 12rem', minWidth: '10rem' },
-  stats: { display: 'inline-flex', alignItems: 'center', gap: space[1.5], fontSize: '0.85em' },
+  rangeArrow: {
+    display: { default: 'block', '@container pr-tab (width < 420px)': 'none' },
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+  },
+  filter: { flex: '1 1 12rem', minWidth: 0 },
+  stats: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: '0.85em',
+    fontVariantNumeric: 'tabular-nums',
+  },
   additions: { color: 'hsl(var(--github-open))', fontVariantNumeric: 'tabular-nums' },
   deletions: { color: 'hsl(var(--github-closed))', fontVariantNumeric: 'tabular-nums' },
   muted: { color: colors.secondaryLabel },
   notice: {
     display: 'flex',
-    alignItems: 'flex-start',
+    alignItems: 'center',
+    overflowWrap: 'anywhere',
     gap: space[2],
     padding: space[3],
-    borderRadius: radius.mini,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 6%)`,
     color: colors.secondaryLabel,
     fontSize: '0.9em',
   },
-  files: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  noticeText: { flex: 1, minWidth: 0 },
+  danger: { backgroundColor: `color-mix(in oklab, transparent, ${colors.destructive} 10%)` },
+  dangerIcon: { flexShrink: 0, color: colors.destructive },
+  files: { display: 'flex', flexDirection: 'column', gap: space[3] },
   file: {
     overflow: 'hidden',
-    borderRadius: radius.mini,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: `color-mix(in oklab, transparent, ${colors.label} 12%)`,
-    backgroundColor: colors.background,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
   },
   fileHeader: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    width: '100%',
     minWidth: 0,
-    paddingInline: space[3],
-    paddingBlock: space[2],
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    transitionProperty: 'background-color',
+    transitionDuration: '120ms',
   },
   fileToggle: {
     display: 'flex',
@@ -98,9 +132,15 @@ const styles = stylex.create({
     gap: space[2],
     minWidth: 0,
     flex: 1,
-    padding: 0,
-    border: 0,
+    minHeight: '36px',
+    paddingInline: space[3],
+    paddingBlock: space[1],
+    borderWidth: 0,
     backgroundColor: 'transparent',
+    outlineStyle: 'none',
+    boxShadow: { default: 'none', ':focus-visible': `inset ${FOCUS_RING}` },
+    fontFamily: 'inherit',
+    fontSize: '0.875em',
     color: colors.label,
     textAlign: 'start',
     cursor: 'pointer',
@@ -112,37 +152,46 @@ const styles = stylex.create({
   },
   chevronOpen: { transform: 'rotate(180deg)' },
   fileName: {
+    display: 'flex',
     minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
     flex: 1,
+    fontFamily: 'var(--font-mono)',
   },
-  status: { flexShrink: 0, color: colors.tertiaryLabel, fontSize: '0.8em' },
-  diff: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: `color-mix(in oklab, transparent, ${colors.label} 10%)`,
+  truncate: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  directory: { color: colors.secondaryLabel },
+  basename: { flexShrink: 0, maxWidth: '100%', color: colors.label, fontWeight: 500 },
+  status: { maxWidth: '30%', color: colors.tertiaryLabel, fontSize: '0.8em' },
+  added: { color: colors.success },
+  removed: { color: colors.destructive },
+  renamed: { color: colors.accent },
+  diff: { borderTop: `1px solid ${colors.separator}` },
+  unavailable: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    padding: space[3],
+    color: colors.secondaryLabel,
+    fontSize: '0.85em',
   },
-  unavailable: { padding: space[3], color: colors.secondaryLabel, fontSize: '0.85em' },
-  external: { marginInlineStart: 'auto' },
+  external: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    width: '24px',
+    height: '24px',
+    marginInlineEnd: space[2],
+    borderRadius: radius.small,
+    cornerShape: corner.round,
+    color: { default: colors.tertiaryLabel, ':hover': colors.label },
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    outlineStyle: 'none',
+    boxShadow: { default: 'none', ':focus-visible': FOCUS_RING },
+  },
 });
 
 function commitLabel(commit: GitHubPullRequestCommit): string {
   return `${commit.message} (${commit.sha.slice(0, 7)})`;
-}
-
-function fileStatusLabel(
-  file: GitHubPullRequestFile,
-  t: (key: string, fallback: string) => string
-): string {
-  if (file.status === 'renamed' && file.previousPath) {
-    return t('sessions.prTab.fileRenamed', 'renamed from {{path}}').replace(
-      '{{path}}',
-      file.previousPath
-    );
-  }
-  return t(`sessions.prTab.fileStatus.${file.status}`, file.status);
 }
 
 function unavailableLabel(
@@ -190,10 +239,22 @@ export function PrChangesView({
   historical,
 }: PrChangesViewProps) {
   const { t } = useTranslation();
+  const filterRef = useRef<HTMLInputElement>(null);
   const [filter, setFilter] = useState('');
-  const [startSha, setStartSha] = useState(commits[0]?.sha ?? '');
-  const [endSha, setEndSha] = useState(commits.at(-1)?.sha ?? '');
-  const [openPaths, setOpenPaths] = useState<Set<string>>(new Set());
+  const query = filter.trim();
+  const [startSha, setStartSha] = useState(
+    selection.type === 'range' ? selection.startSha : (commits[0]?.sha ?? '')
+  );
+  const [endSha, setEndSha] = useState(
+    selection.type === 'range' ? selection.endSha : (commits.at(-1)?.sha ?? '')
+  );
+  const selectionKey = commitSelectionKey(selection);
+  const [prevSelectionKey, setPrevSelectionKey] = useState(selectionKey);
+  const [openPaths, setOpenPaths] = useState<ReadonlySet<string>>(EMPTY_OPEN_PATHS);
+  if (prevSelectionKey !== selectionKey) {
+    setPrevSelectionKey(selectionKey);
+    setOpenPaths(EMPTY_OPEN_PATHS);
+  }
   useEffect(() => {
     if (commits.length === 0) return;
     const firstSha = commits[0]!.sha;
@@ -203,32 +264,49 @@ export function PrChangesView({
     );
     setEndSha((current) => (commits.some((commit) => commit.sha === current) ? current : lastSha));
   }, [commits]);
-  useEffect(() => {
-    setOpenPaths(new Set());
-  }, [selection]);
-  const stats = useMemo(() => sumPrFileStats(files), [files]);
+  const stats = useMemo(() => (state === 'ready' ? sumPrFileStats(files) : null), [state, files]);
   const visibleFiles = useMemo(() => {
-    const query = filter.trim().toLowerCase();
+    const term = query.toLowerCase();
     return query
       ? files.filter(
           (file) =>
-            file.path.toLowerCase().includes(query) ||
-            file.previousPath?.toLowerCase().includes(query)
+            file.path.toLowerCase().includes(term) ||
+            file.previousPath?.toLowerCase().includes(term)
         )
       : files;
-  }, [files, filter]);
+  }, [files, query]);
   const selectedValue =
     selection.type === 'all' ? 'all' : selection.type === 'commit' ? selection.sha : 'range';
-  const toggleFile = (file: GitHubPullRequestFile) => {
-    const wasOpen = openPaths.has(file.path);
+  const renderCommit = (value: string | null) => {
+    const commit = commits.find((item) => item.sha === value);
+    return commit ? commitLabel(commit) : value;
+  };
+  const allOpen = visibleFiles.length > 0 && visibleFiles.every((file) => openPaths.has(file.path));
+  const setExpanded = (targets: GitHubPullRequestFile[], expanded: boolean) => {
     setOpenPaths((current) => {
       const next = new Set(current);
-      if (next.has(file.path)) next.delete(file.path);
-      else next.add(file.path);
+      for (const file of targets) {
+        if (expanded) next.add(file.path);
+        else next.delete(file.path);
+      }
       return next;
     });
-    if (!wasOpen && !contentByPath.has(file.path)) void onLoadFile(file);
   };
+
+  // Expand all can expose hundreds of files. Refill slots only for rows still open and visible.
+  useEffect(() => {
+    if (state !== 'ready' || !openPaths.size) return;
+    let slots = MAX_CONCURRENT_FILES;
+    for (const content of contentByPath.values()) {
+      if (content.status === 'loading') slots--;
+    }
+    for (const file of visibleFiles) {
+      if (slots <= 0) break;
+      if (!openPaths.has(file.path) || contentByPath.has(file.path)) continue;
+      void onLoadFile(file);
+      slots--;
+    }
+  }, [state, visibleFiles, openPaths, contentByPath, onLoadFile]);
 
   return (
     <div {...stylex.props(styles.root)}>
@@ -249,7 +327,7 @@ export function PrChangesView({
           <Select.Trigger
             size="small"
             aria-label={t('sessions.prTab.commitSelection', 'Select commits')}
-            {...stylex.props(styles.select, styles.commitSelect)}
+            xstyle={styles.commitSelect}
           >
             <Select.Value>
               {(value: string | null) => {
@@ -259,8 +337,7 @@ export function PrChangesView({
                 if (value === 'range') {
                   return t('sessions.prTab.commitRangeValue', 'Commit range');
                 }
-                const commit = commits.find((item) => item.sha === value);
-                return commit ? commitLabel(commit) : value;
+                return renderCommit(value);
               }}
             </Select.Value>
           </Select.Trigger>
@@ -276,6 +353,44 @@ export function PrChangesView({
             </Select.Item>
           </Select.Content>
         </Select.Root>
+        <div {...stylex.props(styles.filter)}>
+          <Input
+            ref={filterRef}
+            size="small"
+            value={filter}
+            onChange={(event: ChangeEvent<HTMLInputElement>) => setFilter(event.target.value)}
+            placeholder={t('sessions.prTab.filterFiles', 'Filter files…')}
+            leading={<Search size={14} aria-hidden />}
+            aria-label={t('sessions.prTab.filterFiles', 'Filter files')}
+          />
+        </div>
+        {stats && (
+          <span {...stylex.props(styles.stats)}>
+            <span {...stylex.props(styles.additions)}>+{stats.additions}</span>
+            <span {...stylex.props(styles.deletions)}>−{stats.deletions}</span>
+            <span {...stylex.props(styles.muted)}>
+              {query
+                ? t('sessions.prTab.filteredFiles', '{{visible}} of {{total}} files', {
+                    visible: visibleFiles.length,
+                    total: files.length,
+                    count: files.length,
+                  })
+                : t('sessions.fileProvider.fileCount', '{{count}} files', { count: files.length })}
+            </span>
+          </span>
+        )}
+        {visibleFiles.length > 0 && (
+          <Button
+            type="button"
+            size="mini"
+            variant="ghost"
+            onClick={() => setExpanded(visibleFiles, !allOpen)}
+          >
+            {allOpen
+              ? t('sessions.prTab.collapseAll', 'Collapse all')
+              : t('sessions.prTab.expandAll', 'Expand all')}
+          </Button>
+        )}
         {selection.type === 'range' && (
           <div {...stylex.props(styles.rangeGroup)}>
             <div {...stylex.props(styles.rangeFields)}>
@@ -295,9 +410,9 @@ export function PrChangesView({
                   <Select.Trigger
                     size="small"
                     aria-label={t('sessions.prTab.rangeStart', 'Range start')}
-                    {...stylex.props(styles.rangeSelect)}
+                    xstyle={styles.rangeSelect}
                   >
-                    <Select.Value />
+                    <Select.Value>{renderCommit}</Select.Value>
                   </Select.Trigger>
                   <Select.Content>
                     {commits
@@ -331,9 +446,9 @@ export function PrChangesView({
                   <Select.Trigger
                     size="small"
                     aria-label={t('sessions.prTab.rangeEnd', 'Range end')}
-                    {...stylex.props(styles.rangeSelect)}
+                    xstyle={styles.rangeSelect}
                   >
-                    <Select.Value />
+                    <Select.Value>{renderCommit}</Select.Value>
                   </Select.Trigger>
                   <Select.Content>
                     {commits
@@ -353,23 +468,6 @@ export function PrChangesView({
             </div>
           </div>
         )}
-        <div {...stylex.props(styles.filter)}>
-          <Input
-            size="small"
-            value={filter}
-            onChange={(event: ChangeEvent<HTMLInputElement>) => setFilter(event.target.value)}
-            placeholder={t('sessions.prTab.filterFiles', 'Filter files…')}
-            leading={<Search size={14} aria-hidden />}
-            aria-label={t('sessions.prTab.filterFiles', 'Filter files')}
-          />
-        </div>
-        <span {...stylex.props(styles.stats)}>
-          <span {...stylex.props(styles.additions)}>+{stats.additions}</span>
-          <span {...stylex.props(styles.deletions)}>−{stats.deletions}</span>
-          <span {...stylex.props(styles.muted)}>
-            {files.length} {t('sessions.prTab.files', 'files')}
-          </span>
-        </span>
       </div>
 
       {historical && (
@@ -384,14 +482,15 @@ export function PrChangesView({
         </div>
       )}
       {state === 'loading' && (
-        <div {...stylex.props(styles.notice)}>
+        <div role="status" {...stylex.props(styles.notice)}>
+          <Spinner size="small" label={null} />
           {t('sessions.prTab.loadingChanges', 'Loading changed files…')}
         </div>
       )}
       {state === 'error' && (
-        <div {...stylex.props(styles.notice)}>
-          <AlertCircle size={16} aria-hidden />
-          <span>
+        <div role="alert" {...stylex.props(styles.notice, styles.danger)}>
+          <AlertCircle size={16} aria-hidden {...stylex.props(styles.dangerIcon)} />
+          <span {...stylex.props(styles.noticeText)}>
             {error?.message ?? t('sessions.prTab.changesError', 'Failed to load changes.')}
           </span>
           <Button type="button" size="mini" variant="secondary" onClick={onRefresh}>
@@ -401,12 +500,38 @@ export function PrChangesView({
       )}
       {state === 'ready' && visibleFiles.length === 0 && (
         <div {...stylex.props(styles.notice)}>
-          {t('sessions.prTab.noMatchingFiles', 'No matching files.')}
+          {query ? (
+            <>
+              <span {...stylex.props(styles.noticeText)}>
+                {t('sessions.prTab.noMatchingFiles', 'No files match “{{query}}”.', { query })}
+              </span>
+              <Button
+                type="button"
+                size="mini"
+                variant="secondary"
+                onClick={() => {
+                  setFilter('');
+                  filterRef.current?.focus();
+                }}
+              >
+                {t('sessions.prTab.clearFilter', 'Clear filter')}
+              </Button>
+            </>
+          ) : (
+            t('sessions.prTab.noChanges', 'No files changed in this selection.')
+          )}
         </div>
       )}
       <div {...stylex.props(styles.files)}>
         {visibleFiles.map((file) => {
           const open = openPaths.has(file.path);
+          const basenameStart = file.path.lastIndexOf('/') + 1;
+          const status =
+            file.status === 'renamed' && file.previousPath
+              ? t('sessions.prTab.fileRenamed', 'renamed from {{path}}', {
+                  path: file.previousPath,
+                })
+              : t(`sessions.prTab.fileStatus.${file.status}`, file.status);
           const content = contentByPath.get(file.path);
           return (
             <section key={`${file.path}:${file.sha ?? ''}`} {...stylex.props(styles.file)}>
@@ -414,7 +539,7 @@ export function PrChangesView({
                 <button
                   type="button"
                   aria-expanded={open}
-                  onClick={() => toggleFile(file)}
+                  onClick={() => setExpanded([file], !open)}
                   {...stylex.props(styles.fileToggle)}
                 >
                   <ChevronDown
@@ -423,9 +548,27 @@ export function PrChangesView({
                     {...stylex.props(styles.chevron, open && styles.chevronOpen)}
                   />
                   <span {...stylex.props(styles.fileName)} title={file.path}>
-                    {file.path}
+                    {basenameStart > 0 && (
+                      <span {...stylex.props(styles.truncate, styles.directory)}>
+                        {file.path.slice(0, basenameStart)}
+                      </span>
+                    )}
+                    <span {...stylex.props(styles.truncate, styles.basename)}>
+                      {file.path.slice(basenameStart)}
+                    </span>
                   </span>
-                  <span {...stylex.props(styles.status)}>{fileStatusLabel(file, t)}</span>
+                  <span
+                    title={status}
+                    {...stylex.props(
+                      styles.truncate,
+                      styles.status,
+                      file.status === 'added' && styles.added,
+                      file.status === 'removed' && styles.removed,
+                      file.status === 'renamed' && styles.renamed
+                    )}
+                  >
+                    {status}
+                  </span>
                   <span {...stylex.props(styles.additions)}>+{file.additions}</span>
                   <span {...stylex.props(styles.deletions)}>−{file.deletions}</span>
                 </button>
@@ -445,7 +588,8 @@ export function PrChangesView({
               {open && (
                 <div {...stylex.props(styles.diff)}>
                   {!content || content.status === 'loading' ? (
-                    <div {...stylex.props(styles.unavailable)}>
+                    <div role="status" {...stylex.props(styles.unavailable)}>
+                      <Spinner size="small" label={null} />
                       {t('sessions.prTab.loadingFile', 'Loading file…')}
                     </div>
                   ) : content.status === 'unavailable' ? (

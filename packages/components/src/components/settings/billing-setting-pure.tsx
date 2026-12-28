@@ -1,10 +1,5 @@
-import type {
-  MonthlyDiscount,
-  PromoCheckoutOffer,
-  ReferralCheckoutOffer,
-  ReferralPolicy,
-} from '@lody/cloud-api';
-import { control, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import type { BillingPendingUpdate, MonthlyDiscount, PromoCheckoutOffer } from '@lody/cloud-api';
+import { control, focus, radius, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -18,21 +13,17 @@ import { Skeleton } from '@lody/ui/skeleton';
 import { Spinner } from '@lody/ui/spinner';
 import { Tabs } from '@lody/ui/tabs';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { withClassName } from '@/lib/stylex';
 import { PricingPageLink } from '../shared/pricing-page-link';
 import { FounderCallLink } from '../shared/founder-call-link';
 import { SubscribeConsentNotice } from '../shared/subscribe-consent-notice';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
+import { resolveCheckoutOffer, type CheckoutReferralOffer } from './checkout-offer';
 import { discountBadgeValues, resolvePromoCampaignName } from './discount-badge-values';
-import {
-  PromoOfferNotice,
-  ReferralCreditNotice,
-  ReferralOfferNotice,
-} from './referral-settings-pure';
+import { CheckoutOfferNotice, ReferralCreditNotice } from './referral-settings-pure';
 import { settingsSurface as surface } from './surface';
 import { settingContainerClass } from '.';
-import { settingsType as type } from './type.stylex';
 
 const WIDE = '@media (min-width: 640px)';
 
@@ -69,7 +60,13 @@ const styles = stylex.create({
   },
 
   planHeading: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
-  planName: { margin: 0, fontSize: '1.125em', lineHeight: type.leading, color: colors.label },
+  planName: {
+    margin: 0,
+    fontSize: uiText.headlineSize,
+    lineHeight: uiText.headlineLeading,
+    letterSpacing: uiText.headingTracking,
+    color: colors.label,
+  },
   /**
    * One plan card for every tier: the plan's identity and narrative on the
    * left, the one dated fact a subscriber acts on on the right — the same
@@ -83,16 +80,23 @@ const styles = stylex.create({
     gap: space[3],
   },
   planIdentity: { minWidth: 0, flexGrow: 1 },
+  planAction: { flexShrink: 0 },
   planFocus: {
     flexShrink: 0,
     textAlign: { default: 'start', [WIDE]: 'end' },
   },
-  planFocusLabel: { margin: 0, color: colors.secondaryLabel, fontSize: uiText.footnoteSize },
+  planFocusLabel: {
+    margin: 0,
+    color: colors.secondaryLabel,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+  },
   planFocusDate: {
     margin: 0,
     marginTop: '2px',
-    fontSize: '1.125em',
-    lineHeight: type.leading,
+    fontSize: uiText.headlineSize,
+    lineHeight: uiText.headlineLeading,
+    letterSpacing: uiText.headingTracking,
     color: colors.label,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -104,7 +108,7 @@ const styles = stylex.create({
     rowGap: '2px',
     marginTop: space[1],
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   statusInterval: { display: 'inline-flex', alignItems: 'center', gap: space[1.5] },
@@ -116,10 +120,16 @@ const styles = stylex.create({
     margin: 0,
     padding: 0,
     borderWidth: 0,
+    borderRadius: radius.small,
     backgroundColor: 'transparent',
     color: colors.accent,
     fontFamily: 'inherit',
     fontSize: 'inherit',
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
     cursor: { default: 'pointer', ':disabled': 'default' },
     opacity: { default: 1, ':hover': 0.8, ':disabled': control.disabledOpacity },
   },
@@ -132,11 +142,17 @@ const styles = stylex.create({
     margin: 0,
     padding: 0,
     borderWidth: 0,
+    borderRadius: radius.small,
     backgroundColor: 'transparent',
     color: 'inherit',
     fontFamily: 'inherit',
     fontSize: 'inherit',
     textAlign: 'start',
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
     cursor: 'pointer',
   },
   glyphSmall: { width: '12px', height: '12px', flexShrink: 0 },
@@ -155,42 +171,55 @@ const styles = stylex.create({
     margin: 0,
     marginTop: space[2],
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   helperFlush: {
     margin: 0,
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
 
   /** The offer: its heading, the strip, the price and the action, one column. */
   offer: { display: 'flex', flexDirection: 'column', gap: space[4], paddingBlock: space[4] },
-  offerTitle: { margin: 0, lineHeight: type.leading, color: colors.label },
+  offerTitle: {
+    margin: 0,
+    fontSize: uiText.bodySize,
+    lineHeight: uiText.bodyLeading,
+    color: colors.label,
+  },
   strip: { display: 'flex' },
   checkoutInterval: { display: 'flex', alignItems: 'center', gap: space[1] },
   pricePanel: { display: 'flex', flexDirection: 'column', paddingTop: space[2] },
   price: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: space[2] },
   priceValue: {
-    fontSize: '2em',
-    lineHeight: 1.1,
-    letterSpacing: '-0.02em',
+    fontSize: 'calc(var(--ui-font-size, 14px) * 2)',
+    lineHeight: 1.15,
+    letterSpacing: uiText.headingTracking,
     color: colors.label,
     fontVariantNumeric: 'tabular-nums',
   },
   priceStrike: {
-    fontSize: '1.125em',
+    fontSize: uiText.headlineSize,
+    lineHeight: uiText.headlineLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
   tabSaveTag: {
     marginLeft: space[1.5],
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.accent,
   },
-  priceUnit: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  priceUnit: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   action: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: space[2] },
+  actionRow: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   perks: {
     display: 'grid',
     gridTemplateColumns: { default: 'minmax(0, 1fr)', [WIDE]: 'repeat(2, minmax(0, 1fr))' },
@@ -200,6 +229,7 @@ const styles = stylex.create({
     padding: 0,
     listStyleType: 'none',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   perk: { display: 'flex', alignItems: 'center', gap: space[1.5], minWidth: 0 },
@@ -237,17 +267,24 @@ const styles = stylex.create({
     margin: 0,
     marginTop: space[1],
     color: colors.label,
-    fontSize: '1.125em',
-    lineHeight: 1.3,
+    fontSize: uiText.headlineSize,
+    lineHeight: uiText.headlineLeading,
+    letterSpacing: uiText.headingTracking,
+    fontVariantNumeric: 'tabular-nums',
   },
   chargeAmount: {
     color: colors.label,
-    fontSize: '2em',
+    fontSize: 'calc(var(--ui-font-size, 14px) * 2)',
     fontVariantNumeric: 'tabular-nums',
-    letterSpacing: '-0.03em',
-    lineHeight: 1,
+    letterSpacing: uiText.headingTracking,
+    lineHeight: 1.15,
   },
-  chargeLabel: { margin: 0, color: colors.secondaryLabel, fontSize: uiText.footnoteSize },
+  chargeLabel: {
+    margin: 0,
+    color: colors.secondaryLabel,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+  },
   chargeValue: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: space[1] },
   chargeBreakdown: {
     paddingBlock: space[3],
@@ -268,6 +305,7 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: space[4],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   truncate: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
@@ -284,10 +322,18 @@ const styles = stylex.create({
     margin: 0,
     padding: 0,
     borderWidth: 0,
+    borderRadius: radius.small,
     backgroundColor: 'transparent',
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     fontFamily: 'inherit',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    letterSpacing: uiText.controlTracking,
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
     cursor: { default: 'pointer', ':disabled': 'default' },
     opacity: { default: 1, ':disabled': control.disabledOpacity },
   },
@@ -327,6 +373,8 @@ export interface BillingOverviewData {
   /** A setup Checkout is collecting a payment method for post-gift billing. */
   subscriptionSetupPending: boolean;
   checkoutPending: boolean;
+  /** True when Stripe has an open unpaid Checkout Session that can be canceled. */
+  hasOpenCheckout?: boolean;
   /** Interval chosen when the pending paid-workspace checkout was created. */
   checkoutInterval: BillingInterval | null;
   subscriptionStatus: string | null;
@@ -339,6 +387,7 @@ export interface BillingOverviewData {
   /** Backend has a dedicated billing-details-only Stripe Billing Portal configuration enabled. */
   billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
+  pendingUpdate?: BillingPendingUpdate | null;
   pricing: {
     monthlyAmountCents: number;
     yearlyAmountCents: number;
@@ -445,16 +494,16 @@ export interface BillingSettingsViewProps {
   onRetryInvoices: () => void;
   onViewInvoice?: (invoice: BillingInvoice) => void;
   onCancelExternalCheckout?: () => void;
+  cancelCheckoutPending?: boolean;
+  onCancelCheckout?: () => void;
+  cancelPendingSwitchPending?: boolean;
+  onCancelPendingSwitch?: (invoiceId: string) => void;
+  onViewPendingSwitch?: (invoiceId: string) => void;
   /**
-   * The server confirmed a first checkout now would get the referral discount.
-   * `onRemove` checks out at the regular price instead; absent once the
-   * workspace is bound to its referral.
+   * Normalized referral state for checkout confirmation (see `checkout-offer.ts`).
+   * Only `'eligible'` and `'bound'` variants grant a discount; bound variants never carry `onRemove`.
    */
-  referralOffer?: {
-    onRemove?: () => void;
-    policy?: ReferralPolicy;
-    retained?: ReferralCheckoutOffer['retained'];
-  } | null;
+  referralOffer?: CheckoutReferralOffer | null;
   /** The workspace's referral card, placed right under the plan. */
   referral?: ReactNode;
   /** Available referral credit (cents), spent on the first subscription payment. */
@@ -516,7 +565,8 @@ export function BillingInvoiceRow({
   /** Opens the invoice's details; without it the row leads to Stripe's page. */
   onOpen?: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage ?? i18n.language;
   // Gift schedules create one $0 invoice per covered service period while
   // repeating the total gift duration in each record. Show the period here so
   // one three-month gift cannot read as three separate three-month grants.
@@ -525,12 +575,12 @@ export function BillingInvoiceRow({
   const giftPeriod =
     isGiftPeriod && invoice.periodStart != null && invoice.periodEnd != null
       ? t('billing.historyGiftPeriod', {
-          start: formatDate(invoice.periodStart),
-          end: formatDate(invoice.periodEnd),
+          start: formatDate(invoice.periodStart, locale),
+          end: formatDate(invoice.periodEnd, locale),
         })
       : null;
   const helper = [
-    giftPeriod ?? formatDate(invoice.createdAt),
+    giftPeriod ?? formatDate(invoice.createdAt, locale),
     invoice.seatChange ? t('billing.invoiceSeatChange', invoice.seatChange) : null,
     invoice.status === 'paid' ? null : t(invoiceStatusKey(invoice.status)),
   ]
@@ -569,9 +619,11 @@ export function formatUsd(cents: number): string {
   return formatMoney(cents, 'USD');
 }
 
-export function formatDate(timestamp: number | null | undefined): string {
+export function formatDate(timestamp: number | null | undefined, locale?: string): string {
   if (!timestamp) return '';
-  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(timestamp));
+  return new Intl.DateTimeFormat(locale ? toIntlLocaleOrEn(locale) : undefined, {
+    dateStyle: 'medium',
+  }).format(new Date(timestamp));
 }
 
 export function formatMoney(cents: number, currency: string): string {
@@ -615,11 +667,17 @@ export function BillingSettingsView({
   onRetryInvoices,
   onViewInvoice,
   onCancelExternalCheckout,
+  cancelCheckoutPending = false,
+  onCancelCheckout,
+  cancelPendingSwitchPending = false,
+  onCancelPendingSwitch,
+  onViewPendingSwitch,
   referralOffer = null,
   referral = null,
   referralCreditCents = 0,
 }: BillingSettingsViewProps) {
   const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage ?? i18n.language;
   const [code, setCode] = useState('');
 
   if (overview === null) {
@@ -635,6 +693,7 @@ export function BillingSettingsView({
   const isPaid =
     overview.effectivePlanTier === 'plus' || overview.effectivePlanTier === 'enterprise';
   const checkoutInProgress = overview.checkoutPending || overview.subscriptionSetupPending;
+  const hasCancelableCheckout = overview.hasOpenCheckout ?? checkoutInProgress;
   const paidCheckoutPending = overview.checkoutPending && !overview.subscriptionSetupPending;
   // A successful web checkout keeps the page on the pre-payment free overview
   // until the webhook/reconcile lands. Treat that window as the Plus plan being
@@ -653,8 +712,17 @@ export function BillingSettingsView({
   // owner never briefly reads "you can't upgrade this workspace".
   const permissionBlocked = !canManage && canManageBillingKnown;
   const isPastDue = overview.subscriptionStatus === 'past_due';
+  const livePendingUpdate =
+    overview.pendingUpdate && overview.pendingUpdate.expiresAt > Date.now()
+      ? overview.pendingUpdate
+      : null;
+  const showPendingSwitchBanner =
+    canManage && livePendingUpdate !== null && !externalCheckoutPending && !paymentProcessing;
   const openInvoices = (invoices ?? []).filter(
-    (invoice) => invoice.status === 'open' && (invoiceDisplayAmount(invoice) ?? 0) > 0
+    (invoice) =>
+      (invoice.status === 'open' || invoice.status === 'uncollectible') &&
+      (invoiceDisplayAmount(invoice) ?? 0) > 0 &&
+      !(showPendingSwitchBanner && livePendingUpdate?.invoiceId === invoice.id)
   );
   const primaryOpenInvoice = openInvoices[0] ?? null;
   const primaryOpenInvoicePayUrl = primaryOpenInvoice?.hostedInvoiceUrl?.startsWith('https://')
@@ -699,65 +767,31 @@ export function BillingSettingsView({
   const exchangePercent =
     interval === 'month' ? monthly?.exchangeOffer?.monthly : monthly?.exchangeOffer?.yearly;
   const monthlyPrice = formatUsd(overview.pricing.monthlyAmountCents);
-  const yearlyPerMonthPrice = formatUsd(Math.round(overview.pricing.yearlyAmountCents / 12));
   const selectedOfferLabel =
     interval === 'month' && overview.pricing.monthlyOfferKey ? t('billing.founderPrice') : null;
   const selectedOfferKey =
     interval === 'year' ? overview.pricing.yearlyOfferKey : overview.pricing.monthlyOfferKey;
   const promoOffer = overview.pricing.promo ?? null;
-  const promoPercent = !selectedOfferKey
-    ? interval === 'year'
-      ? (promoOffer?.yearlyDiscountPercent ?? 0)
-      : (promoOffer?.monthlyDiscountPercent ?? 0)
-    : 0;
-  const retainedPromoPercent =
-    !selectedOfferKey && promoOffer?.retained?.interval === interval
-      ? promoOffer.retained.discountPercent
-      : 0;
-  const effectivePromoPercent = promoPercent > 0 ? promoPercent : retainedPromoPercent;
-  const referralPercent =
-    referralOffer && !canScheduleAfterGift ? (referralOffer.policy?.discountPercent ?? 10) : 0;
-  const showPromoOffer =
-    effectivePromoPercent > 0 &&
-    (canScheduleAfterGift || !referralOffer || effectivePromoPercent > referralPercent);
-  const showReferralOffer =
-    !monthly &&
-    Boolean(referralOffer) &&
-    !selectedOfferKey &&
-    !canScheduleAfterGift &&
-    !showPromoOffer;
-  const activeFirstDiscountPercent = showPromoOffer
-    ? effectivePromoPercent
-    : showReferralOffer
-      ? (referralOffer?.policy?.discountPercent ?? 10)
-      : 0;
-  const regularPerSeatMonthPrice = interval === 'year' ? yearlyPerMonthPrice : monthlyPrice;
+  const checkoutOffer = resolveCheckoutOffer({
+    interval,
+    pricing: overview.pricing,
+    referralOffer,
+    blocksReferralDiscount: Boolean(monthly || canScheduleAfterGift),
+    blocksReferralNotice: canScheduleAfterGift,
+  });
+  const regularPerSeatMonthPrice = formatUsd(checkoutOffer.regularPerSeatMonthCents ?? 0);
   const discountedPerSeatMonthPrice =
-    activeFirstDiscountPercent > 0
-      ? formatUsd(
-          interval === 'year'
-            ? Math.round(
-                Math.round(
-                  (overview.pricing.yearlyAmountCents * (100 - activeFirstDiscountPercent)) / 100
-                ) / 12
-              )
-            : Math.round(
-                (overview.pricing.monthlyAmountCents * (100 - activeFirstDiscountPercent)) / 100
-              )
-        )
+    checkoutOffer.discountedPerSeatMonthCents !== null
+      ? formatUsd(checkoutOffer.discountedPerSeatMonthCents)
       : null;
   // Checkout takes one discount: credit pays toward a first payment with no other offer.
   // An open Checkout already holds its credit, so the notice is only for a new one.
-  const firstPaymentCents =
-    (interval === 'year'
-      ? overview.pricing.yearlyAmountCents
-      : overview.pricing.monthlyAmountCents) * Math.max(1, overview.seatCount);
+  const firstPaymentCents = checkoutOffer.regularCents * Math.max(1, overview.seatCount);
   const creditCents = Math.min(referralCreditCents, firstPaymentCents);
   const showReferralCredit =
     !monthly &&
     creditCents > 0 &&
-    !showPromoOffer &&
-    !showReferralOffer &&
+    checkoutOffer.discountPercent === 0 &&
     !selectedOfferKey &&
     !canScheduleAfterGift &&
     !checkoutInProgress;
@@ -778,15 +812,13 @@ export function BillingSettingsView({
   const showIntervalSwitch =
     isPaid &&
     overview.entitlementSource === 'stripe' &&
-    (!overview.scheduleManaged ||
-      (overview.billingInterval === 'month' &&
-        overview.autoRenewAfterGift &&
-        giftEnd !== null &&
-        !hasGiftTimeline)) &&
+    !overview.scheduleManaged &&
     overview.offerKey !== 'founder_monthly_500_forever' &&
     canManage &&
+    !isPastDue &&
     !overview.cancelAtPeriodEnd &&
     !checkoutInProgress &&
+    livePendingUpdate === null &&
     !!overview.billingInterval;
   const planStatusDetail = overview.subscriptionSetupPending
     ? t('billing.subscriptionSetupPendingDescription')
@@ -796,7 +828,7 @@ export function BillingSettingsView({
         ? t('billing.pastDue')
         : hasGiftTimeline && overview.autoRenewAfterGift && overview.nextBillingAt
           ? t('billing.giftThenBillingOn', {
-              date: formatDate(overview.nextBillingAt),
+              date: formatDate(overview.nextBillingAt, locale),
               interval:
                 overview.scheduledBillingInterval === 'year'
                   ? t('billing.yearly').toLocaleLowerCase()
@@ -804,14 +836,14 @@ export function BillingSettingsView({
             })
           : hasGiftTimeline && giftEnd
             ? t('billing.promotionalEndsOn', {
-                date: formatDate(giftEnd),
+                date: formatDate(giftEnd, locale),
               })
             : activationPending
               ? t('billing.paymentProcessingTitle')
               : isPaid && overview.currentPeriodEnd
                 ? overview.cancelAtPeriodEnd
-                  ? t('billing.cancelsOn', { date: formatDate(overview.currentPeriodEnd) })
-                  : t('billing.renewsOn', { date: formatDate(overview.currentPeriodEnd) })
+                  ? t('billing.cancelsOn', { date: formatDate(overview.currentPeriodEnd, locale) })
+                  : t('billing.renewsOn', { date: formatDate(overview.currentPeriodEnd, locale) })
                 : !isPaid
                   ? t('billing.freeTagline')
                   : null;
@@ -831,7 +863,7 @@ export function BillingSettingsView({
       ? t('billing.subscriptionSetupPendingDescription')
       : t('billing.checkoutPendingDescription')
     : canScheduleAfterGift
-      ? t('billing.subscribeAfterGiftSubtitle', { date: formatDate(giftEnd) })
+      ? t('billing.subscribeAfterGiftSubtitle', { date: formatDate(giftEnd, locale) })
       : t('billing.upgradeSubtitle');
   const hasPreGiftAdjustmentCharge =
     !isPromotional &&
@@ -959,6 +991,53 @@ export function BillingSettingsView({
         </CompactSection>
       ) : null}
 
+      {/* Pending interval switch (pending_if_incomplete): active plan stays
+          unchanged until paid; users can pay or cancel directly from here. */}
+      {showPendingSwitchBanner && livePendingUpdate ? (
+        <CompactSection>
+          <div role="status" {...stylex.props(styles.banner)}>
+            <AlertCircle aria-hidden="true" {...stylex.props(styles.bannerMark)} />
+            <div {...stylex.props(styles.bannerText)}>
+              <p {...stylex.props(surface.rowLabel)}>
+                {livePendingUpdate.targetInterval === 'year'
+                  ? t('billing.pendingSwitchBannerTitleYear')
+                  : livePendingUpdate.targetInterval === 'month'
+                    ? t('billing.pendingSwitchBannerTitleMonth')
+                    : t('billing.pendingSwitchBannerTitle')}
+              </p>
+              <p {...stylex.props(surface.rowHelper)}>
+                {t('billing.pendingSwitchBannerDescription', {
+                  date: formatDate(livePendingUpdate.expiresAt, locale),
+                })}
+              </p>
+            </div>
+            <div {...stylex.props(styles.bannerActions)}>
+              {livePendingUpdate.invoiceId && onCancelPendingSwitch ? (
+                <Button
+                  variant="secondary"
+                  size="small"
+                  disabled={cancelPendingSwitchPending}
+                  onClick={() => onCancelPendingSwitch(livePendingUpdate.invoiceId!)}
+                >
+                  {cancelPendingSwitchPending ? <Spinner size="small" /> : null}
+                  {t('billing.switchCancelPending')}
+                </Button>
+              ) : null}
+              {livePendingUpdate.invoiceId && onViewPendingSwitch ? (
+                <Button
+                  variant="primary"
+                  size="small"
+                  disabled={cancelPendingSwitchPending}
+                  onClick={() => onViewPendingSwitch(livePendingUpdate.invoiceId!)}
+                >
+                  {t('billing.pendingSwitchReviewPay')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </CompactSection>
+      ) : null}
+
       {/* Open / unpaid invoices — surface a direct pay action even when the
           subscription itself is active (e.g. standalone seat or settled mixed invoices). */}
       {showOpenInvoiceBanner && primaryOpenInvoice ? (
@@ -1073,17 +1152,7 @@ export function BillingSettingsView({
                 </span>
               ) : null}
               {showInlinePlanStatusDetail ? (
-                isPastDue && onPaymentMethod ? (
-                  <button
-                    type="button"
-                    onClick={onPaymentMethod}
-                    {...stylex.props(styles.inlineAction, styles.danger)}
-                  >
-                    {planStatusDetail}
-                  </button>
-                ) : (
-                  <span {...stylex.props(isPastDue && styles.danger)}>{planStatusDetail}</span>
-                )
+                <span {...stylex.props(isPastDue && styles.danger)}>{planStatusDetail}</span>
               ) : showGiftFocus ? (
                 <span>
                   {overview.autoRenewAfterGift
@@ -1098,7 +1167,29 @@ export function BillingSettingsView({
               ) : null}
             </div>
           </div>
-          {planFocusAt !== null ? (
+          {isPastDue && canManage && onPaymentMethod ? (
+            <div {...stylex.props(styles.planAction)}>
+              <Button
+                variant="secondary"
+                size="small"
+                onClick={onPaymentMethod}
+                disabled={
+                  pendingAction !== null ||
+                  cancelPending ||
+                  switchIntervalPending ||
+                  redeemPending ||
+                  checkoutInProgress
+                }
+              >
+                {pendingAction === 'portal' ? <Spinner size="small" /> : null}
+                {t(
+                  pendingAction === 'portal'
+                    ? 'billing.paymentMethodOpening'
+                    : 'billing.switchUpdatePaymentMethod'
+                )}
+              </Button>
+            </div>
+          ) : planFocusAt !== null ? (
             <div {...stylex.props(styles.planFocus)}>
               <p {...stylex.props(styles.planFocusLabel)}>
                 {showGiftFocus
@@ -1107,7 +1198,7 @@ export function BillingSettingsView({
                     ? t('billing.planEndsAt')
                     : t('billing.planRenewsAt')}
               </p>
-              <p {...stylex.props(styles.planFocusDate)}>{formatDate(planFocusAt)}</p>
+              <p {...stylex.props(styles.planFocusDate)}>{formatDate(planFocusAt, locale)}</p>
             </div>
           ) : null}
         </div>
@@ -1268,34 +1359,7 @@ export function BillingSettingsView({
               </Tabs.Panel>
             </Tabs.Root>
 
-            {showPromoOffer ? (
-              <PromoOfferNotice
-                interval={interval}
-                regularCents={
-                  interval === 'year'
-                    ? overview.pricing.yearlyAmountCents
-                    : overview.pricing.monthlyAmountCents
-                }
-                discountPercent={promoPercent}
-                policy={promoOffer?.policy}
-                retained={promoOffer?.retained}
-              />
-            ) : null}
-
-            {referralOffer && showReferralOffer ? (
-              <ReferralOfferNotice
-                interval={interval}
-                regularCents={
-                  interval === 'year'
-                    ? overview.pricing.yearlyAmountCents
-                    : overview.pricing.monthlyAmountCents
-                }
-                disabled={pendingAction !== null}
-                onRemove={referralOffer.onRemove}
-                policy={referralOffer.policy}
-                retained={referralOffer.retained}
-              />
-            ) : null}
+            <CheckoutOfferNotice notice={checkoutOffer.notice} disabled={pendingAction !== null} />
 
             {showReferralCredit ? (
               <ReferralCreditNotice
@@ -1317,22 +1381,37 @@ export function BillingSettingsView({
               </div>
             ) : (
               <div {...stylex.props(styles.action)}>
-                <Button
-                  disabled={
-                    !canManage ||
-                    pendingAction !== null ||
-                    paymentProcessing ||
-                    externalCheckoutPending
-                  }
-                  onClick={onUpgrade}
-                >
-                  {pendingAction === 'checkout' ? <Spinner size="small" /> : null}
-                  {checkoutInProgress
-                    ? t('billing.continueCheckout')
-                    : canScheduleAfterGift
-                      ? t('billing.subscribeAfterGift')
-                      : t('billing.upgrade')}
-                </Button>
+                <div {...stylex.props(styles.actionRow)}>
+                  <Button
+                    disabled={
+                      !canManage ||
+                      pendingAction !== null ||
+                      cancelCheckoutPending ||
+                      paymentProcessing ||
+                      externalCheckoutPending
+                    }
+                    onClick={onUpgrade}
+                  >
+                    {pendingAction === 'checkout' ? <Spinner size="small" /> : null}
+                    {checkoutInProgress
+                      ? t('billing.continueCheckout')
+                      : canScheduleAfterGift
+                        ? t('billing.subscribeAfterGift')
+                        : t('billing.upgrade')}
+                  </Button>
+                  {hasCancelableCheckout && canManage && onCancelCheckout ? (
+                    <Button
+                      variant="secondary"
+                      disabled={
+                        pendingAction !== null || cancelCheckoutPending || paymentProcessing
+                      }
+                      onClick={onCancelCheckout}
+                    >
+                      {cancelCheckoutPending ? <Spinner size="small" /> : null}
+                      {t('billing.cancelCheckout')}
+                    </Button>
+                  ) : null}
+                </div>
                 <SubscribeConsentNotice />
               </div>
             )}
@@ -1340,7 +1419,6 @@ export function BillingSettingsView({
             <ul {...stylex.props(styles.perks)}>
               {[
                 t('billing.perkUnlimitedSessions'),
-                t('billing.perkUnlimitedTurns'),
                 t('billing.perkUnlimitedMembers'),
                 t('billing.perkSeatBilling'),
               ].map((perk) => (
@@ -1372,7 +1450,7 @@ export function BillingSettingsView({
                   : t('billing.upcomingChargeDate')}
               </p>
               {upcomingChargeAt ? (
-                <p {...stylex.props(styles.chargeDate)}>{formatDate(upcomingChargeAt)}</p>
+                <p {...stylex.props(styles.chargeDate)}>{formatDate(upcomingChargeAt, locale)}</p>
               ) : null}
             </div>
             <div {...stylex.props(styles.chargeValue)}>
@@ -1457,7 +1535,7 @@ export function BillingSettingsView({
                   ? t('billing.monthlyProcessing')
                   : t('billing.monthlyTerms', {
                       price: monthlyPrice,
-                      date: formatDate(monthly.startsAt),
+                      date: formatDate(monthly.startsAt, locale),
                     })
               }
             >
@@ -1494,7 +1572,9 @@ export function BillingSettingsView({
                     event.key === 'Enter' &&
                     code.trim() &&
                     !redeemPending &&
-                    !checkoutInProgress
+                    !overview.subscriptionSetupPending &&
+                    !paymentProcessing &&
+                    !externalCheckoutPending
                   ) {
                     onRedeemCode(code.trim());
                   }
@@ -1507,7 +1587,13 @@ export function BillingSettingsView({
             <Button
               variant="secondary"
               size="small"
-              disabled={redeemPending || checkoutInProgress || !code.trim()}
+              disabled={
+                redeemPending ||
+                overview.subscriptionSetupPending ||
+                paymentProcessing ||
+                externalCheckoutPending ||
+                !code.trim()
+              }
               onClick={() => onRedeemCode(code.trim())}
             >
               {redeemPending ? <Spinner size="small" /> : null}
@@ -1595,7 +1681,7 @@ export function BillingSettingsView({
           ) : (
             <button
               type="button"
-              disabled={cancelPending}
+              disabled={cancelPending || livePendingUpdate !== null}
               onClick={onCancelSubscription}
               {...stylex.props(styles.quietAction, styles.quietActionDanger)}
             >

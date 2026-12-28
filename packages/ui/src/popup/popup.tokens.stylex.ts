@@ -35,7 +35,7 @@ export const popup = stylex.defineVars({
   text: text.subheadlineSize,
   groupLabelSize: text.captionSize,
   groupLabelLeading: text.captionLeading,
-  // The rules put popups at 4px below at opacity 0, rising over duration.regular.
+  // Popups emerge 4px outward from their anchor at opacity 0 over duration.fast (closing in half that time).
   rise: '4px',
   scrollArrowHeight: '20px',
   // A list takes the width of the control it belongs to, because that control

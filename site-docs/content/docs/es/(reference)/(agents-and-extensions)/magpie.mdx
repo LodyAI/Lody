@@ -1,0 +1,125 @@
+---
+title: "Conectar Magpie"
+description: "Importa endpoints locales de la pasarela de modelos Magpie en los Proveedores de IA de Lody mediante enlaces de importación de escritorio o un solo comando CLI en servidor."
+---
+
+# Conectar Magpie
+
+<Callout type="info" title="¿Qué es Magpie?">
+**Magpie** es un complemento local de pasarela de modelos que agrupa claves y catálogos de proveedores de modelos detrás de un único endpoint loopback en tu máquina. Lody importa esos endpoints a tus **Proveedores de IA** para que las claves de API permanezcan en Magpie en lugar de duplicarse entre agentes.
+
+La importación desde Magpie requiere un **espacio de trabajo de Lody con nube habilitada** y no está disponible en modo OSS exclusivamente local.
+</Callout>
+
+## Elige tu vía de configuración
+
+<Tabs items={['Aplicación de escritorio (Enlace)', 'Servidor sin entorno gráfico (CLI)']}>
+<Tab value="Aplicación de escritorio (Enlace)">
+
+En un ordenador donde se ejecuten Lody Desktop y Magpie juntos:
+
+<Steps>
+<Step>
+
+Asegúrate de que Magpie se esté ejecutando localmente con al menos un modelo habilitado y de que Lody Desktop haya iniciado sesión en tu espacio de trabajo en la nube.
+
+</Step>
+<Step>
+
+Abre el enlace de importación de Magpie (`lody://provider/import?v=1&data=…`) generado por Magpie.
+
+</Step>
+<Step>
+
+Revisa los destinos en el diálogo de confirmación de Lody y confirma. Lody guarda las entradas de proveedores importados en **Configuración → Proveedores de IA** para esta máquina de escritorio.
+
+</Step>
+</Steps>
+
+</Tab>
+<Tab value="Servidor sin entorno gráfico (CLI)">
+
+Ejecuta el comando de importación directamente **en el servidor** donde corren tanto Magpie como el daemon de Lody (no existe un flag `--machine`; `127.0.0.1` siempre hace referencia a ese servidor):
+
+```bash
+# 1. Verifica soporte en la CLI, inicia el daemon si hace falta y consulta el slug de tu espacio de trabajo
+lody agent-config import-magpie --help
+lody daemon start
+lody workspace list
+
+# 2. Importa los 7 proveedores compatibles desde el puerto loopback predeterminado (3425)
+lody agent-config import-magpie --workspace my-team --json
+```
+
+Sustituye `my-team` por el ID, nombre o slug de tu espacio de trabajo.
+
+</Tab>
+</Tabs>
+
+## Valores de `--targets` admitidos (7 proveedores)
+
+Por defecto, importar desde `http://127.0.0.1:3425` crea configuraciones para siete proveedores:
+
+| Valor de `--targets` | Nombre de proveedor creado | Notas |
+| --- | --- | --- |
+| `claude` | `Claude-magpie` | Entorno gestionado de Claude Code |
+| `codex` | `Codex-magpie` | Entorno gestionado de Codex |
+| `kimi` | `Kimi Code-magpie` | Entorno gestionado de Kimi Code |
+| `dsh` | `DSH-magpie` | Entorno DeepSeek Harness |
+| `pi` | `Pi-magpie` | Entorno gestionado de Pi |
+| `grok` | `Grok-magpie` | Entorno gestionado de Grok |
+| `bub` | `Bub-magpie` | Requiere el comando `bub acp` y el plugin ACP preinstalados |
+
+### Opciones habituales de la CLI
+
+```bash
+# Importa solo proveedores concretos (separados por comas)
+lody agent-config import-magpie --workspace my-team --targets pi,codex --json
+
+# Usa un puerto local personalizado de Magpie (URL raíz de la pasarela sin /v1)
+lody agent-config import-magpie --workspace my-team --gateway http://127.0.0.1:4000 --json
+
+# Importa desde un enlace explícito de Magpie en lugar de una URL de pasarela
+lody agent-config import-magpie --workspace my-team --link 'lody://provider/import?v=1&data=…' --json
+```
+
+- Pasa `--link` o `--gateway`, nunca ambos.
+- Con `--link`, por defecto se importan todos los destinos ofrecidos por ese enlace, y `--targets` solo puede filtrar dentro de ellos.
+- Por seguridad, `--gateway` debe ser una dirección HTTP loopback local: `127.0.0.1`, `localhost` o `[::1]`.
+
+## Comprender los estados de importación
+
+Inspecciona el progreso en **Configuración → Proveedores de IA** (o en el array `providers` devuelto por `--json`):
+
+| Estado | Significado |
+| --- | --- |
+| `queued` | La configuración está guardada; el daemon local instalará o verificará el entorno |
+| `preparing-runtime` / `verifying` | Una configuración existente está preparando su entorno o verificando capacidades |
+| `ready` | Verificado y listo para seleccionarse al iniciar una sesión |
+| `awaiting-auth` | La configuración requiere autenticación adicional del proveedor |
+| `created` | La configuración está guardada; todavía no se han probado solicitudes de inferencia aguas arriba |
+| `existing` | Ya existía una configuración coincidente para esta pasarela y tipo de agente, y se conservó |
+
+<Callout type="idea" title="Verifica con un prompt real">
+Que la importación finalice confirma que se guardó la configuración local, no que las claves de inferencia configuradas en Magpie sean válidas. Inicia una sesión con el proveedor importado y envía un mensaje de prueba para verificar la inferencia de extremo a extremo.
+</Callout>
+
+## Actualizar modelos y volver a ejecutar importaciones
+
+- Gestiona los modelos habilitados dentro de Magpie; Lody lee el catálogo actualizado en los siguientes inicios (las sesiones ya en ejecución no recargan automáticamente).
+- Lody gestiona los archivos de configuración nativos generados para los proveedores importados de Magpie; las ediciones manuales sobre esos archivos generados pueden sobrescribirse en el siguiente inicio.
+- Volver a ejecutar `import-magpie` conserva las configuraciones existentes y reintenta las que fallaron anteriormente. El daemon local de Lody debe estar en ejecución durante la importación.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/ai-providers" title="Proveedores de IA">
+    Repasa los 11 proveedores integrados, preajustes y gestión de proveedores por máquina.
+  </Card>
+  <Card href="/es/docs/cli-automation" title="CLI: Agentes, MCP, Today y Automatizaciones">
+    Consulta la referencia completa del comando `lody agent-config`.
+  </Card>
+  <Card href="/es/docs/machines" title="Máquinas y conexiones">
+    Conecta servidores Linux sin interfaz gráfica y gestiona el ciclo de vida del daemon.
+  </Card>
+</Cards>

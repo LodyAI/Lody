@@ -31,7 +31,6 @@ import type {
 } from '@/agent/drivers/protocol-driver';
 import { V2_LEGACY_DIFFS_META_KEY } from '@/agent/drivers/v2/v2-legacy-compat';
 import type { Logger } from '@/utils/logger';
-import { captureMessage } from '@/instrument';
 import type { SessionDocument } from '@/lib/loro/doc';
 import type {
   SessionBackend,
@@ -39,6 +38,7 @@ import type {
   SessionHistoryWritePort,
 } from '@/session/session-backend';
 import type { SessionPlanEntry } from '@lody/shared';
+import type { PermissionRequestTarget } from '@lody/shared/session-data';
 import { deriveLocationsFromToolCallContent } from './tool-call-history';
 import { buildMessageContentFromNotification } from './history-apply';
 
@@ -615,14 +615,6 @@ const filterInvalidNotifications = (
     const payload = JSON.stringify(details);
     const debug = logger?.debug ? logger.debug.bind(logger) : console.debug;
     debug(`[${sessionId}] Dropping invalid ACP notification: ${payload}`);
-    void captureMessage('Invalid ACP notification dropped', {
-      component: 'acp-history',
-      level: 'warning',
-      extra: {
-        sessionId,
-        ...details,
-      },
-    });
   }
   return {
     notifications: out,
@@ -1044,7 +1036,9 @@ const appendTerminalTail = (current: string, incoming: string): string => {
 const terminalOutputFromNotification = (
   message: AcpSessionNotification
 ): TerminalOutputAccumulator | undefined => {
-  const toolCall = buildMessageContentFromNotification(message).find(
+  const toolCall = buildMessageContentFromNotification(message, undefined, {
+    summarizeSuccessfulCommands: true,
+  }).find(
     (content): content is Extract<MessageContent, { type: 'tool_call' }> =>
       content.type === 'tool_call'
   );
@@ -1194,6 +1188,7 @@ const compactTerminalNotificationsForHistory = (
         rawOutput: {
           output: terminal.output,
           truncated: terminal.truncated,
+          ...(terminal.exitStatus?.signal ? { signal: terminal.exitStatus.signal } : {}),
           ...(terminal.exitStatus?.exitCode != null
             ? { exit_code: terminal.exitStatus.exitCode }
             : {}),
@@ -2008,15 +2003,18 @@ export const ensurePermissionRequestOnToolCall = async (
   doc: SessionDocument,
   requestId: string,
   request: RequestPermissionRequest,
-  _model?: ModelInfo,
-  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>
+  options: {
+    readonly backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>;
+    readonly target?: PermissionRequestTarget;
+  } = {}
 ): Promise<boolean> => {
   const action = {
     kind: 'permission-request',
     requestId,
     request,
+    ...(options.target ? { target: options.target } : {}),
   } as const;
-  const boundBackend = resolveBoundHistoryBackend(doc, backend);
+  const boundBackend = resolveBoundHistoryBackend(doc, options.backend);
   const result = boundBackend
     ? await boundBackend.applyHistoryAction(action)
     : await doc.sessionData.commands.applyHistoryAction(action);

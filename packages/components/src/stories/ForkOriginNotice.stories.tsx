@@ -1,6 +1,10 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import type { SessionHistoryParsed, SessionId } from '@lody/shared';
+import {
+  FORKED_CONVERSATION_MIME_TYPE,
+  type SessionHistoryParsed,
+  type SessionId,
+} from '@lody/shared';
 
 import { MessageRowView } from '@/components/ai-gui/view';
 import { ConversationColumn } from '@/components/shared/conversation-column';
@@ -75,6 +79,42 @@ export const LongTitle: Story = {
     message: forkMessage(
       '为什么现在在 AfterRay 中和 Agent 对话时，Agent 调用工具似乎都是失败的，没有返回需要的数据给它，检查这里的 Agent harness 实现和 tool call 的实现路径'
     ),
+    sessionId,
+  },
+};
+
+/** Forked as text: the origin reads above the first message, which holds the history file. */
+export const ForkedAsText: Story = {
+  args: {
+    message: {
+      id: 'forked-as-text-first',
+      role: 'user',
+      timestamp: '2026-08-15T09:35:00.000Z',
+      read: true,
+      items: [
+        {
+          type: 'local_attachment',
+          kind: 'file',
+          machineId: 'story-machine',
+          path: '/tmp/修复登录重定向.md',
+          fileName: '修复登录重定向.md',
+          mimeType: FORKED_CONVERSATION_MIME_TYPE,
+          sizeBytes: 152_000,
+        },
+        { type: 'text', text: '继续，把剩下的用例补上。' },
+      ],
+      inputConfig: {
+        prompt: '继续，把剩下的用例补上。',
+        cliType: 'builtin',
+        agentType: 'codex',
+        forkContext: {
+          v: 1,
+          sourceSessionId: 'fork-origin-source',
+          sourceTitle: '修复登录重定向',
+          estimatedTokens: 38_000,
+        },
+      },
+    } as SessionHistoryParsed,
     sessionId,
   },
 };

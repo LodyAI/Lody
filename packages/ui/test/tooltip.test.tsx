@@ -1,11 +1,52 @@
-import { afterEach, describe, expect, test } from 'vitest';
+import * as stylex from '@stylexjs/stylex';
+import { act, type ComponentProps } from 'react';
+import { afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { Button } from '../src/button/button';
 
+import type { PopupSide } from '../src/popup/surface';
+import { chip } from '../src/tooltip/chip';
+import { tooltip } from '../src/tooltip/tooltip.tokens.stylex';
 import { Tooltip } from '../src/tooltip/tooltip';
 
 import { ThemeRoot, forcedThemeClassNames } from '../src/theme/theme';
 
-import { all, classesOf, mount, one, press, type Mounted } from './dom';
+import { all, classesFor, classesOf, mount, one, press, step, type Mounted } from './dom';
+
+/** Written out so the test asserts the compiled StyleX rules rather than the primitive's own object. */
+const referenceMotion = stylex.create({
+  resting: {
+    opacity: 1,
+    transform: 'none',
+  },
+  hiddenBelow: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateY(${tooltip.rise})`,
+    },
+  },
+  hiddenAbove: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateY(calc(-1 * ${tooltip.rise}))`,
+    },
+  },
+  hiddenAfter: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateX(${tooltip.rise})`,
+    },
+  },
+  hiddenBefore: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateX(calc(-1 * ${tooltip.rise}))`,
+    },
+  },
+});
 
 let mounted: Mounted | undefined;
 afterEach(async () => {
@@ -29,13 +70,20 @@ const chips = () =>
     [...positioner.children].filter((node): node is HTMLElement => node instanceof HTMLElement)
   );
 
-function Rerun({ ...rest }: { defaultOpen?: boolean }) {
+function Rerun({
+  contentProps,
+  ...rest
+}: {
+  defaultOpen?: boolean;
+  open?: boolean;
+  contentProps?: Partial<ComponentProps<typeof Tooltip.Content>>;
+}) {
   return (
     <Tooltip.Root {...rest}>
       <Tooltip.Trigger delay={0} render={<Button icon aria-label="Rerun" />}>
         R
       </Tooltip.Trigger>
-      <Tooltip.Content>Rerun this turn</Tooltip.Content>
+      <Tooltip.Content {...contentProps}>Rerun this turn</Tooltip.Content>
     </Tooltip.Root>
   );
 }
@@ -76,4 +124,55 @@ describe('Tooltip', () => {
       expect(classesOf(positioner as Element)).toContain(className);
     }
   });
+});
+
+describe('Tooltip reduced-motion transition by side', () => {
+  // Drain any real rAF left queued by earlier tests in Base UI's shared
+  // AnimationFrame scheduler before fake timers take over.
+  beforeAll(async () => {
+    await step(() => {});
+  });
+
+  test.each([
+    ['bottom', referenceMotion.hiddenBelow],
+    ['top', referenceMotion.hiddenAbove],
+    ['right', referenceMotion.hiddenAfter],
+    ['inline-end', referenceMotion.hiddenAfter],
+    ['left', referenceMotion.hiddenBefore],
+    ['inline-start', referenceMotion.hiddenBefore],
+  ] as const satisfies ReadonlyArray<readonly [PopupSide, unknown]>)(
+    'guards %s translate under prefers-reduced-motion: no-preference and settles to transform: none',
+    async (side, expectedHidden) => {
+      vi.useFakeTimers();
+      try {
+        const contentProps = { side, collisionAvoidance: { side: 'none' as const } };
+        mounted = await mount(<Rerun open={false} contentProps={contentProps} />);
+        await act(async () => {
+          mounted!.root.render(<Rerun open contentProps={contentProps} />);
+        });
+
+        const chipNode = chips()[0];
+        expect(chipNode.getAttribute('data-side')).toBe(side);
+        expect(chipNode.hasAttribute('data-starting-style')).toBe(true);
+        expect(classesOf(chipNode)).toEqual(expect.arrayContaining(classesFor(expectedHidden)));
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+
+        expect(chipNode.hasAttribute('data-starting-style')).toBe(false);
+        expect(classesOf(chipNode)).toEqual(classesFor(chip.popup));
+        expect(classesOf(chipNode)).toEqual(
+          expect.arrayContaining(classesFor(referenceMotion.resting))
+        );
+      } finally {
+        await mounted?.unmount();
+        mounted = undefined;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        vi.useRealTimers();
+      }
+    }
+  );
 });

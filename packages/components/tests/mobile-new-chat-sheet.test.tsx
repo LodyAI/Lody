@@ -18,6 +18,8 @@ import {
   MOBILE_NEW_CHAT_SLIDE_MS,
   MobileNewChatSheet,
 } from '../src/components/mobile/mobile-new-chat-sheet';
+import { MobileNewChatProjectSheet } from '../src/components/mobile/mobile-new-chat-project-sheet';
+import { initI18n } from '../src/i18n';
 import { dispatchMobileBack } from '../src/lib/mobile-back-navigation';
 
 (
@@ -90,6 +92,42 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   vi.useRealTimers();
+});
+
+describe('MobileNewChatProjectSheet', () => {
+  it('restores project results and search focus after clearing a filter', async () => {
+    await initI18n('en');
+    await act(async () => {
+      root.render(
+        <MobileNewChatProjectSheet
+          open
+          onOpenChange={onOpenChange}
+          machines={[]}
+          selectedMachineId={null}
+          onMachineChange={vi.fn()}
+          localProjects={[]}
+          repositories={[{ fullName: 'example/mobile' }]}
+          selection={{ kind: 'none' }}
+          onSelect={vi.fn()}
+          onAddLocalProject={vi.fn()}
+          onConnectGitHub={vi.fn()}
+        />
+      );
+    });
+    const input = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        input,
+        'missing'
+      );
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(document.body.textContent).not.toContain('example/mobile');
+    act(() => document.querySelector<HTMLButtonElement>('button[aria-label="Clear"]')!.click());
+    expect(input.value).toBe('');
+    expect(document.activeElement).toBe(input);
+    expect(document.body.textContent).toContain('example/mobile');
+  });
 });
 
 describe('MobileNewChatSheet', () => {

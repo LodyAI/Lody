@@ -20,6 +20,18 @@ export interface EngineKeyringReport {
   readonly sealEpoch: number | undefined;
   /** Whether this device may write now; when not, its writer's sealing is held. */
   readonly mayWrite: boolean;
+  /**
+   * Milliseconds remaining in the fifteen-minute observation budget when sealing
+   * at a retained (non-current) epoch. Undefined when sealing at the current
+   * epoch or when sealing is held.
+   */
+  readonly graceRemainingMs?: number;
+  /**
+   * True when this device has document-write permission in the verified ledger
+   * but sealing is held because no sealable epoch key is available (for example,
+   * once the fifteen-minute observation budget expires).
+   */
+  readonly sealingHeld?: boolean;
   /** Historically admitted device public keys the engine admits. */
   readonly admittedDevices: number;
 }
@@ -116,31 +128,76 @@ export class EngineKeyringSync extends Context.Service<
         }
 
         let sealEpoch: number | undefined;
+        let graceRemainingMs: number | undefined;
+        let graceBounded = false;
         if (installed.includes(current)) sealEpoch = current;
         else {
           for (const epoch of [...installed].reverse()) {
-            const allowed = ledger.canWriteRetainedEpoch
-              ? yield* ledger.canWriteRetainedEpoch(epoch)
-              : false;
-            if (allowed) {
-              sealEpoch = epoch;
-              break;
+            if (ledger.retainedEpochGraceRemainingMs) {
+              const remaining = yield* ledger.retainedEpochGraceRemainingMs(epoch);
+              if (remaining > 0) {
+                sealEpoch = epoch;
+                graceRemainingMs = remaining;
+                graceBounded = true;
+                break;
+              }
+            } else if (ledger.canWriteRetainedEpoch) {
+              const allowed = yield* ledger.canWriteRetainedEpoch(epoch);
+              if (allowed) {
+                sealEpoch = epoch;
+                graceBounded = true;
+                break;
+              }
             }
           }
         }
-        const mayWrite = mayWriteDocument && sealEpoch !== undefined;
+        let mayWrite = mayWriteDocument && sealEpoch !== undefined;
         if (sealEpoch !== undefined) yield* sink.setSealEpoch(sealEpoch);
         if (mayWrite) {
           yield* sink.installSigner();
+          if (graceBounded && sealEpoch !== undefined) {
+            if (ledger.retainedEpochGraceRemainingMs) {
+              const postInstallRemaining = yield* ledger.retainedEpochGraceRemainingMs(sealEpoch);
+              if (postInstallRemaining > 0) {
+                graceRemainingMs = postInstallRemaining;
+              } else {
+                graceRemainingMs = undefined;
+                sealEpoch = undefined;
+                mayWrite = false;
+              }
+            } else if (ledger.canWriteRetainedEpoch) {
+              const stillAllowed = yield* ledger.canWriteRetainedEpoch(sealEpoch);
+              if (!stillAllowed) {
+                sealEpoch = undefined;
+                mayWrite = false;
+              }
+            }
+          }
+        }
+        if (mayWrite) {
           yield* sink.releaseSealing();
+          if (graceBounded && sealEpoch !== undefined && ledger.retainedEpochGraceRemainingMs) {
+            const postReleaseRemaining = yield* ledger.retainedEpochGraceRemainingMs(sealEpoch);
+            if (postReleaseRemaining > 0) {
+              graceRemainingMs = postReleaseRemaining;
+            } else {
+              yield* sink.holdSealing();
+              graceRemainingMs = undefined;
+              sealEpoch = undefined;
+              mayWrite = false;
+            }
+          }
         } else if (mayWriteDocument) {
           yield* sink.holdSealing();
         }
+        const sealingHeld = mayWriteDocument && !mayWrite;
         return Object.freeze({
           installedEpochs: Object.freeze(installed),
           missingEpochs: Object.freeze(missing),
           sealEpoch: mayWrite ? sealEpoch : undefined,
           mayWrite,
+          ...(mayWrite && graceRemainingMs !== undefined ? { graceRemainingMs } : {}),
+          ...(sealingHeld ? { sealingHeld: true } : {}),
           admittedDevices: devices.length,
         });
       });

@@ -460,6 +460,51 @@ describe('conversation view React readers', () => {
     ).toBeLessThanOrEqual(4);
   });
 
+  it('keeps original hit positions across long-turn yields and discards a closed search', async () => {
+    const { view } = await openView(1);
+    const turn = {
+      ...buildFixtureHistory(1)[1]!,
+      items: Array.from({ length: 160 }, (_, i) => ({ type: 'text' as const, text: `step ${i}` })),
+    };
+    const long: ConversationView = {
+      ...view,
+      turnCount: 1,
+      turn: () => turn,
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+    };
+    let blocks: SessionSearchBlock[] = [];
+    function Probe({ open }: { open: boolean }) {
+      blocks = useIncrementalSearchBlocks(long, open);
+      return null;
+    }
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let paused = false;
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 5));
+    vi.stubGlobal('scheduler', {
+      yield: () => {
+        paused = true;
+        return gate;
+      },
+    });
+    try {
+      await act(async () => root.render(<Probe open />));
+      expect(paused).toBe(true);
+      await act(async () => root.render(<Probe open={false} />));
+      await act(async () => resume());
+      expect(blocks).toEqual([]);
+      await act(async () => root.render(<Probe open />));
+      expect(blocks).toHaveLength(160);
+      expect(blocks.at(-1)).toMatchObject({ messageIndex: 0, itemIndex: 159, text: 'step 159' });
+    } finally {
+      resume();
+      clock.mockRestore();
+    }
+  });
+
   it('indexes bulk appends while search remains open and releases all history on close', async () => {
     const { doc, view, idle } = await openView(1);
     let blocks: SessionSearchBlock[] = [];
@@ -551,16 +596,21 @@ describe('conversation view React readers', () => {
   });
 });
 
-vi.mock('../src/hooks/use-workspace-catalog', () => ({
-  useWorkspaceCatalog: () => ({
+vi.mock('../src/hooks/use-workspace-catalog', () => {
+  const getSnapshot = () => ({
     servers: CATALOG,
     roles: [],
     projectMcpDefaults: {},
     loaded: true,
     failed: false,
     synced: true,
-  }),
-}));
+  });
+  return {
+    useWorkspaceCatalog: getSnapshot,
+    useWorkspaceCatalogSelector: <T,>(selector: (s: ReturnType<typeof getSnapshot>) => T) =>
+      selector(getSnapshot()),
+  };
+});
 const CATALOG = [{ id: 'default-mcp', name: 'Default', enabledByDefault: true }];
 // Deterministic (manual idle, an explicit `yieldToEventLoop` gate, fake timers)
 // but genuinely CPU-heavy: 50 turns whose assistant bodies carry 400 items each,

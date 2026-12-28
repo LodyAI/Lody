@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import { buildContextMenuTemplate } from './context-menu-template.ts'
+import {
+  createEditableHistoryStore,
+  parseEditableHistorySnapshot
+} from './editable-history-state.ts'
 
 const LABELS = {
   undo: 'Undo',
@@ -148,4 +153,55 @@ void test('an image yields its menu to the renderer even on a link', () => {
     ),
     []
   )
+})
+
+void test('routes Undo/Redo to custom editor actions when a custom history stack is active', () => {
+  const template = buildContextMenuTemplate(
+    params({
+      isEditable: true,
+      editFlags: { canUndo: false, canRedo: false }
+    }),
+    LABELS,
+    { canUndo: true, canRedo: true }
+  )
+  assert.deepEqual(template.slice(0, 2), [
+    { action: 'undo', label: 'Undo', enabled: true },
+    { action: 'redo', label: 'Redo', enabled: true }
+  ])
+  // Cut/copy/paste/selectAll remain native roles.
+  assert.deepEqual(
+    template.slice(3).map((entry) => ('type' in entry ? entry.type : entry.role)),
+    ['cut', 'copy', 'paste', 'separator', 'selectAll']
+  )
+})
+
+void test('editableHistoryStore validates snapshots and clears on blur, navigation, crash, and destroy', () => {
+  assert.equal(parseEditableHistorySnapshot(null), null)
+  assert.equal(parseEditableHistorySnapshot({ active: true, canUndo: 'yes', canRedo: false }), null)
+  const valid = parseEditableHistorySnapshot({ active: true, canUndo: true, canRedo: false })
+  assert.deepEqual(valid, { active: true, canUndo: true, canRedo: false })
+
+  const store = createEditableHistoryStore()
+  const target = new EventEmitter()
+  store.set(target, valid)
+  assert.deepEqual(store.get(target), valid)
+
+  // In-place and subframe navigations keep state; main-frame navigation clears it.
+  target.emit('did-start-navigation', {}, 'https://app/#hash', true, true)
+  target.emit('did-start-navigation', {}, 'https://sub/', false, false)
+  assert.deepEqual(store.get(target), valid)
+  target.emit('did-start-navigation', {}, 'https://app/next', false, true)
+  assert.equal(store.get(target), undefined)
+
+  store.set(target, valid)
+  target.emit('render-process-gone')
+  assert.equal(store.get(target), undefined)
+
+  store.set(target, valid)
+  store.set(target, { active: false, canUndo: false, canRedo: false })
+  assert.equal(store.get(target), undefined)
+
+  store.set(target, valid)
+  target.emit('destroyed')
+  assert.equal(store.get(target), undefined)
 })

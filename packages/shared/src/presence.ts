@@ -71,12 +71,13 @@ export type LodySessionViewingPresenceState = {
 };
 
 /**
- * "User U has a focused Lody desktop window" — published only by the Electron
- * renderer while its window is visible and focused, and only when that desktop's
- * own setting allows it. A Host that finishes a turn for U skips the mobile push
- * while a fresh entry exists. Written on focus transitions (debounced) and the
- * shared 30s heartbeat, actively deleted on blur/hide/teardown; the TTL is only
- * the crash fallback. One entry per app instance.
+ * "User U has a Lody desktop app open" — published only by the Electron renderer
+ * while the app is open and the computer is awake and unlocked, and only when that
+ * desktop's own setting allows it. The kind keeps its historical name so older
+ * Hosts still read it. A Host skips U's mobile pushes (turn outcomes, permission
+ * requests and questions) while a fresh entry exists. Written on open/power
+ * transitions and the shared 30s heartbeat, actively deleted on sleep/lock/
+ * teardown; the TTL is only the crash fallback. One entry per app instance.
  */
 export type LodyDesktopForegroundPresenceState = {
   kind: 'desktop-foreground';
@@ -357,11 +358,15 @@ export const parseLodyPresenceStates = (
 };
 
 export const isFreshLodyPresenceState = (
-  state: Pick<LodyPresenceState, 'updatedAt'>,
+  state: Pick<LodyPresenceState, 'updatedAt'> & { kind?: LodyPresenceState['kind'] },
   nowMs: number,
   ttlMs: number = LODY_PRESENCE_TTL_MS
 ): boolean => {
-  return Number.isFinite(state.updatedAt) && nowMs - state.updatedAt < ttlMs;
+  const age = nowMs - state.updatedAt;
+  // A badly skewed sender must not reserve a session for hours after it exits.
+  return (
+    Number.isFinite(state.updatedAt) && age < ttlMs && (state.kind !== 'session' || age > -ttlMs)
+  );
 };
 
 export const findFreshMachinePresenceState = (
@@ -458,7 +463,7 @@ export const collectMachinePresenceResourcesFromPresence = (
 };
 
 /**
- * Whether any of the given snapshots holds a fresh focused-desktop entry for
+ * Whether any of the given snapshots holds a fresh open-desktop entry for
  * `userId`. Absence, staleness and unreadable snapshots all answer false, so a
  * caller deciding whether to suppress a mobile push falls back to sending it.
  */

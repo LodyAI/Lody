@@ -283,7 +283,6 @@ export const AGENT_ROLE_UNAVAILABLE_REASON_KEYS = {
   machine_offline: 'settings.agentRoles.unavailable.machineOffline',
   agent_config_missing: 'settings.agentRoles.unavailable.agentConfigMissing',
   agent_config_machine_mismatch: 'settings.agentRoles.unavailable.agentConfigMismatch',
-  model_unavailable: 'settings.agentRoles.unavailable.modelUnavailable',
   mode_unavailable: 'settings.agentRoles.unavailable.modeUnavailable',
 } as const satisfies Record<AgentRoleUnavailableReason, string>;
 

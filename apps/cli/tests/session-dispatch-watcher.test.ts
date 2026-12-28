@@ -1,4 +1,13 @@
 import { AutomationSessionActionsLegacy } from '../src/automations/actions/session-actions-legacy';
+import Database from 'better-sqlite3';
+import { createAutomationWorkspaceLegacy } from '../src/automations/workspace-legacy';
+import { configureSessionPolicies, internalPolicy } from '../src/automations/policies/session';
+import { canSubmitAutomationInput, recheckReceipt } from '../src/automations/actions/authorization';
+import { SessionAutomationAuthority } from '../src/session/session-automation-authority';
+import { capabilityConfigId, inboxExecutionFixture } from './session-execution-service-helpers';
+import type { Lody } from '../src/lib/lody';
+import type { AuthContext } from '../src/lib/command-runtime';
+import type { WorkspaceSummary } from '../src/lib/workspace';
 import { withHistoryPort } from './history-port-fixture';
 import { describe, expect, it, vi } from 'vitest';
 import { Effect, ManagedRuntime } from 'effect';
@@ -20,10 +29,10 @@ import { createSessionBackend } from '../src/session/session-backend';
 import { findNextDispatchableUserTurn } from '../src/session/session-dispatch-logic';
 import { RealtimeJournal } from '../src/lib/e2ee/realtime-journal';
 import { makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
-import { turnExecutionDigest } from '@lody/shared';
 import { createLoroSessionData, createRoostDirectoryRow } from '@lody/shared/session-data';
 import {
   buildMissingEmail,
+  getSessionRoomId,
   getSessionCancelRequestMarker,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
@@ -35,6 +44,7 @@ import {
   type SessionQueuePromotionRecord,
   type WorkspaceId,
   queuedInputEvidence,
+  turnExecutionDigest,
 } from '@lody/shared';
 
 const createSilentLogger = (): Logger => ({
@@ -168,6 +178,226 @@ const createDeferred = () => {
 };
 
 describe('SessionDispatchWatcher', () => {
+  it('retires a promoted compact at real admission so later queued human input can advance', async () => {
+    vi.useFakeTimers();
+    const root = mkdtempSync(join(tmpdir(), 'lody-compact-admission-'));
+    vi.stubEnv('LODY_DATA_DIR', root);
+    const prompts: string[] = [];
+    const f = inboxExecutionFixture(async (blocks) => {
+      prompts.push(
+        blocks
+          .filter((block) => block.type === 'text')
+          .map((block) => block.text)
+          .join('')
+      );
+      return { stopReason: 'end_turn' };
+    });
+    const sessionId = f.message.sessionId;
+    const manager = f.deps.workspaceDocument;
+    const backend = await createSessionBackend(f.doc);
+    f.deps.turnFinalization.finalizeACPState = async (_id, turnId) => {
+      const read = await backend.readTurn(turnId);
+      if (read.state !== 'ready') throw new Error('Missing assistant to finalize');
+      await backend.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: { ...read.turn, finished: true },
+      });
+    };
+    Object.assign(manager.repo, {
+      listDoc: async () => [
+        { docId: getSessionRoomId(sessionId), meta: await backend.getMetaState() },
+      ],
+    });
+    const authority = new SessionAutomationAuthority({
+      manager,
+      execution: f.service,
+      machineId: 'machine-1',
+      hasOtherWork: () => false,
+      hasOtherWorkExcluding: () => false,
+      hasGoal: async () => false,
+      nativeActivity: () => 'idle',
+      author: () => 'user-1',
+      canEdit: async () => 'yes',
+    });
+    const lody = {
+      documentManager: manager,
+      getAutomationSessionAuthority: () => authority,
+      hasAutomationSessionWork: () => false,
+    } as unknown as Lody;
+    let host: Awaited<ReturnType<typeof createAutomationWorkspaceLegacy>> | undefined;
+    const watcher = createWatcher({
+      logger: createSilentLogger(),
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      workspaceDocument: manager,
+      executionService: f.service,
+      canUseMachine: createAllowMachineAccess(),
+    });
+    const select = (
+      watcher as unknown as {
+        checkHistoryAndQueue(
+          doc: SessionDocument,
+          meta: SessionMeta
+        ): Promise<{ turn: SessionHistoryInput | null }>;
+      }
+    ).checkHistoryAndQueue.bind(watcher);
+    const auth = { userId: 'user-1', machineId: 'machine-1' } as AuthContext;
+    const workspace = { id: 'workspace-1' } as WorkspaceSummary;
+    try {
+      await backend.publishUserTurnActivation('human-input');
+      await f.accept();
+      await f.service.continueSession(f.message);
+      host = await createAutomationWorkspaceLegacy({
+        lody,
+        auth,
+        workspace,
+        logger: createSilentLogger(),
+      });
+      const ledger = host.ledger;
+      const now = Date.now();
+      configureSessionPolicies(
+        ledger,
+        sessionId,
+        'user-1',
+        {
+          compactWhenIdle: { contextTokens: 1, cacheTtlMs: 600_000, leadTimeMs: 60_000 },
+        },
+        now
+      );
+      ledger.publish({
+        id: 'compact-source',
+        source: `session/${sessionId}`,
+        type: 'session.turn.finalized',
+        version: 1,
+        subject: 'human-input',
+        observedAt: now,
+        scope: { workspaceId: 'workspace-1', sessionId },
+        data: {
+          turnId: 'human-input',
+          outcome: 'completed',
+          released: true,
+          finalized: true,
+          context: { used: 2, size: 10 },
+          idleBoundary: {
+            version: 1,
+            assistantTurnId: 'assistant:human-input',
+            inputConfig: {},
+            runtime: { cliType: 'builtin', agentType: 'codex', agentConfigId: capabilityConfigId },
+            inputPointers: { latestUserMsgId: 'human-input', lastHandledUserMsgId: 'human-input' },
+          },
+        },
+        provenance: 'callback',
+        completeness: 'observed',
+        depth: 0,
+      });
+      const delivery = ledger.deliveries()[0];
+      if (!delivery) throw new Error('Missing compact delivery');
+      const intent = internalPolicy(delivery)[0];
+      if (!intent) throw new Error('Missing compact intent');
+      const receipt = ledger.accept(delivery, intent, now);
+      const config = {
+        prompt: '/compact',
+        cliType: 'builtin' as const,
+        agentType: 'codex',
+        _lodyAutomation: {
+          invocationId: receipt.id,
+          ruleId: receipt.rule.id,
+          ruleRevision: receipt.rule.revision,
+          eventRef: 'compact-source',
+          authorizationUserId: 'user-1',
+        },
+      };
+      ledger.update(
+        receipt.id,
+        receipt.state,
+        {
+          state: 'queued',
+          sessionId,
+          prepared: { kind: 'queue', config },
+        },
+        now
+      );
+      const enqueue = (
+        turnId: string,
+        operationId: string,
+        task: string,
+        acpSessionConfig = config
+      ) =>
+        f.doc.pushMessageQueue({
+          userTurnId: turnId,
+          operationId,
+          userId: 'user-1',
+          task,
+          timestamp: '2026-12-21T00:00:00.000Z',
+          isEditing: false,
+          editingStartedAt: undefined,
+          acpSessionConfig,
+        });
+      await enqueue(receipt.turnId, receipt.id, '/compact');
+      const compactMeta = await backend.getMetaState();
+      if (!compactMeta) throw new Error('Missing compact metadata');
+      const compact = (await select(f.doc, compactMeta)).turn;
+      expect(compact?.id).toBe(receipt.turnId);
+      await f.doc.pushMessageQueue({
+        userTurnId: 'later-human',
+        operationId: 'later-human',
+        userId: 'user-1',
+        task: 'NEW_WORK',
+        timestamp: '2026-12-21T00:00:01.000Z',
+        isEditing: false,
+        editingStartedAt: undefined,
+        acpSessionConfig: { prompt: 'NEW_WORK', cliType: 'builtin', agentType: 'codex' },
+      });
+      expect(
+        canSubmitAutomationInput(ledger, sessionId, receipt.turnId, config._lodyAutomation)
+      ).toBe(true);
+      const currentReceipt = ledger.receipt(receipt.id);
+      if (!currentReceipt) throw new Error('Missing queued receipt');
+      expect(
+        await recheckReceipt(
+          {
+            ledger,
+            lody,
+            manager,
+            authority,
+            machineId: auth.machineId,
+            userId: auth.userId,
+            workspaceId: workspace.id,
+            logger: createSilentLogger(),
+          },
+          currentReceipt
+        )
+      ).toMatchObject({ value: 'no', reason: 'guard:maintenance_input_changed' });
+      await f.service.continueSession({
+        ...f.message,
+        userTurnId: receipt.turnId,
+        acpSessionConfig: config,
+      });
+      expect(ledger.receipt(receipt.id)).toMatchObject({
+        state: 'cancelling',
+        reason: 'guard:maintenance_input_changed',
+      });
+      expect((await backend.readTurn(receipt.turnId)).turn?.status).toBe('canceled');
+      const humanMeta = await backend.getMetaState();
+      if (!humanMeta) throw new Error('Missing human metadata');
+      const human = (await select(f.doc, humanMeta)).turn;
+      expect(human?.id).toBe('later-human');
+      await f.service.continueSession({
+        ...f.message,
+        userTurnId: 'later-human',
+        acpSessionConfig: { prompt: 'NEW_WORK', cliType: 'builtin', agentType: 'codex' },
+      });
+      expect(prompts).toEqual(['CURRENT_REQUEST', 'NEW_WORK']);
+      expect((await backend.readTurn('later-human')).turn?.status).toBe('handled');
+    } finally {
+      watcher.stop();
+      await host?.dispose();
+      await f.close();
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   const createPendingUserTurn = (id: string, text: string): SessionHistoryInput => ({
     id,
     role: 'user',
@@ -915,12 +1145,15 @@ describe('SessionDispatchWatcher', () => {
         })
       ).resolves.toBe('accepted');
       expect(watcher.hasPendingDispatch(sessionId)).toBe(true);
+      expect(watcher.hasPendingDispatchOtherThan(sessionId, 'rpc-turn-expired')).toBe(false);
+      expect(watcher.hasPendingDispatchOtherThan(sessionId, 'different-turn')).toBe(true);
 
       const stashTtlMs =
         (SessionDispatchWatcher as unknown as { RPC_TURN_STASH_TTL_MS: number })
           .RPC_TURN_STASH_TTL_MS ?? 10 * 60_000;
       nowSpy.mockReturnValue(stashTtlMs + 1);
       expect(watcher.hasPendingDispatch(sessionId)).toBe(false);
+      expect(watcher.hasPendingDispatchOtherThan(sessionId, 'different-turn')).toBe(false);
 
       await expect(
         watcher.offerRpcTurn({
@@ -1575,6 +1808,85 @@ describe('SessionDispatchWatcher', () => {
         expect(diagnostics.some((message) => message.includes('old-input'))).toBe(true);
       } finally {
         f.dispose();
+      }
+    }
+  );
+
+  it.each([1, 2, 3])(
+    'reconciles %i Rust answers before selecting the next message',
+    async (count) => {
+      const prompts: unknown[] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        prompts.push(blocks);
+        return { stopReason: 'end_turn' };
+      });
+      const db = new Database(f.storePath);
+      try {
+        const { sessionId, workspaceId, userId } = f.message;
+        const backend = await createSessionBackend(f.doc);
+        const ids = ['human-input', 'second', 'third'].slice(0, count);
+        for (const [index, id] of ids.entries()) {
+          await backend.applyHistoryAction({
+            kind: 'upsert-turn',
+            turn: {
+              ...createPendingUserTurn(id, id),
+              status: index === 0 ? 'processing' : index === 1 ? 'pending' : 'seen',
+            },
+          });
+          db.prepare(`INSERT INTO inbox_inputs
+          (workspace_id,session_id,user_id,input_id,kind,revision,finished)
+          VALUES(?,?,?,?,'human',1,1)`).run(workspaceId, sessionId, userId, id);
+          db.prepare("INSERT INTO inbox_releases VALUES(?,?,?,?,'normal',0)").run(
+            workspaceId,
+            sessionId,
+            userId,
+            `assistant-${id}`
+          );
+        }
+        const meta = {
+          ...(await f.doc.getMetaState()),
+          latestUserMsgId: 'next',
+          lastHandledUserMsgId: ids.at(-1),
+          processingUserMsgId: ids[0],
+        } as SessionMeta;
+        await f.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), meta);
+        await backend.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: createPendingUserTurn('next', 'next'),
+        });
+        const watcher = new SessionDispatchWatcher({
+          userResolver: createTestUserResolver(),
+          logger: createSilentLogger(),
+          machineId: 'machine-1',
+          workspaceId,
+          workspaceDocument: f.deps.workspaceDocument,
+          executionService: f.service,
+          canUseMachine: createAllowMachineAccess(),
+        });
+        const result = await (
+          watcher as unknown as {
+            checkHistoryAndQueue(
+              doc: SessionDocument,
+              meta: SessionMeta
+            ): Promise<{ turn: SessionHistoryInput | null }>;
+          }
+        ).checkHistoryAndQueue(f.doc, meta);
+        expect(result.turn?.id).toBe('next');
+        expect((await backend.readHistory()).map((t) => [t.id, t.status])).toEqual([
+          ...ids.map((id) => [id, 'handled']),
+          ['next', 'seen'],
+        ]);
+        expect((await f.doc.getMetaState())?.lastHandledUserMsgId).toBe(ids.at(-1));
+        expect((await f.doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+        await f.service.continueSession({
+          ...f.message,
+          userTurnId: 'next',
+          acpSessionConfig: { ...f.message.acpSessionConfig, prompt: 'next' },
+        });
+        expect(prompts).toEqual([[{ type: 'text', text: 'next' }]]);
+      } finally {
+        db.close();
+        await f.close();
       }
     }
   );
@@ -2276,6 +2588,8 @@ describe('SessionDispatchWatcher', () => {
     await runMaybeHandleSession(h.watcher, h.sessionId);
 
     // The user's message must NOT be dispatched, NOR dropped.
+    expect(h.watcher.hasPendingDispatchOtherThan(h.sessionId, 'turn-x')).toBe(false);
+    expect(h.watcher.hasPendingDispatchOtherThan(h.sessionId, 'compact-turn')).toBe(true);
     expect(h.startSession).not.toHaveBeenCalled();
     expect(h.continueSession).not.toHaveBeenCalled();
     // Turn stays `pending` → still dispatchable (the bug used to mark it `failed`).
@@ -2792,7 +3106,26 @@ describe('SessionDispatchWatcher', () => {
     };
     const doc = new SessionDocument(repo as never, id, async () => {}, createSilentLogger());
     doc.roomId = `session-${id}`;
-    composeTestSessionDoc(doc, { history: [] });
+    composeTestSessionDoc(doc, {
+      history: [
+        { id: 'prior', role: 'user', status: 'failed', items: [], timestamp: 't0' },
+        {
+          id: 'assistant:prior',
+          role: 'assistant',
+          userTurnId: 'prior',
+          items: [],
+          timestamp: 't1',
+        },
+      ],
+    });
+    const service = new SessionExecutionService({
+      logger: createSilentLogger(),
+      workspaceId: 'workspace-1',
+      workspaceDocument: { repo, getOrCreateSessionDoc: async () => doc },
+      turnFinalization: {},
+      clearSessionActivePresence: vi.fn(),
+      sessionManager: { getSession: () => null, getPendingSession: () => null },
+    } as unknown as ConstructorParameters<typeof SessionExecutionService>[0]);
     await doc.pushMessageQueue(createQueueItem('held'));
     // Another session rewrite holds the lease during the first check.
     let leaseFree = false;
@@ -2803,6 +3136,7 @@ describe('SessionDispatchWatcher', () => {
       workspaceId: 'workspace-1' as WorkspaceId,
       workspaceDocument: { repo, getOrCreateSessionDoc: async () => doc } as never,
       executionService: {
+        closeDeadAssistantTurn: service.closeDeadAssistantTurn.bind(service),
         getExecutionSnapshot: () => ({
           hasActiveTurn: false,
           hasBlockingPendingCreate: false,
@@ -2819,9 +3153,13 @@ describe('SessionDispatchWatcher', () => {
       expect(await doc.getMessageQueue()).toHaveLength(1);
       expect(meta.messageQueueCheckedAt).toBe(1);
 
+      const finished = async () =>
+        (await doc.sessionData.history.readTurn('assistant:prior')).turn?.finished;
+      expect(await finished()).not.toBe(true);
       leaseFree = true;
       await runMaybeHandleSession(watcher, id);
       expect(await doc.getMessageQueue()).toHaveLength(0);
+      expect(await finished()).toBe(true);
       expect(startSession).toHaveBeenCalledWith(expect.objectContaining({ userTurnId: 'held' }), {
         dispatchSource: 'queue',
       });
@@ -3564,6 +3902,15 @@ describe('SessionDispatchWatcher', () => {
     try {
       await owner.markMessageQueueSignalChecked(doc, meta);
       expect(meta.messageQueueCheckedAt).toBe(10); // legacy signal has no proof
+      for (const frontiers of [undefined, null, {}]) {
+        meta.messageQueueUpdateVersion = {
+          updatedAt: 20,
+          frontiers,
+        } as SessionMeta['messageQueueUpdateVersion'];
+        await owner.markMessageQueueSignalChecked(doc, meta);
+        expect(meta.messageQueueCheckedAt).toBe(10);
+        expect(owner.sessionNeedsActiveWatch(meta)).toBe(true);
+      }
       meta.messageQueueUpdateVersion = { updatedAt: 20, frontiers: sender.frontiers() };
       await owner.markMessageQueueSignalChecked(doc, meta);
       expect(meta.messageQueueCheckedAt).toBe(10); // missing control update

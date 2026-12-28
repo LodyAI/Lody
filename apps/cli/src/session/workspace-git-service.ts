@@ -219,6 +219,10 @@ export class WorkspaceGitService {
         if (!resolved || resolved.relativePath !== member.path)
           throw new Error('Member path escaped its project group');
         const git = (args: string[]) => exec('git', args, cwd, false);
+        // An unmaterialized member directory would otherwise report its parent's checkout.
+        const topLevel = (await git(['rev-parse', '--show-toplevel'])).trim();
+        if (!topLevel || (await realpath(topLevel)) !== cwd)
+          throw new Error(`Project group member is not checked out: ${member.path}`);
         if (member.src.kind === 'github') {
           member.repoFullName = member.src.repoFullName;
         } else {

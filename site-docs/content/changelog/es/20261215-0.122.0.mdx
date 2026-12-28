@@ -1,0 +1,36 @@
+---
+title: '20261215-0.122.0'
+version: 0.122.0
+date: 2026-12-15
+description: Añade sesiones persistentes del navegador integrado con importación de cookies locales, edición de prompts anteriores en una nueva pestaña, zoom y exportación de imágenes de conversación, actualización de modelos y runtimes de proveedores, vistas previas de archivos remotos grandes, mejoras importantes en móvil y mayor estabilidad en la barra lateral y la CLI.
+---
+
+Versión 0.122.0
+
+### ✨ Funciones
+
+- **Navegador integrado persistente e importación de cookies locales**: Las sesiones del navegador integrado ahora persisten entre reinicios y pueden importar cookies directamente desde navegadores locales.
+- **Edición de prompts anteriores y acciones de imagen en conversaciones**: Edita un prompt anterior en una nueva pestaña para bifurcar una conversación; las imágenes de conversación admiten zoom al hacer clic y exportación desde el menú contextual en línea, y las imágenes de chat compartidas permiten elegir un ancho PNG personalizado.
+- **Actualización de modelos de proveedores y runtimes gestionados**: Actualiza las listas de modelos de proveedores directamente desde las filas de Ajustes y desde el menú de Agente de nuevo chat; consulta y actualiza los runtimes de agentes gestionados desde la lista de proveedores; añadir una máquina desde Ajustes → Máquinas genera un comando nuevo cada vez.
+- **Vistas previas de archivos remotos grandes para espacios de pago**: Los espacios de trabajo de pago ahora admiten vistas previas de archivos remotos de mayor tamaño.
+- **Selector de proyectos de GitLab y sugerencias de seguimiento de Codex**: Selecciona proyectos de GitLab directamente desde instancias conectadas y se habilitaron las sugerencias de seguimiento de Codex en Lody.
+- **Novedades importantes en móvil (iOS y Android)**:
+  - iOS y Android nativos ahora permiten cambiar de proveedor de agente dentro de conversaciones existentes, configurar por completo la ejecución de Agent Roles, crear proyectos de carpeta remota desde el selector de nuevo chat, bifurcar a un nuevo Git worktree, seleccionar y eliminar múltiples conversaciones archivadas, y consultar el estado de Lody Automation.
+  - Se añadieron vistas previas locales de imágenes y vídeos en Markdown, descargas de archivos por fragmentos y una vista general de máquinas en nueva sesión.
+  - Android añadió búsqueda de texto completo dentro de la conversación, descripciones y comentarios de PR, resaltado de código Go y registro de diagnósticos con captura de fallos.
+- **CLI y control de sesiones**: Se añadió `lody uninstall` para instalaciones gestionadas, se añadió el modo de entrega `steer` a `session chat` y se permitió que las solicitudes explícitas de interrupción de chat MCP detengan un turno observado.
+- **Organización multisesión**: Se refinó el estado `Settled` exclusivo explícito y las marcas de inactividad, mostrando `Settled` en todos los modos de organización con una regla unificada de padre único.
+- **Facturación y UX de habilidades**: Muestra descuentos mensuales por asiento de espacio de trabajo con confirmación al cambiar de oferta, y muestra nombres de habilidades traducidos preservando los nombres de invocación.
+
+### 🛠️ Mejoras
+
+- **Renderizado más rápido de la barra lateral**: Los clics y las actualizaciones de una sola sesión ya no vuelven a renderizar todas las filas de la barra lateral.
+- **Pulido de Ajustes y de la interfaz**: Se renderizaron las pantallas de ajustes de extensiones dentro del diseño estándar de ajustes, se etiquetó el backend en ambas filas de proveedor de OpenAI, se acotó la recuperación al inicio a las importaciones activas del espacio de trabajo, se mejoró la visibilidad de máquinas compartidas del equipo y se diferenciaron las estimaciones de coste incompletas del uso gratuito.
+- **Vistas previas de PDF y Diff**: Se renderizaron páginas posteriores de PDF mediante rangos de bytes locales, se reintentaron PDFs reemplazados incluso cuando coinciden ruta y tamaño, y se proyectó el texto exacto de diff v2 en la CLI.
+
+### 🐛 Correcciones de errores
+
+- Se corrigió que las acciones del portapapeles en paneles separados apuntaran a la ventana equivocada, se centró el diálogo del proveedor de memoria y se restauró el puente de rutas de archivos arrastrados en escritorio.
+- Se corrigió el aviso para activar el agente local cuando está apagado, la limpieza de modelos de perfil al eliminar su proveedor y el permiso de reintentos tras una comprobación silenciosa de actualización de Sparkle.
+- Se corrigieron los cierres inesperados de la insignia de agente en Live Activity de Android, se restauró el descubrimiento de proveedores de Conversation Sync en Android y se mostraron los paneles de vista previa remota antes de que el host responda.
+- Se corrigió la reapertura del almacenamiento de entrada de sesión tras cerrarse `IndexedDB`, la limpieza conjunta de MCPs del espacio de trabajo en sesiones de Antigravity y la notificación a los agentes cuando un despertar de automatización coincide en su primera comprobación.

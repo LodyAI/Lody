@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160">
+  <defs>
+    <pattern id="dots" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(30)">
+      <circle cx="3.5" cy="3.5" r="1.35" fill="#181723"/>
+    </pattern>
+    <clipPath id="cap"><path d="M17 80a63 58 0 0 1 126 0Z"/></clipPath>
+  </defs>
+  <g transform="rotate(38 80 80)" stroke="#181723" stroke-width="3.4">
+    <g clip-path="url(#cap)" stroke="none">
+      <path fill="#ffdf59" d="M10 15h140v70H10z"/>
+      <path fill="#85c6f0" d="M28 12h76L77 77z"/>
+      <path fill="#f99abc" d="M85 15h68v66H69z"/>
+      <circle cx="111" cy="42" r="25" fill="url(#dots)"/>
+      <path fill="#53d3c8" d="M85 76l62-22v27z"/>
+    </g>
+    <path fill="none" d="M17 80a63 58 0 0 1 126 0"/>
+    <ellipse cx="80" cy="80" rx="63" ry="22" fill="#83bfea"/>
+    <ellipse cx="80" cy="80" rx="63" ry="22" fill="url(#dots)"/>
+    <path fill="#fa90b5" d="M47 80h14v58H47z"/>
+    <path fill="#ffe568" d="M73 84h14v71H73z"/>
+    <path fill="#59d4ca" d="M99 80h14v58H99z"/>
+  </g>
+</svg>

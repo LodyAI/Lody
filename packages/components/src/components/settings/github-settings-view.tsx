@@ -12,7 +12,7 @@ import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { duration, ease, space } from '@lody/ui/tokens/scales.stylex';
 import { isElectronRenderer } from '@/lib/electron';
 import { openExternalUrl } from '@/lib/native-browser';
 import { CompactRow, CompactSection, SettingsEmptyList } from './compact-layout';
@@ -49,6 +49,13 @@ const styles = stylex.create({
     minWidth: 0,
     paddingInline: space[4],
     paddingBlock: '0.6em',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 2.5%)`,
+    },
+    transitionProperty: 'background-color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   repoName: {
     minWidth: 0,

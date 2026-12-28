@@ -217,11 +217,12 @@ async fn handle_stream_get(
 async fn handle_stream_write(
     State(st): State<Arc<Mutex<FakeCloudState>>>,
     AxumPath(stream_id): AxumPath<String>,
+    Query(query): Query<BTreeMap<String, String>>,
     body: axum::body::Bytes,
 ) -> Response {
     let mut guard = st.lock();
     let entry = guard.streams.entry(stream_id).or_default();
-    if !body.is_empty() {
+    if !body.is_empty() && !query.contains_key("ephemeral") {
         entry.extend_from_slice(&body);
     }
     let next_offset = format!("{:020}", entry.len().max(1));
@@ -263,6 +264,7 @@ fn spawn_fake_cloud() -> (String, tokio::runtime::Runtime, tokio::task::JoinHand
                     .post(handle_stream_write)
                     .put(handle_stream_write),
             )
+            .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
             .with_state(state);
         let handle = tokio::spawn(async move {
             drop(axum::serve(listener, app).await);

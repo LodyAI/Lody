@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 import { LoroSidebar, type LoroSidebarProps } from '@/components/loro-sidebar';
+import { SidebarUpdateReadyButton } from '@/components/sidebar-update-banner';
 import lodyLogo from '@/assets/lody-icon.png';
 
 const meta = {
@@ -20,6 +21,7 @@ const meta = {
     connectionUiState: 'online',
     defaultWidth: 332,
     onSettingsClicked: () => {},
+    onAnnualReviewClicked: () => {},
   },
   render: (args) => <FooterScene {...args} />,
 } satisfies Meta<typeof LoroSidebar>;
@@ -60,3 +62,17 @@ export const LongName: Story = {
 export const Syncing: Story = { args: { workspaceSyncing: true } };
 
 export const LocalIdentity: Story = { args: { workspaceSwitcherEnabled: false } };
+
+export const UpdateReady: Story = {
+  args: {
+    isElectron: true,
+    footerLeadingAction: <SidebarUpdateReadyButton onRestart={() => {}} />,
+  },
+};
+
+export const UpdateReadyRestarting: Story = {
+  args: {
+    isElectron: true,
+    footerLeadingAction: <SidebarUpdateReadyButton onRestart={() => {}} isRestarting />,
+  },
+};

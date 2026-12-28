@@ -129,5 +129,21 @@ async fn scoped_query_filters_before_limit_and_redacts_errors() {
         assert_eq!(err.kind(), PortErrorKind::Forbidden);
         assert!(!format!("{err:?}").contains("synthetic-token"));
     }
+    let script = |repo: &str, phase: &str| {
+        backend
+            .github_worktree_script(
+                &WorkspaceId("ws".into()),
+                &UserId("delegated".into()),
+                repo,
+                phase,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        script("example/tools", "setup"),
+        Some(json!({"scripts":{"bash":"private-script"}}))
+    );
+    assert_eq!(script("example/tools", "cleanup"), None);
+    assert_eq!(script("example/tool", "setup"), None);
     server.abort();
 }

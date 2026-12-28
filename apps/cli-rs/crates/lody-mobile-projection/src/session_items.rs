@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 const WORKTREE_OUTPUT_TAIL: usize = 8000;
 const MESSAGE_QUOTE_VERSION: u64 = 1;
@@ -19,7 +20,10 @@ const QUOTE_FOOTER: &str = "\n</message-quote>";
 #[derive(Debug, Clone, Default)]
 pub struct SessionProjectionTracker {
     pub(crate) revision: u64,
-    revs: HashMap<String, (u64, String)>,
+    revs: HashMap<String, (u64, u64)>,
+    // Populated only by the Loro display cache. Ordinals are stable until
+    // the owning row or list is replaced.
+    tool_summaries: HashMap<usize, HashMap<usize, Value>>,
 }
 
 impl SessionProjectionTracker {
@@ -42,7 +46,81 @@ impl SessionProjectionTracker {
             .map_or(0, |(rev, _)| *rev)
     }
 
-    pub(crate) fn bump(&mut self, key: String, fingerprint: String) -> u64 {
+    /// Drop positional summaries when installing a new history baseline.
+    pub fn clear_loro_tools(&mut self) {
+        self.tool_summaries.clear();
+    }
+
+    /// Drop summaries for rows that left the display window.
+    pub fn release_loro_tools_before(&mut self, end: usize) {
+        self.tool_summaries.retain(|index, _| *index >= end);
+    }
+
+    /// A detail request for this row needs the original local Loro data.
+    pub fn has_loro_tools(&self, row: usize) -> bool {
+        self.tool_summaries
+            .get(&row)
+            .is_some_and(|items| !items.is_empty())
+    }
+
+    /// Prepare a newly loaded normalized row. The display keeps tool summaries
+    /// and execution fields. The local document remains the source for details.
+    pub fn prepare_loro_row(&mut self, index: usize, row: &mut Value) {
+        self.tool_summaries.remove(&index);
+        if row.get("role").and_then(Value::as_str) != Some("assistant") {
+            return;
+        }
+        let len = row
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        for j in 0..len {
+            self.prepare_loro_item(index, row, j);
+        }
+    }
+
+    /// Replace a single item after a path update, preserving sibling revisions.
+    pub fn prepare_loro_item(&mut self, index: usize, row: &mut Value, j: usize) {
+        if let Some(cached) = self.tool_summaries.get_mut(&index) {
+            cached.remove(&j);
+        }
+        if row.get("role").and_then(Value::as_str) != Some("assistant") {
+            return;
+        }
+        let Some(item) = row.get("items").and_then(|items| items.get(j)) else {
+            return;
+        };
+        if item.get("type").and_then(Value::as_str) != Some("tool_call")
+            || !["content", "rawInput", "rawOutput"]
+                .iter()
+                .any(|k| item.get(k).is_some_and(|v| !v.is_null()))
+        {
+            return;
+        }
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("idx:{index}"));
+        let summary = summarize_item(self, item, &id, &format!("idx:{index}:{j}"), None);
+        self.tool_summaries
+            .entry(index)
+            .or_default()
+            .insert(j, summary);
+        if let Some(tool) = row["items"][j].as_object_mut() {
+            for field in ["rawInput", "rawOutput", "content"] {
+                tool.remove(field);
+            }
+        }
+    }
+
+    // A revision is a UI change hint. Never retain a second copy of tool
+    // results or conversation text as the previous revision's fingerprint.
+    fn bump(&mut self, key: String, data: impl Hash) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        data.hash(&mut hasher);
+        let fingerprint = hasher.finish();
         if let Some((prev_rev, prev_fp)) = self.revs.get(&key)
             && *prev_fp == fingerprint
         {
@@ -1139,11 +1217,7 @@ pub(crate) fn summarize_item(
                 .get("copyText")
                 .and_then(Value::as_str)
                 .filter(|c| *c != text);
-            let fp = match copy_text {
-                Some(ct) => format!("{text}\0{ct}"),
-                None => text.to_string(),
-            };
-            let rev = tracker.bump(key, fp);
+            let rev = tracker.bump(key, (item_type, text, copy_text, raw.get("references")));
             let mut out = Map::new();
             out.insert("itemId".to_string(), json!(item_id));
             out.insert("rev".to_string(), json!(rev));
@@ -1163,7 +1237,7 @@ pub(crate) fn summarize_item(
         }
         "thought" => {
             let text = raw.get("text").and_then(Value::as_str).unwrap_or("");
-            let rev = tracker.bump(key, text.to_string());
+            let rev = tracker.bump(key, (item_type, text));
             json!({
                 "itemId": item_id,
                 "rev": rev,
@@ -1412,17 +1486,15 @@ pub(crate) fn summarize_item(
                 summary.insert("permission".to_string(), perm);
             }
 
-            let mut fp_obj = summary.clone();
-            if let Some(c) = raw.get("content") {
-                fp_obj.insert("content".to_string(), c.clone());
-            }
-            if let Some(ri) = raw.get("rawInput") {
-                fp_obj.insert("rawInput".to_string(), ri.clone());
-            }
-            if let Some(ro) = raw.get("rawOutput") {
-                fp_obj.insert("rawOutput".to_string(), ro.clone());
-            }
-            let rev = tracker.bump(key, Value::Object(fp_obj).to_string());
+            let rev = tracker.bump(
+                key,
+                (
+                    &summary,
+                    raw.get("content"),
+                    raw.get("rawInput"),
+                    raw.get("rawOutput"),
+                ),
+            );
             summary.insert("rev".to_string(), json!(rev));
             Value::Object(summary)
         }
@@ -1776,7 +1848,7 @@ pub(crate) fn summarize_entry(
                 })
                 .flatten()
         })
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let mut item_identities = Vec::with_capacity(raw_items.len());
     let mut summarized_items = Vec::with_capacity(raw_items.len());
@@ -1787,12 +1859,23 @@ pub(crate) fn summarize_entry(
             format!("idx:{entry_index}:{item_idx}")
         };
         item_identities.push(identity.clone());
-        let prepared = if role == "user" {
-            present_user_text_item(item)
-        } else {
-            item.clone()
-        };
-        summarized_items.push(summarize_item(tracker, &prepared, &id, &identity, None));
+        if !use_roost_identity
+            && let Some(summary) = tracker
+                .tool_summaries
+                .get(&entry_index)
+                .and_then(|items| items.get(&item_idx))
+        {
+            summarized_items.push(summary.clone());
+            continue;
+        }
+        let user_item = (role == "user").then(|| present_user_text_item(item));
+        summarized_items.push(summarize_item(
+            tracker,
+            user_item.as_ref().unwrap_or(item),
+            &id,
+            &identity,
+            None,
+        ));
     }
     let items = deduplicate_item_ids(summarized_items, &item_identities);
 
@@ -1916,15 +1999,24 @@ fn entry_has_segment_blocker(entry: &Value) -> bool {
         })
 }
 
-pub(crate) fn execution_projection(
-    raw: &[Value],
+pub(crate) fn native_steer_target<'a>(links: &'a Map<String, Value>, id: &str) -> Option<&'a str> {
+    let link = links.get(id)?;
+    if link.get("mode")?.as_str()? != "native" {
+        return None;
+    }
+    link.get("targetId")?.as_str()
+}
+
+pub(crate) fn execution_projection<'a>(
+    raw: impl Iterator<Item = &'a Value> + Clone,
     live: bool,
     steer_receipts: &HashMap<String, SteerReceipt>,
+    links: &Map<String, Value>,
 ) -> HashMap<String, ExecutionMeta> {
     let mut result: HashMap<String, ExecutionMeta> = HashMap::new();
     let mut users: HashMap<String, &Value> = HashMap::new();
     let mut assistants: Vec<&Value> = Vec::new();
-    for entry in raw {
+    for entry in raw.clone() {
         match entry.get("role").and_then(Value::as_str) {
             Some("user") => {
                 if let Some(id) = entry.get("id").and_then(Value::as_str) {
@@ -1946,13 +2038,18 @@ pub(crate) fn execution_projection(
         let delivery_kind = entry
             .pointer("/inputConfig/_lodyDeliveryKind")
             .and_then(Value::as_str);
-        let intent = status == "pending_apply" || delivery_kind == Some("steer");
-        let target_id = receipt.map(|r| r.target_id.clone()).or_else(|| {
-            entry
-                .pointer("/inputConfig/_lodySteerTarget")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        });
+        let native = native_steer_target(links, id);
+        let intent =
+            status == "pending_apply" || delivery_kind == Some("steer") || native.is_some();
+        let target_id = receipt
+            .map(|r| r.target_id.clone())
+            .or_else(|| native.map(str::to_owned))
+            .or_else(|| {
+                entry
+                    .pointer("/inputConfig/_lodySteerTarget")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
         if receipt.is_some() || intent {
             let mut delivery = Some(
                 receipt
@@ -2023,9 +2120,10 @@ pub(crate) fn execution_projection(
         let guides_ok = segments[1..].iter().all(|seg| {
             let utid = seg.get("userTurnId").and_then(Value::as_str).unwrap_or("");
             users.get(utid).is_some_and(|u| {
-                u.pointer("/inputConfig/_lodyDeliveryKind")
-                    .and_then(Value::as_str)
-                    == Some("steer")
+                (native_steer_target(links, utid).is_some()
+                    || u.pointer("/inputConfig/_lodyDeliveryKind")
+                        .and_then(Value::as_str)
+                        == Some("steer"))
                     && matches!(
                         u.get("status").and_then(Value::as_str),
                         Some("processing" | "handled")

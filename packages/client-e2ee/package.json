@@ -12,7 +12,7 @@
     "./recovery-port": "./src/recovery-port.ts"
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "test": "vitest run --no-file-parallelism",
     "format": "oxfmt --threads=1 --config ../../.oxfmtrc.json 'src/**/*.ts' 'test/**/*.ts' vitest.config.ts",
     "format:check": "oxfmt --threads=1 --config ../../.oxfmtrc.json --check 'src/**/*.ts' 'test/**/*.ts' vitest.config.ts"

@@ -49,6 +49,18 @@ pointers were consulted as well, and they disagreed:
     already ended) close that turn's entry at the failure point. Only a settled input
     (`handled`, `failed`, `canceled`) qualifies; a `processing` input still owes its
     crash-recovery run, which reopens the same entry.
+  - Once a queue row is promoted, check the previous assistant with the same
+    settled-input guard. A lost terminal event can otherwise leave an orphan
+    visible even after a successful dispatch.
+- **Explicit interruption.** Queue admission alone cannot make a stalled prompt
+  return. Clients bind Interrupt & Send to the observed assistant even without
+  presence or native steering. The daemon leaves the queued input eligible and
+  rechecks it after releasing that exact owner or closing an orphan. A cancellation
+  acknowledgement cannot prove release. Waiting forever for a prompt callback
+  after forced termination would recreate the original lockout. The
+  [availability decision](2026-10-29-inbox-no-durable-block.md) applies even when
+  termination times out. The failed instance loses its event subscriptions before
+  a replacement runs. OS processes may survive, and the Stop notice reports this.
 - **Queue signal.** `markMessageQueueSignalChecked` acknowledges only an empty local queue, so a
   row that could not be promoted keeps the session watched and later changes retry it.
 
@@ -63,7 +75,7 @@ pointers were consulted as well, and they disagreed:
 - **Sweep for dead turns in every dispatch check.** Rejected: it reads history and takes the
   rewrite lease on each idle trigger, which the per-trigger scan rule forbids and which can make a
   concurrent queue promotion fail its lease. Closing at the failure point covers the observed
-  cause; Stop covers everything else.
+  cause. Queue handoff and explicit controls cover later recovery.
 
 ## Related, not implemented
 

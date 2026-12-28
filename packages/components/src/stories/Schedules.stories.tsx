@@ -356,6 +356,9 @@ export const Narrow: Story = {
   parameters: { viewport: { defaultViewport: 'mobile1' } },
 };
 export const Empty: Story = { args: { rows: [], runtimes: [] } };
+export const NoFilterMatches: Story = {
+  args: { rows: [row], initialFilters: { status: 'paused' } },
+};
 export const Loading: Story = { args: { ready: false } };
 export const LoadFailed: Story = {
   args: { rows: [], runtimes: [], error: 'REGISTRY_UNAVAILABLE', onRetry: () => {} },
@@ -1042,7 +1045,12 @@ function DetailStory({
             onOpen={() => {}}
             onNew={() => {}}
           />
-          <ScheduleDetailModal open title={target.title} onClose={() => {}}>
+          <ScheduleDetailModal
+            open
+            tabbed={!target.scheduledMessage}
+            title={target.title}
+            onClose={() => {}}
+          >
             {frame}
           </ScheduleDetailModal>
         </div>

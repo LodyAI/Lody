@@ -23,6 +23,8 @@ export const WORKSPACE_FRAME_CSS = `
   content: '';
   position: absolute;
   inset: 0;
+  /* Keep the rim above the docked session panel and its tab bar (z-index: 20). */
+  z-index: 21;
   border-radius: inherit;
   pointer-events: none;
   opacity: var(--lody-frame-rim, 1);

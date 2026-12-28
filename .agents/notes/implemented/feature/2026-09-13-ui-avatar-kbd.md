@@ -134,8 +134,7 @@ initials laid out **20px wide** and stopped being a circle. A flex item's
 automatic minimum size is its content's, and an avatar is always in a row of
 something; `width` loses to it. The box and the fallback inside it both declare
 `min-width: 0`, so the width is the fact and anything wider than it is cropped
-— an avatar is a ceiling as well as a floor. `test/avatar.test.tsx` pins the declaration,
-which is the most a test in this package can do about it.
+— an avatar is a ceiling as well as a floor.
 
 **The contrast failure above** was read off the rendered swatches in the light
 palette, not reasoned about: the board prints what a token resolved to.

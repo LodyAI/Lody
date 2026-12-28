@@ -154,15 +154,24 @@ describe('terminal notification projection', () => {
           scheduleName: 'Daily review',
           projectName: 'lody',
           pullRequestNumber: 1555,
+          replyPreview: 'Updated three dependencies and verified tests.',
         },
         createdAt: 100,
       };
       await session.publishTerminalNotification(first);
       expect((await session.getDocState())?.notification).toEqual(first);
       expect((await repo.getDocMeta(getSessionRoomId(id)))?.meta.notificationId).toBe(first.id);
-      const second = { ...first, id: uuid(), turnId: 'turn-2', outcome: 'succeeded' as const };
+      const { replyPreview: _previousPreview, ...presentationWithoutReply } = first.presentation;
+      const second = {
+        ...first,
+        id: uuid(),
+        turnId: 'turn-2',
+        outcome: 'succeeded' as const,
+        presentation: presentationWithoutReply,
+      };
       await session.publishTerminalNotification(second);
       expect((await session.getDocState())?.notification).toEqual(second);
+      expect((await session.getDocState())?.notification?.presentation?.replyPreview).toBeUndefined();
       expect((await repo.getDocMeta(getSessionRoomId(id)))?.meta.notificationId).toBe(second.id);
       expect(await session.sessionData.history.readAll()).toEqual([]);
     } finally {

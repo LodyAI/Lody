@@ -125,6 +125,23 @@ pub(crate) struct ProcessSupervisor {
 
 pub(crate) type V2SessionCloseHook<'a> = (&'a dyn Fn(Duration) -> Result<(), AcpFailure>, Duration);
 
+/// Applies a child environment map to `cmd`, clearing inherited vars when `env`
+/// carries an explicit `PATH` or removing `removed_when_inheriting` otherwise.
+pub(crate) fn apply_child_env(
+    cmd: &mut Command,
+    env: &BTreeMap<String, String>,
+    removed_when_inheriting: &[&str],
+) {
+    if env.keys().any(|k| k.eq_ignore_ascii_case("PATH")) {
+        cmd.env_clear();
+    } else {
+        for key in removed_when_inheriting {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.envs(env);
+}
+
 impl ProcessSupervisor {
     pub(crate) fn spawn(
         command: &Path,
@@ -133,13 +150,21 @@ impl ProcessSupervisor {
         env: &BTreeMap<String, String>,
         adapter_id: &str,
     ) -> Result<(Arc<Self>, ChildStdout), AcpFailure> {
+        Self::spawn_with_env_removals(command, args, cwd, env, &[], adapter_id)
+    }
+
+    pub(crate) fn spawn_with_env_removals(
+        command: &Path,
+        args: &[String],
+        cwd: Option<&Path>,
+        env: &BTreeMap<String, String>,
+        removed_when_inheriting: &[&str],
+        adapter_id: &str,
+    ) -> Result<(Arc<Self>, ChildStdout), AcpFailure> {
         let _span = acp_span("spawn_process", adapter_id).entered();
         let mut cmd = Command::new(command);
-        if env.keys().any(|k| k.eq_ignore_ascii_case("PATH")) {
-            cmd.env_clear();
-        }
+        apply_child_env(&mut cmd, env, removed_when_inheriting);
         cmd.args(args)
-            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -163,6 +188,7 @@ impl ProcessSupervisor {
             AcpFailure::ProcessSpawn {
                 command: command.to_string_lossy().into_owned(),
                 detail: e.to_string(),
+                os_errno: e.raw_os_error(),
             }
         })?;
 

@@ -32,6 +32,11 @@ export class NotificationsIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
+  async requestPermission() {
+    return getIpcServiceDeps().notificationService.requestPermission()
+  }
+
+  @IpcMethod()
   async openSystemSettings() {
     return await getIpcServiceDeps().notificationService.openSystemSettings()
   }

@@ -21,7 +21,7 @@ import { presumedOnlineMachineIdsAtom } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
 import { createAgentRoleCapabilityResolver } from '@/lib/composer-agent-roles';
 import { deleteWorkspaceAgentRole, writeWorkspaceAgentRole } from '@/lib/workspace-catalog-write';
 
@@ -56,7 +56,10 @@ function useWorkflowInstallations() {
   );
 }
 export function useWorkspaceAgentRoles(): WorkspaceAgentRolesSnapshot {
-  const { roles, synced } = useWorkspaceCatalog();
+  const { roles, synced } = useWorkspaceCatalogSelector(
+    (snapshot) => ({ roles: snapshot.roles, synced: snapshot.synced }),
+    (a, b) => a.roles === b.roles && a.synced === b.synced
+  );
   const currentUserId = useWorkspaceLocalAccountId();
   const installations = useWorkflowInstallations(),
     configs = useAtomValue(getAllAgentConfigAtom);

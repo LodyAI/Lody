@@ -1,0 +1,26 @@
+---
+title: '20261228-0.126.0'
+version: 0.126.0
+date: 2026-12-28
+description: Añade resaltado y salto al origen para múltiples citas y fórmulas, bifurcación de sesiones sin Git Worktree, resumen anual "Since you came", pronóstico de reinicio de Codex, widgets de pantalla de inicio en iOS y los 69 componentes GenUI en móvil, junto con mejoras de vista previa, tipografía y estabilidad.
+---
+
+Versión 0.126.0
+
+### ✨ Funciones
+
+- Cita varios fragmentos de texto y fórmulas con resaltado persistente en el original y salto directo al mensaje fuente con un clic.
+- Bifurca conversaciones en sesiones independientes para chats sin proyecto y proyectos locales sin Git Worktree.
+- Nuevo resumen anual «Since you came» con fondos de pantalla personalizados y tarjetas conmemorativas.
+- Se restaura el pronóstico de reinicio de cuota de Codex en la configuración de proveedores, el panel de uso del compositor y el tablero Now de inicio.
+- Tres nuevos widgets de pantalla de inicio en iOS: Progreso de conversación, Uso de tokens y Límites de Agent.
+- Compatibilidad completa en iOS y Android con los 69 componentes GenUI, incluidos diagramas de flujo, tablas, comparaciones de código y líneas de tiempo.
+
+### 🐛 Correcciones y mejoras
+
+- Se unifica la sección de sesiones pospuestas en todas las vistas de ordenación; al vencer, vuelven a la lista sin fijarse arriba ni marcarse como no leídas.
+- La vista previa de PPTX añade modo oscuro y navegación por teclado, y la de archivos grandes incorpora números de línea, tamaño de archivo y reintento ante errores. También se mejoran la búsqueda en PDF, la vista previa de tablas y la anotación de imágenes.
+- Se mejoran la tipografía multilingüe, el diseño de la configuración y la carga de conversaciones largas en móvil; se simplifica el inicio omitiendo la selección de espacio de trabajo cuando solo hay uno.
+- Se elimina el límite predeterminado de 20 minutos para aprobaciones de permisos y se corrigen fallos intermitentes al enviar mensajes en cola de inmediato, rangos de fecha incorrectos en la búsqueda de conversaciones y el cálculo de velocidad de salida que incluía tiempos de espera.
+- Se corrige la apertura duplicada de páginas de verificación al iniciar sesión en proveedores de modelos; si el navegador bloquea la ventana emergente en la web, puedes continuar mediante el enlace integrado en la página.
+- Se corrigen la pérdida de Lody MCP en Antigravity al reiniciar, la coincidencia incorrecta de direcciones SSH de GitLab, la desaparición del navegador lateral y la ruta de reinicio errónea tras actualizar en Linux.

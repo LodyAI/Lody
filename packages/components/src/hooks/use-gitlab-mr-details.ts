@@ -72,11 +72,7 @@ function nextRequestSeq(key: string): number {
   return slot.nextSeq;
 }
 
-function publishMrSlotPayload(
-  key: string,
-  payload: GitHostMrDetailsPayload,
-  seq: number
-): boolean {
+function publishMrSlotPayload(key: string, payload: GitHostMrDetailsPayload, seq: number): boolean {
   const slot = getOrCreateSlot(key);
   if (slot.entry && seq < slot.entry.seq) {
     return false;
@@ -125,16 +121,13 @@ function toPrDetailsData(payload: GitHostMrDetailsPayload): GitHubPrDetailsData 
     reviews: payload.reviews,
     issueComments: payload.issueComments,
     checkRuns: payload.checkRuns,
+    ...(payload.environments && payload.environments.length > 0
+      ? { environments: payload.environments }
+      : {}),
   };
 }
 
-type PendingActionKey =
-  | 'comment'
-  | 'merge'
-  | 'state'
-  | 'mark-ready'
-  | 'delete-branch'
-  | 'approval';
+type PendingActionKey = 'comment' | 'merge' | 'state' | 'mark-ready' | 'delete-branch' | 'approval';
 
 export interface UseGitLabMrDetailsInput {
   sessionId?: string;
@@ -214,7 +207,7 @@ export function useGitLabMrDetails({
   }, []);
 
   const runWithPending = useCallback(
-    async <T,>(key: PendingActionKey, fn: () => Promise<T>): Promise<T> => {
+    async <T>(key: PendingActionKey, fn: () => Promise<T>): Promise<T> => {
       const startedKey = activeKeyRef.current;
       setPendingActions((prev) => {
         const next = new Set(prev);
@@ -538,8 +531,8 @@ export function useGitLabMrDetails({
 
   const isExternalMerging = Boolean(
     sessionId &&
-      sessionMergeStatus?.phase === 'merging' &&
-      (mrNumber == null || sessionMergeStatus.prNumber === mrNumber)
+    sessionMergeStatus?.phase === 'merging' &&
+    (mrNumber == null || sessionMergeStatus.prNumber === mrNumber)
   );
 
   return {

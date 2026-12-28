@@ -28,10 +28,9 @@ Translation: current
 
 不变量被有意重复放置，且与代码的距离逐级缩短：Spec 承载意图；
 `apps/cli/src/lib/loro/AGENTS.md` 承载一段绑定规则；
-`.agents/docs/cli-lib-loro-presence.md` 承载路由出去的细节与排查流程；而写入边界本身 ——
-`LODY_PRESENCE_CHANNEL`、`CliPresenceRuntime.writeLocalOrigin`、
-`SessionActivePresenceController.setPhase` —— 在自己的文档注释里携带该约束，因为那是编辑
-这些文件的 agent 最先看到的东西。新增的 `.claude/skills/lody-loro-sync-stack/SKILL.md`
+`.agents/docs/cli-lib-loro-presence.md` 承载路由出去的细节与排查流程；而通道定义本身
+`LODY_PRESENCE_CHANNEL`（`packages/shared/src/presence.ts`）在自己的文档注释里携带该约束，
+因为那是编辑该文件的 agent 最先看到的东西。新增的 `.claude/skills/lody-loro-sync-stack/SKILL.md`
 覆盖通道拓扑，供不是从上述文件开始的工作使用。
 
 路由是必需的，不是风格选择：该 `AGENTS.md` 距离 8 KiB 硬上限只剩 123 字节，因此 presence
@@ -68,7 +67,7 @@ Translation: current
 
 - `workspace-presence-transport.ts` 在挂载和会话切换时发布 session-viewing，没有防抖，
   且一次切换是一删一写。快速键盘导航可以把它推到远超人类切换速率的水平。
-- `CliPresenceRuntime.republishLocalState()` 在每个 `joined` 边沿遍历所有活跃会话，因此
+- `PresenceReplica.republish()` 在每个 `joined` 边沿遍历所有活跃会话，因此
   会话数多的机器在连接抖动时会在心跳前产生突发，而心跳本身也在同一轮被重写。
 - `message-handler.ts` 从 ACP 事件的 promise 链中发布图像生成阶段；目前受 `setPhase` 去重
   约束，但它位于事件路径上。

@@ -4,22 +4,21 @@ import {
   getMachineRoomId,
   machineSupportsProtocolCapability,
   type MachineMeta,
-  type SessionLegacyMetaFields,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
-import { getIpcServices } from '@/lib/electron-ipc-client';
+import { isElectronRenderer } from '@/lib/electron';
 import {
   isAppForeground,
   shouldNotifySessionCompletion,
+  showDesktopSessionNotification,
+  type SessionCompletionNotificationStatus,
 } from '@/lib/session-completion-notification';
 import type { SessionListEntry } from '@/lib/session-visibility';
 
-type SessionStatusType = 'running' | 'initializing' | 'requestPermission' | 'idle';
-
 const NOTIFICATION_DEBOUNCE_MS = 5_000;
 
-function normalizeSessionStatusType(status: unknown): SessionStatusType {
+function normalizeSessionStatusType(status: unknown): SessionCompletionNotificationStatus {
   if (status == null || typeof status !== 'object') {
     return 'idle';
   }
@@ -37,7 +36,7 @@ function normalizeSessionStatusType(status: unknown): SessionStatusType {
   return 'running';
 }
 
-function isWorkingStatusType(statusType: SessionStatusType): boolean {
+function isWorkingStatusType(statusType: SessionCompletionNotificationStatus): boolean {
   return statusType !== 'idle';
 }
 
@@ -62,8 +61,10 @@ export function LegacyElectronSessionNotifier({
 }) {
   const owner = useContext(WorkspaceWindowOwnerContext);
   const { t } = useTranslation();
-  const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
-  const previousStatusBySessionRef = useRef<Map<string, SessionStatusType>>(new Map());
+  const isElectron = isElectronRenderer();
+  const previousStatusBySessionRef = useRef<Map<string, SessionCompletionNotificationStatus>>(
+    new Map()
+  );
   const pendingCompletionTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const latestSessionsByIdRef = useRef<Map<string, SessionListEntry>>(new Map());
   const initializedRef = useRef(false);
@@ -72,40 +73,19 @@ export function LegacyElectronSessionNotifier({
   latestRef.current = { enabled, currentUserId, runtime, machines };
 
   useEffect(() => {
-    if (!owner || !isElectron || typeof window === 'undefined') {
+    if (!owner || !isElectron) {
       initializedRef.current = false;
       previousStatusBySessionRef.current.clear();
       return undefined;
     }
 
-    // Notification formatting pulls the session PR/schema helpers, which reach
-    // loro-mirror through @lody/shared/schema. Resolve it on the show path so
-    // the boot chunk stays free of the loro graph.
-    const showNotification = async (
-      session: SessionListEntry,
-      outcome: 'succeeded' | 'attention'
-    ): Promise<void> => {
-      const { formatNotification, resolveNotificationPresentation } =
-        await import('@lody/shared/notifications');
-      const { title, body } = formatNotification(
+    const showNotification = (session: SessionListEntry, outcome: 'succeeded' | 'attention') => {
+      void showDesktopSessionNotification({
+        session,
         outcome,
-        resolveNotificationPresentation(session, []),
-        (key) => t(key)
-      );
-      void getIpcServices()?.notifications.showSessionCompletion({
-        sessionId: session.id,
-        workspaceSlug: workspaceSlug ?? undefined,
-        title,
-        body,
+        workspaceSlug,
+        translate: (key) => t(key),
       });
-    };
-
-    const showCompletionNotification = (session: SessionListEntry): void => {
-      void showNotification(session, 'succeeded');
-    };
-
-    const showPermissionRequestNotification = (session: SessionListEntry): void => {
-      void showNotification(session, 'attention');
     };
 
     const clearTimerForSession = (sessionId: string): void => {
@@ -125,7 +105,6 @@ export function LegacyElectronSessionNotifier({
       activeSessionIds.add(session.id);
       const currentStatusType = normalizeSessionStatusType(session.status);
       const previousStatusType = previousStatusBySessionRef.current.get(session.id);
-      const legacy = session as SessionLegacyMetaFields;
 
       const shouldStartCompletionTimer =
         shouldNotifySessionCompletion({
@@ -137,7 +116,6 @@ export function LegacyElectronSessionNotifier({
           enabled,
           previousStatusType,
           currentStatusType,
-          latestGoal: legacy.latestGoal,
         }) && !pendingCompletionTimersRef.current.has(session.id);
 
       if (shouldStartCompletionTimer) {
@@ -164,7 +142,7 @@ export function LegacyElectronSessionNotifier({
           if (isAppForeground()) {
             return;
           }
-          showCompletionNotification(latestSession ?? session);
+          showNotification(latestSession ?? session, 'succeeded');
         }, NOTIFICATION_DEBOUNCE_MS);
         pendingCompletionTimersRef.current.set(session.id, timer);
       }
@@ -184,7 +162,7 @@ export function LegacyElectronSessionNotifier({
         currentStatusType === 'requestPermission' &&
         !isAppForeground()
       ) {
-        showPermissionRequestNotification(session);
+        showNotification(session, 'attention');
       }
 
       previousStatusBySessionRef.current.set(session.id, currentStatusType);
@@ -204,7 +182,7 @@ export function LegacyElectronSessionNotifier({
   }, [owner, currentUserId, enabled, isElectron, sessions, t, workspaceSlug, machines, runtime]);
 
   useEffect(() => {
-    if (!isElectron || typeof window === 'undefined') {
+    if (!isElectron) {
       return undefined;
     }
     const timers = pendingCompletionTimersRef.current;

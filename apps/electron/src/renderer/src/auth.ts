@@ -191,8 +191,7 @@ const refetchSessionState = async () => {
 }
 
 const refetchOrganizationState = async () => {
-  await organizationsStore.refetch()
-  await activeOrganizationStore.refetch()
+  await Promise.all([organizationsStore.refetch(), activeOrganizationStore.refetch()])
 }
 
 const refetchAllAuthState = async () => {
@@ -236,8 +235,8 @@ function applyLoginState(rawState: unknown): void {
     return
   }
   if (state.session) {
-    organizationsStore.reset()
-    activeOrganizationStore.reset()
+    organizationsStore.reset(null, { pending: true })
+    activeOrganizationStore.reset(null, { pending: true })
     sessionStore.commitResponse(state.session)
     // Organization failure is independently retryable; it never rolls back identity.
     void refetchOrganizationState()
@@ -352,15 +351,7 @@ function createElectronAuthClientAdapter() {
       }
     },
     signOut: async () => {
-      try {
-        await getAuthApi().signOut()
-      } finally {
-        try {
-          await getIpcServices()?.cli.terminate()
-        } catch (error) {
-          console.warn('[Auth] Failed to terminate CLI after sign-out', error)
-        }
-      }
+      await getAuthApi().signOut()
     },
     changeEmail: async (payload: unknown) => {
       const response = await getAuthApi().changeEmail(withStoredSessionAuthorization(payload))

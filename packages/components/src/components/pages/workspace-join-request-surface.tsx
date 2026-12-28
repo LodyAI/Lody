@@ -14,6 +14,8 @@ export interface WorkspaceJoinRequestSurfaceProps {
   token: string;
   onSignInRequested: () => void;
   onEmailVerificationRequested: () => void;
+  onSendEmailVerification?: () => Promise<void> | void;
+  onSwitchAccountRequested?: () => void;
   onWorkspaceRequested: (workspaceSlug: string | null, workspaceId?: string) => void;
   onHomeRequested: () => void;
 }
@@ -47,7 +49,7 @@ function OrdinaryWorkspaceJoinRequestSurface({
   const submitRequest = useCloudMutation(cloudOperations.workspaceJoinRequests.submitRequest);
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const available = preview?.status === 'available' ? preview : null;
   let state: WorkspaceJoinPageState = 'loading';
@@ -62,7 +64,6 @@ function OrdinaryWorkspaceJoinRequestSurface({
   else if (available?.viewer) state = 'form';
   if (sessionPending || sessionRetrying || sessionOptimistic) state = 'loading';
   if (submitting) state = 'submitting';
-  if (errorMessage) state = 'error';
 
   useEffect(() => {
     if (available?.viewer?.request?.status === 'rejected' && !reason) {
@@ -76,26 +77,29 @@ function OrdinaryWorkspaceJoinRequestSurface({
       workspaceName={available?.workspaceName}
       currentEmail={session?.user?.email}
       reason={reason}
-      errorMessage={errorMessage}
-      onReasonChange={setReason}
+      submitError={submitError}
+      onReasonChange={(next) => {
+        setReason(next);
+        if (submitError) setSubmitError(null);
+      }}
       onContinue={onSignInRequested}
       onVerifyEmail={onEmailVerificationRequested}
       onSubmit={() => {
         void (async () => {
           setSubmitting(true);
-          setErrorMessage(null);
+          setSubmitError(null);
           try {
             await submitRequest({ token, reason });
           } catch (error) {
             console.error('Failed to submit workspace join request:', error);
-            setErrorMessage(t('joinRequest.submitFailed'));
+            setSubmitError(t('joinRequest.submitFailed'));
           } finally {
             setSubmitting(false);
           }
         })();
       }}
       onOpenWorkspace={() => onWorkspaceRequested(available?.workspaceSlug ?? null)}
-      onRetry={previewError && !errorMessage ? retryPreview : undefined}
+      onRetry={previewError ? retryPreview : undefined}
       onBackHome={onHomeRequested}
     />
   );

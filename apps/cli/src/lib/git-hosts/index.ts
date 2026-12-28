@@ -3,6 +3,7 @@ export {
   disposeDefaultGitHostService,
   getDefaultGitHostService,
   handleMachineGitHostControl,
+  type GhTokenHarvestResult,
   type GitHostServiceDeps,
   type MachineGitHostControlContext,
 } from './service';

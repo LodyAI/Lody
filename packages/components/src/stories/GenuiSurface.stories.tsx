@@ -33,6 +33,51 @@ export const Interactive: Story = {
   args: { code: interactive },
 };
 
+const workbench = `const PLANS = [
+  { value: 'starter', label: 'Starter', price: 24 },
+  { value: 'pro', label: 'Pro', price: 68 },
+  { value: 'scale', label: 'Scale', price: 180 },
+]
+const [plan, setPlan] = useState('pro')
+const [seats, setSeats] = useState(8)
+const [annual, setAnnual] = useState(true)
+const active = PLANS.find((p) => p.value === plan) ?? PLANS[0]
+const months = annual ? 10 : 12
+const annualTotal = active.price * months * seats
+const comparison = PLANS.map((p) => ({ name: p.label, cost: p.price * months * seats }))
+
+<Card title="Team Capacity & Cost Estimator" subtitle="Derived values, controls, chart, and interactive table.">
+  <Column gap={12}>
+    <Row justify="between" align="center">
+      <SegmentedControl value={plan} onChange={setPlan} options={PLANS} />
+      <Badge tone={annual ? 'success' : 'neutral'}>{annual ? '2 months free' : 'Monthly'}</Badge>
+    </Row>
+    <Slider label="Seats" value={seats} min={1} max={50} onChange={setSeats} />
+    <Switch checked={annual} onChange={setAnnual}>Annual billing</Switch>
+    <Grid cols={2} gap={12}>
+      <Stat label="Annual Total" value={\`$\${annualTotal.toLocaleString()}\`} tone="accent" />
+      <Stat label="Per Seat / mo" value={\`$\${Math.round(annualTotal / 12 / seats)}\`} caption={\`\${seats} seats · \${active.label}\`} />
+    </Grid>
+    <Chart type="bar" xKey="name" series={[{ dataKey: 'cost', label: 'Annual Cost', valuePrefix: '$' }]} data={comparison} />
+    <Table compact>
+      <Table:Row header>
+        <Table:Cell>Tier</Table:Cell>
+        <Table:Cell align="end">Annual</Table:Cell>
+      </Table:Row>
+      {PLANS.map((p) => (
+        <Table:Row key={p.value} selected={p.value === plan} onClick={() => setPlan(p.value)}>
+          <Table:Cell><Text weight="medium">{p.label}</Text></Table:Cell>
+          <Table:Cell align="end"><Text tabular>$\${(p.price * months * seats).toLocaleString()}</Text></Table:Cell>
+        </Table:Row>
+      ))}
+    </Table>
+  </Column>
+</Card>`;
+
+export const InteractiveWorkbench: Story = {
+  args: { code: workbench },
+};
+
 export const Broken: Story = {
   args: { code: '<Card><unclosed' },
 };

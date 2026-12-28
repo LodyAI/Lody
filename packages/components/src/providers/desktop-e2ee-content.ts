@@ -10,6 +10,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import type { SessionGcEncryptedTokenResult } from '@lody/shared/session-stream-gc';
 import {
   encryptedRoostHistoryRoom,
   encryptedWorkspaceNamespace,
@@ -96,6 +97,8 @@ export function createE2eeContent(input: {
   /** Credential-authenticated member removal or revocation of this device. */
   onMemberRemoved?: (reason: E2eeAccessLoss) => void;
   onPhase?: (phase: WorkspaceEpochPhase) => void;
+  /** A timed-out key installation settled; the owner runs a fresh refresh/transition. */
+  onLateInstallation?: () => void;
   /** Optional token prefetched in parallel with native.open; still validated here after open. */
   prefetchedStreamsToken?: Promise<Awaited<
     ReturnType<E2eeWorkspaceRuntime['contentStreamsToken']>
@@ -105,7 +108,11 @@ export function createE2eeContent(input: {
   let prefetchedToken = input.prefetchedStreamsToken;
   let bucketId: string | null = null;
   let statusEpoch = input.epoch;
+  let statusRotationRequired = Boolean(input.rotationRequired);
   let currentKeyMissing = false;
+  let pendingSealKeyUpdate = false;
+  let metaOpenFailureSeq = 0;
+  let metaOpenClearedSeq = 0;
   let lost: E2eeAccessLoss | null = null,
     closed = false;
   // Close and access loss abort a pending key wait; the room never outlives its owner.
@@ -171,10 +178,13 @@ export function createE2eeContent(input: {
       try {
         // Both hosts receive and install only this device's key; omitted options would
         // skip the key round on a portable host.
-        await untilAborted(input.runtime.refresh(input.workspaceId, { keyMode: 'receive' }), [
-          stopped.signal,
-          deadline.signal,
-        ]);
+        const refreshed = await untilAborted(
+          input.runtime.refresh(input.workspaceId, { keyMode: 'receive' }),
+          [stopped.signal, deadline.signal]
+        );
+        if (refreshed && !closed && !lost) {
+          updateStatus(refreshed);
+        }
       } catch (error) {
         if (observeRemoval(error) || stopped.signal.aborted || deadline.signal.aborted) throw error;
         // A failed round can still have installed the key (e.g. from a staged
@@ -218,6 +228,20 @@ export function createE2eeContent(input: {
       input.onPhase?.(phase);
       if (phase !== 'ready' && phase !== 'closed') input.onKeyUpdateRequired?.();
     },
+    onLateInstallation: () => {
+      if (closed || lost) return;
+      if (input.onLateInstallation) {
+        input.onLateInstallation();
+        return;
+      }
+      if (transition.needsUpdate() && typeof input.runtime.status === 'function') {
+        void transition
+          .transition({
+            install: () => input.runtime.status(input.workspaceId),
+          })
+          .catch(() => {});
+      }
+    },
   });
   // Display gate only. Missing or unverified roles read as `read`; the receiving
   // machine still applies its own ledger check to every signed request.
@@ -240,6 +264,18 @@ export function createE2eeContent(input: {
       }
     }
   };
+  const settleTransition = (status: {
+    epoch: number;
+    rotationRequired: boolean;
+    hasCurrentKey: true;
+  }) => {
+    if (closed || lost || !transition.needsUpdate()) return;
+    void transition
+      .transition({
+        install: async () => status,
+      })
+      .catch(() => {});
+  };
   const updateStatus = (status: {
     epoch: number;
     rotationRequired: boolean;
@@ -251,13 +287,28 @@ export function createE2eeContent(input: {
     const previousStatusEpoch = statusEpoch;
     if (status.epoch >= statusEpoch) {
       statusEpoch = status.epoch;
+      statusRotationRequired = status.rotationRequired;
       currentKeyMissing = status.hasCurrentKey === false;
     }
     setMemberRole(status.memberRole ?? null);
     const epochBeforeObserve = lastReadyEpoch;
     const phaseBeforeObserve = lastPhase;
     transition.observe({ ...status, hasCurrentKey: status.hasCurrentKey ?? false });
-    if (transition.needsUpdate()) input.onKeyUpdateRequired?.();
+    const shouldSettleTransition =
+      !lost &&
+      !currentKeyMissing &&
+      status.hasCurrentKey === true &&
+      transition.needsUpdate() &&
+      (transition.phase() === 'waiting-key' || transition.phase() === 'failed');
+    if (shouldSettleTransition) {
+      settleTransition({
+        epoch: status.epoch,
+        rotationRequired: status.rotationRequired,
+        hasCurrentKey: true,
+      });
+    } else if (transition.needsUpdate()) {
+      input.onKeyUpdateRequired?.();
+    }
     if (
       (wasKeyMissing || sawPendingOpen) &&
       status.hasCurrentKey === true &&
@@ -292,12 +343,25 @@ export function createE2eeContent(input: {
               });
             try {
               const value = await (effects ? effects.track('write', seal) : seal());
-              if (currentKeyMissing) {
+              if (
+                currentKeyMissing ||
+                pendingSealKeyUpdate ||
+                transition.needsUpdate() ||
+                transition.phase() !== 'ready'
+              ) {
+                pendingSealKeyUpdate = false;
                 try {
                   input.onKeyUpdateRequired?.('seal-complete');
                 } catch {
                   /* A notice cannot turn a completed save into a failure. */
                 }
+              }
+              if (!closed && !lost && !currentKeyMissing && transition.needsUpdate()) {
+                settleTransition({
+                  epoch: statusEpoch,
+                  rotationRequired: statusRotationRequired,
+                  hasCurrentKey: true,
+                });
               }
               return value;
             } catch (error) {
@@ -312,14 +376,16 @@ export function createE2eeContent(input: {
                   (typeof error === 'object' &&
                     error !== null &&
                     'code' in error &&
-                    error.code === 'key-update-required')) &&
-                currentKeyMissing &&
-                transition.needsUpdate()
+                    error.code === 'key-update-required'))
               ) {
+                pendingSealKeyUpdate = true;
                 try {
                   input.onKeyUpdateRequired?.('seal');
                 } catch {
                   /* Observation must not replace the failed save or alter its retry. */
+                }
+                if (typeof input.runtime.refresh === 'function') {
+                  void receiveKey().catch(() => {});
                 }
               }
               throw error;
@@ -335,12 +401,16 @@ export function createE2eeContent(input: {
               return await read();
             } catch (error) {
               // Only verified missing-key answers wait; all other failures stay terminal.
-              if (closed || lost || !keyPending(error)) throw error;
+              if (closed || lost || !keyPending(error)) {
+                if (room.kind === 'meta') metaOpenFailureSeq += 1;
+                throw error;
+              }
               await receiveKey();
               assertOpen();
               try {
                 return await read();
               } catch (retryError) {
+                if (room.kind === 'meta') metaOpenFailureSeq += 1;
                 if (!closed && !lost && keyPending(retryError)) {
                   sawPendingOpen = true;
                 }
@@ -607,7 +677,120 @@ export function createE2eeContent(input: {
         },
       },
       bucketId: () => bucketId,
+      isMetaGcReady: () =>
+        !closed &&
+        !lost &&
+        !currentKeyMissing &&
+        metaOpenClearedSeq === metaOpenFailureSeq &&
+        !transition.needsUpdate() &&
+        transition.phase() === 'ready',
+      canAttemptMetaGcRecovery: () =>
+        !closed &&
+        !lost &&
+        !currentKeyMissing &&
+        metaOpenClearedSeq < metaOpenFailureSeq &&
+        !transition.needsUpdate() &&
+        transition.phase() === 'ready',
+      beginMetaSync: () => metaOpenFailureSeq,
+      completeMetaSync: (startedAtSeq: number) => {
+        if (metaOpenFailureSeq === startedAtSeq) {
+          metaOpenClearedSeq = startedAtSeq;
+        }
+      },
+      onAbort: (listener: () => void) => {
+        if (stopped.signal.aborted) {
+          listener();
+          return () => {};
+        }
+        stopped.signal.addEventListener('abort', listener, { once: true });
+        return () => {
+          stopped.signal.removeEventListener('abort', listener);
+        };
+      },
+      ...(typeof input.runtime.contentStreamGcToken === 'function'
+        ? {
+            contentStreamGcToken: async (args: {
+              readonly rejectedToken?: string;
+              readonly signal?: AbortSignal;
+            }): Promise<SessionGcEncryptedTokenResult> => {
+              if (closed || lost || transition.phase() === 'closed') {
+                return { ok: false, kind: 'error', reason: 'e2ee_closed' };
+              }
+              try {
+                const reply = await withinContent(() =>
+                  untilAborted(
+                    input.runtime.contentStreamGcToken!(input.workspaceId, args.rejectedToken),
+                    [stopped.signal, args.signal]
+                  )
+                );
+                if (
+                  !reply.bucketId ||
+                  reply.bucketId === 'lody' ||
+                  reply.bucketId === 'default' ||
+                  !reply.gatewayBaseUrl ||
+                  reply.expiresIn > 900
+                ) {
+                  return { ok: false, kind: 'error', reason: 'invalid_encrypted_bucket' };
+                }
+                return {
+                  ok: true,
+                  token: reply.token,
+                  bucketId: reply.bucketId,
+                  gatewayBaseUrl: reply.gatewayBaseUrl,
+                  ...(reply.shardHostSuffix !== undefined
+                    ? { shardHostSuffix: reply.shardHostSuffix }
+                    : {}),
+                  expiresIn: reply.expiresIn,
+                  expiresAt: reply.expiresAt,
+                };
+              } catch (error) {
+                observeRemoval(error);
+                const extractCode = (err: unknown, depth = 0): string | null => {
+                  if (depth > 6 || !err || typeof err !== 'object') return null;
+                  if ('code' in err && typeof (err as { code?: unknown }).code === 'string') {
+                    const code = (err as { code: string }).code;
+                    if (code === 'stream_gc_not_enabled' || code === 'e2ee_stream_gc_forbidden') {
+                      return code;
+                    }
+                  }
+                  if ('cause' in err) {
+                    const nested = extractCode((err as { cause?: unknown }).cause, depth + 1);
+                    if (nested) return nested;
+                  }
+                  if (err instanceof Error) {
+                    if (/\bstream_gc_not_enabled\b/.test(err.message)) return 'stream_gc_not_enabled';
+                    if (/\be2ee_stream_gc_forbidden\b/.test(err.message))
+                      return 'e2ee_stream_gc_forbidden';
+                    if (
+                      /No handler registered for 'e2ee\.contentStreamGcToken'|IPC channel is not allowed|Could not find public function/.test(
+                        err.message
+                      )
+                    ) {
+                      return 'stream_gc_not_enabled';
+                    }
+                  }
+                  return null;
+                };
+                if (personalHostFailureCode(error) === 'unsupported') {
+                  return { ok: false, kind: 'not_enabled', reason: 'stream_gc_not_enabled' };
+                }
+                const code = extractCode(error);
+                if (code === 'stream_gc_not_enabled') {
+                  return { ok: false, kind: 'not_enabled', reason: 'stream_gc_not_enabled' };
+                }
+                if (code === 'e2ee_stream_gc_forbidden') {
+                  return { ok: false, kind: 'forbidden', reason: 'e2ee_stream_gc_forbidden' };
+                }
+                return { ok: false, kind: 'error', reason: 'encrypted_token_error' };
+              }
+            },
+          }
+        : {}),
       resolveRoost,
+      canReadRetainedPrivateHistory: (id: SessionId) =>
+        withinContent(
+          async () => (await input.runtime.privateRole?.(input.workspaceId, id)) === 'reader'
+        ),
       createTokenProvider: (signal: AbortSignal) => makeTokenProvider(signal),
       createRpcTokenProvider: (signal: AbortSignal) => makeTokenProvider(signal, true),
     },

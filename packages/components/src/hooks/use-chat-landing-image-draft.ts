@@ -18,7 +18,7 @@ import {
 } from '@/atoms/chat-landing-draft';
 import { selectPastedClipboardFiles } from '@/lib/file-drop';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import { validateSessionImageFile } from '@/lib/session-image-upload';
+import { validateSessionImageDraftFile } from '@/lib/session-image-upload';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 
 export type ChatLandingImageDraftItem = {
@@ -120,7 +120,7 @@ export function useChatLandingImageDraft(args: {
           continue;
         }
 
-        const validationError = validateSessionImageFile(file);
+        const validationError = validateSessionImageDraftFile(file);
         if (validationError) {
           issues.push(validationError);
           continue;

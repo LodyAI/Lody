@@ -28,18 +28,25 @@ function element(tag = 'div') {
   };
 }
 
-function boot({ native = true, plugin, storageThrows = false, confirmed = true } = {}) {
+function boot({
+  native = true,
+  plugin,
+  storageThrows = false,
+  confirmed = true,
+  navigator = {},
+  storedLanguage = null,
+} = {}) {
   const root = element();
   root.querySelector = () => root.children.find((child) => child.className === 'bf-actions');
   const timers = new Map();
   const context = {
     document: { getElementById: () => root, createElement: element, body: element() },
     URL,
-    navigator: {},
+    navigator,
     localStorage: {
-      getItem() {
+      getItem(key) {
         if (storageThrows) throw Error('WebKit unavailable');
-        return 'install-before-reset';
+        return key === 'lody-language' ? storedLanguage : 'install-before-reset';
       },
     },
     location: { reload() {} },
@@ -74,6 +81,46 @@ for (const config of [{ native: false, plugin: {} }, { native: true }]) {
     );
   });
 }
+
+void test('the bundle-less fallback speaks the stored product language, else the WebView language', () => {
+  const textOf = (root) => {
+    const texts = [];
+    const walk = (node) => {
+      if (node.textContent) texts.push(node.textContent);
+      node.children.forEach(walk);
+    };
+    walk(root);
+    return texts;
+  };
+
+  // First run on a Traditional Chinese device: no stored choice yet.
+  const taiwan = boot({ plugin: { resetAllData() {} }, navigator: { language: 'zh-TW' } });
+  taiwan.timers.get(25000)();
+  assert.ok(textOf(taiwan.root).includes('Lody 無法啟動'));
+  assert.ok(buttons(taiwan.root).some((b) => b.textContent === '重設應用程式資料'));
+  assert.ok(buttons(taiwan.root).some((b) => b.textContent === '不載入外掛並重新載入'));
+
+  // The product setting (stored as JSON) wins over the device language.
+  const chosen = boot({
+    plugin: { resetAllData() {} },
+    navigator: { language: 'zh-TW', languages: ['zh-TW'] },
+    storedLanguage: '"fr"',
+  });
+  chosen.timers.get(25000)();
+  assert.ok(textOf(chosen.root).includes('Lody n’a pas pu démarrer'));
+  assert.ok(buttons(chosen.root).some((b) => b.textContent === 'Copier l’erreur'));
+
+  // An unsupported device language falls through its list, then to English.
+  const dutch = boot({
+    native: false,
+    navigator: { language: 'nl-NL', languages: ['nl', 'ja-JP'] },
+  });
+  dutch.timers.get(25000)();
+  assert.ok(textOf(dutch.root).includes('Lody を起動できませんでした'));
+  const unknown = boot({ native: false, navigator: { language: 'nl-NL' } });
+  unknown.timers.get(25000)();
+  assert.ok(textOf(unknown.root).includes('Lody could not start'));
+});
 
 void test('bridge preserves rejection for renderer fallback and passes only the diagnostic ID', async () => {
   const failure = Error('native failed');

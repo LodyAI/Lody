@@ -45,7 +45,7 @@ service path is registered locally, not rewritten on each version switch. Addons
 are extracted without modifying signed bytes; preparation probes this same digest
 directory in both SEA and ordinary Node. macOS requires the platform's Node floor
 (13.5 for this pin); Linux requires kernel 4.18, glibc 2.28 and GLIBCXX_3.4.25 or
-newer, plus any stricter addon requirement. musl is excluded.
+newer, plus `libatomic.so.1` and any stricter addon requirement. musl is excluded.
 
 `daemon install` also writes a marked `lody` shim (`lib/command-shim.ts`) beside the
 user's local binaries and never replaces or shadows a foreign `lody`. Non-daemon
@@ -110,8 +110,8 @@ checks the separately downloaded Node against its embedded identities.
 authentication, registers next-login/boot startup without launching a second Host,
 and starts the fixed executable through the existing readiness handshake. Generic
 interactive installation can use device authorization; `--no-start` is suitable for
-offline verification. Unknown active Hosts and foreign service definitions are not
-replaced. Service-manager absence is a visible autostart degradation, not a reason
+offline verification. An active Host is stopped only after confirmation or with
+`--replace`; foreign service definitions are not replaced. Service-manager absence is a visible autostart degradation, not a reason
 to deny the initial connection. The current start is detached; future login/boot
 uses the registered service. Native script acceptance does not prove cloud pairing,
 SSH-logout persistence, full Agent execution or production CDN delivery.

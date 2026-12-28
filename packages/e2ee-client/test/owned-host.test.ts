@@ -1858,4 +1858,276 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       await rm(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('persists unsubmitted member join across host reload and idempotently resubmits the exact saved request', async () => {
+    const {
+      CLIENT_IDENTITY_PURPOSES,
+      ClientApprovalEvidenceStore,
+      ClientCustodyWriter,
+      ClientIdentityOriginals,
+      ClientInstallationStore,
+      ClientKeyCustody,
+      ClientPairingOriginalStore,
+      LocalStoreError,
+    } = await import('@lody/e2ee-core/services');
+    type ClientInstallation = import('@lody/e2ee-core/services').ClientInstallation;
+    type ClientKeyPurpose = import('@lody/e2ee-core/services').ClientKeyPurpose;
+    type ClientPairingKey = import('@lody/e2ee-core/services').ClientPairingKey;
+    const { accountUserId } = await import('@lody/e2ee-core/protocol');
+    const { makePersonalDeviceHost } = await import('../src/host');
+    const { memberPairingOffer } = await import('../src/member');
+    const { PersonalHostPlatform, PersonalHostRemote } = await import('../src/platform');
+
+    const accountId = 'k17p1260000000000000000000000001';
+    const f = envelopeFixture(0, 100, Result.getOrThrow(accountUserId(accountId)).toBytes());
+    const workspaceId = 'ws-member-reload';
+    const genesisHex = hex(f.context.genesis.toBytes());
+    const genesisRecordHex = hex(f.genesisRecord);
+    const scopeSpec = { accountId, workspaceId, genesis: f.context.genesis };
+
+    let currentInstallation: ClientInstallation | null = null;
+    const readyInstalls = new Set<string>();
+    const wrappedByInstall = new Map<string, Map<ClientKeyPurpose, Uint8Array>>();
+    const pairingOriginals = new Map<
+      string,
+      {
+        key: ClientPairingKey;
+        value: { revision: number; original: Uint8Array; receipt: Uint8Array | null };
+      }
+    >();
+    const pairingKeyId = (k: ClientPairingKey) =>
+      `${k.installationId}:${hex(k.device.toBytes())}:${k.pairingSessionId}:${k.purpose}`;
+
+    const offer = {
+      version: 2 as const,
+      workspaceId,
+      genesisHash: genesisHex,
+      genesisRecordHex,
+      endorser: hex(f.owner.deviceId.toBytes()),
+      token: '77'.repeat(32),
+      mode: 'link' as const,
+      expiresAt: Date.now() + 3_600_000,
+      checkpointPosition: 0,
+      checkpointHash: genesisHex,
+    };
+    const pairingOffer = memberPairingOffer(accountId, offer);
+    const linkSecret = Buffer.alloc(16, 0x99).toString('base64url');
+
+    let failSubmit = true;
+    const submitInputs: Array<{ token: string; keyPackageHex: string; requestMac?: string }> = [];
+    let claimCalls = 0;
+
+    const makeHostLayer = () => {
+      const platformLayer = Layer.succeed(PersonalHostPlatform, {
+        scope: scopeSpec,
+        protection: 'web-crypto' as const,
+        custody: (binding) => {
+          const map =
+            wrappedByInstall.get(binding.installationId) ?? new Map<ClientKeyPurpose, Uint8Array>();
+          wrappedByInstall.set(binding.installationId, map);
+          return Layer.mergeAll(
+            Layer.succeed(ClientKeyCustody, {
+              binding,
+              status: () =>
+                Effect.sync(() =>
+                  readyInstalls.has(binding.installationId)
+                    ? ('available' as const)
+                    : ('missing' as const)
+                ),
+              create: () =>
+                Effect.sync(() => {
+                  readyInstalls.add(binding.installationId);
+                }),
+              wrap: (purpose: ClientKeyPurpose, plaintext: Uint8Array) =>
+                Effect.sync(() => {
+                  const copy = new Uint8Array(plaintext);
+                  if (
+                    (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
+                    !map.has(purpose)
+                  ) {
+                    map.set(purpose, new Uint8Array(copy));
+                  }
+                  return copy;
+                }),
+              unwrap: (_purpose: ClientKeyPurpose, blob: Uint8Array) =>
+                Effect.succeed(new Uint8Array(blob)),
+              delete: () =>
+                Effect.sync(() => {
+                  readyInstalls.delete(binding.installationId);
+                }),
+            }),
+            Layer.succeed(ClientIdentityOriginals, {
+              binding,
+              read: () =>
+                Effect.sync(() =>
+                  [...map.entries()].map(([purpose, blob]) => ({
+                    purpose: purpose as (typeof CLIENT_IDENTITY_PURPOSES)[number],
+                    blob: new Uint8Array(blob),
+                  }))
+                ),
+            })
+          );
+        },
+        control: () => Layer.empty as never,
+        keys: () => Layer.empty as never,
+        evidence: () =>
+          Layer.succeed(ClientApprovalEvidenceStore, {
+            load: () => Effect.succeed(null),
+            retain: () => Effect.die('unused'),
+          }),
+        members: {
+          createInvitation: () => Effect.die('unused'),
+          pending: () => Effect.die('unused'),
+          read: () => Effect.die('unused'),
+          reject: () => Effect.die('unused'),
+          revoke: () => Effect.die('unused'),
+          submit: (input) => {
+            submitInputs.push({ ...input });
+            if (failSubmit) return Effect.fail(new Error('network_drop'));
+            return Effect.succeed({
+              id: 'req-row-1',
+              workspaceId,
+              accountId,
+              keyPackageHex: input.keyPackageHex,
+              signingPublicKey: '11'.repeat(32),
+              requestId: pairingOffer.pairingSessionId,
+              source: 'link' as const,
+              state: 'pending' as const,
+              expiresAt: offer.expiresAt,
+              offer,
+              ...(input.requestMac === undefined ? {} : { requestMac: input.requestMac }),
+            });
+          },
+          claim: () => {
+            claimCalls++;
+            return Effect.fail(
+              Object.assign(new Error('e2ee_member_unauthorized'), {
+                code: 'e2ee_member_unauthorized',
+              })
+            );
+          },
+          retire: () => Effect.succeed({ state: 'cancelled' as const }),
+        },
+      });
+
+      return Layer.mergeAll(
+        platformLayer,
+        Layer.succeed(PersonalHostRemote, {
+          accountId,
+          exchange: () => Effect.fail(new Error('unused')),
+        }),
+        Layer.succeed(ClientInstallationStore, {
+          scope: scopeSpec,
+          read: () => Effect.sync(() => currentInstallation),
+          readRetired: () => Effect.succeed(null),
+          compareAndSet: (expected, next) =>
+            Effect.sync(() => {
+              if ((currentInstallation?.revision ?? null) !== expected) throw new Error('cas');
+              currentInstallation = {
+                ...next,
+                wrapped: next.wrapped.map((row) => ({
+                  purpose: row.purpose,
+                  blob: new Uint8Array(row.blob),
+                })),
+              };
+            }),
+          replace: () => Effect.void,
+        }),
+        Layer.succeed(ClientCustodyWriter, { scope: scopeSpec, run: (work) => work }),
+        Layer.succeed(ClientPairingOriginalStore, {
+          load: (key) => Effect.sync(() => pairingOriginals.get(pairingKeyId(key))?.value ?? null),
+          compareAndSet: (key, expectedRevision, next) =>
+            Effect.suspend(() => {
+              const id = pairingKeyId(key);
+              const existing = pairingOriginals.get(id)?.value ?? null;
+              if (
+                existing &&
+                existing.revision === next.revision &&
+                Buffer.from(existing.original).equals(next.original) &&
+                ((existing.receipt === null && next.receipt === null) ||
+                  (existing.receipt !== null &&
+                    next.receipt !== null &&
+                    Buffer.from(existing.receipt).equals(next.receipt)))
+              ) {
+                return Effect.void;
+              }
+              if ((existing?.revision ?? null) !== expectedRevision) {
+                return Effect.fail(
+                  new LocalStoreError({
+                    store: 'ClientPairingOriginalStore',
+                    reason: 'conflict',
+                  })
+                );
+              }
+              pairingOriginals.set(id, {
+                key,
+                value: {
+                  revision: next.revision,
+                  original: new Uint8Array(next.original),
+                  receipt: next.receipt ? new Uint8Array(next.receipt) : null,
+                },
+              });
+              return Effect.void;
+            }),
+          list: (binding) =>
+            Effect.sync(() => ({
+              entries: [...pairingOriginals.values()].filter(
+                (item) =>
+                  item.key.installationId === binding.installationId &&
+                  item.key.device.equals(binding.device)
+              ),
+              next: null,
+            })),
+        })
+      );
+    };
+
+    const scope1 = Effect.runSync(Scope.make());
+    const scope2 = Effect.runSync(Scope.make());
+    try {
+      // Host #1: persist MemberOriginal locally, then fail initial submit over network.
+      const host1 = await Effect.runPromise(
+        makePersonalDeviceHost().pipe(Effect.provide(makeHostLayer()), Scope.provide(scope1))
+      );
+      const firstAttempt = await Effect.runPromise(
+        Effect.result(host1.prepareMember(offer, { linkSecret }))
+      );
+      expect(Result.isFailure(firstAttempt)).toBe(true);
+      expect(submitInputs).toHaveLength(1);
+      expect(submitInputs[0]!.requestMac).toMatch(/^[0-9a-f]{64}$/);
+      await Effect.runPromise(Scope.close(scope1, Exit.void));
+
+      // Host #2 (fresh instance simulating full page reload over the same persistent stores).
+      const host2 = await Effect.runPromise(
+        makePersonalDeviceHost().pipe(Effect.provide(makeHostLayer()), Scope.provide(scope2))
+      );
+      const pendingBeforeRetry = await Effect.runPromise(host2.memberJoin(pairingOffer));
+      expect(pendingBeforeRetry).toEqual({
+        offer,
+        requestId: pairingOffer.pairingSessionId,
+        submitted: false,
+      });
+
+      // Network recovers: claimMember immediately resubmits the exact saved request without calling claim.
+      failSubmit = false;
+      const claimed = await Effect.runPromise(
+        host2.claimMember(pairingOffer, pairingOffer.pairingSessionId)
+      );
+      expect(claimed).toEqual({ state: 'pending' });
+      expect(claimCalls).toBe(0);
+      expect(submitInputs).toHaveLength(2);
+      expect(submitInputs[1]).toEqual(submitInputs[0]);
+
+      // Submission marker is now persisted: memberJoin no longer reports submitted: false.
+      const pendingAfterRetry = await Effect.runPromise(host2.memberJoin(pairingOffer));
+      expect(pendingAfterRetry).toEqual({
+        offer,
+        requestId: pairingOffer.pairingSessionId,
+      });
+    } finally {
+      await Effect.runPromise(Scope.close(scope1, Exit.void));
+      await Effect.runPromise(Scope.close(scope2, Exit.void));
+      disposeEpochKey(f.secret);
+    }
+  }, 30_000);
 });

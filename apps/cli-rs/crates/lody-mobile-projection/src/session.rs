@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -486,25 +487,16 @@ pub fn project_session_snapshot(
     let empty_doc = Value::Object(Map::new());
     let doc = input.doc.unwrap_or(&empty_doc);
 
-    let loro_history: Vec<Value> = doc
-        .get("history")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     let roost_entries =
         reconstruct_roost_entries_with_options(input.roost_turns, &input.roost_options);
     let has_roost = !input.roost_turns.is_empty() || input.roost_has_more.is_some();
 
+    let empty_links = Map::new();
     let links = doc
         .get("lodySteerLinks")
         .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    let merged_raw: Vec<Value> = merge_loro_and_roost_entries(&loro_history, &roost_entries)
-        .into_iter()
-        .map(|entry| apply_steer_link_config(entry, &links))
-        .collect();
+        .unwrap_or(&empty_links);
+    let merged_raw = history_for_projection(doc, &roost_entries);
 
     let use_roost_window = input.roost_has_more.is_some();
     let (start, computed_has_more) = if use_roost_window {
@@ -527,7 +519,7 @@ pub fn project_session_snapshot(
         .collect();
 
     let mut landed_user_ids: HashSet<String> = HashSet::new();
-    for entry in &merged_raw {
+    for entry in merged_raw.iter() {
         if entry.get("role").and_then(Value::as_str) == Some("user")
             && let Some(id) = entry.get("id").and_then(Value::as_str)
             && !id.is_empty()
@@ -568,7 +560,7 @@ pub fn project_session_snapshot(
         .filter_map(|e| e.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
         .collect();
     let mut replies: HashMap<String, Vec<Value>> = HashMap::new();
-    for entry in &summarized {
+    for entry in &mut summarized {
         if entry.get("role").and_then(Value::as_str) == Some("assistant")
             && let Some(utid) = entry.get("userTurnId").and_then(Value::as_str)
             && user_ids.contains(utid)
@@ -576,15 +568,14 @@ pub fn project_session_snapshot(
             replies
                 .entry(utid.to_string())
                 .or_default()
-                .push(entry.clone());
+                .push(entry.take());
         }
     }
     let mut ordered = Vec::with_capacity(summarized.len());
     for entry in summarized {
         let role = entry.get("role").and_then(Value::as_str).unwrap_or("");
         let is_user = role == "user";
-        let utid = entry.get("userTurnId").and_then(Value::as_str);
-        if role == "assistant" && utid.is_some_and(|u| user_ids.contains(u)) {
+        if entry.is_null() {
             continue;
         }
         let id = entry
@@ -599,7 +590,7 @@ pub fn project_session_snapshot(
     }
 
     let mut explicit_replied_user_ids: HashSet<String> = HashSet::new();
-    for entry in &merged_raw {
+    for entry in merged_raw.iter() {
         if entry.get("role").and_then(Value::as_str) == Some("assistant")
             && let Some(utid) = entry
                 .get("userTurnId")
@@ -652,7 +643,7 @@ pub fn project_session_snapshot(
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
                     let cfg = map.get("acpSessionConfig").cloned().unwrap_or(Value::Null);
-                    let linked = apply_link_to_input_config(uid.as_deref(), cfg, &links);
+                    let linked = apply_link_to_input_config(uid.as_deref(), cfg, links);
                     if !linked.is_null() {
                         map.insert("acpSessionConfig".to_string(), linked);
                     }
@@ -687,7 +678,7 @@ pub fn project_session_snapshot(
         .map(|item| summarize_queued_item(item))
         .collect();
 
-    let mut exec_input = merged_raw.clone();
+    let mut exec_input = Vec::with_capacity(active_queued.len());
     for item in &active_queued {
         if let Some(uid) = item.get("userTurnId").and_then(Value::as_str) {
             exec_input.push(json!({
@@ -698,7 +689,12 @@ pub fn project_session_snapshot(
             }));
         }
     }
-    let exec_map = execution_projection(&exec_input, input.status == "live", input.steer_receipts);
+    let exec_map = execution_projection(
+        merged_raw.iter().chain(&exec_input),
+        input.status == "live",
+        input.steer_receipts,
+        links,
+    );
 
     let mut emitted_entry_ids: HashSet<String> = ordered
         .iter()
@@ -863,19 +859,9 @@ pub fn project_session_snapshot(
                 .and_then(Value::as_i64)
         });
 
-    let live_status = parse_live_session_status(input.presence_live_status)
-        .or_else(|| {
-            parse_live_session_status(
-                session_map.and_then(|s| s.get("status").or_else(|| s.get("liveStatus"))),
-            )
-        })
-        .or_else(|| {
-            parse_live_session_status(
-                input
-                    .session_meta
-                    .and_then(|r| r.get("status").or_else(|| r.get("liveStatus"))),
-            )
-        });
+    // Durable status can outlive both the execution and its machine. It
+    // must not bring the banner back after the last heartbeat expires.
+    let live_status = parse_live_session_status(input.presence_live_status);
 
     let working = session_is_working(&merged_raw, &raw_mq);
     let background_work = compute_background_work(&merged_raw, input.status, input.synced, working);
@@ -932,19 +918,23 @@ pub fn project_session_snapshot(
     }
 }
 
-fn apply_steer_link_config(mut entry: Value, links: &Map<String, Value>) -> Value {
-    let entry_id = entry
-        .get("id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    if let Some(obj) = entry.as_object_mut() {
-        let cfg = obj.get("inputConfig").cloned().unwrap_or(Value::Null);
-        let linked = apply_link_to_input_config(entry_id.as_deref(), cfg, links);
-        if !linked.is_null() {
-            obj.insert("inputConfig".to_string(), linked);
-        }
+/// Plain Loro rows are already normalized. Keep their potentially large tool
+/// results borrowed when projecting a window or fetching a single detail page.
+pub fn history_for_projection<'a>(doc: &'a Value, roost: &[Value]) -> Cow<'a, [Value]> {
+    let rows = doc
+        .get("history")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if roost.is_empty()
+        && rows
+            .iter()
+            .all(|r| r.get("role").and_then(Value::as_str).is_some())
+    {
+        Cow::Borrowed(rows)
+    } else {
+        Cow::Owned(merge_loro_and_roost_entries(rows, roost))
     }
-    entry
 }
 
 fn apply_link_to_input_config(
@@ -953,15 +943,9 @@ fn apply_link_to_input_config(
     links: &Map<String, Value>,
 ) -> Value {
     let Some(id) = entry_id else { return input };
-    let Some(link) = links.get(id).and_then(Value::as_object) else {
+    let Some(target_id) = crate::session_items::native_steer_target(links, id) else {
         return input;
     };
-    let Some(target_id) = link.get("targetId").and_then(Value::as_str) else {
-        return input;
-    };
-    if link.get("mode").and_then(Value::as_str) != Some("native") {
-        return input;
-    }
     let mut cfg = input.as_object().cloned().unwrap_or_default();
     cfg.insert("_lodyDeliveryKind".to_string(), json!("steer"));
     cfg.insert("_lodySteerTarget".to_string(), json!(target_id));
@@ -987,7 +971,7 @@ pub fn page_start(history: &[Value], end: usize, turns: usize) -> usize {
     0
 }
 
-fn resolve_loro_window_start(
+pub fn resolve_loro_window_start(
     history: &[Value],
     requested_start: Option<u64>,
     requested_anchor_id: Option<&str>,
@@ -1114,19 +1098,32 @@ pub fn build_item_detail_with_options(
 ) -> Option<ItemDetailResult> {
     let empty_doc = Value::Object(Map::new());
     let doc = doc.unwrap_or(&empty_doc);
-    let loro_history = doc
-        .get("history")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     let roost_entries = reconstruct_roost_entries_with_options(roost_turns, roost_options);
-    let merged = merge_loro_and_roost_entries(&loro_history, &roost_entries);
+    let merged = history_for_projection(doc, &roost_entries);
 
-    let raw_item = locate_raw_item(&merged, &params.entry_id, &params.item_id)?;
+    let index = detail_entry_index(&merged, &params.entry_id)?;
+    build_item_detail_from_row(&merged[index], index, tracker, params)
+}
+
+/// Project a detail page after reading only the requested row from Loro.
+/// Keep its original position for legacy positional item IDs.
+pub fn build_item_detail_from_row(
+    entry: &Value,
+    entry_idx: usize,
+    tracker: &SessionProjectionTracker,
+    params: &ItemDetailParams,
+) -> Option<ItemDetailResult> {
+    let base_id = params
+        .entry_id
+        .split('#')
+        .next()
+        .unwrap_or(&params.entry_id);
+    let items = entry.get("items").and_then(Value::as_array)?;
+    let raw_item = locate_item(base_id, entry_idx, items, &params.item_id)?;
     let content = raw_item
         .get("content")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
 
     let start = params
@@ -1200,17 +1197,16 @@ pub fn build_item_detail_with_options(
     })
 }
 
-fn locate_raw_item<'a>(merged: &'a [Value], entry_id: &str, item_id: &str) -> Option<&'a Value> {
+/// Find the raw row using the same identity rules as the detail protocol.
+pub fn detail_entry_index(merged: &[Value], entry_id: &str) -> Option<usize> {
     let base_entry_id = entry_id.split('#').next().unwrap_or(entry_id);
-    let (entry_idx, entry) = merged.iter().enumerate().find(|(idx, e)| {
+    merged.iter().enumerate().position(|(idx, e)| {
         let raw_id = e.get("id").and_then(Value::as_str);
         raw_id == Some(entry_id)
             || raw_id == Some(base_entry_id)
             || format!("idx:{idx}") == entry_id
             || format!("idx:{idx}") == base_entry_id
-    })?;
-    let items = entry.get("items").and_then(Value::as_array)?;
-    locate_item(base_entry_id, entry_idx, items, item_id)
+    })
 }
 
 fn parse_composite_item_id(target_id: &str) -> Option<(String, String, Option<String>)> {
@@ -1485,6 +1481,15 @@ pub fn resolve_session_presence_banner<'a>(
     session_id: &str,
     now_ms: u64,
 ) -> Option<SessionLiveStatusBanner> {
+    session_presence_with_expiry(entries, session_id, now_ms).map(|(status, _)| status)
+}
+
+/// Returns the banner and the epoch millisecond at which its heartbeat expires.
+pub fn session_presence_with_expiry<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a Value>)>,
+    session_id: &str,
+    now_ms: u64,
+) -> Option<(SessionLiveStatusBanner, u64)> {
     let mut best: Option<(i64, SessionLiveStatusBanner)> = None;
     for (_key, raw_value) in entries {
         let Some(entry) = raw_value.and_then(Value::as_object) else {
@@ -1503,7 +1508,7 @@ pub fn resolve_session_presence_banner<'a>(
             continue;
         }
         let updated_i64 = updated_at as i64;
-        if (now_ms as i64) - updated_i64 > SESSION_PRESENCE_TTL_MS {
+        if (now_ms as i64).abs_diff(updated_i64) >= SESSION_PRESENCE_TTL_MS as u64 {
             continue;
         }
         let Some(banner) = parse_live_session_status(entry.get("status")) else {
@@ -1522,7 +1527,7 @@ pub fn resolve_session_presence_banner<'a>(
             best = Some((updated_i64, banner));
         }
     }
-    best.map(|(_, banner)| banner)
+    best.map(|(ts, banner)| (banner, ts.saturating_add(SESSION_PRESENCE_TTL_MS) as u64))
 }
 
 /// Parses fresh `session` presence status (`running` / `initializing` / `waiting`) from raw

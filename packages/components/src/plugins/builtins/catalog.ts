@@ -4,6 +4,7 @@ import inlineAttachments from './inline-attachments';
 import pulse from './pulse';
 import { aquaManifest } from './aqua';
 import type { ClientCatalogInstallation } from '../client-host-provider';
+import { builtinDigest } from './manifest-text';
 
 export const BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY =
   'lody:plugin-host:builtin-enablement:v1';
@@ -137,7 +138,7 @@ export function builtinClientCatalog(
       machineId,
       sourceKey: 'workspace',
       pluginId: manifest.id,
-      digest: `builtin:${manifest.id}:1`,
+      digest: builtinDigest(manifest.id),
       enabled: isBuiltinClientPluginEnabled(workspaceId, manifest.id),
       dev: { workspaceId, machineId, manifest, owner: false },
       readProject: () => ({}),
@@ -149,7 +150,7 @@ export function builtinClientCatalog(
     builtin(
       {
         id: 'instabox',
-        version: '0.1.0',
+        version: '0.1.2',
         title: 'InstaBox sandboxes',
         description:
           'Runs Sessions in an InstaBox cloud sandbox: creates the box, wakes it on demand and lets it suspend when idle.',
@@ -166,7 +167,7 @@ export function builtinClientCatalog(
             type: 'secret',
             label: 'Machine pairing token',
             description:
-              'One-time lody_pair_ token from Add machine, used the first time a sandbox boots.',
+              'Optional override. Leave empty to pair automatically with the current workspace.',
           },
           templateId: {
             type: 'string',

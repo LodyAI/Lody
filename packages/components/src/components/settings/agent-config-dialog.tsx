@@ -1,3 +1,4 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useMachineFlockRows } from '@/hooks/use-machine-flock-rows';
 import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
 import { machineAgentErrorMessage, type MachineAgentEdit } from '@/lib/machine-agent-control';
@@ -17,6 +18,10 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import type { AgentCreateLinkTarget } from '@lody/shared/session-link';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from '@/lib/toast';
+import {
+  localizeAcpConfigOptionSelectors,
+  localizeAcpSelectorOptions,
+} from '@/lib/acp-selector-i18n';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   computeTitleGenerationDefaults,
@@ -152,7 +157,9 @@ import { Field } from './form-primitives';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 import { BubInstallGuide } from './bub-install-guide';
 import { PiExtensionsField } from './pi-extensions-field';
+import { customProbeLimitation } from './use-provider-refresh';
 import { ProviderSetupRow } from './provider-setup-row';
+import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
   getAgentConfigsByMachineAtomFamily,
   getAgentMetaByIdAtomFamily,
@@ -370,7 +377,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
+    fontSize: text.bodySize,
     lineHeight: type.leading,
     color: colors.label,
   },
@@ -402,13 +409,13 @@ const styles = stylex.create({
     paddingInline: space[2],
     paddingTop: space[3],
     paddingBottom: space[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: type.leading,
     color: colors.tertiaryLabel,
   },
   railGroupItems: { display: 'flex', flexDirection: 'column', gap: '2px' },
-  railItem: { gap: '10px', fontSize: '13px' },
-  railItemNarrow: { paddingBlock: '10px', fontSize: '15px' },
+  railItem: { gap: '10px', fontSize: text.subheadlineSize },
+  railItemNarrow: { paddingBlock: '10px', fontSize: text.calloutSize },
   railItemDisabled: {
     opacity: control.disabledOpacity,
     cursor: 'not-allowed',
@@ -433,7 +440,7 @@ const styles = stylex.create({
     paddingInline: space[2],
     paddingBlock: space[6],
     textAlign: 'center',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
 
@@ -485,7 +492,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
+    fontSize: text.bodySize,
     fontWeight: 400,
     lineHeight: type.leading,
     color: colors.label,
@@ -495,7 +502,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
   },
@@ -521,7 +528,12 @@ const styles = stylex.create({
   },
   switchText: { display: 'flex', flexDirection: 'column', gap: space[1], minWidth: 0 },
   switchControl: { flexShrink: 0 },
-  switchWarning: { margin: 0, fontSize: '11px', lineHeight: 1.375, color: colors.warning },
+  switchWarning: {
+    margin: 0,
+    fontSize: text.captionSize,
+    lineHeight: 1.375,
+    color: colors.warning,
+  },
   /** A field and the one button that checks it, on one row. */
   inputWithTest: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
   /** Two glyphs in one box, cross-faded: the button changes what it says, not where. */
@@ -544,21 +556,21 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1.5],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.success,
   },
   configPath: { overflowWrap: 'anywhere' },
-  hint: { margin: 0, fontSize: '11px', lineHeight: 1.375, color: colors.secondaryLabel },
-  note: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
+  hint: { margin: 0, fontSize: text.captionSize, lineHeight: 1.375, color: colors.secondaryLabel },
+  note: { margin: 0, fontSize: text.footnoteSize, lineHeight: 1.375, color: colors.secondaryLabel },
   /** A status inside the form: the region rung's fill, copy at the caption step. */
-  status: { display: 'flex', flexDirection: 'column', gap: space[2], fontSize: '12px' },
+  status: { display: 'flex', flexDirection: 'column', gap: space[2], fontSize: text.footnoteSize },
   runtimeRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     flexWrap: 'wrap',
     gap: space[2],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     overflowWrap: 'anywhere',
   },
   statusText: { margin: 0, lineHeight: 1.375, color: colors.secondaryLabel },
@@ -581,7 +593,7 @@ const styles = stylex.create({
     borderRadius: radius.medium,
     cornerShape: corner.shape,
     backgroundColor: `color-mix(in oklab, transparent, ${colors.warning} 10%)`,
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.375,
     color: colors.label,
   },
@@ -612,7 +624,7 @@ const styles = stylex.create({
     borderRadius: radius.mini,
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 400,
     lineHeight: 1.375,
     color: { default: colors.secondaryLabel, ':hover': colors.label },
@@ -637,7 +649,7 @@ const styles = stylex.create({
     gap: space[1],
     minWidth: 0,
     marginInlineEnd: 'auto',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
 
@@ -648,7 +660,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     whiteSpace: 'nowrap',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
   probeReady: { display: 'inline-flex', flexShrink: 0, alignItems: 'center', gap: space[2] },
@@ -659,8 +671,8 @@ const styles = stylex.create({
   radioRow: { display: 'flex', alignItems: 'flex-start', gap: space[2], cursor: 'pointer' },
   radioBox: { display: 'flex', flexShrink: 0, paddingTop: '1px' },
   radioText: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
-  radioLabel: { fontSize: '13px', lineHeight: 1.375, color: colors.label },
-  radioHint: { fontSize: '11px', lineHeight: 1.375, color: colors.secondaryLabel },
+  radioLabel: { fontSize: text.subheadlineSize, lineHeight: 1.375, color: colors.label },
+  radioHint: { fontSize: text.captionSize, lineHeight: 1.375, color: colors.secondaryLabel },
   link: {
     color: colors.accent,
     textDecoration: { default: 'none', ':hover': 'underline' },
@@ -684,7 +696,7 @@ const styles = stylex.create({
     backgroundColor: REGION,
     borderRadius: radius.medium,
     cornerShape: corner.shape,
-    fontSize: '11px',
+    fontSize: text.captionSize,
   },
   envRow: {
     display: 'flex',
@@ -750,7 +762,7 @@ const styles = stylex.create({
     borderStyle: 'none',
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
     lineHeight: type.leading,
     textAlign: 'start',
@@ -766,7 +778,7 @@ const styles = stylex.create({
   },
   sectionCount: {
     marginInlineStart: 'auto',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontWeight: 400,
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
@@ -788,7 +800,7 @@ const styles = stylex.create({
   sectionHint: {
     margin: 0,
     paddingBlock: space[1],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
 
@@ -1327,9 +1339,26 @@ export type AgentConfigSubmitPayload = {
 };
 
 export type AgentConfigDialogMode =
-  | { kind: 'create'; initialForm?: Partial<AgentConfigFormData> }
+  | { kind: 'create'; initialForm?: Partial<AgentConfigFormData>; draft?: AgentConfigDraft }
   /** `edit` comes with a `config` read from its machine, whose `env` lacks the stored secrets. */
-  | { kind: 'edit'; config: AgentConfigMeta; edit?: MachineAgentEdit };
+  | { kind: 'edit'; config: AgentConfigMeta; edit?: MachineAgentEdit; draft?: AgentConfigDraft };
+
+type PermissionDefaultChoice = { source: PermissionDefaultSource; value: string | null };
+
+/** The form as the user left it, to reopen after a save that failed. */
+export type AgentConfigDraft = {
+  configId: AgentConfigId;
+  profileId: string;
+  formData: AgentConfigFormData;
+  keepEnv: readonly string[];
+  revision: number | null;
+  accountMode: BuiltinAccountModeSelection | null;
+  permissionDefaultChoice?: PermissionDefaultChoice;
+  editingStoredDeepSeekEndpoint: boolean;
+  piExtensionsEdited: boolean;
+  testedCustomKey: string | null;
+  error?: string;
+};
 
 type RefreshArgs = {
   machineId: MachineId;
@@ -1350,6 +1379,11 @@ export type AgentConfigDialogProps = BinaryActions & {
   existingConfigs?: readonly AgentConfigMeta[];
   /** Resolves to the new revision when the machine owns its Agents. */
   onSubmit: (payload: AgentConfigSubmitPayload) => Promise<number | undefined | void>;
+  /**
+   * Saving closes the dialog at once. A failure offers the form again through this,
+   * opened with `mode`; it returns `false` when another form is on screen.
+   */
+  onReopen?: (mode: AgentConfigDialogMode) => boolean;
   onRefreshCapabilities: (args: RefreshArgs) => Promise<MachineAcpCapabilitiesRefreshResponse>;
   onScanPiExtensions?: (args: {
     machineId: MachineId;
@@ -1727,6 +1761,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     machine,
     existingConfigs,
     onSubmit,
+    onReopen,
     onRefreshCapabilities,
     onScanPiExtensions,
     onCheckBinaryStatus,
@@ -1750,7 +1785,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     platform?.capabilities.has('cloudAccount') && isCloudWakingForConfig && open
   );
   const [accountsRefreshVersion, setAccountsRefreshVersion] = useState(0);
-  const draftConfigIdRef = useRef<AgentConfigId | null>(null);
+  const draftConfigIdRef = useRef<AgentConfigId | null>(mode.draft?.configId ?? null);
   const agentConfigId =
     mode.kind === 'edit'
       ? mode.config.id
@@ -1778,6 +1813,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const waitingForBuiltinSetup = testingBuiltinSetup && !publishedSetupConfig;
 
   const initialForm = useMemo<AgentConfigFormData>(() => {
+    if (mode.draft) return mode.draft.formData;
     if (mode.kind === 'edit') {
       return hydrateDeepSeekEndpointForm({
         name: mode.config.name,
@@ -1801,15 +1837,19 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const [formData, setFormData] = useState<AgentConfigFormData>(initialForm);
   const initialKeepEnv = useMemo(
     () =>
-      (mode.kind === 'edit' ? (mode.edit?.keepEnv ?? []) : []).filter(
+      (mode.draft?.keepEnv ?? (mode.kind === 'edit' ? (mode.edit?.keepEnv ?? []) : [])).filter(
         (name) => name !== LEGACY_DSH_MODELS_ENV
       ),
     [mode]
   );
   const [keepEnv, setKeepEnv] = useState<readonly string[]>(initialKeepEnv);
-  const initialRevision = mode.kind === 'edit' ? (mode.edit?.revision ?? null) : null;
+  const initialRevision = mode.draft
+    ? mode.draft.revision
+    : mode.kind === 'edit'
+      ? (mode.edit?.revision ?? null)
+      : null;
   const revisionRef = useRef<number | null>(initialRevision);
-  const draftProfileIdRef = useRef(uuidv4());
+  const draftProfileIdRef = useRef(mode.draft?.profileId ?? uuidv4());
   const [explicitAccountMode, setExplicitAccountMode] =
     useState<BuiltinAccountModeSelection | null>(null);
   const supportsCodexProfiles = machineSupportsProtocolCapability(machine, 'codexAuthProfiles');
@@ -1878,7 +1918,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     hasIsolatedAccount,
     formData.runtimeOverrides
   );
-  const [submitting, setSubmitting] = useState(false);
   const [saveError, setSaveError] = useState<{ detail?: string } | null>(null);
   const [probing, setProbing] = useState(false);
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
@@ -1915,30 +1954,47 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
 
   const [editingStoredDeepSeekEndpoint, setEditingStoredDeepSeekEndpoint] = useState(false);
 
+  // Undefined until the person changes the default permission here, so an
+  // untouched dialog never rewrites session defaults saved elsewhere.
+  const [permissionDefaultChoice, setPermissionDefaultChoice] = useState<
+    PermissionDefaultChoice | undefined
+  >(undefined);
+  // A save can outlive the form it came from; only that form takes its result.
+  const formSessionRef = useRef(0);
+
   useEffect(() => {
     if (open) {
+      formSessionRef.current += 1;
+      const { draft } = mode;
+      if (draft) {
+        draftConfigIdRef.current = draft.configId;
+        draftProfileIdRef.current = draft.profileId;
+      }
       setTestingBuiltinSetup(false);
-      setSaveError(null);
+      setSaveError(draft ? { detail: draft.error } : null);
       setFormData(initialForm);
       setKeepEnv(initialKeepEnv);
-      setEditingStoredDeepSeekEndpoint(false);
+      setEditingStoredDeepSeekEndpoint(draft?.editingStoredDeepSeekEndpoint ?? false);
+      setPermissionDefaultChoice(draft?.permissionDefaultChoice);
       revisionRef.current = initialRevision;
-      setExplicitAccountMode(null);
+      setExplicitAccountMode(draft?.accountMode ?? null);
       setManuallyTested(false);
       setAuthRequired(false);
       setProbeError(null);
       setProbeTick(0);
-      setPiExtensionsEdited(false);
+      setPiExtensionsEdited(draft?.piExtensionsEdited ?? false);
       setBuiltinVerificationRevision((revision) => revision + 1);
       setVerifiedBuiltinContext(null);
       setPendingSubmitBuiltinContext(null);
       setQuery('');
-      setMobileView(mode.kind === 'edit' ? 'form' : 'picker');
-      titleDefaultsAppliedRef.current = false;
+      setMobileView(mode.kind === 'edit' || draft ? 'form' : 'picker');
+      titleDefaultsAppliedRef.current = draft !== undefined;
       // For an existing custom config whose cached capabilities still match the
       // saved command, pre-seed the tested key so a minor edit (e.g. the name)
       // doesn't force a re-test. Any other case starts un-tested.
-      setTestedCustomKey(resolveInitialTestedCustomKey(mode, machineRef.current));
+      setTestedCustomKey(
+        draft ? draft.testedCustomKey : resolveInitialTestedCustomKey(mode, machineRef.current)
+      );
     }
   }, [open, initialForm, initialKeepEnv, initialRevision, mode, machine.id]);
 
@@ -2122,11 +2178,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const deepSeekCustomBaseUrlConfiguredRef = useRef(
     isDeepSeekBuiltinForm(initialForm) && getDeepSeekEndpointMode(initialForm) === 'custom'
   );
-  // Undefined until the person changes the default permission here, so an
-  // untouched dialog never rewrites session defaults saved elsewhere.
-  const [permissionDefaultChoice, setPermissionDefaultChoice] = useState<
-    { source: PermissionDefaultSource; value: string | null } | undefined
-  >(undefined);
   const buildSubmitPayload = useCallback((): AgentConfigSubmitPayload => {
     let env = { ...formData.env };
     if (activePreset) {
@@ -2191,10 +2242,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   ]);
   const persistConfigBeforeMachineLaunch = useCallback(async (): Promise<void> => {
     const payload = buildSubmitPayload();
+    const formSession = formSessionRef.current;
     const payloadKey = JSON.stringify({ ...payload, edit: payload.edit.keepEnv });
     if (lastPersistedPayloadKeyRef.current === payloadKey) return;
-    revisionRef.current = (await onSubmit(payload)) ?? revisionRef.current;
-    lastPersistedPayloadKeyRef.current = payloadKey;
+    const revision = await onSubmit(payload);
+    if (formSession === formSessionRef.current) {
+      revisionRef.current = revision ?? revisionRef.current;
+      lastPersistedPayloadKeyRef.current = payloadKey;
+    }
     if (isDeepSeekBuiltinForm(formData)) {
       const submittedBaseUrl = payload.env[DEEPSEEK_HARNESS_BASE_URL_ENV];
       const configured =
@@ -2237,6 +2292,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // a manual probe, unless a live runtime check just proved the managed binary
   // is missing or incompatible. An available update does not invalidate a usable runtime.
   const customReady = !!parsedCustomAcp && testedCustomKey === customAcpKey;
+  const probeLimitation = customProbeLimitation(formData.cliType, probeError, t);
   const rawCapabilitiesReady = isCustom
     ? customReady
     : manuallyTested ||
@@ -2271,15 +2327,17 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       : null;
   const titleSelectors = useMemo<AcpConfigOptionSelector[]>(() => {
     if (!capabilitiesReady || acpProvidesSessionTitle) return [];
-    return buildAllConfigOptionSelectors({
+    const target = {
       configId: agentConfigId,
       cliType: formData.cliType,
       agentType: formData.agentType,
       selectedModelId: selectedTitleModelId,
       runtimeOverrides: formData.runtimeOverrides,
       machine,
-    });
+    };
+    return localizeAcpConfigOptionSelectors(buildAllConfigOptionSelectors(target), t, target);
   }, [
+    t,
     machine,
     agentConfigId,
     formData.cliType,
@@ -2292,13 +2350,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
 
   const permissionDefaultField = useMemo(() => {
     if (!capabilitiesReady || mode.kind !== 'edit') return null;
-    const selectorOptions = buildAcpSelectorOptions({
+    const target = {
       configId: agentConfigId,
       cliType: formData.cliType,
       agentType: formData.agentType,
       runtimeOverrides: formData.runtimeOverrides,
       machine,
-    });
+    };
+    const selectorOptions = localizeAcpSelectorOptions(buildAcpSelectorOptions(target), t, target);
     const face = resolvePermissionModeFace({
       modeOptions: selectorOptions.modeOptions,
       selectedModeId: null,
@@ -2533,6 +2592,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     });
   }, [isPreset, titleSelectors, formData.titleGeneration?.configOptionValues]);
 
+  const localMachineId = useAtomValue(localMachineIdAtom);
   const envTextareaRef = useRef<EnvVarsTextareaHandle>(null);
   const additionalEnv = isDeepSeekBuiltin ? omitDeepSeekProtectedEnv(formData.env) : formData.env;
   const isDialogManagedDeepSeekKey = (name: string) =>
@@ -2836,22 +2896,60 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     return null;
   })();
 
-  const persistConfig = useCallback(async () => {
-    try {
-      setSubmitting(true);
-      setSaveError(null);
-      await persistConfigBeforeMachineLaunch();
-      onOpenChange(false);
-    } catch (error) {
-      console.error('Failed to save agent config:', error);
-      setSaveError({ detail: machineAgentErrorMessage(error, t) });
-    } finally {
-      setSubmitting(false);
-    }
-  }, [onOpenChange, persistConfigBeforeMachineLaunch, t]);
+  const persistConfig = useCallback(() => {
+    const failureTitle =
+      mode.kind === 'create'
+        ? t('agents.createConfigError', 'Failed to create configuration')
+        : t('agents.updateConfigError', 'Failed to update configuration');
+    const draft: AgentConfigDraft = {
+      configId: agentConfigId,
+      profileId: draftProfileIdRef.current,
+      formData,
+      keepEnv,
+      revision: revisionRef.current,
+      accountMode: explicitAccountMode,
+      permissionDefaultChoice,
+      editingStoredDeepSeekEndpoint,
+      piExtensionsEdited,
+      testedCustomKey,
+    };
+    onOpenChange(false);
+    void runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await persistConfigBeforeMachineLaunch();
+        } catch (error) {
+          console.error('Failed to save agent config:', error);
+          throw new Error(machineAgentErrorMessage(error, t) ?? t('common.tryAgain'));
+        }
+      },
+      {
+        pendingTitle: t('common.saving'),
+        failureTitle,
+        ...(onReopen
+          ? { reopen: (error: string) => onReopen({ ...mode, draft: { ...draft, error } }) }
+          : {}),
+      }
+    );
+  }, [
+    agentConfigId,
+    editingStoredDeepSeekEndpoint,
+    explicitAccountMode,
+    formData,
+    keepEnv,
+    mode,
+    onOpenChange,
+    onReopen,
+    permissionDefaultChoice,
+    persistConfigBeforeMachineLaunch,
+    piExtensionsEdited,
+    t,
+    testedCustomKey,
+  ]);
 
-  const submit = async () => {
-    if (disableReason || accountMode.unsupportedProfile || submitting || waitingForBuiltinSetup) {
+  const submit = () => {
+    if (disableReason || accountMode.unsupportedProfile || waitingForBuiltinSetup) {
       return;
     }
     if (requiresBuiltinVerification && !backgroundBuiltinSetup && !builtinVerified) {
@@ -2863,19 +2961,19 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       setProbeTick((tick) => tick + 1);
       return;
     }
-    await persistConfig();
+    persistConfig();
   };
 
   useEffect(() => {
     if (!requiresBuiltinVerification || backgroundBuiltinSetup) return;
     if (pendingSubmitBuiltinContext !== builtinVerificationContext) return;
-    if (!builtinVerified || probing || authRequired || submitting) return;
+    if (!builtinVerified || probing || authRequired) return;
     if (disableReason) {
       setPendingSubmitBuiltinContext(null);
       return;
     }
     setPendingSubmitBuiltinContext(null);
-    void persistConfig();
+    persistConfig();
   }, [
     authRequired,
     backgroundBuiltinSetup,
@@ -2886,7 +2984,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     persistConfig,
     probing,
     requiresBuiltinVerification,
-    submitting,
   ]);
 
   const selectedOption = useMemo<AgentTypeOption | undefined>(() => {
@@ -3074,7 +3171,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         </div>
         {(!waitingForBuiltinSetup || !isNarrowLayout) && (
           <div {...stylex.props(styles.headerActions)}>
-            {!waitingForBuiltinSetup && (
+            {!waitingForBuiltinSetup && !probeLimitation && (
               <ProbeStatus
                 isPreset={isPreset}
                 probing={probing}
@@ -3084,11 +3181,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 probeError={probeError}
                 ready={capabilitiesReady && !builtinNeedsCredentialCheck && !authRequired}
                 showIdleAction={!isCustom}
-                disabled={isQueuedBuiltin && (!!disableReason || submitting)}
+                disabled={isQueuedBuiltin && !!disableReason}
                 onRetry={() => {
                   setProbeError(null);
                   if (isQueuedBuiltin && backgroundBuiltinSetup) {
-                    if (disableReason || submitting) return;
+                    if (disableReason) return;
                     setTestingBuiltinSetup(true);
                     void persistConfigBeforeMachineLaunch().catch((error) => {
                       setTestingBuiltinSetup(false);
@@ -3601,7 +3698,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           {probeError && !isPreset && (
             <div {...stylex.props(styles.warning)}>
               <AlertTriangle aria-hidden="true" {...stylex.props(styles.warningMark)} />
-              <div {...stylex.props(styles.warningBody)}>{probeError}</div>
+              <div {...stylex.props(styles.warningBody)}>{probeLimitation ?? probeError}</div>
             </div>
           )}
           {probeError && isBubBuiltin && <BubInstallGuide />}
@@ -3688,6 +3785,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                     setVerifiedBuiltinContext(builtinVerificationContext);
                   }
                 }}
+                onAuthenticatedWithoutCapabilities={() => {
+                  setAccountsRefreshVersion((version) => version + 1);
+                }}
               />
             </Field>
           ) : null}
@@ -3701,7 +3801,8 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 machineId={machine.id}
                 configId={agentConfigId}
                 supported={
-                  machineSupportsProtocolCapability(machine, 'sorbetCredentials', 1) ||
+                  (machine.id === localMachineId &&
+                    machineSupportsProtocolCapability(machine, 'sorbetCredentials', 1)) ||
                   machineSupportsProtocolCapability(machine, 'sorbetCredentialsRemote', 1) ||
                   machineSupportsProtocolCapability(
                     machine,
@@ -3731,6 +3832,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
               lower half of the form as one object rather than three captions. */}
           <div {...stylex.props(styles.sectionGroup)}>
             {!isPreset &&
+              !probeLimitation &&
               !acpProvidesSessionTitle &&
               (capabilitiesReady ? titleSelectors.length > 0 : true) && (
                 <Section
@@ -3949,12 +4051,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
               {t('settings.agent.dialog.registryNote', 'Experimental — uses ACP Providers.')}
             </span>
           )}
-          <Button
-            variant="secondary"
-            size="small"
-            onClick={() => onOpenChange(false)}
-            disabled={submitting}
-          >
+          <Button variant="secondary" size="small" onClick={() => onOpenChange(false)}>
             {t('common.cancel', 'Cancel')}
           </Button>
           <Tooltip.Root>
@@ -3963,7 +4060,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 <span {...stylex.props(styles.footerAction)}>
                   <Button
                     size="small"
-                    onClick={() => void submit()}
+                    onClick={submit}
                     disabled={
                       accountMode.unsupportedProfile ||
                       (codexAuth !== undefined &&
@@ -3971,13 +4068,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                       (accountProfile !== undefined &&
                         !AgentAccountProfileSchema.safeParse(accountProfile).success) ||
                       !!disableReason ||
-                      submitting ||
                       waitingForBuiltinSetup ||
                       (builtinVerificationPending && !probeError)
                     }
                   >
-                    {(submitting ||
-                      (builtinVerificationPending && !authRequired && !probeError)) && (
+                    {builtinVerificationPending && !authRequired && !probeError && (
                       <Spinner size="small" />
                     )}
                     {mode.kind === 'edit' || publishedSetupConfig

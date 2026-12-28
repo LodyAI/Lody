@@ -9,7 +9,7 @@ Parent package and repository instructions apply. Edit `AGENTS.md` only.
   `onResult` observes each adopted result after its attempt scope drains; observer
   failure cannot undo committed work. Partial epoch keys remain explicitly marked.
   Rationale and ownership are in the
-  [recovery integration note](../../../.agents/notes/proposed/feature/2026-10-30-e2ee-recovery-vault-desktop.md#restore-scheduling).
+  [recovery integration note](../../../.agents/notes/implemented/feature/2026-10-30-e2ee-recovery-vault-desktop.md#restore-scheduling).
 
 Restores report partial epoch-key recovery separately from admission and content
 readiness, and retain the retryable journal until the current epoch key is installed.
@@ -39,3 +39,7 @@ stored verified ledger; a revoked one is `revoked`, and an unreadable ledger is 
 Hosts read that ledger locally, so the plan adds no network round trip. Setup and restore
 retry their own `Conflict` a bounded number of times (`retryDisplacedOriginal`); core keeps
 one submission per call.
+
+The requester may mark its own discovery announcement approved only when the host
+reports the opened workspace joined under the exact retained request lookup ID.
+Discovery writes never gate key reception.

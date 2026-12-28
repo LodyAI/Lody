@@ -1,0 +1,74 @@
+---
+title: Prompt Shortcuts
+description: Create reusable workspace Prompt Shortcuts with custom /commands, optional Project/Machine/Agent scoping, and embedded @file, @role, $skill, and #issue references — synced across desktop, web, iOS, and Android.
+---
+
+# Prompt Shortcuts
+
+**Prompt Shortcuts** are reusable prompt templates saved to your workspace and triggered straight from the composer with `/`. Write a repeatable instruction once — complete with embedded `@file`, `@role`, `$skill`, and `#issue` / `#pr` references — and expand it into any matching conversation on desktop, web, iOS, or Android.
+
+## Prompt Shortcuts vs. Agent Roles vs. Skills
+
+| Capability | Best for | How you invoke it |
+| --- | --- | --- |
+| **Prompt Shortcuts** | Reusable workspace prompt templates triggered on demand, with optional Project / Machine / Agent scope and embedded mentions | Type `/<command>` (or `、<command>` / `/prompts`) in the composer — expands editable prompt text and mention chips into your draft |
+| **[Agent Roles](/docs/agent-roles)** | Reusable machine + AI Provider + model + permission + instruction presets (and multi-agent delegation targets) | Pick in a new chat, `/role:<name>`, or `@role` |
+| **[Skills](/docs/skills)** | Repository or machine-global `SKILL.md` playbooks maintained in Git or installed via CLI | Type `$skill` or `@` → **Skills** |
+
+## Create & manage Prompt Shortcuts
+
+Open **Settings → Prompts** (available on desktop, web, iOS, and Android) and click **New Prompt**:
+
+<SettingsSpotlightPreview locale="en" target="prompts" />
+
+| Field | Rules & behavior |
+| --- | --- |
+| **Name** | Display name shown in Settings and search (up to 60 characters). |
+| **Slash command (`/slug`)** | Lowercase letters, numbers, and dashes starting with a letter or number (up to 40 characters). While creating a new Prompt, the command auto-generates from the name until you edit it manually; renaming an existing Prompt never silently changes its `/slug`. |
+| **Description** *(optional)* | Short hint shown next to the command in the `/` menu (up to 240 characters) so you and your teammates know when to pick it. |
+| **Applies to (Scope)** | Three optional axes in fixed **Project → Machine → Agent** order. Leave all three on **Any** to use the Prompt anywhere in the workspace, or narrow any axis to a specific GitHub repository / local project, machine, or AI Provider. |
+| **Prompt** | Template body (up to 256 KiB and up to 50 embedded mentions). Supports live `@` mentions for files, directories, and Agent Roles, `$` for Skills, and `#` for GitHub Issues / PRs. |
+
+<Callout type="info" title="How scope unlocks embedded mentions">
+Setting **Applies to** does two things at once: it scopes where the `/command` appears in chat, and it unlocks the matching `@`, `$`, and `#` completions inside the Prompt editor:
+
+- **`@role`** works in any scope.
+- **`@file` / directories** require a matching **Project** scope.
+- **`#issue` / `#pr`** require a matching **GitHub repository** scope.
+- **`$skill`** requires a matching **Agent** scope (plus **Project** for project skills, or **Machine** for machine-global skills).
+
+If you later clear or change a scope axis that an embedded mention depends on, the editor highlights the exact mismatched mention and blocks saving until you restore the scope or remove that mention.
+</Callout>
+
+## Invoke in the composer
+
+1. Type **`/`** (or Chinese **`、`**) in the composer and search by `/slug`, name, or description — or jump straight to **`/prompts`**.
+2. Select a Prompt Shortcut to expand its full body and embedded mention chips directly into your draft.
+3. Review, add extra context if needed, and press **Enter** to send.
+
+- **Context-aware filtering:** The `/` menu shows only Prompt Shortcuts compatible with the current session's project, machine, and agent. If you type an exact `/slug` that cannot run in the current session, Lody surfaces the reason (for example, *Requires a different project* or *Required machine is offline*).
+- **Settings always shows everything:** Unlike the composer `/` menu, **Settings → Prompts** lists every workspace Prompt Shortcut — even when its target machine is offline — so you can always inspect or fix it.
+- **Instant background prefetch:** Lody prefetches visible Prompt Shortcut bodies into your local workspace store in the background so expanding a command does not wait on a round-trip download.
+
+## Workspace sharing & permissions
+
+- **Shared across your workspace:** Every Prompt Shortcut is saved to the workspace and automatically visible to all workspace members on desktop, web, iOS, and Android.
+- **Author-only editing:** Any member can open, read, and invoke a teammate's Prompt Shortcut, while only the original author can edit or delete it (other members see a read-only view).
+- **Safe deletion:** Deleting a Prompt Shortcut removes it from future `/` lookups without altering drafts or sent messages where it was already expanded.
+
+## Next
+
+<Cards>
+  <Card href="/docs/slash-commands" title="Slash Command Hub (/)">
+    Combine Prompt Shortcuts with mid-sentence /model, /role, conversation actions, and ACP commands.
+  </Card>
+  <Card href="/docs/mention" title="Mentions (@ & $)">
+    Learn all 6 inline mention types you can embed inside Prompt Shortcuts and chat prompts.
+  </Card>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Save full machine + provider + model + permission presets alongside reusable prompt templates.
+  </Card>
+  <Card href="/docs/skills" title="Skills">
+    Maintain version-controlled SKILL.md playbooks in your repository or machine-global folders.
+  </Card>
+</Cards>

@@ -26,6 +26,7 @@ Loro 或 Roost 历史，并在自己的会话中引用，不能发消息、执�
 | 从工作区包导入后，导入到的那个工作区的所有成员 | 只读（机器在来源工作区，不可编辑） |
 | 无                                             | 隐藏                               |
 
+已验证的共享 Cloud Machine 会开放它的全部本地项目，其会话不需要单独共享项目。
 授权仅在授权机器等于当前 Meta 机器时有效。只有直接、同机器的包含子 Tab 和 Side Chat
 继承根会话授权：缺省 `childSessionPlacement` 表示 Tab，`side-panel` 表示 Side Chat。
 未知 placement、嵌套父会话或只有 opened-by 来源的会话不继承。团队和个人授权可并存，
@@ -38,7 +39,7 @@ Loro 或 Roost 历史，并在自己的会话中引用，不能发消息、执�
 只有当前机器所有者可修改，添加的接收者须为当前工作区成员；Convex 订阅推送变化。
 公开代码只含 DTO 与能力开关后的平台调用，后端由私有 #4253 实现。
 
-加密工作区机器所有者签名的 v3 策略使用
+加密工作区机器所有者签名的 v4 策略使用
 `sessions: [{sessionId, audience: 'team' | {userId}, level: 'read'}]`，独立于机器／项目开关。
 身份有长度界限、条目规范排序，重复的会话／受众对被拒。只允许 read，以后的 write 须另行
 评审。格式 current-only，无旧格式读取、迁移或重建脚本。E2EE 尚无生产数据，旧客户端
@@ -62,7 +63,7 @@ Roost 会话历史直接通过工作区 Loro Streams 同步（普通工作区走
 
 其余 `session-read` feature RPC 方法（`session/live-status`、Code Collab diff）继续使用精确
 会话准入：普通请求转交短期、限定用途凭证，接收机器在线核对当前成员及实际目标元数据（CLI
-凭证同时绑定凭证所属账号、声明的请求者和源机器）；加密请求使用已验证设备身份和 v3 策略，
+凭证同时绑定凭证所属账号、声明的请求者和源机器）；加密请求使用已验证设备身份和 v4 策略，
 并在整个响应期间保留账本代次与策略可撤销许可。包含子会话解析到同一根。读取准入不开放写、
 执行、文件、终端或其他会话。Loro 沿用文档阅读器。
 
@@ -99,9 +100,8 @@ Roost 会话历史直接通过工作区 Loro Streams 同步（普通工作区走
 实现归属：[平台端口](../packages/platform/src/session-access.ts)、
 [策略](../packages/e2ee-core/src/internal/machine-sharing.ts)、
 [可见性](../packages/components/src/lib/session-visibility.ts)、
-[决策 note](../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.zh.md)。
+[决策 note](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.zh.md)。
 
-上线顺序：后端 #4253 合入（自动部署 staging）→ 双账号实测 → 合入 #2487 → owner 部署生产。
 本地组合不请求产品云。自动化测试不代表已部署、双账号或原生设备验收；Spec 保持 draft。
 
 历史后端范围：普通和加密工作区均通过工作区 Loro Streams 同步 Roost 历史（明文走

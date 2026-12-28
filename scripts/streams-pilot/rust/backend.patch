@@ -1,0 +1,114 @@
+--- a/crates/backend/Cargo.toml
++++ b/crates/backend/Cargo.toml
+@@ -10,6 +10,7 @@
+ dev-custody = ["lody-core/dev-custody"]
+ 
+ [dependencies]
++loro-streams-client = { git = "https://github.com/loro-dev/loro-streams", rev = "7301b3a9262e807e24f2565c1868c7874f3d1d1a", default-features = false, features = ["rustls", "ws"] }
+ aes-gcm.workspace = true
+ async-trait.workspace = true
+ base64.workspace = true
+--- a/crates/backend/src/lib.rs
++++ b/crates/backend/src/lib.rs
+@@ -20,6 +20,7 @@
+ mod fake_rooms;
+ mod github_catalog;
+ pub mod identity_restore;
++mod streams_pilot;
+ pub mod loro_streams;
+ mod notifications;
+ pub mod roost_watchers;
+--- a/crates/backend/src/loro_streams.rs
++++ b/crates/backend/src/loro_streams.rs
+@@ -1,4 +1,5 @@
+-use crate::convex_client::build_async_http_client;
++use crate::convex_client::build_async_http_client_with_redirect;
++use crate::streams_pilot::SendStream;
+ use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
+ use base64::Engine as _;
+ use base64::engine::general_purpose::STANDARD;
+@@ -231,8 +232,9 @@
+ 
+ impl StreamsHttpClient {
+     pub fn new(network: &BackendNetworkPolicy) -> PortResult<Self> {
+-        let short_http = build_async_http_client(network, Some(Duration::from_secs(20)))?;
+-        let sse_http = build_async_http_client(network, None)?;
++        let short_http =
++            build_async_http_client_with_redirect(network, Some(Duration::from_secs(20)), false)?;
++        let sse_http = build_async_http_client_with_redirect(network, None, false)?;
+         let connect_ms = network
+             .connect_timeout_ms
+             .unwrap_or(10_000)
+@@ -267,7 +269,7 @@
+             .bearer_auth(token)
+             .header(reqwest::header::CONTENT_TYPE, BINARY_CONTENT_TYPE)
+             .body(bytes)
+-            .send()
++            .send_stream()
+             .await
+             .map_err(|e| classify_transport_error("ephemeral POST failed", e))?;
+         if resp.status().is_success() {
+@@ -353,7 +355,7 @@
+         let mut resp = tokio::select! {
+             biased;
+             _ = cancel.cancelled() => return Ok(SseOutcome::Closed),
+-            res = req.send() => res.map_err(|e| classify_transport_error("sse connect failed", e))?,
++            res = req.send_stream() => res.map_err(|e| classify_transport_error("sse connect failed", e))?,
+             _ = tokio::time::sleep(self.sse_header_timeout) => {
+                 lody_telemetry::tracing::warn!(
+                     elapsed_ms = self.sse_header_timeout.as_millis() as u64,
+--- a/crates/backend/src/e2ee_streams_rpc.rs
++++ b/crates/backend/src/e2ee_streams_rpc.rs
+@@ -8,6 +8,7 @@
+ 
+ #![forbid(unsafe_code)]
+ 
++use crate::streams_pilot::SendStream;
+ use crate::cloud_link::{E2eeWorkspaceAccessProvider, StreamBackoff, WorkspaceStreamMode};
+ use crate::convex_client::LoroStreamsAuthToken;
+ use crate::loro_streams::{
+@@ -620,7 +621,7 @@
+             .short_http_client()
+             .head(req_url)
+             .bearer_auth(token)
+-            .send()
++            .send_stream()
+             .await
+             .map_err(|e| classify_transport_error("e2ee-rpc tail check HEAD", e))?;
+         let status = resp.status();
+@@ -665,7 +666,7 @@
+             .bearer_auth(token)
+             .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+             .header("Stream-TTL", E2EE_RPC_STREAM_TTL_SECS.to_string())
+-            .send()
++            .send_stream()
+             .await
+             .map_err(|e| classify_transport_error("e2ee-rpc ensure JSON stream PUT", e))?;
+ 
+@@ -680,7 +681,7 @@
+                 .short_http_client()
+                 .head(stream_url)
+                 .bearer_auth(token)
+-                .send()
++                .send_stream()
+                 .await
+                 .map_err(|e| classify_transport_error("e2ee-rpc ensure JSON stream HEAD", e))?;
+             if head.status().is_success() {
+@@ -766,7 +767,7 @@
+                 .bearer_auth(&tok.token)
+                 .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+                 .body(body.clone())
+-                .send()
++                .send_stream()
+                 .await
+                 .map_err(|e| classify_transport_error("e2ee-rpc POST envelope", e))?;
+             let status = resp.status();
+@@ -962,7 +963,7 @@
+                 .get(&live_url)
+                 .bearer_auth(&tok.token)
+                 .header(reqwest::header::ACCEPT, JSON_CONTENT_TYPE)
+-                .send()
++                .send_stream()
+                 .await
+                 .map_err(|e| classify_transport_error("e2ee-rpc long-poll GET", e))?;
+             let status = resp.status();

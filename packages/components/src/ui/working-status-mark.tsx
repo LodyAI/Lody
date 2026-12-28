@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react';
 
 import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
 import { themeSpace } from '../style/theme-scale.stylex';
 
 import { WorkingGrid } from './working-grid';
 import { WorkingGridCollapse } from './working-grid-collapse';
 
 const styles = stylex.create({
+  staticMark: { display: 'block', flexShrink: 0, color: colors.accent },
   unread: {
     height: themeSpace[2],
     width: themeSpace[2],
@@ -15,6 +17,24 @@ const styles = stylex.create({
     backgroundColor: 'currentColor',
   },
 });
+
+// Daily Notes and the sub-conversation panel use the same motionless progress ring.
+export function StaticWorkingMark({ label }: { label?: string }) {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 12 12"
+      role={label ? 'img' : undefined}
+      aria-label={label}
+      aria-hidden={label ? undefined : true}
+      {...stylex.props(styles.staticMark)}
+    >
+      <circle cx="6" cy="6" r="5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M6 2.5 A3.5 3.5 0 0 1 6 9.5 Z" fill="currentColor" />
+    </svg>
+  );
+}
 
 export type WorkingStatusMarkProps = {
   /** The session's agent is running. */

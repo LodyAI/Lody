@@ -23,11 +23,12 @@ use lody_core::e2ee::encrypted_attachment::{
 };
 use lody_core::e2ee::machine_pairing::{
     E2eeMachineBootstrapReply, E2eeMachinePairingClaimRequest, E2eeMachinePairingCompleteReply,
-    RemoteMachineOfferV2, RemoteMachineStatusV2,
+    E2eeMachinePairingDescribeRequest, RemoteMachineDescribeResponse, RemoteMachineOfferV2,
+    RemoteMachineStatusV2,
 };
 use lody_core::e2ee::machine_sharing::{
-    MACHINE_SHARING_OUTER_CBOR_MAX_BYTES, MACHINE_SHARING_V4_VERSION, MachineSharingHead,
-    MachineSharingHeadStatus, MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4,
+    MACHINE_SHARING_V4_VERSION, MachineSharingHead, MachineSharingHeadStatus,
+    MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4,
 };
 use lody_ports::{
     ErrorCode, ErrorDisposition, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId,
@@ -375,6 +376,13 @@ struct ClaimErrorCodeWire {
     code: Option<String>,
 }
 
+/// The relay can advertise its encrypted content route without changing the
+/// strict v2 JSON consumed by older CLIs. This hint never grants access.
+pub(crate) struct PairingPreflight {
+    pub display: RemoteMachineDescribeResponse,
+    pub compatible_storage: Option<bool>,
+}
+
 /// Async HTTP/Convex client covering Machine Pairing v2, Machine Sharing v4, and
 /// Encrypted Attachment chunked transfers.
 pub struct E2eeMachineBackend {
@@ -444,18 +452,13 @@ impl E2eeMachineBackend {
         &self.convex_base_url
     }
 
-    /// Queries `{convex_base_url}/api/time` for authenticated server time in epoch milliseconds.
+    /// Reads the Worker clock from the validated server origin, independent of Convex and Streams.
     pub async fn fetch_server_time_ms(&self) -> Option<u64> {
-        let url = build_convex_rpc_url(&self.convex_base_url, "time");
-        let resp = self.http.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let val: Value = resp.json().await.ok()?;
-        val.get("serverTimeMs")
-            .or_else(|| val.get("now"))
-            .or_else(|| val.get("timestamp"))
-            .and_then(Value::as_u64)
+        crate::server_clock::probe_server_time_ms(
+            &self.http_no_redirect,
+            &self.profile.server_origin,
+        )
+        .await
     }
 
     /// Resolves the default attachment HTTP base URL from `blob_service_url`,
@@ -707,6 +710,54 @@ impl E2eeMachineBackend {
         .await
     }
 
+    /// Best-effort `POST {ingress_url}/api/e2ee/machine-pairing/describe` for display metadata
+    /// (workspace name & account email). Returns `None` on any error or unsupported relay.
+    pub async fn pairing_describe(
+        &self,
+        ingress_url: &str,
+        request: &E2eeMachinePairingDescribeRequest,
+    ) -> Option<RemoteMachineDescribeResponse> {
+        self.pairing_preflight(ingress_url, request)
+            .await
+            .map(|p| p.display)
+    }
+
+    pub(crate) async fn pairing_preflight(
+        &self,
+        ingress_url: &str,
+        request: &E2eeMachinePairingDescribeRequest,
+    ) -> Option<PairingPreflight> {
+        let base = ingress_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        let url = format!("{base}/api/e2ee/machine-pairing/describe");
+        let resp = self
+            .http_no_redirect
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .json(request)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let compatible_storage = resp
+            .headers()
+            .get("x-lody-e2ee-content-bucket")
+            .map(|bucket| bucket == crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID);
+        let raw_body = resp.text().await.ok()?;
+        let parsed: RemoteMachineDescribeResponse = serde_json::from_str(&raw_body).ok()?;
+        if parsed.pairing_session_id != request.pairing_session_id {
+            return None;
+        }
+        Some(PairingPreflight {
+            display: parsed,
+            compatible_storage,
+        })
+    }
+
     /// `POST {ingress_url}/api/e2ee/machine-pairing/claim` with `redirect: Policy::none()`.
     pub async fn pairing_claim(
         &self,
@@ -821,6 +872,87 @@ impl E2eeMachineBackend {
                 e,
             )
         })
+    }
+
+    pub(super) async fn private_query(
+        &self,
+        access: &E2eeDeviceAccessArgs,
+        after_or_session: &str,
+        directory: bool,
+    ) -> PortResult<Value> {
+        let (name, extra) = if directory {
+            (
+                "e2eePrivateKeys:directory",
+                json!({"after":after_or_session}),
+            )
+        } else {
+            (
+                "e2eePrivateKeys:policy",
+                json!({"session":after_or_session}),
+            )
+        };
+        let args = self.build_access_args(access, extra)?;
+        self.call_convex_typed("query", name, args, &[access.credential.expose_secret()])
+            .await
+    }
+    /// Fetch one encrypted branch for an independently selected membership and
+    /// version. The controller must verify the original against its local ledger.
+    pub async fn private_branch_original(
+        &self,
+        access: &E2eeDeviceAccessArgs,
+        member: &[u8; 16],
+        version: &[u8; 16],
+    ) -> PortResult<Option<Vec<u8>>> {
+        use lody_core::e2ee::private_session::BRANCH_ENVELOPE_BYTES;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct Delivery {
+            sender: String,
+            frame_hex: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            version: String,
+            delivery: Delivery,
+        }
+        let version = hex::encode(version);
+        let args = self.build_access_args(
+            access,
+            json!({"membershipId":hex::encode(member),"version":version}),
+        )?;
+        let reply: Option<Reply> = self
+            .call_convex_typed(
+                "query",
+                "e2eePrivateKeys:read",
+                args,
+                &[access.credential.expose_secret()],
+            )
+            .await?;
+        let Some(Reply {
+            version: received,
+            delivery,
+        }) = reply
+        else {
+            return Ok(None);
+        };
+        let invalid = || PortError::new(PortErrorKind::Conflict, "private envelope route mismatch");
+        if received != version
+            || delivery.frame_hex.len() != 2 * BRANCH_ENVELOPE_BYTES
+            || delivery.sender.len() != 64
+            || !delivery
+                .frame_hex
+                .starts_with(&format!("02{}", delivery.sender))
+            || !delivery
+                .frame_hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(invalid());
+        }
+        Ok(Some(
+            hex::decode(delivery.frame_hex).map_err(|_| invalid())?,
+        ))
     }
 
     /// `query` `e2eeMachinePairing:bootstrap`: queries device-authenticated workspace authorization.
@@ -1069,7 +1201,6 @@ impl E2eeMachineBackend {
         validate_hex32_id(&req.request_id, "requestId")?;
         if req.frame_hex.is_empty()
             || !req.frame_hex.len().is_multiple_of(2)
-            || req.frame_hex.len() > MACHINE_SHARING_OUTER_CBOR_MAX_BYTES * 2
             || !req
                 .frame_hex
                 .bytes()
@@ -1077,7 +1208,7 @@ impl E2eeMachineBackend {
         {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
-                "machine sharing frameHex must be non-empty even lowercase hex within outer CBOR budget",
+                "machine sharing frameHex must be non-empty even lowercase hex",
             ));
         }
         let expected_head_val = match &req.expected_head {
@@ -1196,9 +1327,17 @@ impl E2eeMachineBackend {
         if let Some(rej) = rejected_token {
             secrets.push(rej);
         }
-        let wire: ContentTokenWire = self
-            .call_convex_typed("action", "e2eeContent:contentStreamsToken", args, &secrets)
+        let val = self
+            .call_convex_value("action", "e2eeContent:contentStreamsToken", args, &secrets)
             .await?;
+        crate::loro_streams::validate_e2ee_content_bucket_value(&val)?;
+        let wire: ContentTokenWire = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("e2eeContent:contentStreamsToken response decode error: {e}"),
+                e,
+            )
+        })?;
         Ok(E2eeContentTokenReply {
             token: SecretString::new(wire.token),
             attachment_token: wire
@@ -1743,7 +1882,11 @@ fn classify_claim_error_code(
         }
     }
     if status.as_u16() == 410 {
-        return PortError::with_code(ErrorCode::Timeout, format!("machine pairing claim: {code}"));
+        return PortError::from_source(
+            PortErrorKind::InvalidInput,
+            "e2ee_pairing_expired_create_new_command",
+            crate::convex_client::RemotePairingExpired,
+        );
     }
     classify_http_status_error("machine pairing claim", status, body, retry_after_ms)
         .with_disposition(ErrorDisposition::Retryable { retry_after_ms })

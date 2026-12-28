@@ -1,3 +1,4 @@
+use crate::text::non_empty_str;
 use lody_app::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, encode_uri_component};
 use loro::{
@@ -774,13 +775,6 @@ fn finite_f64(val: Option<&Value>) -> Option<f64> {
     val.and_then(Value::as_f64).filter(|v| v.is_finite())
 }
 
-fn non_empty_str(val: Option<&Value>) -> Option<String> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
 fn expired_snooze_timestamp(snoozed_until: Option<f64>, now_ms: f64) -> Option<f64> {
     let until = snoozed_until.filter(|v| v.is_finite())?;
     (until <= now_ms).then_some(until)
@@ -918,12 +912,15 @@ impl TodayMentionResolver {
             let Some(fallback_id) = room_id.strip_prefix("session-") else {
                 continue;
             };
-            let id = non_empty_str(fields.get("id")).unwrap_or_else(|| fallback_id.to_string());
+            let id = non_empty_str(fields.get("id"))
+                .unwrap_or(fallback_id)
+                .to_owned();
             let fence_ws = import_fence_ws.remove(&room_id).or_else(|| {
                 fields
                     .get("importFence")
                     .and_then(Value::as_object)
                     .and_then(|obj| non_empty_str(obj.get("workspaceId")))
+                    .map(ToOwned::to_owned)
             });
             let unread_message_at = match fields.get("unreadMessageAt") {
                 None => None,
@@ -931,8 +928,8 @@ impl TodayMentionResolver {
                 Some(v) => Some(finite_f64(Some(v))),
             };
             let meta = TodaySessionMeta {
-                title: non_empty_str(fields.get("title")),
-                user_id: non_empty_str(fields.get("userId")),
+                title: non_empty_str(fields.get("title")).map(ToOwned::to_owned),
+                user_id: non_empty_str(fields.get("userId")).map(ToOwned::to_owned),
                 is_archived: fields
                     .get("isArchived")
                     .and_then(Value::as_bool)
@@ -943,7 +940,8 @@ impl TodayMentionResolver {
                 snoozed_until: finite_f64(fields.get("snoozedUntil")),
                 settled_at: finite_f64(fields.get("settledAt")),
                 focus_restored_at: finite_f64(fields.get("focusRestoredAt")),
-                opened_by_session_id: non_empty_str(fields.get("openedBySessionId")),
+                opened_by_session_id: non_empty_str(fields.get("openedBySessionId"))
+                    .map(ToOwned::to_owned),
                 import_fence_workspace_id: fence_ws,
             };
             sessions_by_id.insert(id, meta);

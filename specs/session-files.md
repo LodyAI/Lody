@@ -148,7 +148,7 @@ a response was lost; a missing receipt is not proof of non-delivery. Removed own
 history never revives. Control queues keep their Loro writer and wait behind prior
 accepted input under the same session lease. Only confirmed owner history permits
 dispatch or guide handoff. Storage and reconciliation responsibilities are recorded
-in the [owning proposal](../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
+in the [owning proposal](../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 Local acceptance, synchronization and daemon execution are distinct facts. UI must not present local acceptance as daemon receipt.
 
@@ -231,7 +231,7 @@ The [finite model](models/session-files.model.ts) checks only declared draft gat
 
 ### 11.1 Scope
 
-The workspace uses the repository-pinned **Effect 3.18.4** only inside its send-resource owner (`sendResources`): attachment preparation, cancellation and store borrows. Components keep ordinary Promise interfaces; React/Jotai keep drafts and view state. Held sends are a plain in-memory queue, not an Effect service, and have no persistent state.
+The workspace uses the repository-pinned **Effect 4.0.2** only inside its send-resource owner (`sendResources`): attachment preparation, cancellation and store borrows. Components keep ordinary Promise interfaces; React/Jotai keep drafts and view state. Held sends are a plain in-memory queue, not an Effect service, and have no persistent state.
 
 ### 11.2 Lifetime
 

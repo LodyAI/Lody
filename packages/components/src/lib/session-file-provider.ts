@@ -20,6 +20,7 @@ import {
   type FileWorkspaceSnapshot,
 } from './file-workspace-provider';
 import type { DiffTextChunkSource } from './diff-text-chunk-source';
+import type { SessionFileMessageCode } from './session-file-messages';
 
 export type SessionFileDiffContentsLoader = (
   diff: Parameters<FileDiffContentsLoader>[0],
@@ -80,6 +81,7 @@ export type SessionFileDiffResult =
       readonly status: 'unavailable';
       readonly path: string;
       readonly reason: CodeCollabContentUnavailableReason;
+      readonly messageCode?: SessionFileMessageCode;
       readonly message?: string;
     };
 
@@ -133,6 +135,7 @@ export type SessionFileAllChangesDiffResult =
       readonly reason: CodeCollabContentUnavailableReason;
       /** Explicit All Changes scope limitation (uncommitted mode). */
       readonly scopeReason?: 'not_a_git_worktree' | 'no_commits';
+      readonly messageCode?: SessionFileMessageCode;
       readonly message?: string;
     };
 

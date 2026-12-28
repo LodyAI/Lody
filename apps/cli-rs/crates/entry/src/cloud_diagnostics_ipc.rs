@@ -44,12 +44,41 @@ pub(crate) async fn handle_probe_state(
     };
     let cloud_diag =
         append_cloud_state_diagnostics(st.service.as_ref(), updated_at_ms, &mut issues);
+    if let Some(failure) = st.service.storage_write_failure() {
+        let mut issue = serde_json::Map::new();
+        issue.insert(
+            "id".to_string(),
+            Value::String("storage_write_failed".to_string()),
+        );
+        issue.insert(
+            "code".to_string(),
+            Value::String("storage_write_failed".to_string()),
+        );
+        issue.insert("severity".to_string(), Value::String("warning".to_string()));
+        issue.insert("recoverable".to_string(), Value::Bool(true));
+        issue.insert(
+            "message".to_string(),
+            Value::String("A write to local repository storage failed.".to_string()),
+        );
+        issue.insert(
+            "firstSeenAtMs".to_string(),
+            Value::from(failure.first_seen_at_ms),
+        );
+        issue.insert(
+            "lastSeenAtMs".to_string(),
+            Value::from(failure.last_seen_at_ms),
+        );
+        issue.insert("count".to_string(), Value::from(failure.count));
+        issues.push(Value::Object(issue));
+    }
+    let e2ee = st.service.e2ee_doctor_summary();
+    append_e2ee_access_issues(&e2ee, updated_at_ms, &mut issues);
     let wire = lody_wire::DaemonStateResponse {
         schema_version: 1,
         phase: "running".to_string(),
         startup_stage: "ready".to_string(),
         machine_id: st.machine_id.clone(),
-        user_id: st.local_user_id.clone(),
+        user_id: st.current_local_user_id(),
         pid: std::process::id(),
         updated_at_ms,
         mounted_workspaces,
@@ -65,7 +94,7 @@ pub(crate) async fn handle_probe_state(
         (StatusCode::INTERNAL_SERVER_ERROR, Json(Value::Object(obj)))
     })?;
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("e2ee".to_string(), st.service.e2ee_doctor_summary());
+        obj.insert("e2ee".to_string(), e2ee);
         if let Some(cloud_val) = cloud_diag {
             obj.insert("cloud".to_string(), cloud_val);
         }
@@ -85,6 +114,29 @@ pub(crate) async fn handle_probe_state(
         }
     }
     Ok(Json(value))
+}
+
+/// Reports encrypted workspaces that run on an unconfirmed ledger
+/// (`specs/e2ee/execution-freshness-outage.md`).
+fn append_e2ee_access_issues(e2ee: &Value, updated_at_ms: u64, issues: &mut Vec<Value>) {
+    let workspaces = e2ee["workspaces"].as_array().into_iter().flatten();
+    for workspace in workspaces.filter(|ws| ws["accessUnconfirmed"] == true) {
+        let Some(workspace_id) = workspace["workspaceId"].as_str() else {
+            continue;
+        };
+        let code = format!("e2ee_access_unconfirmed:{workspace_id}");
+        issues.push(json!({
+            "id": code,
+            "code": code,
+            "workspaceId": workspace_id,
+            "severity": "warning",
+            "recoverable": true,
+            "message": "Encrypted workspace access could not be confirmed. Lody is working from the verified ledger on this machine.",
+            "firstSeenAtMs": updated_at_ms,
+            "lastSeenAtMs": updated_at_ms,
+            "count": 1,
+        }));
+    }
 }
 
 pub(crate) fn append_cloud_state_diagnostics(
@@ -179,11 +231,33 @@ pub(crate) fn append_cloud_state_diagnostics(
     serde_json::to_value(diag).ok()
 }
 
+/// Takes the unused body for the same reason as `/daemon-shutdown`.
 pub(crate) async fn handle_cloud_recheck(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
+    _body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
     let triggered = st.service.trigger_cloud_recheck();
     Ok(Json(json!({ "ok": true, "triggered": triggered })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_names_each_workspace_whose_access_is_unconfirmed() {
+        let summary = json!({ "workspaces": [
+            { "workspaceId": "ws-window", "accessUnconfirmed": true },
+            { "workspaceId": "ws-fresh", "accessUnconfirmed": false },
+            { "workspaceId": "ws-incompatible" },
+        ]});
+        let mut issues = Vec::new();
+        append_e2ee_access_issues(&summary, 7, &mut issues);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["code"], "e2ee_access_unconfirmed:ws-window");
+        assert_eq!(issues[0]["severity"], "warning");
+        assert_eq!(issues[0]["recoverable"], true);
+    }
 }

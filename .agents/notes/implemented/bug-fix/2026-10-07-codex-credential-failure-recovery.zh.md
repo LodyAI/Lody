@@ -16,7 +16,7 @@ Codex API Key 保存或验证失败后，回滚删除再次抛错，会让调用
 
 ## 原因与归属
 
-[账号隔离决策](../../proposed/architecture/2026-09-26-codex-account-profiles.zh.md)和
+[账号隔离决策](../architecture/2026-09-26-codex-account-profiles.zh.md)和
 [Spec 草案](../../../../specs/codex-account-profiles.zh.md)要求 API Key 代次由执行
 主机的系统凭据库持有。提交 `df03b280c`
 （[#1027](https://github.com/LodyAI/Lody/pull/1027)）引入了

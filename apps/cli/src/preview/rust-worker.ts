@@ -7,6 +7,7 @@ import { formatErrorMessage } from '@/utils/format-error';
 import { rootLogger, routeLoggerToStderr } from '@/utils/logger';
 import { stopProvablyOwnedPreviewTargetProcess } from './preview-process';
 import { PreviewService } from './preview-service';
+import { QuickTunnelSession } from './quick-tunnel-session';
 
 type Room = ReturnType<typeof S.getSessionRoomId>;
 type RoomMeta = {
@@ -97,6 +98,7 @@ export function createRustPreviewWorker(options: RustPreviewWorkerOptions = {}) 
   const send = (value: unknown) => outStream.write(JSON.stringify(value) + '\n');
   const endpoints = new Map<string, { workspaceId: string; sessionId: string }>();
   const live = new Set<string>();
+  const deviceTunnels = new Map<string, QuickTunnelSession>();
   const pendingHostRpc = new Map<
     string,
     {
@@ -242,6 +244,65 @@ export function createRustPreviewWorker(options: RustPreviewWorkerOptions = {}) 
         success: true,
         runtimeNonce,
       };
+    }
+
+    if (frame.method === 'device-preview/tunnel-open') {
+      const p = frame.params as unknown as {
+        tunnelId: string;
+        sessionId: S.SessionId;
+        port: number;
+        path: string;
+      };
+      const runtimeBaseUrl = frame.runtimeBaseUrl;
+      if (!runtimeBaseUrl || !p?.tunnelId || !p?.sessionId || !p?.port || !p?.path) {
+        throw Object.assign(new Error('Invalid device-preview tunnel open parameters'), {
+          kind: 'invalid_input',
+        });
+      }
+      const tunnel = new QuickTunnelSession({
+        sessionId: p.sessionId,
+        target: { protocol: 'http', host: '127.0.0.1', port: p.port, path: p.path },
+        visualAnnotation: false,
+        runtimeBaseUrl,
+        logger: rootLogger,
+        now: Date.now,
+        renewOnTraffic: false,
+      });
+      deviceTunnels.set(p.tunnelId, tunnel);
+      void tunnel.closed.then(() => {
+        if (deviceTunnels.get(p.tunnelId) === tunnel) deviceTunnels.delete(p.tunnelId);
+        if (!shuttingDown) {
+          try {
+            send({ type: 'device-tunnel-closed', tunnelId: p.tunnelId });
+          } catch {}
+        }
+      });
+      try {
+        const ep = await tunnel.ready;
+        return { viewerUrl: ep.viewerUrl, origin: new URL(ep.viewerUrl).origin };
+      } catch (err) {
+        deviceTunnels.delete(p.tunnelId);
+        tunnel.cancel('revoked');
+        await tunnel.closed.catch(() => {});
+        throw err;
+      }
+    }
+
+    if (frame.method === 'device-preview/tunnel-activity') {
+      const p = frame.params as unknown as { tunnelId: string };
+      const active = deviceTunnels.get(p?.tunnelId)?.activity(true) ?? false;
+      return { active };
+    }
+
+    if (frame.method === 'device-preview/tunnel-close') {
+      const p = frame.params as unknown as { tunnelId: string };
+      const tunnel = p?.tunnelId ? deviceTunnels.get(p.tunnelId) : undefined;
+      if (tunnel) {
+        deviceTunnels.delete(p.tunnelId);
+        tunnel.cancel('revoked');
+        await tunnel.closed.catch(() => {});
+      }
+      return { closed: true };
     }
 
     const req = frame.params;
@@ -499,7 +560,13 @@ export function createRustPreviewWorker(options: RustPreviewWorkerOptions = {}) 
   });
 
   const idleTimer = setInterval(() => {
-    if (!pending && !endpoints.size && !live.size && Date.now() - last > idleTimeoutMs) {
+    if (
+      !pending &&
+      !endpoints.size &&
+      !live.size &&
+      !deviceTunnels.size &&
+      Date.now() - last > idleTimeoutMs
+    ) {
       try {
         send({ type: 'worker-idle-exit' });
       } catch {}
@@ -518,9 +585,13 @@ export function createRustPreviewWorker(options: RustPreviewWorkerOptions = {}) 
     }
     const killTimer = setTimeout(() => exit(1), 5_000);
     killTimer.unref?.();
-    void Promise.allSettled(
-      [...workspaces.values()].map((w) => w.service.closeAllActiveTunnelsForCleanup('shutdown'))
-    ).then(() => {
+    const activeDeviceTunnels = [...deviceTunnels.values()];
+    deviceTunnels.clear();
+    for (const t of activeDeviceTunnels) t.cancel('revoked');
+    void Promise.allSettled([
+      ...[...workspaces.values()].map((w) => w.service.closeAllActiveTunnelsForCleanup('shutdown')),
+      ...activeDeviceTunnels.map((t) => t.closed),
+    ]).then(() => {
       clearTimeout(killTimer);
       exit(0);
     });

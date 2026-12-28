@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { buildNotificationPermission } from './build-notification-permission.mjs'
 
 if (process.env.LODY_SKIP_ELECTRON_POSTINSTALL === '1') {
   process.exit(0)
@@ -40,6 +41,7 @@ if (electronInstall.status !== 0) {
 // ignores that setting and unnecessarily asks node-abi for an Electron ABI.
 // Sparkle owns its separate macOS build, both here and in package-electron.mjs.
 if (process.platform === 'darwin') {
+  buildNotificationPermission(path.join(process.cwd(), 'native/notifications/build'), process.arch)
   const sparkleBin = path.join(process.cwd(), 'node_modules', '.bin', 'electron-sparkle-updater')
   if (fs.existsSync(sparkleBin)) {
     const sparkleRebuild = spawnSync(sparkleBin, ['rebuild'], { stdio: 'inherit' })

@@ -12,7 +12,7 @@ Automation 恢复扫描把 Hash 身份当作游标，还会越过尚未确认的
 现在直接按重试期限查询持久化的待处理记录，完全删除扫描游标。
 Stop 不再拒绝已授权的条件求值或读取：匹配后的 continuation 在准入处保持 blocked，
 等待用户明确恢复，Cancel 则撤销它。修复沿用现有 Wait 与 receipt 状态，落实
-[协调器契约](../../proposed/architecture/2026-10-25-session-automation-coordinator.zh.md)。
+[协调器契约](../architecture/2026-10-25-session-automation-coordinator.zh.md)。
 
 ## 决策与所有权
 
@@ -51,5 +51,5 @@ CLI、组件包类型检查和文档检查通过。验证复用相邻工作树�
 桌面视觉验收与完整打包仍未验证。
 
 当前行为与模块导航由 [Automations 指南](../../../../apps/cli/src/automations/README.md)维护。
-本次还接通了[接续 UI 提案](../../proposed/feature/2026-10-27-session-continuation-note-ui.zh.md)
+本次还接通了[接续 UI 提案](../feature/2026-10-27-session-continuation-note-ui.zh.md)
 描述的显式恢复操作，但不代表批准该完整提案。

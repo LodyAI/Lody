@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { ArrowUp, GitBranch, Github, ShieldCheck, Zap, ZapOff } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { Toggle } from '@lody/ui/toggle';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
@@ -113,11 +114,12 @@ export function RepoBranchPickerBar({
   branches,
   selectedBranch,
   onSelectBranch,
-  repoPlaceholder = 'Select repository',
-  branchPlaceholder = 'Select branch',
+  repoPlaceholder,
+  branchPlaceholder,
   trailingSlot,
   className,
 }: RepoBranchPickerBarProps) {
+  const { t } = useTranslation();
   return (
     <div {...withClassName(stylex.props(styles.contextRow), className)}>
       <OptionSelector
@@ -125,7 +127,7 @@ export function RepoBranchPickerBar({
         size="sm"
         value={selectedRepo}
         options={repositories}
-        placeholder={repoPlaceholder}
+        placeholder={repoPlaceholder ?? t('composer.selectRepository', 'Select repository')}
         placeholderIcon={Github}
         searchable
         onSelect={(option) => onSelectRepo(option.value)}
@@ -135,7 +137,7 @@ export function RepoBranchPickerBar({
         size="sm"
         value={selectedBranch}
         options={branches}
-        placeholder={branchPlaceholder}
+        placeholder={branchPlaceholder ?? t('composer.selectBranch', 'Select branch')}
         placeholderIcon={GitBranch}
         searchable
         onSelect={(option) => onSelectBranch(option.value)}
@@ -191,11 +193,13 @@ export interface FastModeToggleViewProps {
 export function FastModeToggleView({
   tier,
   onTierChange,
-  label = 'Fast',
+  label: labelProp,
   activeLabel,
   disabled = false,
   className,
 }: FastModeToggleViewProps) {
+  const { t } = useTranslation();
+  const label = labelProp ?? t('chat.runConfig.fastLabel', 'Fast');
   const active = tier !== 'off';
   const nextTier: FastModeTier = tier === 'off' ? 'fast' : tier === 'fast' ? 'ultrafast' : 'off';
 
@@ -247,10 +251,12 @@ export function ComposerShell({
   headerSlot,
   footerLeft,
   footerRight,
-  submitLabel = 'Send',
+  submitLabel: submitLabelProp,
   disabled = false,
   className,
 }: ComposerShellProps) {
+  const { t } = useTranslation();
+  const submitLabel = submitLabelProp ?? t('chat.send', 'Send');
   return (
     <div {...withClassName(stylex.props(styles.shell), className)}>
       {headerSlot}

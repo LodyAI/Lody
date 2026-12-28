@@ -6,17 +6,21 @@ use crate::convex_auth::{ConvexAuthProvider, port_err_to_backend_err};
 use crate::convex_client::{
     ConvexEnvelope, build_async_http_client, build_convex_rpc_url, extract_convex_error_code,
 };
+use crate::e2ee_ledger_read::{
+    LedgerReadError, LedgerReadFailure, LedgerReadReport, classify_ledger_read_reply,
+};
 use crate::parse_retry_after_ms;
 use async_trait::async_trait;
 use lody_core::ServerProfile;
 use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult};
-use loro_e2ee::loro_e2ee_core::cbor::{CborValue, encode_cbor};
-use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
+use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
+    EpochEnvelopeContext, envelope_routing, verify_epoch_envelope_signature,
+};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::staging::{
     decode_candidate_envelopes_cbor, parse_epoch_publication_record,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    Operation, RecordBody, decode_record, hash_record_bytes, possession_digest,
+    LedgerView, Operation, RecordBody, decode_record, hash_record_bytes, possession_digest,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::decode_pairing_request;
 use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId, ProtocolProfile};
@@ -49,7 +53,6 @@ const MAX_CACHED_HISTORY_CURSORS: usize = 64;
 const MAX_CACHED_PAIRING_EVIDENCE: usize = 128;
 const MAX_CACHED_STAGED_GROUPS: usize = 64;
 const MAX_EPOCH_PROBE_PAGES: usize = 32;
-const DELIVERY_ID_DOMAIN: &[u8] = b"lody-e2ee/local-epoch-delivery/v0";
 
 /// Resolves an unlocked, unrevoked device credential (`64` lowercase hex chars) scoped to a
 /// specific `(workspace_id, genesis_hash_opt)` without sharing credentials across workspaces.
@@ -65,6 +68,45 @@ pub trait DeviceCredentialResolver: Send + Sync {
         workspace_id: &str,
         genesis_hash: Option<&str>,
     ) -> Result<SecretString, BackendError>;
+}
+
+/// Closure-backed [`DeviceCredentialResolver`] adapter for L3 composition roots.
+pub struct FnDeviceCredentialResolver<F> {
+    resolve: F,
+}
+
+impl<F> FnDeviceCredentialResolver<F> {
+    /// Wraps an async credential lookup closure as a [`DeviceCredentialResolver`].
+    pub fn new(resolve: F) -> Self {
+        Self { resolve }
+    }
+}
+
+#[async_trait]
+impl<F, Fut> DeviceCredentialResolver for FnDeviceCredentialResolver<F>
+where
+    F: Fn(String, Option<String>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<SecretString, BackendError>> + Send,
+{
+    async fn resolve_device_credential(
+        &self,
+        workspace_id: &str,
+        genesis_hash: Option<&str>,
+    ) -> Result<SecretString, BackendError> {
+        (self.resolve)(workspace_id.to_owned(), genesis_hash.map(ToOwned::to_owned)).await
+    }
+}
+
+/// Maps a [`PortError`] from runtime device-credential resolution into a fail-closed
+/// [`BackendError`] matching the [`DeviceCredentialResolver`] contract.
+pub fn device_credential_port_error_to_backend_error(err: PortError) -> BackendError {
+    match err.kind {
+        PortErrorKind::NotFound | PortErrorKind::Unavailable => BackendError::NotFound,
+        PortErrorKind::Unauthorized | PortErrorKind::Forbidden => {
+            BackendError::Unauthorized(err.message)
+        }
+        _ => BackendError::Protocol(err.message),
+    }
 }
 
 /// Configuration for [`ConvexE2eeBackend`].
@@ -127,7 +169,10 @@ pub struct ConvexE2eeBackend {
     clock: Arc<dyn ClockPort>,
     protocol_profile: ProtocolProfile,
     known_max_epoch: Mutex<Option<u32>>,
+    // A machine has its own backend. Its workspace lock serializes envelope syncs.
+    staged_receive: Mutex<Option<(GroupId, DeviceId, EnvelopeRecord)>>,
     history_cursors: Mutex<BTreeMap<u64, CachedHistoryCursor>>,
+    ledger_read: Mutex<LedgerReadReport>,
     pairing_evidence: Mutex<BTreeMap<[u8; 32], CachedDeviceEvidence>>,
     staged_groups: Mutex<BTreeMap<String, CachedStagedGroup>>,
 }
@@ -188,7 +233,9 @@ impl ConvexE2eeBackend {
             clock: config.clock,
             protocol_profile: ProtocolProfile::LODY_V1,
             known_max_epoch: Mutex::new(None),
+            staged_receive: Mutex::new(None),
             history_cursors: Mutex::new(BTreeMap::new()),
+            ledger_read: Mutex::new(LedgerReadReport::default()),
             pairing_evidence: Mutex::new(BTreeMap::new()),
             staged_groups: Mutex::new(BTreeMap::new()),
         })
@@ -546,11 +593,28 @@ impl ConvexE2eeBackend {
         bearer: Option<SecretString>,
         redacted_secrets: &[SecretString],
     ) -> Result<Value, BackendError> {
+        self.call_convex_classified(kind, path, args, bearer, redacted_secrets)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn call_convex_classified(
+        &self,
+        kind: &str,
+        path: &str,
+        args: Value,
+        bearer: Option<SecretString>,
+        redacted_secrets: &[SecretString],
+    ) -> Result<Value, LedgerReadError> {
         let rejected = bearer.clone();
         let result = self
             .send_convex_once(kind, path, &args, bearer, redacted_secrets)
             .await;
-        if let Err(BackendError::Unauthorized(ref reason)) = result
+        if let Err(LedgerReadError {
+            error: BackendError::Unauthorized(ref reason),
+            ..
+        }) = result
+            && !lody_core::e2ee::is_e2ee_domain_authorization_refusal(reason)
             && let (Some(provider), Some(rejected)) = (&self.auth_provider, rejected)
             && provider.invalidate(rejected.expose_secret())
         {
@@ -574,7 +638,7 @@ impl ConvexE2eeBackend {
         args: &Value,
         bearer: Option<SecretString>,
         redacted_secrets: &[SecretString],
-    ) -> Result<Value, BackendError> {
+    ) -> Result<Value, LedgerReadError> {
         let url = build_convex_rpc_url(&self.convex_base_url, kind);
         let mut req = self.http.post(&url).json(&json!({
             "path": path,
@@ -584,40 +648,20 @@ impl ConvexE2eeBackend {
         if let Some(ref tok) = bearer {
             req = req.bearer_auth(tok.expose_secret());
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| BackendError::Network(format!("convex {kind} {path}: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            LedgerReadError::unanswered(BackendError::Network(format!("convex {kind} {path}: {e}")))
+        })?;
         let status = resp.status();
         let retry_after_ms = parse_retry_after_ms(resp.headers());
         let mut extra: Vec<SecretString> = redacted_secrets.to_vec();
         extra.extend(bearer);
-        let body = self.redact_known_secrets(resp.text().await.unwrap_or_default(), &extra);
-
-        if status.as_u16() == 560 {
-            let env: ConvexEnvelope = serde_json::from_str(&body)
-                .map_err(|e| BackendError::Protocol(format!("convex 560 decode {path}: {e}")))?;
-            return Err(classify_convex_envelope(path, Some(status), &env));
-        }
-
-        if !status.is_success() {
-            if let Ok(env) = serde_json::from_str::<ConvexEnvelope>(&body)
-                && (env.error_code.is_some()
-                    || env.code.is_some()
-                    || env.error_data.is_some()
-                    || env.error_message.is_some())
-            {
-                return Err(classify_convex_envelope(path, Some(status), &env));
-            }
-            return Err(classify_http_status(path, status, &body, retry_after_ms));
-        }
-
-        let env: ConvexEnvelope = serde_json::from_str(&body)
-            .map_err(|e| BackendError::Protocol(format!("convex json decode {path}: {e}")))?;
-        if env.status != "success" {
-            return Err(classify_convex_envelope(path, None, &env));
-        }
-        Ok(env.value.unwrap_or(Value::Null))
+        let text = resp.text().await;
+        let interrupted = text.is_err();
+        let body = self.redact_known_secrets(text.unwrap_or_default(), &extra);
+        decode_convex_reply(path, status, &body, retry_after_ms).map_err(|error| LedgerReadError {
+            failure: classify_ledger_read_reply(status.as_u16(), &body, interrupted),
+            error,
+        })
     }
 
     async fn call_typed<Resp: DeserializeOwned>(
@@ -678,6 +722,77 @@ impl ConvexE2eeBackend {
         let group: EpochStagedGroupDto = serde_json::from_value(val)
             .map_err(|e| BackendError::Protocol(format!("decode staged group readback: {e}")))?;
         Ok(Some(group))
+    }
+
+    /// Feed the committed publication through the same receiver as mailbox deliveries.
+    /// The runtime owns HPKE opening, commitment verification, storage and keyring updates.
+    pub(crate) async fn receive_staged_epoch(
+        &self,
+        runtime: &loro_e2ee::E2eeRuntime,
+        view: &LedgerView,
+        epoch: u32,
+        recipient: DeviceId,
+    ) -> Result<bool, loro_e2ee::RuntimeError> {
+        let Some(record) = view.epoch_publication_record(epoch) else {
+            return Ok(false);
+        };
+        if view.active_device(&recipient).is_none() {
+            return Ok(false);
+        }
+        let invalid = || BackendError::Protocol("invalid staged epoch publication".into());
+        let publication = parse_epoch_publication_record(record).map_err(|_| invalid())?;
+        let key = EpochStagedGroupKeyDto {
+            genesis: to_lower_hex(&view.genesis()),
+            epoch,
+            commitment: to_lower_hex(publication.operation.commitment()),
+            record_hash: to_lower_hex(&publication.record_hash),
+        };
+        // A slow staging service must not hold up an independent mailbox delivery.
+        let Some(dto) = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.read_staged_group_from_server(&key),
+        )
+        .await
+        .map_err(|_| BackendError::Network("staged epoch read timed out".into()))??
+        else {
+            return Ok(false);
+        };
+        let group = dto.to_core()?;
+        // Match the exact signed original already verified by ledger replay. A publisher
+        // who has since left may still authenticate this historical publication.
+        if group.key.genesis != view.genesis() || group.record != record {
+            return Err(invalid().into());
+        }
+        let mut mine = None;
+        let sender = publication.signer_device_id;
+        let signing_key = view
+            .historical_device_signing_key(&sender)
+            .ok_or_else(invalid)?;
+        for row in group.envelopes {
+            let context = EpochEnvelopeContext {
+                genesis: view.genesis(),
+                epoch,
+                sender_device_id: sender,
+                recipient_device_id: row.recipient_device_id,
+            };
+            verify_epoch_envelope_signature(&context, signing_key, &row.frame)
+                .map_err(|_| invalid())?;
+            if row.recipient_device_id == recipient {
+                mine = Some(row.frame);
+            }
+        }
+        let Some(envelope_cbor) = mine else {
+            return Ok(false);
+        };
+        let envelope = EnvelopeRecord {
+            id: to_lower_hex(&Sha256::digest(&envelope_cbor)[..16]),
+            epoch,
+            envelope_cbor,
+        };
+        *self.staged_receive.lock() = Some((view.genesis(), recipient, envelope));
+        let result = runtime.sync_envelopes().await;
+        *self.staged_receive.lock() = None;
+        Ok(result?.installed_epochs.contains(&epoch))
     }
 
     async fn append_ordinary_record(
@@ -930,17 +1045,29 @@ impl ConvexE2eeBackend {
             next_cursor,
         })
     }
-}
 
-#[async_trait]
-impl E2eeBackend for ConvexE2eeBackend {
-    async fn fetch_ledger_events(
+    /// Starts a new report; see [`Self::ledger_read_report`].
+    pub(crate) fn begin_ledger_read(&self) {
+        *self.ledger_read.lock() = LedgerReadReport::default();
+    }
+
+    /// What the server said about the ledger since [`Self::begin_ledger_read`].
+    pub(crate) fn ledger_read_report(&self) -> LedgerReadReport {
+        self.ledger_read.lock().clone()
+    }
+
+    async fn fetch_history_page(
         &self,
         group: &GroupId,
         after_seq: u64,
         limit: u32,
-    ) -> Result<LedgerPage, BackendError> {
-        let auth = self.auth_token().await?;
+    ) -> Result<LedgerPage, LedgerReadError> {
+        let auth = self.auth_token().await.map_err(|error| match error {
+            BackendError::Network(_) | BackendError::RateLimited => {
+                LedgerReadError::unanswered(error)
+            }
+            other => other.into(),
+        })?;
         let expected_genesis = to_lower_hex(group);
         let cred = self
             .resolve_optional_credential(&self.workspace_id, Some(&expected_genesis))
@@ -949,7 +1076,8 @@ impl E2eeBackend for ConvexE2eeBackend {
         if auth.is_none() && cred.is_none() && cli_tok.is_none() {
             return Err(BackendError::Unauthorized(
                 "missing authentication for e2eeWorkspaces:history".into(),
-            ));
+            )
+            .into());
         }
 
         let effective_limit = if limit == 0 {
@@ -977,27 +1105,40 @@ impl E2eeBackend for ConvexE2eeBackend {
         }
 
         let redacted: Vec<SecretString> = cred.into_iter().collect();
-        let page: E2eeWorkspaceHistoryPageDto = self
-            .call_typed_with_redactions("action", "e2eeWorkspaces:history", args, auth, &redacted)
+        let page = self
+            .call_convex_classified("action", "e2eeWorkspaces:history", args, auth, &redacted)
             .await?;
+        let page: E2eeWorkspaceHistoryPageDto = serde_json::from_value(page).map_err(|e| {
+            BackendError::Protocol(format!("e2eeWorkspaces:history response decode error: {e}"))
+        })?;
 
         if page.workspace_id != self.workspace_id || page.genesis_hash != expected_genesis {
             return Err(BackendError::Protocol(
                 "history page workspace or genesis mismatch".into(),
-            ));
+            )
+            .into());
         }
         if let Some(ref cached) = cached_cursor
             && (page.checkpoint.head_hash != cached.checkpoint.head_hash
                 || page.checkpoint.length != cached.checkpoint.length)
         {
-            return Err(BackendError::Conflict);
+            return Err(LedgerReadError {
+                failure: if page.checkpoint.length > cached.checkpoint.length {
+                    LedgerReadFailure::HeadAdvanced
+                } else {
+                    LedgerReadFailure::Refused
+                },
+                error: BackendError::Conflict,
+            });
         }
+        self.ledger_read.lock().checkpoint = Some(page.checkpoint.clone());
 
         if page.records_hex.is_empty() {
             if page.next_cursor.is_some() {
                 return Err(BackendError::Protocol(
                     "history page returned nextCursor with empty recordsHex".into(),
-                ));
+                )
+                .into());
             }
             return Ok(LedgerPage {
                 events: Vec::new(),
@@ -1010,7 +1151,8 @@ impl E2eeBackend for ConvexE2eeBackend {
             return Err(BackendError::Protocol(format!(
                 "history page startIndex mismatch: expected {after_seq}, got {}",
                 page.start_index
-            )));
+            ))
+            .into());
         }
         let end_index = page
             .start_index
@@ -1019,12 +1161,14 @@ impl E2eeBackend for ConvexE2eeBackend {
         if end_index > page.checkpoint.length {
             return Err(BackendError::Protocol(
                 "history page exceeds advertised checkpoint length".into(),
-            ));
+            )
+            .into());
         }
         if page.next_cursor.is_none() && end_index != page.checkpoint.length {
             return Err(BackendError::Protocol(
                 "history terminal page stopped before checkpoint length".into(),
-            ));
+            )
+            .into());
         }
 
         let mut events = Vec::with_capacity(page.records_hex.len());
@@ -1051,6 +1195,20 @@ impl E2eeBackend for ConvexE2eeBackend {
             head_seq: page.checkpoint.length,
             has_more,
         })
+    }
+}
+
+#[async_trait]
+impl E2eeBackend for ConvexE2eeBackend {
+    async fn fetch_ledger_events(
+        &self,
+        group: &GroupId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<LedgerPage, BackendError> {
+        let result = self.fetch_history_page(group, after_seq, limit).await;
+        self.ledger_read.lock().failure = result.as_ref().err().map(|failed| failed.failure);
+        result.map_err(|failed| failed.error)
     }
 
     async fn append_ledger_event(
@@ -1105,6 +1263,16 @@ impl E2eeBackend for ConvexE2eeBackend {
         let cred = self
             .resolve_required_credential(&self.workspace_id, Some(&to_lower_hex(group)))
             .await?;
+        if cursor.is_none()
+            && let Some((genesis, device, envelope)) = self.staged_receive.lock().take()
+            && genesis == *group
+            && device == *recipient
+        {
+            return Ok(EnvelopePage {
+                envelopes: vec![envelope],
+                next_cursor: None,
+            });
+        }
         self.fetch_mailbox_page(group, recipient, &cred, cursor)
             .await
     }
@@ -1142,12 +1310,7 @@ impl E2eeBackend for ConvexE2eeBackend {
                 "envelope routing does not match group/recipient/epoch".into(),
             ));
         }
-        let delivery_id = compute_epoch_delivery_id(
-            &routing.genesis,
-            routing.epoch,
-            &routing.sender_device_id,
-            &routing.recipient_device_id,
-        )?;
+        let delivery_id = compute_epoch_delivery_id(&routing)?;
         self.put_mailbox_envelope(
             &to_lower_hex(group),
             &delivery_id,
@@ -1324,12 +1487,7 @@ impl E2eeBackend for ConvexE2eeBackend {
             let frame = from_hex(&env.frame_hex)?;
             let routing = envelope_routing(&frame)
                 .map_err(|e| BackendError::Protocol(format!("invalid staged envelope: {e}")))?;
-            let delivery_id = compute_epoch_delivery_id(
-                &routing.genesis,
-                routing.epoch,
-                &routing.sender_device_id,
-                &routing.recipient_device_id,
-            )?;
+            let delivery_id = compute_epoch_delivery_id(&routing)?;
             let genesis_hex = to_lower_hex(&routing.genesis);
             self.put_mailbox_envelope(&genesis_hex, &delivery_id, &env.frame_hex)
                 .await?;
@@ -1437,12 +1595,7 @@ impl E2eeBackend for ConvexE2eeBackend {
                     ));
                 }
                 Some(CloudPublishDelivery {
-                    id: compute_epoch_delivery_id(
-                        &routing.genesis,
-                        routing.epoch,
-                        &routing.sender_device_id,
-                        &routing.recipient_device_id,
-                    )?,
+                    id: compute_epoch_delivery_id(&routing)?,
                     frame_hex: d.frame_hex,
                 })
             } else {
@@ -1843,22 +1996,41 @@ fn parse_envelope_cursor(raw: &str) -> Result<(u32, Option<String>), BackendErro
     Ok((epoch, inner_opt))
 }
 
-fn compute_epoch_delivery_id(
-    genesis: &[u8; 32],
-    epoch: u32,
-    sender: &[u8; 32],
-    recipient: &[u8; 32],
-) -> Result<String, BackendError> {
-    let cbor = encode_cbor(&CborValue::Array(vec![
-        CborValue::Bytes(DELIVERY_ID_DOMAIN.to_vec()),
-        CborValue::Bytes(genesis.to_vec()),
-        CborValue::Unsigned(u64::from(epoch)),
-        CborValue::Bytes(sender.to_vec()),
-        CborValue::Bytes(recipient.to_vec()),
-    ]))
-    .map_err(|e| BackendError::Protocol(format!("encode delivery id: {e}")))?;
-    let digest: [u8; 32] = Sha256::digest(&cbor).into();
-    Ok(to_lower_hex(&digest[..16]))
+fn compute_epoch_delivery_id(context: &EpochEnvelopeContext) -> Result<String, BackendError> {
+    lody_core::e2ee::epoch_delivery_id(context)
+        .map_err(|e| BackendError::Protocol(format!("encode delivery id: {e}")))
+}
+
+fn decode_convex_reply(
+    path: &str,
+    status: StatusCode,
+    body: &str,
+    retry_after_ms: Option<u64>,
+) -> Result<Value, BackendError> {
+    if status.as_u16() == 560 {
+        let env: ConvexEnvelope = serde_json::from_str(body)
+            .map_err(|e| BackendError::Protocol(format!("convex 560 decode {path}: {e}")))?;
+        return Err(classify_convex_envelope(path, Some(status), &env));
+    }
+
+    if !status.is_success() {
+        if let Ok(env) = serde_json::from_str::<ConvexEnvelope>(body)
+            && (env.error_code.is_some()
+                || env.code.is_some()
+                || env.error_data.is_some()
+                || env.error_message.is_some())
+        {
+            return Err(classify_convex_envelope(path, Some(status), &env));
+        }
+        return Err(classify_http_status(path, status, body, retry_after_ms));
+    }
+
+    let env: ConvexEnvelope = serde_json::from_str(body)
+        .map_err(|e| BackendError::Protocol(format!("convex json decode {path}: {e}")))?;
+    if env.status != "success" {
+        return Err(classify_convex_envelope(path, None, &env));
+    }
+    Ok(env.value.unwrap_or(Value::Null))
 }
 
 fn classify_convex_envelope(
@@ -1911,18 +2083,21 @@ fn classify_convex_envelope(
 }
 
 fn classify_e2ee_code(code: &str) -> Option<BackendError> {
-    if matches!(
-        code,
-        "e2ee_device_revoked"
-            | "e2ee_member_removed"
-            | "e2ee_unauthorized"
-            | "e2ee_account_mismatch"
-            | "e2ee_not_authenticated"
-            | "e2ee_invalid_credential"
-            | "e2ee_pairing_key_revoked"
-            | "e2ee_pairing_mac_invalid"
-            | "e2ee_pairing_forbidden"
-    ) {
+    if lody_core::e2ee::is_e2ee_domain_authorization_refusal(code)
+        || matches!(
+            code,
+            "e2ee_device_revoked"
+                | "e2ee_device_unauthorized"
+                | "e2ee_member_removed"
+                | "e2ee_unauthorized"
+                | "e2ee_account_mismatch"
+                | "e2ee_not_authenticated"
+                | "e2ee_invalid_credential"
+                | "e2ee_pairing_key_revoked"
+                | "e2ee_pairing_mac_invalid"
+                | "e2ee_pairing_forbidden"
+        )
+    {
         return Some(BackendError::Unauthorized(code.to_string()));
     }
     if code.ends_with("_conflict")
@@ -1951,7 +2126,7 @@ fn classify_e2ee_code(code: &str) -> Option<BackendError> {
     if code == "e2ee_not_found" {
         return Some(BackendError::NotFound);
     }
-    if matches!(code, "e2ee_staging_invalid" | "e2ee_staging_corrupt") {
+    if lody_core::e2ee::is_e2ee_staging_protocol_refusal(code) {
         return Some(BackendError::Protocol(code.to_string()));
     }
     if code == "e2ee_account_pairing_disabled" {
@@ -1979,5 +2154,20 @@ fn classify_http_status(
         _ => BackendError::Network(format!(
             "{path} HTTP {status} (retry_after_ms={retry_after_ms:?}): {bounded}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2ee_device_unauthorized_classifies_as_unauthorized() {
+        assert_eq!(
+            classify_e2ee_code("e2ee_device_unauthorized"),
+            Some(BackendError::Unauthorized(
+                "e2ee_device_unauthorized".to_string()
+            ))
+        );
     }
 }

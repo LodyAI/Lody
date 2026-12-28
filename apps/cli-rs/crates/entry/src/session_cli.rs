@@ -82,6 +82,9 @@ pub struct SessionCreateArgs {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct SessionChatArgs {
+    /// Queue normally, steer the active turn, or interrupt the observed turn after accepting this input.
+    #[arg(long, default_value = "queue", value_parser = ["queue", "interrupt", "steer"])]
+    pub delivery_mode: String,
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
     #[arg(long, value_name = "MODE")]
@@ -160,6 +163,8 @@ struct SessionCreateOutput<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionChatOutput<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery: Option<&'static str>,
     ok: bool,
     session_id: &'a str,
     workspace_id: &'a str,
@@ -337,10 +342,11 @@ fn resolve_live_workspace(meta: &DaemonRunMetadata, requested: Option<&str>) -> 
         })
 }
 
-fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
+fn local_host_caller(st: &ServerState, workspace_id: Option<&str>) -> VerifiedPrincipal {
+    let local_uid = st.user_id_in(workspace_id.unwrap_or_default());
     VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: (!st.local_user_id.trim().is_empty()).then(|| UserId(st.local_user_id.clone())),
+        account_id: (!local_uid.trim().is_empty()).then_some(UserId(local_uid)),
     }
 }
 
@@ -574,7 +580,7 @@ pub(crate) async fn handle_resolve_workspace_control(
     payload: &Value,
 ) -> Response {
     let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || {
         resolve_cli_workspace(service.as_ref(), &caller, requested.as_deref(), true)
@@ -617,7 +623,7 @@ pub(crate) async fn handle_list_control(
             }
         },
     };
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
         let ws = resolve_cli_workspace(service.as_ref(), &caller, requested.as_deref(), true)?;
@@ -672,7 +678,7 @@ pub(crate) async fn handle_status_control(
         );
     };
     let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let sid_resp = session_id.clone();
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
@@ -724,7 +730,7 @@ pub(crate) async fn handle_cli_history_control(
             ),
         );
     }
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
         query_history_across_candidates(
@@ -1202,6 +1208,111 @@ pub(crate) fn execute_live_create(
     }
 }
 
+/// Bind cancellation before admission, but send it only after the daemon
+/// accepts the new turn. Never retarget a successor or replay accepted input.
+fn submit_chat(
+    req: &Value,
+    delivery_mode: &str,
+    mut post: impl FnMut(&Value) -> PortResult<Value>,
+) -> PortResult<Option<&'static str>> {
+    if delivery_mode == "steer" {
+        let mut steer_req = Map::new();
+        steer_req.insert(
+            "type".to_string(),
+            Value::String("session/steer".to_string()),
+        );
+        steer_req.insert("workspaceId".to_string(), req["workspaceId"].clone());
+        steer_req.insert("sessionId".to_string(), req["sessionId"].clone());
+        steer_req.insert("userTurnId".to_string(), req["userTurnId"].clone());
+        if let Some(prompt) = req
+            .get("acpSessionConfig")
+            .and_then(|c| c.get("prompt"))
+            .and_then(Value::as_str)
+        {
+            steer_req.insert("prompt".to_string(), Value::String(prompt.to_string()));
+        }
+        if let Some(cfg) = req.get("acpSessionConfig").filter(|v| v.is_object()) {
+            steer_req.insert("inputConfig".to_string(), cfg.clone());
+        }
+        let reply = post(&Value::Object(steer_req))?;
+        if reply.get("applied").and_then(Value::as_bool) == Some(true) {
+            return Ok(Some("steered"));
+        }
+        let msg = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| reply.get("disposition").and_then(Value::as_str))
+            .unwrap_or("Session steer was not applied");
+        return Err(PortError::new(PortErrorKind::Conflict, msg));
+    }
+    if delivery_mode != "interrupt" {
+        drop(post(req)?);
+        return Ok(None);
+    }
+    let ws = &req["workspaceId"];
+    let sid = &req["sessionId"];
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all_fields = "camelCase")]
+    enum ChatControl<'a> {
+        #[serde(rename = "session/status")]
+        Status {
+            workspace_id: &'a Value,
+            session_id: &'a Value,
+        },
+        #[serde(rename = "session/cancel")]
+        Cancel {
+            workspace_id: &'a Value,
+            session_id: &'a Value,
+            turn_id: &'a str,
+            pause_inbox: bool,
+        },
+    }
+    let status = post(
+        &serde_json::to_value(ChatControl::Status {
+            workspace_id: ws,
+            session_id: sid,
+        })
+        .map_err(ipc_json_err)?,
+    )?;
+    let value = &status["value"];
+    let target = value["execution"]["activeTurnId"]
+        .as_str()
+        .or_else(|| value["activeTurnId"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ack = post(req)?;
+    if ack["sessionId"] != *sid || ack["userTurnId"] != req["userTurnId"] || ack["success"] == false
+    {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "Session chat admission unconfirmed",
+        ));
+    }
+    let Some(turn) = target else {
+        return Ok(Some("dispatched"));
+    };
+    let cancel = post(
+        &serde_json::to_value(ChatControl::Cancel {
+            workspace_id: ws,
+            session_id: sid,
+            turn_id: turn,
+            pause_inbox: false,
+        })
+        .map_err(ipc_json_err)?,
+    );
+    Ok(Some(match cancel {
+        Ok(reply)
+            if reply["sessionId"] == *sid
+                && reply["success"] == true
+                && reply["applied"] == true =>
+        {
+            "interrupt_requested"
+        }
+        _ => "queued",
+    }))
+}
+
 pub(crate) fn execute_live_chat(
     meta: &DaemonRunMetadata,
     args: &SessionChatArgs,
@@ -1244,10 +1355,15 @@ pub(crate) fn execute_live_chat(
     );
     req.insert("acpSessionConfig".to_string(), acp_cfg);
 
-    drop(post_session_control(meta, &Value::Object(req))?);
+    let delivery = submit_chat(
+        &Value::Object(req),
+        args.delivery_mode.as_str(),
+        |message| post_session_control(meta, message),
+    )?;
 
     if args.json {
         serde_json::to_string_pretty(&SessionChatOutput {
+            delivery,
             ok: true,
             session_id: &args.session_id,
             workspace_id: &workspace_id,
@@ -1255,10 +1371,11 @@ pub(crate) fn execute_live_chat(
         })
         .map_err(ipc_json_err)
     } else {
-        Ok(format!(
-            "Sent turn {user_turn_id} to session {}",
-            args.session_id
-        ))
+        let mut receipt = format!("Sent turn {user_turn_id} to session {}", args.session_id);
+        if let Some(mode) = delivery {
+            receipt.push_str(&format!("\ndelivery: {mode}"));
+        }
+        Ok(receipt)
     }
 }
 
@@ -1433,6 +1550,53 @@ mod tests {
     use crate::{DispatchPlan, OneShotAction, parse_cli_args};
 
     #[test]
+    fn interrupt_binds_the_prior_turn_and_requires_admission() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "chat".into(),
+            "s".into(),
+            "continue".into(),
+            "--delivery-mode".into(),
+            "interrupt".into(),
+        ])
+        .unwrap();
+        assert!(
+            matches!(plan, DispatchPlan::OneShot(OneShotAction::SessionChat(args))
+            if args.delivery_mode == "interrupt")
+        );
+        let req =
+            json!({"type":"session/chat","workspaceId":"w","sessionId":"s","userTurnId":"new"});
+        for admitted in [false, true] {
+            let mut calls = Vec::new();
+            let result = submit_chat(&req, "interrupt", |message| {
+                calls.push(message.clone());
+                match message["type"].as_str() {
+                    Some("session/status") => {
+                        Ok(json!({"value":{"execution":{"activeTurnId":"old"}}}))
+                    }
+                    Some("session/chat") => {
+                        Ok(json!({"sessionId":"s","userTurnId":"new","success":admitted}))
+                    }
+                    Some("session/cancel") => {
+                        Ok(json!({"sessionId":"s","success":true,"applied":true}))
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            assert_eq!(calls[1], req);
+            if admitted {
+                assert_eq!(result.unwrap(), Some("interrupt_requested"));
+                assert_eq!(
+                    calls[2],
+                    json!({"type":"session/cancel","sessionId":"s","workspaceId":"w","turnId":"old","pauseInbox":false})
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(calls.len(), 2);
+            }
+        }
+    }
+    #[test]
     fn parse_session_history_supports_workspace_limit_offline_and_json() {
         let plan = parse_cli_args(&[
             "session".into(),
@@ -1498,5 +1662,73 @@ mod tests {
         let text_out = format_history_output("ws-cloud", "sess-1", &payload, false).expect("text");
         assert!(text_out.contains("[user] (t1) hello"));
         assert!(text_out.contains("[assistant] (t2) world"));
+    }
+
+    #[test]
+    fn steer_delivery_mode_parses_and_posts_session_steer() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "chat".into(),
+            "s".into(),
+            "redirect now".into(),
+            "--delivery-mode".into(),
+            "steer".into(),
+            "--mode".into(),
+            "plan".into(),
+            "--model".into(),
+            "opus".into(),
+        ])
+        .expect("parse session chat --delivery-mode steer");
+        assert!(matches!(
+            plan,
+            DispatchPlan::OneShot(OneShotAction::SessionChat(ref args))
+                if args.delivery_mode == "steer"
+                    && args.mode.as_deref() == Some("plan")
+                    && args.model.as_deref() == Some("opus")
+        ));
+
+        let req = json!({
+            "type": "session/chat",
+            "workspaceId": "w",
+            "sessionId": "s",
+            "userTurnId": "turn-steer-1",
+            "acpSessionConfig": {
+                "prompt": "redirect now",
+                "modeId": "plan",
+                "modelId": "opus"
+            }
+        });
+        let mut posted = Vec::new();
+        let ok = submit_chat(&req, "steer", |message| {
+            posted.push(message.clone());
+            Ok(json!({
+                "type": "session/steer_response",
+                "sessionId": "s",
+                "userTurnId": "turn-steer-1",
+                "applied": true,
+                "disposition": "applied"
+            }))
+        })
+        .expect("steer applied");
+        assert_eq!(ok, Some("steered"));
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["type"], json!("session/steer"));
+        assert_eq!(posted[0]["prompt"], json!("redirect now"));
+        assert_eq!(posted[0]["inputConfig"]["modeId"], json!("plan"));
+        assert_eq!(posted[0]["inputConfig"]["modelId"], json!("opus"));
+
+        let err = submit_chat(&req, "steer", |_message| {
+            Ok(json!({
+                "type": "session/steer_response",
+                "sessionId": "s",
+                "userTurnId": "turn-steer-1",
+                "applied": false,
+                "disposition": "no-active-turn",
+                "error": "No active turn"
+            }))
+        })
+        .expect_err("unapplied steer must return error");
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(err.message.contains("No active turn"));
     }
 }

@@ -54,7 +54,7 @@ owned sockets and aborts requests. Preserve the reasons behind the earlier
 [Fetch Metadata decision](../../implemented/bug-fix/2026-09-20-preview-fetch-metadata.md)
 and [optional annotation decision](../../implemented/bug-fix/2026-09-15-preview-optional-annotation.md).
 
-`cloudflared-native.ts` owns a fixed-release child, an isolated explicit config,
+`cloudflared-worker.ts` owns a fixed-release child, an isolated explicit config,
 bounded address allocation, cancellation, and confirmed-exit cleanup. The actual
 2026.9.1 JSON flag is `--output json`; a native smoke caught an incorrect flag
 before integration. Public readiness retries only transient network/DNS or
@@ -103,7 +103,7 @@ separate from CLI-owned viewer capabilities and does not restore a data gateway.
 The old shared wire protocol and Preview domain/build parameters are removed;
 Cloud CSP allows Quick origins while the public desktop retains local-only frames.
 This replaces the configuration need recorded by the historical
-[gateway environment fix](../../implemented/bug-fix/2026-09-17-preview-gateway-env-pass-through.md).
+[gateway environment fix](../../archived/bug-fix/2026-09-17-preview-gateway-env-pass-through.md).
 Status reads now verify active public routes within five seconds. They share
 in-flight probes, do not renew or retry, and fail/clean up only their own endpoint.
 Forwarded application 4xx/5xx remain healthy transport responses. Deterministic
@@ -111,10 +111,10 @@ tests cover failure despite a live child, unchanged local access, explicit resto
 concurrent observations, cancellation and late results after replacement; the
 26 lifecycle/service/round-trip tests and CLI typecheck pass.
 
-Loopback probes and forwarding now share `preview-target-transport.ts`: bind the
-selected literal address while preserving the approved Host/TLS identity. Each
-endpoint owns its direct Undici pool and WS lookup, so global proxy configuration
-cannot redirect target traffic. Real local HTTP/WS tests cover IPv4-only and
+Loopback probes and forwarding now share `createPreviewTargetTransport`
+(`local-preview-proxy.ts`): bind the selected literal address while preserving the
+approved Host/TLS identity. Each endpoint owns its direct Node HTTP agent and WS
+lookup, so global proxy configuration cannot redirect target traffic. Real local HTTP/WS tests cover IPv4-only and
 IPv6-only localhost servers with a rejecting global dispatcher. Closing releases
 the pool as well as sockets. The seven surface tests now cover exact Quick origin
 and iframe-source checks, including stale-origin rejection after restoration.

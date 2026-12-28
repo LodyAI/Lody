@@ -1,119 +1,106 @@
 ---
-title: Share a Coding Agent Session
-description: Invite a teammate into an existing Lody coding-agent session to continue the work — conversation, diffs, and worktree — instead of sending a read-only transcript.
+title: Share & Hand Off a Session
+description: Choose the right way to share Lody work — live team handoff, public read-only links, image snapshots, or Markdown — and invite teammates into an active coding session.
 ---
 
-# Share a coding agent session with your team
+# Share & Hand Off a Session
 
-A **coding agent session handoff** in Lody means a teammate opens the **same** session you already started and continues it. They get the live conversation, the file diffs the agent produced, and the session [worktree](/docs/worktrees) — not a screenshot, Markdown dump, or ChatGPT-style share link that only lets them _read_ what happened.
+When you hand off a coding-agent session in Lody, a teammate opens the **exact same live session** — complete with full conversation history, per-round [diffs](/docs/diff-viewer), and the active [worktree](/docs/worktrees) — and keeps steering the agent from where you left off.
 
-That is the difference from most “share my Claude Code session” workflows: those usually publish a transcript. Lody invites someone into the existing session so they can keep chatting and steering the agent.
+For the conceptual breakdown between static snapshots and collaborative handoffs, see [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff).
 
-See also [Sessions](/docs/session), [Team Features](/docs/team), [Agent Config](/docs/quickstart), and the definition contrast in [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff).
+## Choose the right sharing mode
 
-<Callout title="What “continue” means">
-  Workspace members who can open the session can keep the conversation going from the same context.
-  Lody does not turn the session into a read-only replay. Sharing still follows machine and project
-  visibility — see [permissions](#permissions) below.
+| Mode | Menu action | Recipient experience | Live diffs & worktree? | Best for |
+| --- | --- | --- | --- | --- |
+| **Live team handoff** | **Share with team…** | Opens the exact same session in your workspace and keeps chatting | **Yes** | Debugging together, code review follow-ups, shift handoffs |
+| **Public read-only link** | **Public link…** | Views a static snapshot in any browser without signing in (managed in **Settings → Shared links**) | No | Sharing a walkthrough publicly or with external stakeholders |
+| **Share as image** | **Share as image…** | Downloads or copies a styled PNG (**Chat** or **Post** layout, optional pixel width) | No | Posting a compact snippet to Slack, Linear, or social feeds |
+| **Copy as Markdown** | **Copy as Markdown** | Static Markdown text of the conversation | No | Archiving notes inside PR descriptions, issues, or wikis |
+
+## Hand off a live session in 4 steps
+
+<Steps>
+<Step>
+
+### 1. Invite your teammate to the workspace
+
+Live handoff happens inside a team workspace, so the recipient must be a workspace member first. Go to **Settings → Members → Invite Member** and send an email invite or invite link. See [Invite Members](/docs/team#invite-members).
+
+</Step>
+<Step>
+
+### 2. Share the session and required resources
+
+<SessionActionSpotlightPreview locale="en" target="share" />
+
+Machines and local projects start **private by default**. A session becomes visible to teammates only after the underlying machine (and local project, if any) is shared.
+
+1. Open the session `⋯` menu, or click the **Private** badge in the desktop session header.
+2. Choose **Share with team…** (when a prerequisite grant is missing, the label specifies **Share device with team…** or **Share project with team…**).
+3. Review the scope in the confirmation dialog and confirm. Lody applies the grant and copies the session link.
+
+Only the **machine owner** can grant or revoke sharing. You can also toggle **Share machine** directly under **Settings → Machines** (see [Team Machine Visibility](/docs/team#team-machine-visibility)).
+
+<Callout type="warn" title="Sharing a session can expose other sessions on that device">
+  When **Share with team…** enables sharing on a private machine or local project, other conversations running on that same resource can also become visible to workspace members. Check the confirmation dialog before proceeding.
 </Callout>
 
-## Why a transcript link is not a handoff
+</Step>
+<Step>
 
-People already share agent work in several ways. Most of them stop at “look at this.” Handoff is “pick this up.”
+### 3. Send the link or filter All Tasks
 
-| Approach                     | What the recipient gets                         | Same live session?             | Diffs and worktree                                                 |
-| ---------------------------- | ----------------------------------------------- | ------------------------------ | ------------------------------------------------------------------ |
-| Screenshot                   | A picture of the chat                           | No                             | No                                                                 |
-| Markdown / transcript export | Static text you can paste elsewhere             | No — they start a new chat     | No                                                                 |
-| ChatGPT-style share link     | A read-only snapshot of the conversation        | No                             | No                                                                 |
-| **Lody**                     | The existing workspace [session](/docs/session) | **Yes** — open it and continue | **Yes** — live [diffs](/docs/diff-viewer) and the session worktree |
+Paste the copied session URL to your teammate, or ask them to open it from the left sidebar:
 
-The share-link vs live-handoff definition is in [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff). Lody can still export a conversation as Markdown when you only need a record. That is a different action: [Copy Conversations](/docs/copy-md). Copying a session URL without sharing the session also does not grant team access — the link still works for the owner.
+- Switch the sidebar filter from **My Tasks** to **All Tasks** (on mobile, **Team Tasks**).
+- Member avatars show who started each session.
 
-## How to hand off a session
+Copying a session URL *without* sharing the underlying machine/project does not grant access to teammates (the link still works for you).
 
-### 1. Invite the teammate to the workspace
+</Step>
+<Step>
 
-Handoff is a team-workspace action. The other person must already be a member.
+### 4. Continue in the same worktree
 
-1. Open **Settings** -> **Members**.
-2. Click **Invite Member**.
-3. Enter their email and choose a role.
-4. They can accept from the email, or you can copy the invite link and send it yourself.
+Once your teammate opens the session, they see the full conversation history, current [diffs](/docs/diff-viewer), and active branch/[worktree](/docs/worktrees), and can immediately send follow-up prompts to the same agent.
 
-Details: [Invite Members](/docs/team#invite-members).
+If you want a separate personal branch of the conversation instead of continuing together, use **Fork session** ([Sessions](/docs/session)) — forking creates a new session rather than inviting someone into the original one.
 
-### 2. Make the session visible to the team
+</Step>
+</Steps>
 
-New machines stay **private**. A session is team-visible only when the resources it runs on are shared.
+## Machine sharing & privacy
 
-From the session:
-
-1. Open the session `...` menu, or the **Private** control in the desktop session header.
-2. Choose **Share with team…** (the label may say **Share device with team…** or **Share project with team…** when those grants are what is missing).
-3. Confirm. Lody shares the required machine and, for a local project, the project, then copies a link.
-
-Only the **device owner** can share. If the device is not registered for team access, register it first. You can also share a machine from **Settings** -> **Machines** -> **Share machine** without opening a specific session. See [Team Machine Visibility](/docs/team#team-machine-visibility).
-
-<Callout type="warn" title="Sharing can widen more than one conversation">
-  Sharing a session may share its machine and/or local project with everyone in the workspace. Other
-  conversations on that device can become visible too. The confirmation dialog states the scope
-  before you confirm.
-</Callout>
-
-### 3. Point them at the session
-
-After the session is team-visible:
-
-- Send the copied session link, or
-- Ask them to open the home-page session list. If they only see their own conversations, switch the sidebar filter from **My Tasks** to **All Tasks** (on mobile, **Team Tasks**). Avatars show who started each one. The list defaults to **All Tasks**.
-
-They open **that** session — not a fork, and not a new composer thread.
-
-### 4. Continue the work
-
-Once they are in the session they can:
-
-- Read the full conversation the agent already has
-- Review the current [diffs](/docs/diff-viewer)
-- Keep working in the same [worktree](/docs/worktrees) and branch
-- Send the next prompt and steer the same [agent config](/docs/quickstart)
-
-Forking a session is a different tool: it copies history into a **new** session. **Current workspace** stays on the same files; **New worktree** (when offered) isolates from committed `HEAD`. Use fork when you want a private branch of the conversation, not when you want a teammate in the original one. See [Fork a Session](/docs/session#fork-a-session).
-
-To run several isolated sessions as a team, see [Parallel Coding Agents](/docs/parallel-agents).
-To coordinate several conversations from one agent, see [Agent Session Control](/docs/session-orchestration).
-
-## Permissions
-
-| Control               | Who it applies to                                              | Effect                                                                                                                  |
-| --------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Workspace membership  | Everyone you invite                                            | Required before anyone can open team sessions                                                                           |
-| Member role           | Owners and admins manage members                               | Controls who can invite, edit, or remove people — see [Change Member Permissions](/docs/team#change-member-permissions) |
-| Machine sharing       | Machine owner only                                             | Sessions on an unshared machine do not appear in other members’ sidebars                                                |
-| Local project sharing | Machine owner, when the session uses a local project           | Teammates need the project grant as well as the machine grant                                                           |
-| Session URL           | Owner always; teammates only after the session is team-visible | Copying the URL is not the same as **Share with team…**                                                                 |
-
-Joining a workspace does **not** expose your laptop. Machines stay private until you share them. Agent configs can be shared separately so teammates run the same CLI setup; see [Agent Config](/docs/quickstart) and [Team Features](/docs/team).
+- **Private until you opt in:** joining someone else's workspace never exposes your laptop or local directories. Machine sharing and [Agent Role](/docs/agent-roles) sharing stay under each owner's explicit control.
 
 ## FAQ
 
-### Can I share a Claude Code session so a teammate continues it?
+### Can I hand off a live Claude Code or Codex session to a teammate?
 
-Yes, if the session runs in a Lody workspace. Invite them, share the session (and the machine or local project it needs), then have them open that session and keep chatting. That is not a read-only Claude Code transcript export or a public snapshot link.
+Yes. As long as the session runs inside a Lody workspace and its owning machine (and local project, if any) is shared with the team, a teammate can open that session and continue prompting the same agent and worktree directly.
 
-### Is this the same as a ChatGPT share link?
+### Why can't my teammate open a session link I sent them?
 
-No. A ChatGPT share link is a **viewable record** — a read-only snapshot. Lody hands off the **existing coding agent session** in the team workspace: same conversation, diffs, and worktree. See [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff).
+Verify three things: they accepted the workspace invitation, the owning machine (and local project, if used) is shared with the workspace, and they switched their sidebar view to **All Tasks** instead of **My Tasks**.
 
-### What if my teammate cannot see the session?
+### Does sharing one session permanently share my entire machine?
 
-Check three things: they accepted the workspace invite, the machine (and local project, if any) is shared, and they are looking at **All Tasks** rather than **My Tasks**. Unshared machines never sync those conversations into other members’ sidebars.
+No. You can turn **Share machine** off anytime under **Settings → Machines**. Once disabled, the machine disappears from teammates' lists and its conversations stop syncing to their sidebars.
 
-### Does sharing one session share my whole machine?
+## Next
 
-It can. If the machine is not already shared, **Share with team…** shares it so teammates can open and continue conversations on that device. Other sessions on the same machine may become visible. You can turn **Share machine** off later in **Settings** -> **Machines**.
-
-### Can I just send a transcript instead?
-
-Yes. Copy a message or **Copy as Markdown** from the session menu when you only need a record. That does not let someone continue the live session. See [Copy Conversations](/docs/copy-md).
+<Cards>
+  <Card href="/docs/team" title="Team Features">
+    Manage workspace roles, machine visibility, teammate filters, and usage breakdowns.
+  </Card>
+  <Card href="/docs/compare/share-link-vs-live-handoff" title="Share Link vs Live Handoff">
+    Compare static transcript links with real-time session handoff in detail.
+  </Card>
+  <Card href="/docs/session" title="Sessions">
+    Learn about session forking, Side Chat, agent switching, and archiving.
+  </Card>
+  <Card href="/docs/machines" title="Machines & Connections">
+    Manage sharing controls for personal computers, remote servers, and team machines.
+  </Card>
+</Cards>

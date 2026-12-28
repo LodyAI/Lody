@@ -41,5 +41,5 @@ commit」的属性，而不是 React 卸载本身的属性。
 在测试文件能够插桩之前就捕获了 `setImmediate`——因此由屏障兜底。另有几十个套件通过 `flushSync`
 提交并仍处潜伏状态；它们今天是绿的，只是因为其排队回调通常在 teardown 之前就跑完了。
 
-相关：[Mermaid 图手势](../bug-fix/2026-09-09-mermaid-diagram-gestures.md)，其 pull request 因为
+相关：[Mermaid 图手势](../../archived/bug-fix/2026-09-09-mermaid-diagram-gestures.md)，其 pull request 因为
 改变了测试时序而暴露了本问题。

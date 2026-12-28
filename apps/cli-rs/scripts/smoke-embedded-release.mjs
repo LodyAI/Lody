@@ -68,6 +68,7 @@ const EXPECTED_EMBEDDED_FILES = [
   'package.json',
   '.lody-ready',
   'lody-preview-worker.mjs',
+  'lody-plugin-worker.mjs',
   'cloudflared-worker.js',
   'codex-acp.js',
   'claude-acp.js',
@@ -75,6 +76,7 @@ const EXPECTED_EMBEDDED_FILES = [
   'grok-acp.js',
   'deepseek-acp.js',
   'minimax-acp.js',
+  'sorbet-control.js',
   'deepseek-agent-presets/standard.yml',
   'deepseek-agent-presets/ptc.yml',
   'deepseek-agent-presets/minimal.yml',
@@ -987,6 +989,7 @@ export async function runSmoke({
     };
 
     writeFileSync(path.join(bundleDir, 'lody-preview-worker.mjs'), '');
+    writeFileSync(path.join(bundleDir, 'lody-plugin-worker.mjs'), '');
     writeFileSync(path.join(bundleDir, 'minimax-acp.js'), '');
     rmSync(path.join(bundleDir, '.lody-ready'), { force: true });
 

@@ -1,0 +1,107 @@
+---
+title: Claude Code 5시간 한도에 걸렸나요? Codex나 Antigravity로 전환하세요
+date: 2026-12-24
+description: 수정 도중 Claude Code가 한도에 걸려 새 Codex 채팅을 열면 버그를 처음부터 다시 설명해야 합니다. Lody에서는 같은 대화에서 Codex가 바로 이어받을 수 있습니다.
+image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
+imageAlt: X 모양 눈을 한 Claude Code의 픽셀 마스코트와 “You hit your 5h limit” 메시지.
+tag: 가이드
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1796"
+    height="1488"
+    poster="/_docs-assets/switch-agents/conversation.webp"
+    src="https://media.lody.ai/guides/c6a6a3e33b22/switch-agents.mp4"
+    aria-label="하나의 Lody 대화에서 Claude Code에서 Antigravity로 전환한 뒤 Codex의 모델과 추론 수준을 선택하는 모습"
+  />
+  <figcaption>
+    Lody Desktop의 한 대화에서 Claude Code, Antigravity, Codex로 차례로 전환하는 모습. 스크립트 응답 및 예시 사용량(27초, 무음).
+  </figcaption>
+</figure>
+
+Claude Code가 두 번의 빌드에서 알림이 하나만 뜬 원인을 찾았지만, 수정하기 전에 할당량이 다 떨어졌습니다.
+
+## 한도에 걸렸다면 선택지는 두 가지입니다
+
+- **지금 당장 고쳐야 하나요?** 다음 메시지부터 같은 대화를 Codex나 Antigravity에 넘기세요. 터미널에서 시작했다면 먼저 [그 대화를 가져오세요](#claude-code-또는-codex-대화-가져오기).
+- **잠시 기다릴 수 있나요?** Claude의 한도 안내에 **자동 복구 활성화**가 표시되면 클릭하고 해당 세션을 실행 중인 컴퓨터를 온라인 상태로 두세요. Claude의 할당량이 다시 차면 Lody가 같은 대화에서 자동으로 재시도합니다.
+
+메시지 입력창 옆의 [사용량 표시기](/ko/docs/usage-and-quota/)를 열면 프로바이더가 제공하는 경우 **5h** 및 **주간** 사용량과 초기화 시간을 확인할 수 있습니다. **Ctx**는 컨텍스트 창 사용량을 보여줍니다. 5시간 한도가 20분 뒤에 초기화되고 주간 할당량이 넉넉하다면 기다리는 편이 나을 수도 있습니다.
+
+## Lody가 여러 에이전트를 조율하는 방법
+
+Claude Code, Codex, Antigravity는 각기 다른 방식으로 모델에 파일 읽기, 명령 실행, 권한 요청 같은 도구를 제공합니다. Lody는 하나의 공유 워크스페이스와 대화 안에서 이들을 조율합니다.
+
+위 영상에서는 Claude Code가 원인을 찾고, Antigravity가 `inbox.test.mjs`에 테스트를 작성한 뒤, Codex가 수정을 마무리합니다.
+
+[전환](/ko/docs/session/#세션-도중-에이전트-전환) 후 다음 메시지를 보내면 Lody는 [Agent Client Protocol](/ko/docs/acp-feature-support/)을 통해 새 에이전트와 새로운 세션을 시작합니다. 에이전트는 같은 폴더를 열며, 커밋하지 않은 파일도 그대로 유지됩니다.
+
+Lody는 또한 처음 요청, 최근 메시지, 파일 경로를 우선해 대화의 짧은 발췌본을 함께 전달합니다. 내부 추론 내용과 원본 터미널 출력은 제외합니다.
+
+오래된 세부 내용은 발췌본에서 빠질 수 있습니다. Claude가 스레드 앞부분에서 누락된 알림의 원인을 설명했다면 Mac에서는 **Cmd+F**, Windows 및 Linux에서는 **Ctrl+F**로 [해당 메시지를 찾고](/ko/docs/session/#세션-내-검색-find-in-session), 설명을 선택한 뒤 **인용**을 눌러 다음 메시지에 포함하세요.
+
+## Claude Code 또는 Codex 대화 가져오기
+
+같은 컴퓨터와 폴더에 있는 로컬 Claude Code 또는 Codex 대화를 Lody로 가져올 수 있습니다.
+
+1. 같은 머신의 Lody Desktop에서 해당 폴더를 [로컬 프로젝트](/ko/docs/local-project/)로 추가합니다.
+2. **설정 → 프로젝트**를 열고 프로젝트를 선택한 뒤 **대화** 탭으로 이동합니다.
+3. **Claude Code**와 **Codex**가 모두 표시되면 원하는 쪽을 선택합니다.
+4. **동기화**(이후에는 **다시 동기화**)를 클릭해 해당 폴더의 [로컬 대화 목록을 불러옵니다](/ko/docs/local-project/#기존-에이전트-기록-동기화).
+5. 가져올 대화를 체크하고 **가져오기**를 클릭합니다. 버튼에 선택한 개수가 표시됩니다.
+6. 가져온 대화를 열어 멈췄던 곳부터 이어서 진행합니다.
+
+## Codex 또는 Antigravity로 전환하기
+
+대화를 가져왔든 Lody에서 새로 시작했든 전환 방법은 같습니다.
+
+1. 메시지 입력창의 **+** 옆에 있는 에이전트 아이콘과 모델 이름을 클릭합니다.
+2. **에이전트**를 열고 **Codex** 또는 **Antigravity**를 선택합니다. 목록에 없다면 해당 컴퓨터의 [**설정 → AI 프로바이더**](/ko/docs/ai-providers/)에서 구성하세요.
+3. 사용할 수 있다면 **모델**과 **추론** 수준을 고르고 방패 아이콘에서 권한을 확인합니다.
+4. 다음 메시지를 보내면 전환이 적용됩니다. 보내기 전에 **되돌리기**를 누르면 취소할 수 있습니다.
+
+누락된 알림 문제라면 먼저 Antigravity에게 테스트를 작성하게 해 보세요.
+
+> `inbox.test.mjs`에 ID가 없는 두 개의 빌드 알림을 위한 실패 테스트를 작성해 줘. 같은 ID로 재시도했을 때 여전히 한 번만 표시되는지 확인하는 두 번째 테스트도 추가해 줘.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/switch-agents/agent-menu.png"
+    alt="Claude Code가 선택된 Lody의 에이전트 메뉴. 입력창에 Opus 5.6 및 X-High가 표시되고 Antigravity와 Codex를 선택할 수 있습니다."
+  />
+  <figcaption>
+    에이전트 메뉴에서 Claude Code, Antigravity, Codex 간에 전환하고, 모델 메뉴에서 선택한 에이전트 안의 모델을 바꿉니다.
+  </figcaption>
+</figure>
+
+이제 Codex로 전환해 버그를 고치라고 요청하세요. Antigravity가 작성한 파일에 있는 두 테스트를 바로 실행할 수 있습니다.
+
+각 에이전트는 각자의 계정, 할당량, 권한을 사용합니다. 전환하면 프롬프트 캐시가 초기화되고 이전 메시지는 읽기 전용으로 남습니다. Claude의 [5시간 창](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work)이 초기화되면 언제든 다시 돌아올 수 있습니다.
+
+## 열려 있는 작업에서 새 모델 바로 시험하기
+
+새 모델이 나왔을 때 저장소를 옮기거나 채팅을 복사하지 않고 지금 화면의 버그로 바로 테스트할 수 있습니다.
+
+- 같은 대화를 이어가며 다음 턴을 넘기세요.
+- 다른 에이전트로 [하위 채팅 탭](/ko/docs/session/#하위-채팅-탭-child-chat-tabs)을 열어 메인 스레드를 건드리지 않고 같은 파일에 대한 두 번째 의견을 받아보세요.
+
+프로젝트에 테스트 실행용 [Skill](/ko/docs/skills/)이 있다면 메시지 입력창에 `$`를 입력해 재사용할 수 있습니다. 메뉴에는 해당 컴퓨터에서 선택한 에이전트와 호환되는 Skills가 표시됩니다.
+
+마음에 드는 조합이 있다면 **역할 → 현재 설정으로 역할 만들기**에 저장해 새 대화에서 해당 [역할](/ko/docs/agent-roles/)을 재사용하세요.
+
+## 휴대폰이나 다른 머신에서 이어가기
+
+[iOS 또는 Android](/ko/docs/mobile/)에서는 메시지 입력창의 에이전트 아이콘을 탭해 같은 온라인 컴퓨터에서 에이전트를 전환할 수 있습니다.
+
+Mac에서 만든 수정 사항을 [연결된 Linux 서버](/ko/docs/machines/)에서 테스트하려면 먼저 Mac에서 커밋하고 푸시하세요. 그런 다음 Linux 세션을 열고 `@`를 입력해 **세션**을 선택한 뒤 [Mac 대화를 멘션](/ko/docs/mention/#세션-sessions)하면 해당 커밋을 가져와 체크아웃할 수 있습니다. 커밋하지 않은 변경 사항은 Mac에 남습니다.
+
+[기존 Claude Code 프로젝트로 Lody 사용해 보기](/ko/download/)
+

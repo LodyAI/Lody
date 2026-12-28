@@ -256,9 +256,8 @@ steer 交接完成依据会话 `steerOperationLedger` 中已应用的记录（`c
 短 id、历史分页、引用、`lody_session_queue`）。实时活动、发送方标头和排队输入撤回由
 所属机器在 `apps/cli/src/lib/message-handler.ts` 中应答，受 `sessionLiveActivity`、
 `machineDiskStatus` 和 `sessionInputWithdraw` 协议能力控制；旧机器降级为 `unknown`
-或错误结果。额度和磁盘来自 `apps/cli/src/lib/resource-discovery.ts`。两项仍未实现，
-因为它们要在严格校验的同步结果里加字段，旧客户端会拒绝：完成结果中的后续输入计数，
-以及带结构化恢复时间的类型化失败原因。失败目前以文本携带 agent 的失败原因和原始消息。
+或错误结果。额度和磁盘来自 `apps/cli/src/lib/resource-discovery.ts`。一项仍未实现，
+因为它要在严格校验的同步结果里加字段，旧客户端会拒绝：完成结果中的后续输入计数。
 撤回已开始的输入返回 `already_started` 结果而不是错误码。尚未进行多机器新旧版本混跑。
 
 本草稿记录将上限改为 16 的请求。依赖安装后仍需补充运行时和已发布客户端
@@ -279,9 +278,9 @@ steer 交接完成依据会话 `steerOperationLedger` 中已应用的记录（`c
 
 用户手动停止目标对话中被委派的那条输入后，该目标以取消状态结束，仍可查询；但它的取消不会自动回执给发起 Agent，也不会随之后的用户或自动批次派发。重启和 deadline 协调均不能补发。目标中后来的新用户消息属于独立工作，不恢复这条回执。批量 Operation 只从自动回执中排除被手动停止的目标，其他目标照常回传；全部被排除时，不产生回执或唤醒。错误、超时与发起方明确取消 Operation 的行为不变。
 
-## 子任务与独立对话创建、未读抑制与主动标记已完成
+## 子任务与独立对话创建、未读抑制与显式标记已完成
 
 - **回执对称性（`standalone: true`）**：默认情况下，`lody_session_create` 在当前对话下创建子对话并把完成回执返回给发起方。传入 `standalone: true` 会创建不等待回执的顶层独立对话（`parentConversationId: null`、`_lodyStandaloneCreate: true`，仍保留 `openedBySessionId` 来源）：目标输入落盘后 Operation 立即完成，不等待回复也不向发起方 Inbox 派发唤醒。`standalone: true` 与 `useCurrentSessionAsParent: true` 及 `parentConversationId` 互斥，且跳过 Role 默认同机自动开 Tab 的规则。
 - **显式父子关系调整（`parentConversationId`）**：`lody_session_create` 支持 `parentConversationId`（`SessionId | null`，与 `useCurrentSessionAsParent: true` 和 `standalone: true` 互斥）在创建时指定逻辑父对话或独立创建。`lody_session_manage` 提供 `action: "set_parent"` 供事后挂载、改挂或脱离（`null`），遵循 [Session 关系](session-relations.zh.md) 的共享校验规则；`lody_session_list` 新增 `parentConversation` 过滤条件及 `parentConversationId`、`settledAt` 字段。
 - **Agent 消费回合的未读抑制（`unreadMessageAt`）**：存在 Agent 回执消费方的回合（子任务创建及 `lody_session_chat`）完成时仍推进 `lastMessageAt`，但保持 `unreadMessageAt` 静默（保留此前已有的人类未读水位，不会抹除既有未读）。此类回合正常完成不点亮人类未读红点，但等待授权/提问（`Waiting`）与失败回合（红色感叹号 `hasFailedTurn`）仍会展示；独立创建（`_lodyStandaloneCreate: true`）以及人类发送的消息正常推进 `unreadMessageAt` 并点亮未读。
-- **主动标记已完成（`lody_session_manage(action: "settle")`）**：编排 Agent 可将单个或最多 20 个已完成的子对话（省略目标时默认当前对话）标记为已完成，写入 `settledAt = max(serverNow, lastMessageAt)` 并清除 `snoozedUntil` / `focusRestoredAt`。若对本机仍在运行的会话执行 settle，daemon 会在该回合结束时补写 `settledAt`，避免落盘时间将其弹回「进行中」。产品负责人明确批准的一句话指引记录于 MCP 帮助文本中，提示优先用原生 subagent 做轻量只读调研并主动将已完成子对话标记为 settled（[决策记录](../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.zh.md)）。
+- **显式标记已完成（`lody_session_manage(action: "settle")`）**：仅当用户明确要求时，Agent 才可将单个或最多 20 个对话（省略目标时默认当前对话）标记为已完成，写入 `settledAt = max(serverNow, lastMessageAt)` 并清除 `snoozedUntil` / `focusRestoredAt`。若对本机仍在运行的会话执行 settle，daemon 会在该回合结束时补写 `settledAt`，避免落盘时间将其弹回「进行中」。Node.js daemon、CLI-rs daemon 与 Rust engine（`lody-app-server`）的 MCP 服务说明、工具摘要与帮助均明确要求 Agent 不要自动将已完成的子对话标记为已完成，以便用户在「进行中」查看结果（[决策记录](../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.zh.md)）。

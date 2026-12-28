@@ -144,7 +144,7 @@ export function selectPromptShortcutCandidates(
       const exact = query !== '' && (entry.slug === query || entry.name.toLowerCase() === query);
       const slashRank = rankSlashMatch(
         { token: entry.slug, name: entry.name, description: entry.description ?? undefined },
-        query
+        term
       );
       if (!slashRank) return [];
       const availability = input.loading

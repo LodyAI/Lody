@@ -121,7 +121,7 @@ describe('BillingSettingsView', () => {
     expect(container?.textContent).not.toContain('Save 20%');
   });
 
-  it('offers a yearly switch during the first paid month after a gift ends', async () => {
+  it('hides the yearly switch while a gift schedule is still attached so payment never releases a schedule prematurely', async () => {
     await renderView({
       overview: {
         ...freeOverview,
@@ -138,7 +138,7 @@ describe('BillingSettingsView', () => {
     const button = Array.from(container!.querySelectorAll('button')).find(
       (item) => item.textContent === 'Switch to yearly'
     );
-    expect(button?.disabled).toBe(false);
+    expect(button).toBeUndefined();
   });
 
   it('shows the activating Plus plan instead of falling back to Free after checkout', async () => {
@@ -537,6 +537,37 @@ describe('BillingSettingsView', () => {
     expect(container?.querySelector('#billing-redemption-code')).not.toBeNull();
   });
 
+  it('keeps code redemption enabled while a pending paid-workspace checkout has not been paid yet', async () => {
+    const redeemed: string[] = [];
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_pending',
+        checkoutPending: true,
+        checkoutInterval: 'month',
+      },
+      onRedeemCode: (code) => redeemed.push(code),
+    });
+
+    const input = container?.querySelector('#billing-redemption-code') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    const applyButton = () =>
+      Array.from(container!.querySelectorAll('button')).find(
+        (item) => item.textContent === 'Apply'
+      );
+    expect(applyButton()?.disabled).toBe(true);
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, 'EFF39HMN');
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(applyButton()?.disabled).toBe(false);
+    await act(async () => {
+      applyButton()!.click();
+    });
+    expect(redeemed).toEqual(['EFF39HMN']);
+  });
+
   it('does not expose paid stacking before the backend advertises support', async () => {
     await renderView({
       overview: {
@@ -650,5 +681,54 @@ describe('BillingSettingsView', () => {
     expect(viewButton).toBeDefined();
     await act(async () => viewButton!.click());
     expect(viewed).toEqual(['in_open_seat']);
+  });
+
+  it('hides interval switching when past due and exposes Update payment method in the plan card for billing managers', async () => {
+    let portalOpened = 0;
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_past_due',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'past_due',
+        billingInterval: 'month',
+        canManageBilling: true,
+      },
+      invoices: [],
+      onPaymentMethod: () => {
+        portalOpened += 1;
+      },
+    });
+
+    const buttons = Array.from(container!.querySelectorAll('button'));
+    expect(buttons.some((b) => b.textContent?.includes('Switch to yearly'))).toBe(false);
+    const updateButton = buttons.find((b) => b.textContent === 'Update payment method');
+    expect(updateButton).toBeDefined();
+    await act(async () => updateButton!.click());
+    expect(portalOpened).toBe(1);
+  });
+
+  it('formats plan dates according to the selected product language', async () => {
+    const currentPeriodEnd = Date.UTC(2030, 0, 25);
+    await initI18n('zh_CN');
+    try {
+      await renderView({
+        overview: {
+          ...freeOverview,
+          billingAccountId: 'billing_zh',
+          effectivePlanTier: 'plus',
+          entitlementSource: 'stripe',
+          subscriptionStatus: 'active',
+          billingInterval: 'month',
+          currentPeriodEnd,
+        },
+        invoices: [],
+      });
+
+      expect(container?.textContent).toContain(formatDate(currentPeriodEnd, 'zh_CN'));
+    } finally {
+      await initI18n('en');
+    }
   });
 });

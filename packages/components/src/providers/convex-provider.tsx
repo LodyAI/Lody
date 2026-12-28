@@ -143,6 +143,7 @@ const useAuthContext = () => {
 };
 
 export const useAuthClient = () => useAuthContext().authClient;
+export const useOptionalAuthClient = () => useContext(AuthContext)?.authClient ?? null;
 export const useAuthSignOut = () => useAuthContext().signOut;
 
 export const useRestartConvexAuth = () => {

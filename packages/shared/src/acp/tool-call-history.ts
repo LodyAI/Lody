@@ -1,4 +1,5 @@
-import type { MessageContent } from '../ai';
+import type { MessageContent, SessionImagePayload } from '../ai';
+import { SessionImagePayloadSchema } from '../message-schemas';
 
 type ToolCallMessage = Extract<MessageContent, { type: 'tool_call' }>;
 type ToolCallContent = NonNullable<ToolCallMessage['content']>;
@@ -72,6 +73,81 @@ export const truncateUtf8Tail = (
   const { start } = utf8Tail(value, maxBytes);
   return { text: value.slice(start), truncated: true };
 };
+
+const COMMAND_PREVIEW_BYTES = 128;
+
+// Terminal blocks and exit statuses are open to provider-specific fields.
+const hasExtraFields = (block: object, known: readonly string[]): boolean =>
+  Object.keys(block).some((key) => !known.includes(key));
+
+/** Display only. Long environment setup often hides the actual command. */
+const commandPreview = (command: string): string => {
+  const body = command.replace(/^(?:export [A-Za-z_]\w*=[^;&\n]*(?:;|&&|\n)\s*)+/, '');
+  const line = (body && body !== command ? `… ${body}` : command).replace(/[\r\n]+/g, ' ');
+  if (!exceedsUtf8Bytes(line, COMMAND_PREVIEW_BYTES)) return line;
+  const marker = ' … ';
+  const head = utf8Head(line, 80);
+  const tail = utf8Tail(line, COMMAND_PREVIEW_BYTES - head.bytes - utf8ByteLength(marker));
+  return line.slice(0, head.end) + marker + line.slice(tail.start);
+};
+
+/**
+ * Only ordinary, confirmed successes can lose their terminal detail. Run after
+ * sparse patches have been merged, before inserting any output into the oplog.
+ */
+export function compactSuccessfulCommand(
+  tool: ToolCallMessage,
+  previous?: ToolCallMessage
+): ToolCallMessage {
+  if (
+    tool.toolName !== 'exec_command' ||
+    tool.kind !== 'execute' ||
+    tool.status !== 'completed' ||
+    !tool.title ||
+    tool.permissionRequest ||
+    tool._meta ||
+    tool.activityKind ||
+    tool.rawInput ||
+    tool.rawOutput ||
+    tool.locations?.length ||
+    !tool.content?.length ||
+    tool.content.length > 2 ||
+    // Never prune diagnostics or previously stored detail on a replay.
+    previous?.status === 'failed' ||
+    (previous?.status === 'completed' && previous.content?.length)
+  )
+    return tool;
+
+  const command = tool.content.find((block) => block.type === 'terminal_command');
+  const result = tool.content.find((block) => block.type === 'terminal_output');
+  if (
+    command &&
+    (command.args?.length ||
+      hasExtraFields(command, ['type', 'command', 'args', 'cwd', 'truncated']))
+  )
+    return tool;
+  if (
+    result &&
+    (result.exitStatus?.exitCode !== 0 ||
+      result.exitStatus.signal ||
+      hasExtraFields(result.exitStatus, ['exitCode', 'signal']) ||
+      hasExtraFields(result, ['type', 'output', 'stream', 'truncated', 'exitStatus']))
+  )
+    return tool;
+
+  // A fresh success needs both blocks. An adapter can replay either half
+  // separately, including a start after the completed preview was synced.
+  const title = command ? commandPreview(command.command) : tool.title;
+  const retry =
+    previous?.status === 'completed' &&
+    previous.title === title &&
+    previous.kind === tool.kind &&
+    previous.toolName === tool.toolName;
+  const repeatedBlock = retry && tool.content.length === 1 && (command || result);
+  if (!(command && result) && !repeatedBlock) return tool;
+  if (tool.title !== command?.command && !(retry && tool.title === title)) return tool;
+  return { ...tool, title, content: undefined };
+}
 
 /**
  * Merge snapshot-style terminal output updates by bounded suffix/prefix overlap.
@@ -219,68 +295,130 @@ const isToolImagePayload = (value: unknown): boolean => {
   );
 };
 
-/** Tool images are execution output, not durable conversation attachments. */
+const toolImageLodyMeta = (value: unknown): Record<string, unknown> | undefined => {
+  if (!value || typeof value !== 'object') return undefined;
+  const meta = (value as { _meta?: unknown })._meta;
+  const lody = meta && typeof meta === 'object' ? (meta as { lody?: unknown }).lody : undefined;
+  return lody && typeof lody === 'object' ? (lody as Record<string, unknown>) : undefined;
+};
+
+/**
+ * The session image a tool image was saved as. The daemon replaces a tool
+ * image's bytes with this reference before history, so the conversation can
+ * show it without storing the image in the session document.
+ */
+export const readToolImageReference = (content: unknown): SessionImagePayload | undefined => {
+  if ((content as { type?: unknown } | null)?.type !== 'image') return undefined;
+  const parsed = SessionImagePayloadSchema.safeParse(toolImageLodyMeta(content)?.sessionImage);
+  return parsed.success ? parsed.data : undefined;
+};
+
+/** A tool image whose bytes were not kept: the conversation says so instead of hiding it. */
+export const isOmittedToolImage = (content: unknown): boolean =>
+  (content as { type?: unknown } | null)?.type === 'image' &&
+  toolImageLodyMeta(content)?.imageOmitted === true;
+
+export const toolImageReferenceContent = (image: SessionImagePayload) => ({
+  type: 'image' as const,
+  data: '',
+  mimeType: image.mimeType,
+  _meta: { lody: { sessionImage: image } },
+});
+
+export const omittedToolImageContent = (mimeType: string) => ({
+  type: 'image' as const,
+  data: '',
+  mimeType,
+  _meta: { lody: { imageOmitted: true } },
+});
+
+/** The MIME type a tool image declares, by block, resource or data URI. */
+export const readToolImageMimeType = (value: unknown): string => {
+  const { mimeType, resource } = value as { mimeType?: unknown; resource?: unknown };
+  const declared =
+    typeof mimeType === 'string'
+      ? mimeType
+      : resource && typeof resource === 'object'
+        ? (resource as { mimeType?: unknown }).mimeType
+        : undefined;
+  if (typeof declared === 'string' && declared.trim()) return declared.trim().toLowerCase();
+  const uri =
+    resource && typeof resource === 'object' ? (resource as { uri?: unknown }).uri : undefined;
+  const fromUri = typeof uri === 'string' ? /^\s*data:(image\/[^;,]+)/i.exec(uri)?.[1] : undefined;
+  return fromUri?.toLowerCase() ?? 'image';
+};
+
+/**
+ * Tool image bytes never enter history: a saved image keeps only its session
+ * image reference, and any other image becomes a marker the conversation shows.
+ */
+const projectToolImageForHistory = (value: unknown) => {
+  const saved = readToolImageReference(value);
+  if (saved) return toolImageReferenceContent(saved);
+  return omittedToolImageContent(readToolImageMimeType(value));
+};
+
 export const stripToolCallPayloadsForHistory = (content: ToolCallContent): ToolCallContent =>
-  content
-    .filter((block) => block.type !== 'content' || !isToolImagePayload(block.content))
-    .map((block) => {
-      if (block.type === 'diff') {
-        const nextOldText =
-          typeof block.oldText === 'string'
-            ? truncateToolTextForHistory(block.oldText)
-            : block.oldText;
-        const nextNewText =
-          typeof block.newText === 'string'
-            ? truncateToolTextForHistory(block.newText)
-            : block.newText;
-        if (nextOldText === block.oldText && nextNewText === block.newText) return block;
-        return { ...block, oldText: nextOldText, newText: nextNewText };
-      }
-      if (block.type !== 'content') return block;
-      const value = block.content;
-      if (value.type === 'text' && typeof value.text === 'string') {
-        const nextText = truncateToolTextForHistory(value.text);
-        if (nextText === value.text) return block;
-        return { ...block, content: { ...value, text: nextText } };
-      }
-      if (
-        value.type === 'audio' &&
-        typeof value.data === 'string' &&
-        exceedsUtf8Bytes(value.data, MAX_STORED_AUDIO_DATA_BYTES)
-      ) {
-        return { ...block, content: { ...value, data: '' } };
-      }
-      // The detail view downloads resources through their URI; it never reads
-      // non-image blob bytes. Keep the resource and link instead of dropping it.
-      if (value.type === 'resource') {
-        const resource = value.resource;
-        const clearBlob =
-          'blob' in resource && typeof resource.blob === 'string' && resource.blob !== '';
-        const clearUri = typeof resource.uri === 'string' && /^\s*data:/i.test(resource.uri);
-        const hasText = 'text' in resource && typeof resource.text === 'string';
-        const nextText = hasText ? truncateToolTextForHistory(resource.text) : undefined;
-        const truncateText = hasText && nextText !== resource.text;
-        if (!clearBlob && !clearUri && !truncateText) return block;
-        return {
-          ...block,
-          content: {
-            ...value,
-            resource: {
-              ...resource,
-              ...(clearBlob ? { blob: '' } : {}),
-              ...(clearUri ? { uri: '' } : {}),
-              ...(truncateText ? { text: nextText } : {}),
-            },
+  content.map((block) => {
+    if (block.type === 'diff') {
+      const nextOldText =
+        typeof block.oldText === 'string'
+          ? truncateToolTextForHistory(block.oldText)
+          : block.oldText;
+      const nextNewText =
+        typeof block.newText === 'string'
+          ? truncateToolTextForHistory(block.newText)
+          : block.newText;
+      if (nextOldText === block.oldText && nextNewText === block.newText) return block;
+      return { ...block, oldText: nextOldText, newText: nextNewText };
+    }
+    if (block.type !== 'content') return block;
+    const value = block.content;
+    if (isToolImagePayload(value))
+      return { ...block, content: projectToolImageForHistory(value) } as typeof block;
+    if (value.type === 'text' && typeof value.text === 'string') {
+      const nextText = truncateToolTextForHistory(value.text);
+      if (nextText === value.text) return block;
+      return { ...block, content: { ...value, text: nextText } };
+    }
+    if (
+      value.type === 'audio' &&
+      typeof value.data === 'string' &&
+      exceedsUtf8Bytes(value.data, MAX_STORED_AUDIO_DATA_BYTES)
+    ) {
+      return { ...block, content: { ...value, data: '' } };
+    }
+    // The detail view downloads resources through their URI; it never reads
+    // non-image blob bytes. Keep the resource and link instead of dropping it.
+    if (value.type === 'resource') {
+      const resource = value.resource;
+      const clearBlob =
+        'blob' in resource && typeof resource.blob === 'string' && resource.blob !== '';
+      const clearUri = typeof resource.uri === 'string' && /^\s*data:/i.test(resource.uri);
+      const hasText = 'text' in resource && typeof resource.text === 'string';
+      const nextText = hasText ? truncateToolTextForHistory(resource.text) : undefined;
+      const truncateText = hasText && nextText !== resource.text;
+      if (!clearBlob && !clearUri && !truncateText) return block;
+      return {
+        ...block,
+        content: {
+          ...value,
+          resource: {
+            ...resource,
+            ...(clearBlob ? { blob: '' } : {}),
+            ...(clearUri ? { uri: '' } : {}),
+            ...(truncateText ? { text: nextText } : {}),
           },
-        };
-      }
-      // data: links already render only their label under the UI's URL policy.
-      if (value.type === 'resource_link' && /^\s*data:/i.test(value.uri))
-        return { ...block, content: { ...value, uri: '' } };
-      // Do not parse, truncate or "repair" other blocks here. New malformed
-      // values must reach writer validation; unchanged legacy content must survive.
-      return block;
-    });
+        },
+      };
+    }
+    // data: links already render only their label under the UI's URL policy.
+    if (value.type === 'resource_link' && /^\s*data:/i.test(value.uri))
+      return { ...block, content: { ...value, uri: '' } };
+    // Do not parse, truncate or "repair" other blocks here. New malformed
+    // values must reach writer validation; unchanged legacy content must survive.
+    return block;
+  });
 
 /**
  * Removes large data payloads from tool call blocks before persisting to session history.

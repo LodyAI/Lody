@@ -7,15 +7,20 @@ Translation: current
 
 ## Abstract
 
-The public landing's product demo rendered the app's real components through an
-`@/*` alias into `packages/components`. That made every app change a possible
-landing outage: the most recent one (#937) blanked the whole stage because a
-composer hook needed the app's authenticated Convex provider. The demo is now a
-purpose-built, display-only replica owned by `site-docs`: components take demo
-data as props, import nothing from the app, and a test fails if that boundary is
-crossed again. The cost is that the landing no longer follows the app
-automatically; its look is copied, and must be re-copied when the app's look
-moves far enough to misrepresent it.
+The site keeps product rendering independent of the app runtime. A missing
+Convex provider once blanked the entire landing preview (#937). We replaced
+direct imports with display-only replicas. The landing now shows responsive
+screenshots so the product appears on first paint without waiting for scripted
+playback. The docs still use the replica primitives. Both approaches require
+manual updates when the product changes.
+
+## Current boundary
+
+The [homepage capture guide](../../../../site-docs/context/landing-demos.md)
+describes the desktop and phone fixtures. The browser selects the main screenshot
+before hydration. Wide screens also show a smaller phone in front. Native scrolling replaced the four scripted previews. The
+measurements and alternatives below describe the earlier transition from live
+app components to a standalone replica.
 
 ## Problem
 
@@ -35,9 +40,9 @@ moves far enough to misrepresent it.
   chunk, and a 515 KB shared CSS bundle, because Tailwind scanned all of
   `packages/components/src` for every public page.
 
-## Decision
+## Original decision
 
-- `site-docs/components/landing-replica/` holds display-only replicas of exactly
+- `site-docs/components/landing-replica/` held display-only replicas of exactly
   the states the feature-tab scripts reach. The frame is `inert`, so no menu,
   popover, hover, or unreachable session was carried over. Three scripted
   conversations (font-size plan, roadmap feedback, mobile keyboard) and the
@@ -47,7 +52,7 @@ moves far enough to misrepresent it.
   copied into the folder; `clsx` and `tailwind-merge` are direct dependencies so
   copied class overrides resolve as they do in the app. The diff uses
   `@pierre/diffs` directly, a public npm package the app also uses.
-- `landing-app-preview.tsx` keeps the ghost-cursor scripts and their DOM hooks;
+- `landing-app-preview.tsx` kept the ghost-cursor scripts and their DOM hooks. The
   demo copy and conversations moved to `landing-preview-data.ts`. The no-op
   Ken-Burns camera and layout persistence were removed.
 - The `use-sync-external-store` aliases survive, moved to `lib/`: Base UI and
@@ -58,7 +63,7 @@ moves far enough to misrepresent it.
   the `@source` scan of `packages/components`, preview-only CSS (Radix portal
   palettes, focus-camera variables), and the `@lody/components`, `@lody/shared`,
   jotai, i18next, and react-i18next dependencies.
-- `scripts/app-boundary.mjs`, run by the site's `test`, fails on `@/*`,
+- `site-docs/scripts/app-boundary.mjs`, run by the site's `test`, fails on `@/*`,
   `@lody/components`, or `@lody/shared` imports, on a build input that points at
   `packages/components/src`, and on those dependencies in `package.json`.
 
@@ -75,7 +80,7 @@ moves far enough to misrepresent it.
   fixes one hook at a time and leaves the landing one app refactor away from the
   next blank stage. Kept only as the stop-gap that #937 shipped.
 
-## Evidence
+## Evidence from the original migration
 
 - Screenshots before and after (1600×1000, 1280×800, and 390×844 viewports; en
   and zh; light and dark; timed moments of all four demos, their reduced-motion
@@ -93,19 +98,15 @@ moves far enough to misrepresent it.
   CSS 544 KB → 299 KB, Wasm 2.26 MB → none. A docs page: JS 1.22 MB → 1.20 MB,
   CSS 538 KB → 299 KB (the shared sheet no longer carries the app's utilities).
   `/price/`: JS 1.18 MB → 1.16 MB, CSS 538 KB → 299 KB.
-- `test:static` passes all 282 cases, including `landing app preview mounts` on
-  `/` and `/zh`; `app-boundary.test.mjs` detects each forbidden import form in a
-  fixture tree.
 
-## Limits
+## Verification and limits
 
-- The replica is a copy. It will not show future app changes until someone
-  copies them, and nothing detects that drift; the recorded shape lives in
-  `.agents/docs/site-landing-and-marketing.md`.
-- The power usage frame is interactive (manual scroll, range tabs, day
-  breakdown); its charts are hand-drawn SVG approximations of the app's Recharts
-  output, and their hover tooltips are not reproduced.
-- `scripts/generate-landing-agents.mjs` still reads the app's agent icon assets
+- `site-docs/scripts/app-boundary.test.mjs` detects forbidden app imports. The homepage
+  checks in `site-docs/scripts/verify-static-browser.mjs` check the screenshot without
+  JavaScript. They cannot detect visual drift from the current app.
+- The retired usage preview used hand-drawn SVG approximations of the app's
+  Recharts output and omitted hover tooltips.
+- `site-docs/scripts/generate-landing-agents.mjs` still reads the app's agent icon assets
   at generation time; the output is a committed, site-owned file.
 
 Related: #937 stop-gap.

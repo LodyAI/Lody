@@ -48,6 +48,7 @@ import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { isNativeAppShell } from '@/lib/native-platform';
 import type { FileWorkspaceProvider, FileWorkspaceSnapshot } from '@/lib/file-workspace-provider';
 import { getImageMimeTypeForPath, isSvgPath } from '@/lib/image-file-preview';
+import { getSessionFileErrorPresentation } from '@/components/sessions/session-file-error-state';
 import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
 import {
   getSessionFileLanguageId,
@@ -378,6 +379,7 @@ function FilesBreadcrumb({
   readonly onNavigateRoot: () => void;
   readonly onNavigateSegment: (index: number) => void;
 }) {
+  const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   useEffect(() => {
@@ -394,7 +396,7 @@ function FilesBreadcrumb({
       <button
         type="button"
         onClick={onNavigateRoot}
-        aria-label="Root"
+        aria-label={t('sessions.codeSession.files.rootCrumb', 'Root')}
         {...stylex.props(styles.rootCrumb)}
       >
         <Home {...stylex.props(styles.smallIcon)} aria-hidden="true" />
@@ -676,7 +678,7 @@ function MobileFilePreview({
           setContent({
             status: 'error',
             path,
-            message: result.message ?? t('workspace.projects.fileUnavailable', 'File unavailable'),
+            message: getSessionFileErrorPresentation(result.message ?? '', result.reason, t).title,
           });
           return;
         }

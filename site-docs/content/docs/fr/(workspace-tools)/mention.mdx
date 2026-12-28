@@ -1,0 +1,66 @@
+---
+title: Mentions (@ et $)
+description: Référencez des fichiers, sessions, Rôles d'agent, Issues GitHub, Pull Requests, Skills et pièces jointes en brouillon directement dans le compositeur Lody grâce à @, $, au glisser-déposer et au collage intelligent.
+---
+
+# Mentions (@ et $)
+
+Tapez `@` dans le compositeur pour injecter un contexte structuré parmi **six types de mentions** — **Fichiers**, **Sessions**, **Rôles d'agent**, **Issues**, **Pull Requests** et **Skills** — ou tapez `$` (ainsi que `￥` / `¥` sur les IME chinois/japonais) pour accéder directement aux **Skills**.
+
+<MentionPreview locale="fr" kind="file" />
+
+## Recherche rapide toutes catégories
+
+Vous n'avez pas besoin de choisir une catégorie avant de chercher. Commencez à taper immédiatement après `@` pour rechercher dans toutes les catégories disponibles à la fois, avec les **Rôles d'agent** mis en avant en tête de liste afin que la délégation reste à portée d'une touche. Utilisez `↑` / `↓` pour choisir un résultat et `Entrée` ou `Tab` pour l'insérer.
+
+## Les six types de mentions
+
+### Fichiers
+
+Choisissez **Fichiers** (ou tapez un nom/chemin de fichier après `@`) pour rechercher approximativement les fichiers du projet actif ou du worktree de la session. Lody transmet le chemin exact du fichier à l'agent en tant que contexte structuré de prompt. Sur l'application de bureau, glisser-déposer des fichiers ou dossiers locaux depuis votre système dans le compositeur insère également des mentions de chemin lorsqu'applicable.
+
+### Sessions
+
+Choisissez **Sessions** pour référencer une autre conversation du même espace de travail — même si elle utilise un autre agent ou tourne sur une autre machine en ligne. Mentionner une session indique à l'agent courant quelle conversation consulter, de laquelle extraire des conclusions ou avec laquelle se coordonner ; ajoutez une brève consigne précisant ce que vous voulez qu'il lise ou demande.
+
+- **Glisser-déposer de sessions :** Sur ordinateur, faites glisser n'importe quelle session depuis la barre latérale gauche ou la barre d'onglets directement dans le compositeur pour insérer immédiatement une mention de session.
+- En savoir plus dans [Collaboration multi-agents](/fr/docs/agent-collaboration) et [Contrôle des sessions d'agent](/fr/docs/session-orchestration).
+
+## Mentions de Rôles d'agent
+
+Choisissez **Rôles d'agent** (ou tapez immédiatement `@nom-du-role`) pour déléguer une tâche à l'aide d'un [Rôle d'agent](/fr/docs/agent-roles) enregistré. Mentionner un rôle transmet sa machine cible, son fournisseur d'IA, son modèle, ses permissions et ses instructions par défaut figés afin que l'agent courant puisse lancer une sous-session spécialisée — par exemple `@reviewer` pour un audit de sécurité ou `@qa` pour une vérification navigateur.
+
+- Sur les projets locaux et discussions libres, Lody liste les rôles configurés pour la même machine.
+- Sur les projets GitHub et GitLab, Lody propose également les rôles configurés sur vos autres machines autorisées.
+- Vous préférez basculer la session *courante* sur un rôle plutôt que le mentionner ? Utilisez [`/role` dans le Hub de commandes slash](/fr/docs/slash-commands) (ou appuyez sur `Alt/Option+Entrée` depuis ce menu pour insérer une `@mention`).
+
+### Issues et Pull Requests
+
+Dans **tout compositeur lié à un dépôt GitHub** — sur l'écran d'accueil comme dans une session active — tapez `@` puis choisissez **Issues** ou **Pull Requests** (ou tapez directement le titre ou le numéro). Lody insère `#<numéro>` et injecte les métadonnées de l'Issue ou de la PR dans le prompt afin que des demandes comme `Fix #42` ou `Address review comments on #108` disposent immédiatement du contexte nécessaire.
+
+### Skills (`$`, `￥`, `¥`)
+
+Tapez `$` — ou les caractères pleine chasse `￥` / `¥` avec un IME chinois ou japonais — pour ouvrir directement le sélecteur de Skills (également accessible via `@` → **Skills**).
+
+- Recherche à la fois dans les **Skills de projet** (dans le dépôt courant) et dans les **Skills globaux** (tels que `~/.claude/skills` et `~/.codex/skills` sur la machine cible).
+- Lorsqu'un fichier `SKILL.md` déclare un `display_name`, vous pouvez rechercher par son identifiant canonique ou par son nom d'affichage.
+- À l'envoi, Lody résout le chemin du skill sélectionné pour l'agent. Consultez [Skills](/fr/docs/skills) pour la structure des répertoires et les règles de découverte.
+
+## Enrichissement au collage et mentions de pièces jointes en brouillon
+
+- **Enrichissement automatique au collage :** Coller une référence GitHub comme `#123` (dans un compositeur lié à GitHub) ou une **URL de session Lody du même espace de travail** la transforme automatiquement en puce de mention structurée. Pour conserver le texte brut, collez avec `Cmd/Ctrl+Maj+V`.
+- **Mentions en ligne des pièces jointes en brouillon :** Après avoir joint des fichiers ou images à votre brouillon courant, vous pouvez référencer ces pièces jointes en attente directement dans votre prompt afin que l'agent sache quelle consigne s'applique à quel fichier. Consultez [Fichiers et pièces jointes image](/fr/docs/file-attachments).
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/agent-roles" title="Rôles d'agent">
+    Configurez des préréglages réutilisables de machine, fournisseur, modèle et prompt pour les mentions @role.
+  </Card>
+  <Card href="/fr/docs/slash-commands" title="Hub de commandes slash (/)">
+    Changez de modèle, rôle, permission et déclenchez des actions de session au clavier.
+  </Card>
+  <Card href="/fr/docs/skills" title="Skills">
+    Organisez des instructions SKILL.md réutilisables pour vos dépôts et vos machines.
+  </Card>
+</Cards>

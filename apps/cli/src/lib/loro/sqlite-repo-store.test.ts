@@ -1,3 +1,4 @@
+import { leaseMetaPeer, destroyWorkspaceRepo } from '@lody/shared/meta-peer-lease';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -37,6 +38,7 @@ import { useTestDataDirectory } from '../../../tests/temporary-installation';
 import {
   AliasedRemoteCursorStore,
   createCliSqliteRepoStore,
+  cliMetaPeers,
   createSqliteRepoMaintenanceStore,
 } from './sqlite-repo-store';
 import { makeSqliteRepoMaintenance, SqliteRepoMaintenanceLegacy } from './sqlite-repo-maintenance';
@@ -91,6 +93,36 @@ afterEach(async () => {
 });
 
 describe('SQLite Loro repo store', () => {
+  it('reuses a Meta peer across SQLite command owners, but never while checked out', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-meta-'));
+    createdPaths.add(root);
+    const open = async () => {
+      const store = await createCliSqliteRepoStore('lease' as WorkspaceId, undefined, root);
+      const repo = await LoroRepo.create({
+        storageAdapter: store.storageAdapter,
+        metaDebounceCommitMs: 0,
+      });
+      await leaseMetaPeer(repo, cliMetaPeers(store.dbPath, root));
+      return repo;
+    };
+    const seen = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      const repo = await open();
+      const meta = repo.getMeta();
+      seen.add(meta.peerId());
+      meta.set(['m', 'session-' + i, 'title'], 'test', 100 - i);
+      expect(meta.getEntry(['m', 'session-' + i, 'title'])?.clock.logicalCounter).toBe(i);
+      await destroyWorkspaceRepo(repo);
+      expect(seen.has(meta.peerId())).toBe(false);
+    }
+    expect(seen.size).toBe(1);
+    const [a, b] = await Promise.all([open(), open()]);
+    expect(a.getMeta().peerId()).not.toBe(b.getMeta().peerId());
+    expect([a, b].filter((r) => seen.has(r.getMeta().peerId()))).toHaveLength(1);
+    expect(a.getMeta().scan({ prefix: ['m'] })).toHaveLength(20);
+    await Promise.all([a, b].map(destroyWorkspaceRepo));
+  });
+
   it.each(['esm', 'cjs'] as const)(
     'keeps %s write failures unchanged across nested storage capabilities',
     async (entry) => {
@@ -767,6 +799,69 @@ describe('SQLite Loro repo store', () => {
                   .get(heavyRoomId) as { n: number }
               ).n
             ).toBe(0);
+          })
+        ).pipe(Effect.provide(TestClock.layer()))
+      );
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('defers doc compaction while Loro WASM memory is under pressure', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-sqlite-maint-wasm-pressure-'));
+    createdPaths.add(baseDir);
+    const workspaceId = 'ws-wasm-pressure' as WorkspaceId;
+    const store = await createCliSqliteRepoStore(workspaceId, undefined, baseDir);
+    openStores.add(store.sqliteStore);
+    const repo = await LoroRepo.create({
+      storageAdapter: store.storageAdapter,
+      metaDebounceCommitMs: 0,
+      metaPersistDebounceMs: 0,
+    });
+    try {
+      const roomId = getSessionRoomId('session-pressure' as SessionId);
+      const handle = await repo.openPersistedDoc(roomId);
+      handle.doc.getMap('m').set('a', 1);
+      handle.doc.commit();
+      await repo.flush();
+      handle.doc.getMap('m').set('b', 2);
+      handle.doc.commit();
+      await repo.flush();
+
+      const maintenanceStore = createSqliteRepoMaintenanceStore(store, 'shared-durable');
+      const MIB = 1024 * 1024;
+      let wasmStats = {
+        liveHeapBytes: 400 * MIB,
+        linearBytes: 800 * MIB,
+        linearExceeded: false,
+      };
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const maintenance = yield* makeSqliteRepoMaintenance({
+              repo,
+              store: maintenanceStore,
+              logger: getLogger(),
+              isDocActive: () => false,
+              readWasmMemory: () => wasmStats,
+              policy: {
+                initialDelayMs: 60 * 60_000,
+                intervalMs: 60 * 60_000,
+                minCompactUpdateCount: 2,
+              },
+            });
+
+            const deferred = yield* maintenance.runOnce;
+            expect(deferred.docsCompacted).toBe(0);
+
+            wasmStats = {
+              liveHeapBytes: 100 * MIB,
+              linearBytes: 800 * MIB,
+              linearExceeded: false,
+            };
+            const resumed = yield* maintenance.runOnce;
+            expect(resumed.docsCompacted).toBe(1);
           })
         ).pipe(Effect.provide(TestClock.layer()))
       );

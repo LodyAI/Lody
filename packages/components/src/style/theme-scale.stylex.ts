@@ -59,7 +59,12 @@ export const themeRadius = stylex.defineVars({
   full: '9999px',
 });
 
-/** Type sizes, with the line height Tailwind pairs them with. */
+/**
+ * Legacy Tailwind rem type scale retained only for preserved migrated surfaces
+ * that have not yet moved to `@lody/ui/tokens/scales.stylex`. These fixed rem
+ * steps do not scale with `--ui-font-size` and omit the dense 11/13/15px steps;
+ * new and updated product surfaces use `text.*` from `@lody/ui/tokens/scales.stylex`.
+ */
 export const themeFontSize = stylex.defineVars({
   xs: '0.75rem',
   sm: '0.875rem',

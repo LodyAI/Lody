@@ -13,7 +13,7 @@ uploads and publishes. Removing the separate preview avoids an extra state and
 its failure/retry path. Human confirmation and credential durability remain required.
 
 This supersedes the preview requirement in the
-[static sharing proposal](../../proposed/architecture/2026-09-12-static-session-sharing.md).
+[static sharing proposal](../architecture/2026-09-12-static-session-sharing.md).
 The preview component, embedded reader mode, prepare-only hook action, phase,
 expansion callbacks and public unpublished-history decoder are removed. The
 manager receives only `hasPending`, not the frozen package; internal retry identity

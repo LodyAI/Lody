@@ -39,6 +39,8 @@ pub(super) struct NormalizedSessionMeta {
     pub(super) branch: Option<String>,
     pub(super) pull_requests: Vec<NormalizedPr>,
     pub(super) config_options: Option<Vec<Value>>,
+    pub(super) queue_pending: bool,
+    pub(super) queue_updated: bool,
     pub(super) history_backend: Option<String>,
     pub(super) latest_user_msg_id: Option<String>,
     pub(super) last_handled_user_msg_id: Option<String>,
@@ -76,6 +78,8 @@ impl NormalizedSessionMeta {
             branch: None,
             pull_requests: Vec::new(),
             config_options: None,
+            queue_pending: false,
+            queue_updated: false,
             history_backend: None,
             latest_user_msg_id: None,
             last_handled_user_msg_id: None,
@@ -357,6 +361,13 @@ pub(super) fn normalize_meta_from_fields(
             .get("configOptions")
             .and_then(Value::as_array)
             .cloned(),
+        queue_pending: fields
+            .get("queuedCount")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count > 0),
+        queue_updated: fields
+            .get("messageQueueUpdatedAt")
+            .is_some_and(Value::is_number),
         history_backend: non_empty_str(fields, "historyBackend").map(ToOwned::to_owned),
         latest_user_msg_id: non_empty_str(fields, "latestUserMsgId").map(ToOwned::to_owned),
         last_handled_user_msg_id: non_empty_str(fields, "lastHandledUserMsgId")

@@ -19,9 +19,6 @@ impl CrashableInbox {
 }
 
 impl InboxStorePort for CrashableInbox {
-    fn store_name(&self) -> &'static str {
-        self.inner.store_name()
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         self.inner.admit_turn(input)
     }
@@ -87,13 +84,6 @@ impl InboxStorePort for CrashableInbox {
         limit: usize,
     ) -> PortResult<Vec<DelegatedResultRecord>> {
         self.inner.list_delegated_results(ws, parent, limit)
-    }
-    fn get_delegated_result_by_operation(
-        &self,
-        ws: &WorkspaceId,
-        op_id: &str,
-    ) -> PortResult<Option<DelegatedResultRecord>> {
-        self.inner.get_delegated_result_by_operation(ws, op_id)
     }
     fn is_unbatched_automation_orphan_candidate(
         &self,

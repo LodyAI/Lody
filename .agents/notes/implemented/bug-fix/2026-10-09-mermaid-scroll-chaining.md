@@ -18,7 +18,7 @@ regression cases cover fitting and tall diagrams in both activation states.
 
 This repairs the existing [inline view contract](../../../../specs/mermaid-inline-view.md),
 without changing activation, pinch zoom, retained transforms, or viewer behavior.
-The [earlier wheel fix](2026-09-09-mermaid-diagram-gestures.md) addressed event
+The [earlier wheel fix](../../archived/bug-fix/2026-09-09-mermaid-diagram-gestures.md) addressed event
 cancellation; the remaining defect was `overscroll-behavior: contain` on the
 preview's scroll container. Changing it to `auto` preserves the height bound and
 internal overflow while allowing native scrolling to reach the ancestor.

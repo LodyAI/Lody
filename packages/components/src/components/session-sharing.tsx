@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
-import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
   shouldShowPrivateSharingStatus,
@@ -442,21 +441,29 @@ function SessionAccessMembers({
   const memberName = (userId: string) =>
     directory.get(userId)?.name?.trim() ||
     t(state.membersLoading ? 'common.loading' : 'sessions.access.unknownMember');
+  // The change in flight, shown as already made until the shared state answers.
+  const [changing, setChanging] = useState<{ userId: string; shared: boolean } | null>(null);
   const ids = [
-    ...new Set([...(state.ownerUserId ? [state.ownerUserId] : []), ...(state.memberUserIds ?? [])]),
-  ];
+    ...new Set([
+      ...(state.ownerUserId ? [state.ownerUserId] : []),
+      ...(state.memberUserIds ?? []),
+      ...(changing?.shared ? [changing.userId] : []),
+    ]),
+  ].filter((userId) => changing?.shared !== false || userId !== changing.userId);
   const hasRemovableMembers =
     !!state.canManage && ids.some((userId) => userId !== state.ownerUserId);
   const change = async (userId: string, shared: boolean) => {
     if (!state.canManage || !state.setMemberReadAccess || busy || userId === state.ownerUserId)
       return;
     setBusy(true);
+    setChanging({ userId, shared });
     try {
       await state.setMemberReadAccess(userId, shared);
     } catch {
       toast.error(t('sessions.access.failed'));
     } finally {
       setBusy(false);
+      setChanging(null);
     }
   };
   const available = [...directory.values()].filter((member) => !ids.includes(member.userId));
@@ -634,11 +641,15 @@ export function SessionAccessControl({
   const [view, setView] = useState<AccessView>('home');
   const [moved, setMoved] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Only a publication under way holds the panel: closing would abandon it.
+  const [publishing, setPublishing] = useState(false);
+  const [chosenLevel, setChosenLevel] = useState<'read' | 'private' | null>(null);
   if (!state && (!sharingAllowed || !publicShare)) return null;
   const level =
-    state?.visibility === 'private'
+    chosenLevel ??
+    (state?.visibility === 'private'
       ? 'private'
-      : (state?.access ?? (state?.visibility === 'team' ? 'edit' : 'private'));
+      : (state?.access ?? (state?.visibility === 'team' ? 'edit' : 'private')));
   const individualCount = new Set(state?.memberUserIds ?? []).size;
   const label =
     level === 'private' && individualCount > 0
@@ -655,12 +666,14 @@ export function SessionAccessControl({
       return;
     }
     setBusy(true);
+    setChosenLevel(next ?? 'private');
     try {
       await state.setReadAccess(next);
     } catch {
       toast.error(t('sessions.access.failed'));
     } finally {
       setBusy(false);
+      setChosenLevel(null);
     }
   };
   const goTo = (next: AccessView) => {
@@ -717,7 +730,7 @@ export function SessionAccessControl({
                 variant="ghost"
                 size="small"
                 icon
-                disabled={busy}
+                disabled={publishing}
                 aria-label={t('common.back')}
                 onClick={() => goTo('home')}
               >
@@ -725,7 +738,7 @@ export function SessionAccessControl({
               </Button>
               <p {...stylex.props(accessPanel.title)}>{t('sharing.header.publishTitle')}</p>
             </div>
-            {publicShare.renderEditor({ onClose: () => goTo('home'), onBusyChange: setBusy })}
+            {publicShare.renderEditor({ onClose: () => goTo('home'), onBusyChange: setPublishing })}
           </>
         ) : (
           <div {...stylex.props(accessPanel.root)}>
@@ -824,7 +837,7 @@ export function SessionAccessControl({
       <Dialog.Root
         open={open}
         onOpenChange={(next) => {
-          if (!busy) {
+          if (!publishing) {
             setOpen(next);
             if (!next) onClose?.();
           }
@@ -840,7 +853,7 @@ export function SessionAccessControl({
     <Popover.Root
       open={open}
       onOpenChange={(next) => {
-        if (!busy) {
+        if (!publishing) {
           setOpen(next);
           if (!next) {
             setView('home');
@@ -887,7 +900,6 @@ function ShareConfirmationDialog({
   title,
   description,
   actionLabel,
-  isSharing,
   onOpenChange,
   onConfirm,
 }: {
@@ -895,7 +907,6 @@ function ShareConfirmationDialog({
   title: string;
   description: string;
   actionLabel: string;
-  isSharing: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }) {
@@ -909,18 +920,8 @@ function ShareConfirmationDialog({
           <AlertDialog.Description>{description}</AlertDialog.Description>
         </AlertDialog.Header>
         <AlertDialog.Footer>
-          <AlertDialog.Cancel disabled={isSharing}>
-            {t('common.cancel', 'Cancel')}
-          </AlertDialog.Cancel>
-          <Button
-            disabled={isSharing}
-            onClick={() => {
-              onConfirm();
-            }}
-          >
-            {isSharing ? <Spinner className={stylex.props(themeStyles.glyph).className} /> : null}
-            {actionLabel}
-          </Button>
+          <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+          <Button onClick={onConfirm}>{actionLabel}</Button>
         </AlertDialog.Footer>
       </AlertDialog.Content>
     </AlertDialog.Root>
@@ -931,14 +932,12 @@ export function SessionShareDialog({
   open,
   sessionTitle,
   state,
-  isSharing,
   onOpenChange,
   onConfirm,
 }: {
   open: boolean;
   sessionTitle: string;
   state: SessionSharingState | null;
-  isSharing: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }) {
@@ -953,7 +952,6 @@ export function SessionShareDialog({
       })}
       description={getSessionShareDialogDescription(t, state)}
       actionLabel={t('sessions.sharing.shareAndCopy', 'Share and copy link')}
-      isSharing={isSharing}
       onOpenChange={onOpenChange}
       onConfirm={onConfirm}
     />
@@ -985,13 +983,11 @@ function getProjectShareDialogDescription(
 export function ProjectShareDialog({
   open,
   state,
-  isSharing,
   onOpenChange,
   onConfirm,
 }: {
   open: boolean;
   state: SessionSharingState | null;
-  isSharing: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }) {
@@ -1008,7 +1004,6 @@ export function ProjectShareDialog({
       })}
       description={getProjectShareDialogDescription(t, state)}
       actionLabel={t('workspace.projects.shareProjectAction', 'Share project')}
-      isSharing={isSharing}
       onOpenChange={onOpenChange}
       onConfirm={onConfirm}
     />
@@ -1023,10 +1018,5 @@ const themeStyles = stylex.create({
     WebkitBoxOrient: 'vertical',
     overflow: 'hidden',
     overflowWrap: 'break-word',
-  },
-  glyph: {
-    marginRight: 'calc(var(--spacing) * 1.5)',
-    height: 'calc(var(--spacing) * 4)',
-    width: 'calc(var(--spacing) * 4)',
   },
 });

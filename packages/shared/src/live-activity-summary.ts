@@ -2,7 +2,7 @@ import type { AgentConfigMeta, SessionMeta, SessionStatus } from './schema';
 import { isSessionActiveWithHeartbeat } from './session-status-machine';
 import { resolveAgentBrandId, type AgentBrandId } from './agent-brand';
 import { getSessionLaunchConfigLegacyFields } from './machine-flock';
-import { expiredSnoozeTimestamp, statusViewUnread } from './status-view/tiers';
+import { statusViewUnread } from './status-view/tiers';
 import { getServerNow } from './time-sync';
 
 export type LiveActivityConversationStatus = 'permission' | 'question' | 'running' | 'unread';
@@ -206,9 +206,7 @@ function resolveStatus(
 
 function resolveUpdatedAt(session: SessionMeta): number {
   const lastMessageAt = parseTimestamp(session.lastMessageAt) ?? 0;
-  const expiredSnoozeAt = expiredSnoozeTimestamp(session.snoozedUntil, getServerNow()) ?? 0;
-  const effective = Math.max(lastMessageAt, expiredSnoozeAt);
-  return effective > 0 ? effective : (parseTimestamp(session.createdAt) ?? 0);
+  return lastMessageAt > 0 ? lastMessageAt : (parseTimestamp(session.createdAt) ?? 0);
 }
 
 /** Two-letter logo abbreviation per brand; keep exhaustive over AgentBrandId. */

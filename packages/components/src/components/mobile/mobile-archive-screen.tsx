@@ -46,6 +46,7 @@ const styles = stylex.create({
   count: {
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   /** The space between the count and the actions. */
@@ -92,6 +93,8 @@ export type MobileArchiveScreenProps = {
   isBulkActionBusy: boolean;
   bulkRestoreDisabled?: boolean;
   bulkRestoreDisabledReason?: string;
+  bulkDeleteDisabled?: boolean;
+  bulkDeleteDisabledReason?: string;
   onExitMultiSelect: () => void;
   onBulkRestore: () => void;
   onRequestBulkDelete: () => void;
@@ -111,6 +114,8 @@ export function MobileArchiveScreen({
   isBulkActionBusy,
   bulkRestoreDisabled = false,
   bulkRestoreDisabledReason,
+  bulkDeleteDisabled = false,
+  bulkDeleteDisabledReason,
   onExitMultiSelect,
   onBulkRestore,
   onRequestBulkDelete,
@@ -153,7 +158,8 @@ export function MobileArchiveScreen({
               <Button
                 variant="destructive"
                 size="small"
-                disabled={selectedCount === 0 || isBulkActionBusy}
+                disabled={selectedCount === 0 || isBulkActionBusy || bulkDeleteDisabled}
+                title={bulkDeleteDisabled ? bulkDeleteDisabledReason : undefined}
                 onClick={onRequestBulkDelete}
               >
                 <Trash2 {...stylex.props(styles.smallIcon)} />
@@ -164,7 +170,9 @@ export function MobileArchiveScreen({
             <>
               <Button variant="ghost" size="large" icon onClick={onOpenMobileDrawer}>
                 <PanelLeft {...stylex.props(styles.icon)} />
-                <span {...stylex.props(styles.srOnly)}>Open sidebar</span>
+                <span {...stylex.props(styles.srOnly)}>
+                  {t('sidebar.mobile.open', 'Open sidebar')}
+                </span>
               </Button>
               <div {...stylex.props(styles.titleGroup)}>
                 <Archive {...stylex.props(styles.iconMuted)} />

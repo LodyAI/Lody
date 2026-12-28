@@ -7,7 +7,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import type { MachinePairingUnavailableReason } from '@/components/chat/use-machine-pairing-flow';
 
 const styles = stylex.create({
-  icon14: { width: '14px', height: '14px' },
+  icon14: { width: '14px', height: '14px', flexShrink: 0 },
   tooltipAnchor: { display: 'inline-flex', flexShrink: 0 },
 });
 
@@ -30,7 +30,7 @@ export function formatMachinePairingUnavailableReason(
 export function AddMachineButton({
   unavailableReason,
   onClick,
-  variant = 'primary',
+  variant = 'secondary',
 }: {
   unavailableReason: MachinePairingUnavailableReason | null;
   onClick: () => void;
@@ -55,13 +55,7 @@ export function AddMachineButton({
   // A disabled button receives no pointer events; the wrapper carries the reason.
   return (
     <Tooltip.Root>
-      <Tooltip.Trigger
-        render={
-          <span {...stylex.props(styles.tooltipAnchor)}>
-            {button}
-          </span>
-        }
-      />
+      <Tooltip.Trigger render={<span {...stylex.props(styles.tooltipAnchor)}>{button}</span>} />
       <Tooltip.Content>{reason}</Tooltip.Content>
     </Tooltip.Root>
   );

@@ -96,9 +96,13 @@ export const recoveryVaultLocator = (siteUrl: string | undefined): string => {
 /** A canonical vault-v1 file is about 150 bytes; anything larger is not one. */
 export const MAX_RECOVERY_FILE_BYTES = 4096
 
+/** Bounded read cap for detecting an iOS/mobile v2 JSON recovery bundle before CBOR parsing. */
+export const MAX_RECOVERY_BUNDLE_INSPECT_BYTES = 256 * 1024
+
 const publicCodes = new Set([
   'disabled',
   'invalid-input',
+  'mobile-bundle',
   'exists',
   'replacing',
   'authentication',
@@ -108,6 +112,7 @@ const publicCodes = new Set([
   'missing',
   'random-unavailable',
   'prf-unavailable',
+  'passkey-not-configured',
   'last-method'
 ])
 /** Only stable, non-secret reason codes cross IPC; storage/backend detail stays in main. */
@@ -216,6 +221,9 @@ export const createAccountRecoveryVaultWithPasskey = (
     readonly exists: Effect.Effect<boolean, unknown>
     readonly port: E2eePasskeyPort
     readonly label: string
+    /** Workspaces to back up with the vault this call just opened, so creating the
+     * passkey vault and backing up This workspace take two passkey prompts, not three. */
+    readonly targets?: readonly RecoveryWorkspaceTarget[]
   }
 ) =>
   Effect.scoped(
@@ -243,7 +251,19 @@ export const createAccountRecoveryVaultWithPasskey = (
         hasPasskey: true,
         hasPassword: false
       })
-      return { vaultId: created.vault.vaultId }
+      if (!io.targets) return { vaultId: created.vault.vaultId }
+      // The vault exists from here on, so a setup failure is reported per workspace and
+      // never fails the creation the person just confirmed.
+      const results = yield* Effect.catch(setupTargetsWithVault(created.vault, io.targets), () =>
+        Effect.succeed(
+          io.targets!.map((target) => ({
+            workspaceId: target.id,
+            outcome: 'Failed' as const,
+            recoverable: false
+          }))
+        )
+      )
+      return { vaultId: created.vault.vaultId, results }
     }).pipe(Effect.provide(vaults(io)))
   )
 
@@ -779,6 +799,50 @@ export const setupWorkspaceRecovery = (
     }).pipe(Effect.provide(vaults(io)))
   )
 
+/** Set up each target with a vault that is already open. Each workspace settles on its
+ * own: a failure is reported for that workspace and the rest continue. */
+const setupTargetsWithVault = (
+  vault: Parameters<typeof openWorkspaceOwner>[1],
+  targets: readonly RecoveryWorkspaceTarget[]
+) =>
+  Effect.gen(function* () {
+    const local = yield* RecoveryVaultLocalStore
+    const lanes = new Map<string, Array<{ target: RecoveryWorkspaceTarget; position: number }>>()
+    targets.forEach((target, position) => {
+      const lane = lanes.get(target.id) ?? []
+      lane.push({ target, position })
+      lanes.set(target.id, lane)
+    })
+    const results = new Map<
+      number,
+      { workspaceId: string; outcome: string; recoverable: boolean }
+    >()
+    yield* Effect.forEach(
+      lanes.values(),
+      (lane) =>
+        Effect.gen(function* () {
+          for (const { target, position } of lane) {
+            const result = Effect.map(
+              Effect.exit(
+                Effect.flatMap(openWorkspaceOwner(target, vault, local), (owner) => owner.setup())
+              ),
+              (exit) =>
+                Exit.isSuccess(exit)
+                  ? {
+                      workspaceId: target.id,
+                      outcome: exit.value.outcome,
+                      recoverable: exit.value.status.recoverable
+                    }
+                  : { workspaceId: target.id, outcome: 'Failed' as const, recoverable: false }
+            )
+            results.set(position, yield* result)
+          }
+        }),
+      { concurrency: 4, discard: true }
+    )
+    return [...results].sort(([a], [b]) => a - b).map(([, result]) => result)
+  })
+
 /** Set up recovery for several workspaces with one vault open, so a passkey, file or
  * password unlocks once. Each workspace settles on its own: a failure is reported for that
  * workspace and the rest continue. A vault that is not the current one fails the call. */
@@ -795,41 +859,7 @@ export const setupWorkspacesRecovery = (
       const { current } = yield* io.replacement.state()
       if (vault.vaultId !== current) return yield* Effect.fail({ code: 'authentication' })
       yield* syncVaultMethodsSummary(vault)
-      const local = yield* RecoveryVaultLocalStore
-      const lanes = new Map<string, Array<{ target: RecoveryWorkspaceTarget; position: number }>>()
-      io.targets.forEach((target, position) => {
-        const lane = lanes.get(target.id) ?? []
-        lane.push({ target, position })
-        lanes.set(target.id, lane)
-      })
-      const results = new Map<
-        number,
-        { workspaceId: string; outcome: string; recoverable: boolean }
-      >()
-      yield* Effect.forEach(
-        lanes.values(),
-        (lane) =>
-          Effect.gen(function* () {
-            for (const { target, position } of lane) {
-              const result = Effect.map(
-                Effect.exit(
-                  Effect.flatMap(openWorkspaceOwner(target, vault, local), (owner) => owner.setup())
-                ),
-                (exit) =>
-                  Exit.isSuccess(exit)
-                    ? {
-                        workspaceId: target.id,
-                        outcome: exit.value.outcome,
-                        recoverable: exit.value.status.recoverable
-                      }
-                    : { workspaceId: target.id, outcome: 'Failed' as const, recoverable: false }
-              )
-              results.set(position, yield* result)
-            }
-          }),
-        { concurrency: 4, discard: true }
-      )
-      return [...results].sort(([a], [b]) => a - b).map(([, result]) => result)
+      return yield* setupTargetsWithVault(vault, io.targets)
     }).pipe(Effect.provide(vaults(io)))
   )
 
@@ -1096,6 +1126,57 @@ export const restoreAccountWorkspaces = (
     }).pipe(Effect.provide(vaults(io)))
   )
 
+const MOBILE_RECOVERY_BUNDLE_KIND = 'lody-e2ee-recovery-bundle'
+
+/** Detect an iOS/mobile v2 JSON recovery bundle before CBOR `parseRecoveryFile`. */
+export function isMobileRecoveryBundleJson(bytes: Uint8Array): boolean {
+  if (bytes.length === 0 || bytes.length > MAX_RECOVERY_BUNDLE_INSPECT_BYTES) return false
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trimStart()
+  if (!text.startsWith('{')) return false
+  try {
+    const parsed: unknown = JSON.parse(text)
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).kind === MOBILE_RECOVERY_BUNDLE_KIND
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Read a user-selected recovery file with bounded inspection for larger mobile JSON
+ * bundles before enforcing the desktop CBOR recovery file size limit.
+ */
+export async function readRecoveryFile(path: string): Promise<Uint8Array> {
+  const handle = await open(path, 'r')
+  try {
+    const buffer = new Uint8Array(MAX_RECOVERY_BUNDLE_INSPECT_BYTES + 1)
+    let offset = 0
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    const slice = buffer.subarray(0, offset)
+    if (offset <= MAX_RECOVERY_BUNDLE_INSPECT_BYTES && isMobileRecoveryBundleJson(slice)) {
+      buffer.fill(0)
+      throw new Error('e2ee_recovery_mobile-bundle')
+    }
+    if (offset > MAX_RECOVERY_FILE_BYTES) {
+      buffer.fill(0)
+      throw new Error('e2ee_recovery_invalid-input')
+    }
+    const copy = slice.slice()
+    buffer.fill(0)
+    return copy
+  } finally {
+    await handle.close()
+  }
+}
+
 /**
  * Open a vault from a user-supplied recovery file and authenticate its index.
  * This proves the file and the service ciphertext still unlock together; it does
@@ -1109,6 +1190,7 @@ export const inspectRecoveryFile = (
     (file) =>
       Effect.scoped(
         Effect.gen(function* () {
+          if (isMobileRecoveryBundleJson(file)) return yield* Effect.fail({ code: 'mobile-bundle' })
           if (file.length === 0 || file.length > MAX_RECOVERY_FILE_BYTES)
             return yield* Effect.fail({ code: 'invalid-input' })
           const vault = yield* (yield* RecoveryVaults).open({

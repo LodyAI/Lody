@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::NoopArtifacts;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpExecutionContextFilter,
     McpPullRequestFilter, McpSessionArchiveScope, McpSessionCancelOutcome, McpSessionHistoryQuery,
@@ -8,64 +9,17 @@ use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
-    ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId,
-    LocalProjectRecord, LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision,
-    MachineId, PermissionDecision, PortResult, ProfileId, ProjectStorePort, SequentialIdGenerator,
-    SteerVerdict, StorageLeaseMode, StreamsSyncToken, TurnId, UserId, VirtualClock,
+    ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
+    MachineAccessCheck, MachineAccessDecision, MachineId, PermissionDecision, PortResult,
+    ProfileId, SequentialIdGenerator, SteerVerdict, StreamsSyncToken, TurnId, UserId, VirtualClock,
     WellKnownDiscoveryDocument,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
-
-struct LocalTestArtifacts(ManagedArtifactSource);
-impl ArtifactRegistryPort for LocalTestArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _mcp_mounts: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
-struct LocalNoopProjects;
-impl ProjectStorePort for LocalNoopProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p_mcp".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
 
 struct WatchSignal {
     tx: watch::Sender<u64>,
@@ -202,32 +156,17 @@ fn build_hub_runtime_with_backend(
     let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
-            projects: Arc::new(LocalNoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(LocalTestArtifacts(ManagedArtifactSource::Disabled)),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(LiveTestAcpLauncher { state: acp_state }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend,
             clock: Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -1182,6 +1121,90 @@ async fn mcp_read_roost_and_loro_filters_pagination_truncation_and_failures() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_uses_local_ready_drafts_and_remote_published_queues() {
+    let (runtime, hub, _clock) = build_hub_runtime(
+        "machine",
+        1_760_000_050_000,
+        Arc::new(LiveAcpState::default()),
+    );
+    let ws = WorkspaceId("list-queue".into());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(7),
+        account_id: Some(UserId("alice".into())),
+    };
+    for sid in ["queued", "done", "remote", "stale", "legacy"] {
+        let local = !matches!(sid, "remote" | "stale");
+        seed_meta_map(
+            &hub,
+            &ws,
+            sid,
+            vec![
+                ("userId", json!("alice")),
+                ("machineId", json!(if local { "machine" } else { "other" })),
+                ("queuedCount", json!(u64::from(sid == "remote"))),
+                (
+                    "messageQueueUpdatedAt",
+                    if sid == "legacy" {
+                        json!(1_760_000_040_000u64)
+                    } else {
+                        Value::Null
+                    },
+                ),
+                (
+                    "historyBackend",
+                    json!(if sid == "queued" || sid == "done" {
+                        "roost"
+                    } else {
+                        "loro"
+                    }),
+                ),
+                ("latestUserMsgId", json!("turn-1")),
+                ("lastHandledUserMsgId", json!("turn-1")),
+            ],
+        );
+    }
+    seed_loro_mq_draft(&hub, &ws, "queued", "turn-2", "alice", "follow up");
+    seed_loro_mq_draft(&hub, &ws, "legacy", "turn-l", "alice", "waiting");
+    seed_loro_mq_draft(
+        &hub,
+        &ws,
+        "stale",
+        "turn-s",
+        "alice",
+        "obsolete cached draft",
+    );
+    for (state, expected) in [
+        ("busy", vec!["legacy", "queued", "remote"]),
+        ("idle", vec!["done", "stale"]),
+    ] {
+        let list = unwrap_mcp_json(
+            runtime
+                .query_async(
+                    &caller,
+                    AppQuery::McpListSessions {
+                        workspace_id: ws.clone(),
+                        params: McpSessionListQuery {
+                            execution_state: Some(state.to_owned()),
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+                .expect("filtered list"),
+        );
+        let mut ids = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_read_enforces_owner_machine_workspace_and_selector_boundaries() {
     let mid = "m_mcp_auth";
     let uid_alice = "u_alice";
@@ -1488,6 +1511,7 @@ async fn mcp_read_tracks_roost_upsert_permission_wait_options_and_crash_recovery
             json!({ "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }),
             json!({ "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }),
         ],
+        meta: None,
     });
 
     let caller = agent_caller(&ws, sid_perm, mid, uid);
@@ -2247,6 +2271,7 @@ async fn mcp_cancel_resolves_current_slug_prefix_uri_and_rejects_missing_ambiguo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_cancel_enforces_ownership_machine_stale_turn_subagent_and_stop_protection() {
+    use crate::support::StaticBackend;
     struct PolicyTestControlPlane;
     impl ControlPlanePort for PolicyTestControlPlane {
         fn verify_machine_access(
@@ -2278,20 +2303,7 @@ async fn mcp_cancel_enforces_ownership_machine_stale_turn_subagent_and_stop_prot
             Ok(true)
         }
     }
-    struct PolicyTestBackend {
-        profile: BackendProfile,
-        cp: PolicyTestControlPlane,
-    }
-    impl BackendPort for PolicyTestBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            &self.cp
-        }
-    }
-
-    let backend = Arc::new(PolicyTestBackend {
+    let backend = Arc::new(StaticBackend {
         profile: BackendProfile {
             profile_id: ProfileId("p_policy".to_string()),
             server_origin: "https://api.example.test".to_string(),
@@ -2311,7 +2323,7 @@ async fn mcp_cancel_enforces_ownership_machine_stale_turn_subagent_and_stop_prot
             },
             network: BackendNetworkPolicy::default(),
         },
-        cp: PolicyTestControlPlane,
+        control: Arc::new(PolicyTestControlPlane),
     });
 
     let mid = "m_mcp_cancel_sec";
@@ -2718,9 +2730,6 @@ async fn mcp_list_session_queue_and_unread_ack_on_history_read() {
         unread: Mutex<Vec<UnreadCompletedItemSummary>>,
     }
     impl InboxStorePort for UnreadTrackingInbox {
-        fn store_name(&self) -> &'static str {
-            "unread-tracking"
-        }
         fn admit_turn(&self, _input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             Ok(AdmissionVerdict::Admitted)
         }
@@ -2803,32 +2812,16 @@ async fn mcp_list_session_queue_and_unread_ack_on_history_read() {
     });
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox,
-            projects: Arc::new(LocalNoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(LocalTestArtifacts(ManagedArtifactSource::Disabled)),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(LiveTestAcpLauncher { state: acp_state }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::new(VirtualClock::new(1_760_000_500_000)),
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )

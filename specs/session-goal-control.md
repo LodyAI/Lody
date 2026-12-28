@@ -4,7 +4,7 @@ Status: draft
 Translation: pending
 
 A goal is a standing objective attached to a session: the agent keeps working
-toward it across several turns without the user re-asking. Codex is the first
+toward it across several turns without the user re-asking. Codex was the first
 agent to implement one. This Spec covers how a person starts, pauses, resumes,
 and clears that goal, and what Lody guarantees while it runs.
 
@@ -85,9 +85,7 @@ Codex-specific product behavior, only Codex-first availability.
 
 ## Unresolved
 
-Only Codex implements the goal extension today, so the neutral contract has one
-producer. Whether other agents will express a comparable objective loop, and
-whether `set` deserves a first-class UI beyond the `/goal` command, are open.
+Whether `set` deserves a first-class UI beyond the `/goal` command is open.
 
 ## Evidence
 

@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { Effect, Semaphore } from 'effect';
 import { getLoroSessionHistoryStreamId, type WorkspaceId } from '@lody/shared';
-import type { NativeRoostRepoClient } from '@lody/shared/node/native-repo';
+import type { NativeRoostOwner, NativeRoostRepoClient } from '@lody/shared/node/native-repo';
 import {
   RepoRoostNativeClient,
   RepoRoostNodeStream,
@@ -17,14 +17,14 @@ import {
   defaultRoostDatabasePath,
 } from './roost-node-session';
 import type { SessionBackendFactory } from './session-backend';
-import { loadRoostOwnerSeedLegacy } from './roost-writer-identity';
+import { loadRoostOwnerLegacy } from './roost-writer-identity';
 
 export { RepoRoostNativeClient, RepoRoostNodeStream, type RepoRoostNativeClientOptions };
 
 export type NativeRoostSessionOptions = {
   readonly client: NativeRoostRepoClient;
   readonly workspaceId: WorkspaceId;
-  readonly seed?: Uint8Array;
+  readonly owner?: NativeRoostOwner;
   readonly identityDbPath?: string;
   readonly remotePeerWrite?: boolean;
   readonly disableAutoRead?: boolean;
@@ -48,7 +48,7 @@ export async function createNativeRoostSessionServices(
     new RepoRoostNativeClient(
       options.client,
       options.workspaceId,
-      options.seed ?? (await loadRoostOwnerSeedLegacy(identityPath)),
+      options.owner ?? (await loadRoostOwnerLegacy(identityPath)),
       options.expectsCloudSync !== undefined
         ? { expectsCloudSync: options.expectsCloudSync }
         : undefined

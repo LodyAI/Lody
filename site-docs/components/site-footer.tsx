@@ -1,23 +1,31 @@
+import type { Ref } from 'react';
 import { SiteAnchor } from '@site/components/site-anchor';
-/**
- * Shared site footer — same structure as the homepage underwater footer:
- * copyright, support / terms / privacy / GitHub / X.
- * Product nav lives in SiteNav only.
- */
-
-import { founderCallUrl } from '@site/lib/founder-call';
 import { GITHUB_REPO_URL } from '@site/lib/github';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 
-export type SiteFooterLocale = SiteLocale;
+import { GithubMark } from './github-mark';
+import { cookiePreferencesLabel } from './cookie-consent-banner';
+import { X_HANDLE, X_HREF, XIcon } from './x-mark';
 
-const X_HREF = 'https://x.com/lody_ai';
+const DISCORD_HREF = 'https://discord.gg/E8mZtMu38s';
+
+// Official Discord brand mark (simple-icons). Lucide dropped brand glyphs, so we
+// inline the path and fill with currentColor to inherit the link color.
+function DiscordIcon() {
+  return (
+    <svg aria-hidden="true" fill="currentColor" focusable="false" viewBox="0 0 24 24">
+      <path d="M20.317 4.3698a19.7913 19.7913 0 0 0-4.8851-1.5152.0741.0741 0 0 0-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 0 0-.0785-.037 19.7363 19.7363 0 0 0-4.8852 1.515.0699.0699 0 0 0-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 0 0 .0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 0 0 .0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 0 0-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 0 1-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 0 1 .0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 0 1 .0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 0 1-.0066.1276 12.2986 12.2986 0 0 1-1.873.8914.0766.0766 0 0 0-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 0 0 .0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 0 0 .0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 0 0-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z" />
+    </svg>
+  );
+}
+
+export type SiteFooterLocale = SiteLocale;
 
 type SiteFooterCopy = {
   rights: string;
   footerNav: string;
+  webApp: string;
   support: string;
-  bookCall: string;
   terms: string;
   privacy: string;
 };
@@ -26,91 +34,128 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   en: {
     rights: '© 2026 Lody',
     footerNav: 'Footer',
+    webApp: 'Open Web App',
     support: 'Support',
-    bookCall: 'Book a founder call',
     terms: 'Terms',
     privacy: 'Privacy',
   },
   zh: {
     rights: '© 2026 Lody',
     footerNav: '页脚',
+    webApp: '打开网页版',
     support: '支持',
-    bookCall: '和创始人聊聊',
     terms: '条款',
     privacy: '隐私',
   },
   'zh-hant': {
     rights: '© 2026 Lody',
     footerNav: '頁尾',
+    webApp: '開啟網頁版',
     support: '支援',
-    bookCall: '與創辦人聊聊',
     terms: '條款',
     privacy: '隱私',
   },
   ja: {
     rights: '© 2026 Lody',
     footerNav: 'フッター',
+    webApp: 'Web アプリを開く',
     support: 'サポート',
-    bookCall: '創業者と話す',
     terms: '利用規約',
     privacy: 'プライバシー',
   },
   ko: {
     rights: '© 2026 Lody',
     footerNav: '푸터',
+    webApp: '웹 앱 열기',
     support: '지원',
-    bookCall: '창업자와 통화 예약',
     terms: '이용약관',
     privacy: '개인정보처리방침',
   },
   es: {
     rights: '© 2026 Lody',
     footerNav: 'Pie de página',
+    webApp: 'Abrir app web',
     support: 'Soporte',
-    bookCall: 'Hablar con un fundador',
     terms: 'Términos',
     privacy: 'Privacidad',
   },
   fr: {
     rights: '© 2026 Lody',
     footerNav: 'Pied de page',
+    webApp: "Ouvrir l'app web",
     support: 'Assistance',
-    bookCall: 'Échanger avec un fondateur',
     terms: 'Conditions',
     privacy: 'Confidentialité',
   },
   ru: {
     rights: '© 2026 Lody',
     footerNav: 'Нижняя навигация',
+    webApp: 'В браузере',
     support: 'Поддержка',
-    bookCall: 'Созвониться с основателем',
     terms: 'Условия',
     privacy: 'Конфиденциальность',
   },
 };
 
-export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
+export function SiteFooter({
+  locale,
+  markRef,
+}: {
+  locale: SiteFooterLocale;
+  markRef: Ref<HTMLSpanElement>;
+}) {
   const t = copy[locale];
 
   return (
     <footer className="underwater-footer site-footer">
-      <div className="underwater-footer__inner">
-        <p className="underwater-footer__rights">{t.rights}</p>
-        <nav className="underwater-footer__links" aria-label={t.footerNav}>
-          <SiteAnchor href={localizeSitePath('/support', locale)}>{t.support}</SiteAnchor>
-          <SiteAnchor href={founderCallUrl('footer')} rel="noreferrer" target="_blank">
-            {t.bookCall}
+      <nav className="underwater-footer__inner" aria-label={t.footerNav}>
+        <span className="underwater-footer__mark" ref={markRef} />
+        <SiteAnchor className="underwater-footer__rights" href={localizeSitePath('/', locale)}>
+          {t.rights}
+        </SiteAnchor>
+        <span className="underwater-footer__links">
+          <span>
+            <SiteAnchor href="/login">{t.webApp}</SiteAnchor>
+            <SiteAnchor href={localizeSitePath('/support', locale)}>{t.support}</SiteAnchor>
+          </span>
+          <span>
+            <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
+            <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
+          </span>
+          <SiteAnchor href={localizeSitePath('/privacy', locale) + '#cookie-preferences'}>
+            {cookiePreferencesLabel(locale)}
           </SiteAnchor>
-          <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
-          <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
-          <SiteAnchor href={GITHUB_REPO_URL} rel="noreferrer" target="_blank">
-            GitHub
+        </span>
+        <span className="site-footer__community">
+          <SiteAnchor
+            href={GITHUB_REPO_URL}
+            aria-label="GitHub"
+            title="GitHub"
+            rel="noreferrer"
+            target="_blank"
+          >
+            <GithubMark />
           </SiteAnchor>
-          <SiteAnchor href={X_HREF} rel="noreferrer" target="_blank">
-            X
+          <SiteAnchor
+            href={X_HREF}
+            aria-label={`X @${X_HANDLE}`}
+            title={`X @${X_HANDLE}`}
+            rel="noreferrer"
+            target="_blank"
+          >
+            <XIcon />
           </SiteAnchor>
-        </nav>
-      </div>
+          <SiteAnchor
+            href={DISCORD_HREF}
+            aria-label="Discord"
+            title="Discord"
+            rel="noreferrer"
+            target="_blank"
+          >
+            <DiscordIcon />
+          </SiteAnchor>
+        </span>
+      </nav>
     </footer>
   );
 }

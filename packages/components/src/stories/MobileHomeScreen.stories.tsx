@@ -260,7 +260,6 @@ function MobileHomeScreenStory({
     <div {...stylex.props(storyViewport.canvas)}>
       <div {...stylex.props(phoneFrame.frame)}>
         <MobileHomeScreen
-          onScanToJoin={fn()}
           onTodayOpen={crowdedHeader ? fn() : undefined}
           theme={theme}
           workspace={{ id: 'lody', name: workspaceName }}
@@ -621,10 +620,10 @@ export const Offline: Story = {
   render: () => <MobileHomeScreenStory theme="ios" connectionUiState="offline" />,
 };
 
-/* Regression guard for the densest home chrome: filter after search,
-   archive + settings in the header, and a wide reconnecting label on
-   the true-center status pill (pointer-events-none so it can't steal
-   taps from the trailing discs). */
+/* Regression guard for the densest home chrome: Today + Settings in the
+   header, filter/archive toggle on the first group heading, and a wide
+   reconnecting label bounded inside the middle slot between leading and
+   trailing controls so it cannot overlap them. */
 export const CrowdedHeaderStatus: Story = {
   args: {
     workspace: { id: 'lody', name: 'Lody' },

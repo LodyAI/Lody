@@ -165,6 +165,7 @@ pub fn export_contract_fixtures() -> Value {
         timeout_ms: None,
         params: MachineAcpBinaryStatusParams {
             agent_type: "claude".to_string(),
+            include_runtime_update: None,
         },
     };
     let live_status_ok = SessionLiveStatusOkResponse::new(
@@ -337,6 +338,7 @@ pub fn export_contract_fixtures() -> Value {
             machine_id: "m-contract".to_string(),
             workspace_id: "ws-contract".to_string(),
             agent_type: "claude".to_string(),
+            include_runtime_update: None,
         }),
     );
     sc_requests.insert(
@@ -526,6 +528,7 @@ pub fn export_contract_fixtures() -> Value {
             platform_arch: Some("darwin-arm64".to_string()),
             install_path: Some("/usr/local/bin/claude-acp".to_string()),
             version: Some("1.0.0".to_string()),
+            runtime_update: None,
             current: None,
             required: None,
             error: None,

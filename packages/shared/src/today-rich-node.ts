@@ -77,7 +77,8 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 /** A new asset id: 48-bit millisecond time then 80 random bits, as a ULID. */
 export function createTodayAssetId(
   now: number = Date.now(),
-  random: (bytes: Uint8Array) => Uint8Array = (bytes) => crypto.getRandomValues(bytes)
+  random: (bytes: Uint8Array<ArrayBuffer>) => Uint8Array<ArrayBuffer> = (bytes) =>
+    crypto.getRandomValues(bytes)
 ): TodayAssetId {
   let time = '';
   let rest = Math.max(0, Math.floor(now));

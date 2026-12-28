@@ -8,12 +8,16 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Logger } from '@/utils/logger';
 import {
+  configureCliLoroWasmBudget,
   installWasmFaultMonitor,
   isLoroGlobalMemoryLimitError,
   isWasmFault,
+  LORO_WASM_MAX_HEAP_ENV,
+  LORO_WASM_MAX_LINEAR_ENV,
   readLoroWasmMemoryStats,
   reportIfWasmFault,
   resetWasmRuntimeHealthForTests,
+  resolveCliLoroWasmBudget,
   startWasmHeapMonitor,
   type LoroWasmMemoryStats,
   type WasmFault,
@@ -217,5 +221,65 @@ describe('Loro WebAssembly heap', () => {
       '[wasm-heap] loro live heap 128MiB of 512MiB (25%), linear 600MiB of 2048MiB (29%)'
     );
     expect(samples).toHaveLength(4);
+  });
+
+  it('scales the CLI daemon budget with effective memory up to 2.5GiB heap / 3GiB linear and honors env overrides', () => {
+    const GIB = 1024 * MIB;
+    expect(resolveCliLoroWasmBudget({}, 2 * GIB)).toMatchObject({
+      maxHeapBytes: 512 * MIB,
+      maxWasmLinearBytes: 2048 * MIB,
+    });
+    expect(resolveCliLoroWasmBudget({}, 4 * GIB)).toMatchObject({
+      maxHeapBytes: 1024 * MIB,
+      maxWasmLinearBytes: 2048 * MIB,
+    });
+    expect(resolveCliLoroWasmBudget({}, 16 * GIB)).toEqual({
+      maxHeapBytes: 2560 * MIB,
+      maxWasmLinearBytes: 3072 * MIB,
+      highWatermarkBytes: 1280 * MIB,
+      targetWatermarkBytes: 1024 * MIB,
+    });
+
+    expect(
+      resolveCliLoroWasmBudget(
+        { [LORO_WASM_MAX_HEAP_ENV]: '1536', [LORO_WASM_MAX_LINEAR_ENV]: '3584' },
+        2 * GIB
+      )
+    ).toMatchObject({
+      maxHeapBytes: 1536 * MIB,
+      maxWasmLinearBytes: 3584 * MIB,
+    });
+
+    // Out-of-range overrides fall back to the host-scaled budget.
+    expect(
+      resolveCliLoroWasmBudget(
+        { [LORO_WASM_MAX_HEAP_ENV]: '99999', [LORO_WASM_MAX_LINEAR_ENV]: '100' },
+        16 * GIB
+      )
+    ).toMatchObject({
+      maxHeapBytes: 2560 * MIB,
+      maxWasmLinearBytes: 3072 * MIB,
+    });
+
+    const previousBudget = getGlobalMemoryBudget();
+    try {
+      const applied = configureCliLoroWasmBudget({}, 16 * GIB);
+      expect(getGlobalMemoryBudget()).toMatchObject(applied);
+
+      const logger = createTestLogger();
+      const monitor = startWasmHeapMonitor(
+        logger,
+        () => ({ liveHeapBytes: 1024 * MIB, linearBytes: 1536 * MIB, linearExceeded: false }),
+        { setInterval: () => ({}), clearInterval: () => {} }
+      );
+      monitor.stop();
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(String(vi.mocked(logger.debug).mock.calls[0]?.[0])).toBe(
+        '[wasm-heap] loro live heap 1024MiB of 2560MiB (40%), linear 1536MiB of 3072MiB (50%)'
+      );
+    } finally {
+      configureLoroWasmBudget();
+      setGlobalMemoryBudget(previousBudget);
+    }
   });
 });

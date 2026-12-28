@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildAssistantTurnTimingRows,
+  formatAssistantTurnOutputTpsNumber,
+  formatWorkedDuration,
   LIVE_SYNC_SETTLE_MS,
+  MIN_TURN_TPS_DURATION_MS,
+  MIN_WORKED_DURATION_MS,
+  resolveAssistantTurnOutputDurationMs,
+  resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
   TURN_SILENCE_NOTICE_MS,
@@ -114,5 +120,95 @@ describe('resolveTurnSilenceMs', () => {
     expect(resolveTurnSilenceMs({ kind: 'awaitingUser' })).toBeNull();
     expect(resolveTurnSilenceMs({ kind: 'offline' })).toBeNull();
     expect(resolveTurnSilenceMs({ kind: 'noUpdateYet' })).toBeNull();
+  });
+});
+
+describe('assistant turn output TPS', () => {
+  const usage = { outputTokens: 300, reasoningOutputTokens: 100 };
+  const turn = { timestamp: OPENED, endedAt: OPENED_MS + 10_000, items: [] };
+  const call = (start: number, end: number) => ({
+    type: 'tool_call' as const,
+    status: 'completed' as const,
+    toolCallId: `call-${start}-${end}`,
+    startedAtMs: OPENED_MS + start,
+    endedAtMs: OPENED_MS + end,
+  });
+
+  it('counts the union of out-of-order calls, including failures, only inside the turn', () => {
+    const items = [
+      call(9_000, 12_000),
+      call(3_000, 4_000),
+      { ...call(2_000, 6_000), status: 'failed' as const },
+      call(-1_000, 1_000),
+      call(12_000, 15_000),
+    ];
+    // [0, 1] + [2, 6] + [9, 10] leaves four seconds.
+    expect(resolveAssistantTurnOutputDurationMs({ ...turn, items })).toBe(4_000);
+    expect(items[0]?.startedAtMs).toBe(OPENED_MS + 9_000);
+  });
+
+  it('never deducts approval time twice when a tool can start before its approval', () => {
+    const items = [
+      { ...call(1_000, 7_000), permissionRequest: { requestId: 'approve', options: [] } },
+    ];
+    expect(resolveAssistantTurnOutputDurationMs({ ...turn, items, permissionWaitMs: 5_000 })).toBe(
+      4_000
+    );
+    expect(resolveAssistantTurnOutputDurationMs({ ...turn, items, permissionWaitMs: 8_000 })).toBe(
+      2_000
+    );
+  });
+
+  it('keeps model work and incomplete or invalid timings, but deducts explicit retry waits', () => {
+    expect(
+      resolveAssistantTurnOutputDurationMs({
+        ...turn,
+        items: [
+          { type: 'thought', text: 'Planning' },
+          { ...call(0, 1_000), kind: 'think' },
+          { ...call(1_000, 2_000), activityKind: 'context_compaction' },
+          { ...call(2_000, 4_000), kind: 'think', activityKind: 'codex_retry' },
+          { ...call(4_000, 6_000), status: 'in_progress' },
+          { type: 'tool_call', status: 'completed', toolCallId: 'legacy' },
+          { ...call(6_000, 8_000), endedAtMs: undefined },
+          call(8_000, 6_000),
+          call(Number.NaN, 8_000),
+          call(8_000, Number.POSITIVE_INFINITY),
+        ],
+      })
+    ).toBe(8_000);
+  });
+
+  it('applies the one-second minimum after deducting waits and rejects unusable samples', () => {
+    const cutoff = 10_000 - MIN_TURN_TPS_DURATION_MS;
+    const withWait = (ms: number) =>
+      resolveAssistantTurnOutputDurationMs({ ...turn, items: [call(0, ms)] });
+    expect(resolveAssistantTurnOutputTps(usage, withWait(cutoff))).toBe(400);
+    expect(resolveAssistantTurnOutputTps(usage, withWait(cutoff + 1))).toBeNull();
+    expect(
+      resolveAssistantTurnOutputTps({ outputTokens: 0, reasoningOutputTokens: 0 }, 10_000)
+    ).toBeNull();
+    expect(resolveAssistantTurnOutputDurationMs({ ...turn, timestamp: 'invalid' })).toBeNull();
+    expect(resolveAssistantTurnOutputDurationMs({ ...turn, endedAt: OPENED_MS - 1 })).toBeNull();
+    expect(resolveAssistantTurnOutputTps(usage, null)).toBeNull();
+  });
+
+  it('formats locale-aware rates with a <0.1 floor and no decimals at 1,000+', () => {
+    expect(formatAssistantTurnOutputTpsNumber(0.04, 'en')).toBe('<0.1');
+    expect(formatAssistantTurnOutputTpsNumber(0.04, 'fr')).toBe('<0,1');
+    expect(formatAssistantTurnOutputTpsNumber(149.33, 'en')).toBe('149.3');
+    expect(formatAssistantTurnOutputTpsNumber(50, 'zh-CN')).toBe('50');
+    expect(formatAssistantTurnOutputTpsNumber(1250.4, 'en')).toBe('1,250');
+  });
+});
+
+describe('formatWorkedDuration', () => {
+  it('suppresses sub-second durations so live and finished labels never print 0s', () => {
+    expect(formatWorkedDuration(null, UNITS)).toBe('');
+    expect(formatWorkedDuration(-50, UNITS)).toBe('');
+    expect(formatWorkedDuration(0, UNITS)).toBe('');
+    expect(formatWorkedDuration(MIN_WORKED_DURATION_MS - 1, UNITS)).toBe('');
+    expect(formatWorkedDuration(MIN_WORKED_DURATION_MS, UNITS)).toBe('1s');
+    expect(formatWorkedDuration(65_000, UNITS)).toBe('1m 05s');
   });
 });

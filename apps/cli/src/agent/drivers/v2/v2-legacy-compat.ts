@@ -454,6 +454,23 @@ const wrapSubagentOutput = (
   },
 });
 
+// Child output travels through rawOutput because ACP child content only
+// accepts wire blocks. Both paths must carry the signal as well as the code.
+const childTerminalOutput = (terminal: StoredTerminalSnapshot) => ({
+  output: terminal.outputTail,
+  truncated: terminal.truncated,
+  ...(terminal.exitStatus?.exitCode != null ? { exit_code: terminal.exitStatus.exitCode } : {}),
+  ...(terminal.exitStatus?.signal ? { signal: terminal.exitStatus.signal } : {}),
+});
+
+const terminalOutputBlock = (terminal: StoredTerminalSnapshot) => ({
+  type: 'terminal_output' as const,
+  output: terminal.outputTail,
+  stream: terminal.stream,
+  truncated: terminal.truncated,
+  ...(terminal.exitStatus ? { exitStatus: terminal.exitStatus } : {}),
+});
+
 const buildLegacyToolCallUpdatePayload = (
   entity: StoredToolCallEntity,
   isInitial: boolean,
@@ -465,33 +482,17 @@ const buildLegacyToolCallUpdatePayload = (
     entity.content,
     exactDiff
   );
+  const terminal =
+    linkedTerminal && (linkedTerminal.outputTail || linkedTerminal.exitStatus)
+      ? linkedTerminal
+      : undefined;
   const contentWithTerminal =
-    !isChild &&
-    linkedTerminal &&
-    (linkedTerminal.outputTail.length > 0 || linkedTerminal.exitStatus !== undefined)
-      ? [
-          ...(legacyContent ?? []),
-          {
-            type: 'terminal_output',
-            output: linkedTerminal.outputTail,
-            stream: linkedTerminal.stream,
-            truncated: linkedTerminal.truncated,
-            ...(linkedTerminal.exitStatus ? { exitStatus: linkedTerminal.exitStatus } : {}),
-          },
-        ]
+    !isChild && terminal
+      ? [...(legacyContent ?? []), terminalOutputBlock(terminal)]
       : legacyContent;
   const rawOutput =
-    isChild &&
-    entity.rawOutput === undefined &&
-    linkedTerminal &&
-    (linkedTerminal.outputTail.length > 0 || linkedTerminal.exitStatus !== undefined)
-      ? {
-          output: linkedTerminal.outputTail,
-          truncated: linkedTerminal.truncated,
-          ...(linkedTerminal.exitStatus?.exitCode != null
-            ? { exit_code: linkedTerminal.exitStatus.exitCode }
-            : {}),
-        }
+    isChild && entity.rawOutput === undefined && terminal
+      ? childTerminalOutput(terminal)
       : entity.rawOutput;
   const baseMetaObj = domainToolMetaToLegacy(entity.meta);
   const metaObj =
@@ -654,58 +655,36 @@ export const projectEntityTransitionsToLegacyNotifications = (
 
       case 'terminal': {
         const { terminal, ownerToolCallId, isInitial } = transition;
-        const hasOutputOrExit = terminal.outputTail.length > 0 || terminal.exitStatus !== undefined;
-        if (!hasOutputOrExit && ownerToolCallId !== undefined) {
-          break;
-        }
-        const toolCallId = ownerToolCallId ?? `terminal:${terminal.terminalId}`;
-        const isStandalone = ownerToolCallId === undefined;
-        const isChild = transition.scope.kind === 'child';
+        // A terminal header can precede its owning tool call. Keep it in the entity
+        // store until there is output or an exit to avoid a second, orphaned row.
+        if (!terminal.outputTail && !terminal.exitStatus) break;
 
-        if (isChild) {
-          const childPayload: Record<string, unknown> = {
-            sessionUpdate: isStandalone && isInitial ? 'tool_call' : 'tool_call_update',
-            toolCallId,
-            ...(isStandalone && isInitial
-              ? { title: terminal.command || 'Terminal', kind: 'execute' }
-              : {}),
-            ...(isStandalone ? { status: mapTerminalStatusToToolStatus(terminal.status) } : {}),
-            ...(hasOutputOrExit
-              ? {
-                  rawOutput: {
-                    output: terminal.outputTail,
-                    truncated: terminal.truncated,
-                    ...(terminal.exitStatus?.exitCode != null
-                      ? { exit_code: terminal.exitStatus.exitCode }
-                      : {}),
-                  },
-                }
-              : {}),
+        const isStandalone = ownerToolCallId === undefined;
+        const tool = {
+          sessionUpdate: isStandalone && isInitial ? 'tool_call' : 'tool_call_update',
+          toolCallId: ownerToolCallId ?? `terminal:${terminal.terminalId}`,
+          // The first visible standalone update may follow a metadata-only header.
+          ...(isStandalone
+            ? {
+                title: terminal.command || 'Terminal',
+                kind: 'execute',
+                status: mapTerminalStatusToToolStatus(terminal.status),
+              }
+            : {}),
+        };
+
+        if (transition.scope.kind === 'child') {
+          const childPayload = {
+            ...tool,
+            rawOutput: childTerminalOutput(terminal),
           };
           out.push(
             wrapSubagentOutput(rootSessionId, transition.scope.sessionId, childPayload as never)
           );
         } else {
-          const rootPayload: Record<string, unknown> = {
-            sessionUpdate: isStandalone && isInitial ? 'tool_call' : 'tool_call_update',
-            toolCallId,
-            ...(isStandalone && isInitial
-              ? { title: terminal.command || 'Terminal', kind: 'execute' }
-              : {}),
-            ...(isStandalone ? { status: mapTerminalStatusToToolStatus(terminal.status) } : {}),
-            ...(hasOutputOrExit
-              ? {
-                  content: [
-                    {
-                      type: 'terminal_output',
-                      output: terminal.outputTail,
-                      stream: terminal.stream,
-                      truncated: terminal.truncated,
-                      ...(terminal.exitStatus ? { exitStatus: terminal.exitStatus } : {}),
-                    },
-                  ],
-                }
-              : {}),
+          const rootPayload = {
+            ...tool,
+            content: [terminalOutputBlock(terminal)],
           };
           out.push({
             sessionId: transition.scope.sessionId,

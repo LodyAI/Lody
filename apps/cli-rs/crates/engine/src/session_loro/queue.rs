@@ -383,6 +383,7 @@ fn update_queue_promotion_meta(
     update_loro_session_meta_fields(hub, workspace_id, session_id, &fields)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn promote_first_queued_message(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -391,6 +392,7 @@ pub(super) fn promote_first_queued_message(
     new_turn_id: &str,
     timestamp: &str,
     now_ms: Option<u64>,
+    expected_user_turn_id: Option<&str>,
 ) -> PortResult<Option<String>> {
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
@@ -428,6 +430,13 @@ pub(super) fn promote_first_queued_message(
             break;
         }
         let raw_user_turn_id = non_empty_trimmed_str(head.value.get("userTurnId"));
+        // Retiring a stale head must not transfer its offer to the next draft.
+        // Stop also respects isEditing even if ordinary promotion would expire the lease.
+        if let Some(expected) = expected_user_turn_id
+            && (raw_user_turn_id != Some(expected) || head.value["isEditing"] == true)
+        {
+            break;
+        }
         let queued_turn_id = raw_user_turn_id
             .map(ToOwned::to_owned)
             .or_else(|| head.cid.as_deref().map(|c| format!("queued-{c}")))
@@ -798,10 +807,74 @@ mod tests {
                 new_turn_id: fallback_id.to_string(),
                 timestamp: ts.to_string(),
                 now_ms,
+                expected_user_turn_id: None,
             },
             None,
         )
         .expect("promote queued message")
+    }
+
+    fn promote_after_stop(
+        hub: &LoroEngineHub,
+        ws: &WorkspaceId,
+        sid: &str,
+        is_roost: bool,
+        expected: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        mutate_loro_session_doc(
+            hub,
+            ws,
+            sid,
+            is_roost,
+            &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                new_turn_id: "fallback".into(),
+                timestamp: "T1".into(),
+                now_ms: Some(now_ms),
+                expected_user_turn_id: Some(expected.into()),
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn interrupt_only_arms_for_the_exact_ready_input_and_unchanged_control() {
+        use lody_ports::DataPlaneSyncPort as _;
+        let hub = LoroEngineHub::in_memory(MachineId("machine".into()));
+        let ws = WorkspaceId("workspace".into());
+        let sid = "session";
+        write_session_meta_entry(&hub, &ws, sid, true, &BTreeMap::new()).unwrap();
+        for (turn, paused, editing) in [
+            ("first", false, false),
+            ("draft", true, false),
+            ("editing", false, true),
+        ] {
+            push_mq_item(
+                &hub,
+                &ws,
+                sid,
+                &[
+                    ("task", json!("message")),
+                    ("userTurnId", json!(turn)),
+                    ("paused", json!(paused)),
+                    ("isEditing", json!(editing)),
+                ],
+            );
+        }
+        let arm = |id, request| {
+            hub.interrupt_queued_turn(&ws, sid, id, "assistant-old", None, request)
+                .unwrap()
+        };
+        for id in ["missing", "draft", "editing"] {
+            assert!(!arm(id, "stale"));
+        }
+        assert!(arm("first", "current"));
+        assert!(!arm("first", "stale"));
+        let ctrl = hub.read_loro_session_control(&ws, sid).unwrap();
+        assert_eq!(ctrl.cancel_request_id.as_deref(), Some("current"));
+        assert_eq!(ctrl.cancel_pause_inbox, Some(false));
+        assert_eq!(ctrl.queued_count, 1);
     }
 
     #[test]
@@ -983,6 +1056,18 @@ mod tests {
             assert_eq!(read_mq(&hub, &ws, sid).len(), 3);
             assert!(read_history(&hub, &ws, sid, is_roost).is_empty());
 
+            // Stop cannot use an expired lease to run an editing draft.
+            assert_eq!(
+                promote_after_stop(
+                    &hub,
+                    &ws,
+                    sid,
+                    is_roost,
+                    "edit-1",
+                    10_000 + EDITING_LEASE_MS
+                ),
+                None
+            );
             // Once editing lease (>= 5m) expires, edit-1 promotes, then after-edit promotes;
             // paused-1 stays retained in mq.
             assert_eq!(
@@ -1173,6 +1258,14 @@ mod tests {
                 ]),
             )
             .expect("write meta");
+
+            // The offered head is stale. Its removal must leave the next head untouched.
+            assert_eq!(
+                promote_after_stop(&hub, &ws, sid, is_roost, "consumed-1", 10_000),
+                None
+            );
+            assert_eq!(read_mq(&hub, &ws, sid)[0].1["userTurnId"], "meta-handled");
+            assert_eq!(read_history(&hub, &ws, sid, is_roost).len(), 2);
 
             // All stale/handled/consumed/applied items are retired without replay,
             // legacy lastCanceledTurn pauses and retains its queued draft,

@@ -3,6 +3,7 @@ import { useAtomValue, useStore } from 'jotai';
 import {
   getServerNow,
   GitHubPermissionError,
+  GitHubRateLimitError,
   githubBranchExists,
   githubCreatePRIssueComment,
   githubDeleteBranch,
@@ -18,6 +19,7 @@ import {
   githubMergePullRequest,
   githubSetPullRequestState,
   isGitHubAutoMergeCleanStatusError,
+  type GitHostEnvironmentDeployment,
   type GitHubCheckRunsSummary,
   type GitHubIssueComment,
   type GitHubMergeMethod,
@@ -25,7 +27,9 @@ import {
   type GitHubReadRequestOptions,
   type GitHubReview,
   type GitHubReviewThread,
+  type MachineId,
 } from '@lody/shared';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   clearSessionPrMergeStatus,
   sessionPrMergeStatusAtomFamily,
@@ -79,6 +83,7 @@ export interface GitHubPrDetailsData {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  environments?: GitHostEnvironmentDeployment[];
 }
 
 export type PrAutoMergeOutcome = 'auto-merge-enabled' | 'enqueued' | 'merged';
@@ -112,6 +117,7 @@ export interface PrDetailsBaseResult {
 
 export interface UseGitHubPrDetailsResult extends PrDetailsBaseResult {
   checksPermissionError: boolean;
+  readSource?: 'hosted' | 'machine-gh' | 'public';
   enableAutoMerge: (method: GitHubMergeMethod) => Promise<PrAutoMergeOutcome | false>;
   disableAutoMerge: () => Promise<boolean>;
   dequeuePullRequest: () => Promise<boolean>;
@@ -124,6 +130,8 @@ export interface UseGitHubPrDetailsInput {
   repoFullName?: string | null;
   prNumber?: number | null;
   headCommitSha?: string | null;
+  /** Optional machine eligible for owner-only local `gh` PR details fallback (v4). */
+  fallbackMachineId?: MachineId | null;
   enabled?: boolean;
   /**
    * Whether the consumer is on screen. Polling pauses while it is not, exactly
@@ -236,6 +244,34 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+const PUBLIC_PR_MEMORY_CACHE_MAX_ENTRIES = 48;
+const PUBLIC_PR_MEMORY_CACHE_TTL_MS = 2 * 60 * 1000;
+const publicPrMemoryCache = new Map<string, { entry: PrCacheEntry; cachedAtMs: number }>();
+
+function readPublicPrMemoryCache(key: string): PrCacheEntry | null {
+  const hit = publicPrMemoryCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.cachedAtMs > PUBLIC_PR_MEMORY_CACHE_TTL_MS) {
+    publicPrMemoryCache.delete(key);
+    return null;
+  }
+  return hit.entry;
+}
+
+function writePublicPrMemoryCache(key: string, entry: PrCacheEntry): void {
+  publicPrMemoryCache.delete(key);
+  publicPrMemoryCache.set(key, { entry, cachedAtMs: Date.now() });
+  while (publicPrMemoryCache.size > PUBLIC_PR_MEMORY_CACHE_MAX_ENTRIES) {
+    const oldest = publicPrMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    publicPrMemoryCache.delete(oldest);
+  }
+}
+
+export function clearPublicPrMemoryCacheForTest(): void {
+  publicPrMemoryCache.clear();
+}
+
 function createEmptyPayload(): PrCachePayload {
   return {
     pullRequest: null,
@@ -295,9 +331,28 @@ export function useGitHubPrDetails({
   repoFullName,
   prNumber,
   headCommitSha,
+  fallbackMachineId,
   enabled = true,
   visible = true,
 }: UseGitHubPrDetailsInput): UseGitHubPrDetailsResult {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const requestedRepo = repoFullName?.trim() || null;
+  const machineFallbackKey =
+    enabled && fallbackMachineId && runtime && requestedRepo && prNumber && prNumber > 0
+      ? `${fallbackMachineId}:${requestedRepo.toLowerCase()}#${prNumber}`
+      : null;
+  const [machineFallback, setMachineFallback] = useState<{
+    key: string;
+    status: 'loading' | 'ready' | 'unavailable';
+    data: GitHubPrDetailsData | null;
+    revalidating: boolean;
+  } | null>(null);
+  const activeMachineFallback =
+    machineFallbackKey && machineFallback?.key === machineFallbackKey ? machineFallback : null;
+  const deferPublicProbe = Boolean(
+    machineFallbackKey && activeMachineFallback?.status !== 'unavailable'
+  );
+
   const identity = useGitHubPrIdentity({
     workspaceId,
     sessionId,
@@ -305,12 +360,14 @@ export function useGitHubPrDetails({
     prNumber,
     enabled,
     visible,
+    deferPublicProbe,
   });
   const {
     serverVersions,
     publicRead,
     repositoryId,
     repoFullName: normalizedRepoFullName,
+    unresolved: identityUnresolved,
     readReady: enabledWithInputs,
     runRead: withGitHubTokenRetry,
     runOperation: withGitHubOperationTokenRetry,
@@ -352,6 +409,74 @@ export function useGitHubPrDetails({
       mountedRef.current = false;
     };
   }, []);
+
+  const machineFallbackKeyRef = useRef(machineFallbackKey);
+  machineFallbackKeyRef.current = machineFallbackKey;
+
+  const fetchMachineGhDetails = useCallback(
+    async (options?: { force?: boolean }): Promise<GitHubPrDetailsData | null> => {
+      if (!machineFallbackKey || !fallbackMachineId || !runtime || !requestedRepo || !prNumber) {
+        return null;
+      }
+      const targetKey = machineFallbackKey;
+      setMachineFallback((prev) =>
+        prev?.key === targetKey && prev.data
+          ? { ...prev, revalidating: true }
+          : { key: targetKey, status: 'loading', data: null, revalidating: Boolean(options?.force) }
+      );
+      try {
+        const res = await runtime.requestMachineGitHostControl(fallbackMachineId, {
+          action: 'github-pr-get-details',
+          repoFullName: requestedRepo,
+          prNumber,
+        });
+        if (!mountedRef.current || machineFallbackKeyRef.current !== targetKey) return null;
+        if (res.ok && res.mrDetails && !res.pullRequestsUnavailableReason) {
+          const nextData: GitHubPrDetailsData = {
+            pullRequest: res.mrDetails.pullRequest,
+            reviewThreads: res.mrDetails.reviewThreads,
+            reviews: res.mrDetails.reviews,
+            issueComments: res.mrDetails.issueComments,
+            checkRuns: res.mrDetails.checkRuns,
+          };
+          setMachineFallback({
+            key: targetKey,
+            status: 'ready',
+            data: nextData,
+            revalidating: false,
+          });
+          return nextData;
+        }
+        setMachineFallback((prev) =>
+          prev?.key === targetKey && prev.data
+            ? { ...prev, revalidating: false }
+            : { key: targetKey, status: 'unavailable', data: null, revalidating: false }
+        );
+        return null;
+      } catch {
+        if (!mountedRef.current || machineFallbackKeyRef.current !== targetKey) return null;
+        setMachineFallback((prev) =>
+          prev?.key === targetKey && prev.data
+            ? { ...prev, revalidating: false }
+            : { key: targetKey, status: 'unavailable', data: null, revalidating: false }
+        );
+        return null;
+      }
+    },
+    [fallbackMachineId, machineFallbackKey, prNumber, requestedRepo, runtime]
+  );
+
+  useEffect(() => {
+    if (!identityUnresolved || !visible || !machineFallbackKey) return;
+    if (activeMachineFallback !== null) return;
+    void fetchMachineGhDetails();
+  }, [
+    activeMachineFallback,
+    fetchMachineGhDetails,
+    identityUnresolved,
+    machineFallbackKey,
+    visible,
+  ]);
 
   const payloadRef = useRef<PrCachePayload | null>(null);
   const versionsRef = useRef<PrCacheSliceTimestamps>(EMPTY_PR_CACHE_VERSIONS);
@@ -427,7 +552,9 @@ export function useGitHubPrDetails({
     inFlightPromisesRef.current.clear();
     void (async () => {
       const entry = publicRead
-        ? null
+        ? cacheKey
+          ? readPublicPrMemoryCache(cacheKey)
+          : null
         : await readPrCacheEntry(workspaceId, normalizedRepoFullName, prNumber, repositoryId);
       if (cancelled || cacheKeyRef.current !== cacheKey) return;
       setLoadedCacheKey(cacheKey);
@@ -486,7 +613,11 @@ export function useGitHubPrDetails({
         versions: nextVersions,
         lastWriteAt: Date.now(),
       };
-      if (!publicRead) void writePrCacheEntry(entry);
+      if (publicRead) {
+        writePublicPrMemoryCache(targetCacheKey, entry);
+      } else {
+        void writePrCacheEntry(entry);
+      }
     },
     [repositoryId, publicRead]
   );
@@ -693,6 +824,10 @@ export function useGitHubPrDetails({
                     setChecksPermissionError(false);
                   } catch (err) {
                     if (cacheKeyRef.current !== targetCacheKey) return;
+                    if (err instanceof GitHubRateLimitError && isPayloadReady(payloadRef.current)) {
+                      // Preserve the already-loaded PR summary when secondary check-runs hit rate limit.
+                      return;
+                    }
                     if (err instanceof GitHubPermissionError) {
                       const prev = payloadRef.current ?? createEmptyPayload();
                       const next: PrCachePayload = { ...prev, checksPermissionError: true };
@@ -801,7 +936,7 @@ export function useGitHubPrDetails({
   const prMerged = payload?.pullRequest?.merged ?? false;
   const prState = payload?.pullRequest?.state;
   useEffect(() => {
-    if (!canFetch || !cacheKey) return undefined;
+    if (publicRead || !canFetch || !cacheKey) return undefined;
     if (!prState || prMerged || prState === 'closed') return undefined;
 
     let intervalId: number | null = null;
@@ -867,6 +1002,10 @@ export function useGitHubPrDetails({
 
   // --- Public refresh() ---------------------------------------------------
   const refresh = useCallback(async () => {
+    if (identityUnresolved && machineFallbackKey) {
+      const refreshed = await fetchMachineGhDetails({ force: true });
+      if (refreshed) return refreshed;
+    }
     if (!enabledWithInputs) {
       await retryIdentity();
       return null;
@@ -879,7 +1018,14 @@ export function useGitHubPrDetails({
       fetchSlice('checkRuns', 'fresh'),
     ]);
     return payloadToData(payloadRef.current);
-  }, [enabledWithInputs, fetchSlice, retryIdentity]);
+  }, [
+    enabledWithInputs,
+    fetchMachineGhDetails,
+    fetchSlice,
+    identityUnresolved,
+    machineFallbackKey,
+    retryIdentity,
+  ]);
 
   const fetchCurrentPullRequestDetails = useCallback(
     async (
@@ -1624,14 +1770,38 @@ export function useGitHubPrDetails({
     sharedMergeStatus.prNumber === prNumber &&
     sharedMergeStatus.repoFullName === normalizedRepoFullName;
 
+  const machineGhReady =
+    identityUnresolved &&
+    activeMachineFallback?.status === 'ready' &&
+    activeMachineFallback.data !== null;
+  const machineGhLoading =
+    identityUnresolved &&
+    Boolean(machineFallbackKey) &&
+    activeMachineFallback?.status !== 'unavailable' &&
+    !machineGhReady;
+  const resolvedReadSource: 'hosted' | 'machine-gh' | 'public' | undefined = identity.ready
+    ? 'hosted'
+    : machineGhReady
+      ? 'machine-gh'
+      : publicRead
+        ? 'public'
+        : undefined;
+
   return {
     canWrite: identity.ready,
-    state: identity.error ? 'error' : effectiveState,
-    data: enabledWithInputs ? data : null,
-    error: identity.error ?? error,
+    readSource: resolvedReadSource,
+    state: machineGhReady
+      ? 'ready'
+      : machineGhLoading
+        ? 'loading'
+        : identity.error
+          ? 'error'
+          : effectiveState,
+    data: machineGhReady ? activeMachineFallback.data : enabledWithInputs ? data : null,
+    error: machineGhReady || machineGhLoading ? null : (identity.error ?? error),
 
-    checksPermissionError,
-    isRevalidating,
+    checksPermissionError: machineGhReady ? false : checksPermissionError,
+    isRevalidating: machineGhReady ? activeMachineFallback.revalidating : isRevalidating,
     refresh,
     refreshCheckRuns,
     postComment,

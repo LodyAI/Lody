@@ -4,9 +4,8 @@
 Root `AGENTS.md`, `apps/cli/AGENTS.md`, and `../AGENTS.md` also apply.
 
 `history.ts` owns `handleACPUpdateMessage`, per-toolCallId enrichment, and
-edit-evidence extraction; `history-apply.ts` owns the CRDT history writes. Protocol
-reference: `context/acp-protocol.md`; per-agent payload quirks:
-`context/acp-agent-edit-evidence.md`.
+edit-evidence extraction; `packages/shared/src/acp/history-apply.ts` (re-exported
+here) owns the CRDT history writes.
 
 Tool updates are sparse per-toolCallId patches. Preserve omitted fields; present
 content/locations lists replace the previous list, including empty-list clears.
@@ -87,8 +86,9 @@ Turn finalization cancels unanswered permission/question requests in the owning
 assistant entry through the existing history write. Preserve answered outcomes
 and other turns; the history subscription releases the waiter and the renderer
 withdraws the card. Do not add a parallel cancellation registry or Pi-only path.
-Permission writes targeting a finished entry are refused, never attached to a
-newer turn; the existing failed-persistence path returns cancellation to ACP.
+Permission writes follow `getCurrentACPUpdateTarget`, refusing finished entries
+unless `finalized-continuation` targets `lateACPUpdateTarget`; post-persist aborts
+cancel the stored card.
 
 Parse tool content before enrichment inspects known fields. Unknown protocol blocks
 remain JSON, while malformed known blocks are rejected. Deterministic HistoryWriteError

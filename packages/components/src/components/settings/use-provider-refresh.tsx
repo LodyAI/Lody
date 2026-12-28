@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import {
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
@@ -18,6 +19,25 @@ export type ProviderRefreshHandler = (
 ) => Promise<
   Pick<MachineAcpCapabilitiesRefreshResponse, 'success' | 'authRequired' | 'error' | 'capability'>
 >;
+
+// Rust 0.121.0's ordinary workspace RPC flattens provider errors to this text.
+// Only a custom target makes the built-in-only limitation unambiguous.
+export function customProbeLimitation(
+  cliType: AgentConfigMeta['cliType'],
+  error: string | null,
+  t: TFunction
+) {
+  if (
+    cliType !== 'custom' ||
+    error !==
+      'request_failed: Could not run the built-in provider. Check the saved configuration, runtime and sign-in method.'
+  )
+    return null;
+  return t(
+    'settings.agent.provider.customProbeUnsupported',
+    'This machine only supports remote checks for built-in agents. To test a custom command, switch this machine to the TypeScript CLI.'
+  );
+}
 
 /** When this machine last read a usable model list for the Provider, if it has one. */
 export function previousModelListTime(
@@ -111,7 +131,8 @@ export function useProviderRefresh({
         t('settings.agent.provider.refreshSuccess', 'Refreshed {{name}}', { name: config.name })
       );
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
+      const message = error instanceof Error ? error.message : String(error);
+      const reason = customProbeLimitation(config.cliType, message, t) ?? message;
       const previousTime = previousModelListTime(machine, config);
       const previous =
         previousTime === undefined

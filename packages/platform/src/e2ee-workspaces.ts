@@ -19,6 +19,13 @@ import type {
 import type { ReadonlyStore } from './store';
 import type { PlatformSessionState } from './provider';
 
+/** Progress bound to the signed-in applicant and the workspace of the signed request.
+ * Approvers read the full request through memberJoinRequests. */
+export type E2eeMemberJoinReceipt = Pick<
+  import('@lody/cloud-api').E2eeMemberRequest,
+  'accountId' | 'workspaceId' | 'requestId' | 'state'
+>;
+
 /** Synchronous, pure assembly of a borrowed runtime port. The application owns
  * resource acquisition, its executor and retirement (including unfinished close).
  * Do not acquire custody or perform I/O during this factory call. The live session
@@ -257,6 +264,9 @@ export interface E2eeWorkspaceRuntime
   revokeDeviceAndRotate?(workspaceId: string, signingPublicKey: string): Promise<void>;
   /** Explicit management intent; the host signs once and retains the exact original. */
   removeMember?(workspaceId: string, membershipId: string): Promise<void>;
+  /** True when an owner's `removeMember` publishes the next epoch in the same record
+   * (tag 8), so callers must not trigger a second key rotation after removal. */
+  readonly ownerRemovalRotatesKey?: boolean;
   /** Owner-only Admin promotion/demotion, checked against the latest verified ledger. */
   setMemberRole?(
     workspaceId: string,
@@ -274,14 +284,17 @@ export interface E2eeWorkspaceRuntime
   prepareMemberJoin?(
     offer: import('@lody/cloud-api').E2eeMemberOffer,
     options?: { readonly linkSecret?: string }
-  ): Promise<import('@lody/cloud-api').E2eeMemberRequest>;
+  ): Promise<E2eeMemberJoinReceipt>;
   /** The retained team join for this workspace. `joined` says this device's admission was
    * already accepted, so a reopened join page can show it joined at once; the page still
-   * claims to confirm. Hosts that omit it keep the ordinary resume. */
+   * claims to confirm. `submitted === false` says the request was persisted locally before
+   * the initial relay submit succeeded and must be resubmitted idempotently. Hosts that
+   * omit either field keep the ordinary resume. */
   pendingMemberJoin?(workspaceId: string): Promise<{
     offer: import('@lody/cloud-api').E2eeMemberOffer;
     requestId: string | null;
     joined?: boolean;
+    submitted?: boolean;
     upgradeRequired?: boolean;
   } | null>;
   /** Explicitly cancel this device's pre-CAS pending member join request so the user can
@@ -297,11 +310,13 @@ export interface E2eeWorkspaceRuntime
    * Grants nothing: callers still read `memberJoinRequests`, keep their poll as a
    * fallback, and release the subscription when unmounting or leaving the workspace. */
   subscribePendingMemberRequests?(workspaceId: string, changed: () => void): () => void;
-  /** Unattended automatic mode is disabled; only `'explicit'` administrator approval is permitted. */
+  /** Unattended automatic mode is disabled; only `'explicit'` administrator approval is permitted.
+   * `keyPackageHex` is the package the administrator reviewed: the host refuses any other one. */
   approveMemberJoin?(
     workspaceId: string,
     requestId: string,
-    mode: 'automatic' | 'explicit'
+    mode: 'automatic' | 'explicit',
+    keyPackageHex: string
   ): Promise<{ admitted: boolean; keyPending: boolean; keyDelivery?: E2eeMemberKeyDeliveryState }>;
   /** Main-owned key delivery after admission. Reason codes only; never key or token bytes. */
   memberKeyDeliveries?(workspaceId: string): Promise<{ items: E2eeMemberKeyDelivery[] }>;
@@ -401,6 +416,10 @@ export interface E2eeWorkspaceRuntime
     rejectedToken?: string,
     rpcOnly?: true
   ): Promise<import('@lody/cloud-api').E2eeContentToken>;
+  contentStreamGcToken?(
+    workspaceId: string,
+    rejectedToken?: string
+  ): Promise<import('@lody/cloud-api').E2eeContentStreamGcToken>;
   seal(
     workspaceId: string,
     input: E2eeContentSeal
@@ -416,6 +435,23 @@ export interface E2eeWorkspaceRuntime
     input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput,
     frame: string
   ): Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse | null>;
+  privateRole?(workspaceId: string, session: string): Promise<'owner' | 'reader'>;
+  privateDirectory?(workspaceId: string): Promise<{ member: string; sessions: string[] }>;
+  privateSharing?(
+    workspaceId: string,
+    session: string
+  ): Promise<{
+    request: string;
+    audience: string[];
+    members: { membershipId: string; cryptoUserId: string }[];
+  }>;
+  setPrivateSharing?(
+    workspaceId: string,
+    session: string,
+    expected: string,
+    audience: readonly string[]
+  ): Promise<string>;
+  preparePrivateConversation?(workspaceId: string, machineId: string): Promise<string>;
   prepareDispatch?(
     workspaceId: string,
     targetMachineId: string,
@@ -469,6 +505,7 @@ export interface E2eeWorkspaceRuntime
     workspaceId?: string;
     resetId: string;
     confirm: true;
+    expectedAccountId?: string;
   }): Promise<{ archive: string | null }>;
   /** Archive the local CLI machine identity; retain the desktop personal identity. */
   resetLocalAgent?(input: { workspaceId: string; resetId: string; confirm: true }): Promise<void>;

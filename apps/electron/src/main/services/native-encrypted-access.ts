@@ -21,6 +21,7 @@ import {
   attachedNativeWorkspace,
   beginNativeWorkspaceWipe,
   catchUpNativeWorkspace,
+  emitNativeSealingHeld,
   isNativeWorkspaceHalted,
   isNativeWorkspaceWiping,
   nativeWorkspaceEpoch,
@@ -215,6 +216,7 @@ function attach(
         accountId,
         await leased((owner) => Effect.succeed(owner.host.syncEngineKeyring(workspaceId, sink)))
       ),
+    onSealingHeldChange: (held) => emitNativeSealingHeld(workspaceId, held),
     pendingWipe: nativePendingWipeMarker(dataDir, workspaceId),
     identities: nativeLocalIdentities(dataDir, workspaceId),
     onOpenPending: () => catchUpNativeWorkspace(workspaceId),

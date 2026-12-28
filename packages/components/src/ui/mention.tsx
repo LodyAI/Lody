@@ -84,11 +84,8 @@ const styles = stylex.create({
     minHeight: field.textareaMinHeight,
   },
   bareInput: { padding: 0 },
-  content: {
-    position: 'relative',
+  contentPositioner: {
     zIndex: themeZ.popover,
-    minWidth: '8rem',
-    overflow: 'hidden',
   },
 });
 
@@ -168,14 +165,16 @@ function MentionContent({
   style,
   ...props
 }: React.ComponentProps<typeof MentionPrimitive.Content>) {
-  const surfaceProps = withClassName(stylex.props(surface.surface, styles.content), className);
+  const positionerProps = stylex.props(styles.contentPositioner);
+  const surfaceProps = withClassName(stylex.props(surface.surface), className);
   return (
     <MentionPrimitive.Portal>
       <MentionPrimitive.Content
         data-slot="mention-content"
         {...props}
-        {...surfaceProps}
-        style={{ ...surfaceProps.style, ...style }}
+        className={positionerProps.className}
+        surfaceClassName={surfaceProps.className}
+        surfaceStyle={{ ...surfaceProps.style, ...style }}
       >
         {children}
       </MentionPrimitive.Content>

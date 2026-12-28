@@ -349,6 +349,25 @@ async function openNativeWorkspaceMetaOnce(
     const legacyRoostDbPath = isEncrypted
       ? path.join(path.dirname(legacyDbPath), 'roost', 'history.sqlite3')
       : defaultRoostDatabasePath();
+    if (isEncrypted && roostSupported) {
+      // Older shared hosts could hold the only copy of private edits. Merge
+      // them once, locally, before opening the paired provider. Leave the
+      // native copy intact. A failed or interrupted merge can be replayed.
+      const marker = nativeMetaWriteBackMarker(path.dirname(legacyDbPath)) + '.private-v1';
+      if (!existsSync(marker)) {
+        const privateDocs = (await listNativeDocIds(client, workspaceId)).filter((id) =>
+          id.startsWith('session-ps1_')
+        );
+        await mergeNativeDocuments(client, workspaceId, legacyStorage, privateDocs, true);
+        await exportNativeRoostStreamsToLegacy({
+          client: client as NativeRoostRepoClient,
+          workspaceId,
+          privateOnly: true,
+          roostDbPath: legacyRoostDbPath,
+        });
+        await writeFile(marker, workspaceId);
+      }
+    }
     if (roostSupported) {
       await assertLegacyRoostMigrationReady({
         client: client as NativeRoostRepoClient,
@@ -439,7 +458,8 @@ async function openNativeWorkspaceMetaOnce(
       client,
       workspaceId,
       { source: CLI_SOURCE, load: loadLegacyDoc },
-      importsToday
+      importsToday,
+      isEncrypted
     );
     const baseClose = adapters.meta.close.bind(adapters.meta);
     adapters.meta.close = async () => {
@@ -464,11 +484,14 @@ function nativeAdapters(
   client: RepoClient,
   workspaceId: string,
   legacy?: Parameters<typeof createNativeDocs>[3],
-  includeToday = true
+  includeToday = true,
+  encrypted = false
 ) {
-  const isOwnedDocId = includeToday
-    ? isNativeDocId
-    : (docId: string) => isNativeDocId(docId) && !isNativeTodayDocId(docId);
+  // The native workspace keyring cannot open pair-scoped control documents.
+  const isOwnedDocId = (docId: string) =>
+    isNativeDocId(docId) &&
+    (includeToday || !isNativeTodayDocId(docId)) &&
+    !(encrypted && docId.startsWith('session-ps1_'));
   return {
     meta: createNativeWorkspaceMeta(
       client,
@@ -530,11 +553,25 @@ async function mergeNativeRoomsIntoLegacyRepo(
   }
   const docIds = new Set(await listNativeDocIds(client, workspaceId));
   for (const row of await legacyRepo.listDoc()) docIds.add(row.docId);
+  return mergeNativeDocuments(client, workspaceId, legacyStorage, docIds, options.onlyBehind);
+}
+
+async function mergeNativeDocuments(
+  client: RepoClient,
+  workspaceId: string,
+  legacyStorage: StorageAdapter,
+  docIds: Iterable<string>,
+  onlyBehind: boolean
+): Promise<number> {
+  const missingRoom = (error: unknown) => {
+    if (error instanceof RepoRpcError && error.code === 'room_not_found') return undefined;
+    throw error;
+  };
   let written = 0;
   for (const docId of docIds) {
     if (!isNativeDocId(docId) || isNativeShortcutDocId(docId)) continue;
     const room = { kind: 'loro_doc' as const, id: docId };
-    if (options.onlyBehind) {
+    if (onlyBehind) {
       const causal = await client.inspectDocCausal(workspaceId, room).catch(missingRoom);
       if (!causal) continue;
       const legacy = new Map<string, number>(

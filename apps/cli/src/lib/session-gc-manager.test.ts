@@ -264,6 +264,24 @@ describe('SessionGCManager', () => {
 
       await expect(manager.evictIdleForWasmPressure()).resolves.toBe(1);
       expect(cleanMock.mock.calls).toEqual([[idle]]);
+
+      // A memory_limit rejection drops the 2-minute idle delay and background sparing,
+      // while still protecting active turns and brand-new sessions without an activity record.
+      const background = 'background' as SessionId;
+      const active = 'active' as SessionId;
+      const brandNew = 'brand-new' as SessionId;
+      sessionActivities.delete(idle);
+      sessionActivities.set(background, Date.now() - 10_000);
+      nativeWork.set(background, 'background');
+      sessionActivities.set(active, Date.now() - 60_000);
+      activeTurns.add(active);
+
+      const emergencyManager = createManager(undefined, 'linux', {
+        getSessionIds: () => [...sessionActivities.keys(), brandNew],
+      });
+      cleanMock.mockClear();
+      await expect(emergencyManager.evictIdleForWasmPressure('memory_limit')).resolves.toBe(2);
+      expect(cleanMock.mock.calls).toEqual([[fresh], [background]]);
     });
 
     it('does not clean sessions with active turns', async () => {

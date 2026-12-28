@@ -272,7 +272,8 @@ export function sortByManualOrder<T>(
  * Plan moving `sessionId` to `toIndex` within a flat manually ordered list
  * (index into the list without the moved session). Mirrors `planPinnedSessionMove`:
  * assigns keys to unkeyed items above the drop slot so the moved item lands
- * strictly between its neighbors without touching items below.
+ * strictly between its neighbors. Items below are written only when they share
+ * the key above the slot, which leaves no room between them.
  */
 export function planManualOrderMove<T extends ManualOrderPlacement>(
   orderedItems: readonly T[],
@@ -296,10 +297,23 @@ export function planManualOrderMove<T extends ManualOrderPlacement>(
     writes.push({ sessionId: item.id, orderKey: lower });
   }
   const upper = below && isPinOrderKey(below.orderKey) ? below.orderKey : null;
-  writes.push({
-    sessionId: move.sessionId,
-    orderKey: keyBetween(lower, upper, options),
-  });
+  if (lower === null || lower !== upper) {
+    writes.push({
+      sessionId: move.sessionId,
+      orderKey: keyBetween(lower, upper, options),
+    });
+    return writes;
+  }
+  const rest = list.slice(index);
+  const nextIndex = rest.findIndex((item) => item.orderKey !== lower);
+  const next = nextIndex < 0 ? null : rest[nextIndex]!.orderKey;
+  const nextKey = isPinOrderKey(next) ? next : null;
+  const tied = nextIndex < 0 ? rest : rest.slice(0, nextIndex);
+  let previous: string = lower;
+  for (const id of [move.sessionId, ...tied.map((item) => item.id)]) {
+    previous = keyBetween(previous, nextKey, options);
+    writes.push({ sessionId: id, orderKey: previous });
+  }
   return writes;
 }
 

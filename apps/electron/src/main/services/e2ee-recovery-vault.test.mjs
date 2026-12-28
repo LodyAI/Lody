@@ -23,7 +23,7 @@ import {
   LODY_CLOUD_RECOVERY_SERVICE_LOCATOR,
   recoveryServiceLocator
 } from '@lody/e2ee-client/recovery-locator'
-import { E2eePasskeyCancelled } from '@lody/platform/e2ee-passkey'
+import { makeMacosPasskeyPort } from './e2ee-passkey-macos.mts'
 import { makeE2eeCloudClient } from './e2ee-cloud-client.mts'
 import {
   abandonAccountVaultReplacement,
@@ -40,6 +40,7 @@ import {
   removeRecoveryPassword,
   passkeyLabel,
   inspectRecoveryFile,
+  readRecoveryFile,
   recoveryReplacementPlan,
   recoveryRestoreTarget,
   recoveryVaultEnabled,
@@ -245,6 +246,86 @@ void test('creates an account vault, reopens it from the saved file through the 
       )
     )
     assert.equal(Exit.isFailure(oversized), true)
+
+    const bundleJson = new TextEncoder().encode(
+      JSON.stringify({ v: 2, kind: 'lody-e2ee-recovery-bundle' })
+    )
+    const wrongFormat = await withClient(service, (store) =>
+      Effect.runPromise(
+        Effect.exit(inspectRecoveryFile({ journalPath, store, locator: SITE, file: bundleJson }))
+      )
+    )
+    assert.equal(Exit.isFailure(wrongFormat), true)
+    assert.equal(
+      recoveryVaultFailure(Exit.isFailure(wrongFormat) ? wrongFormat.cause.reasons[0]?.error : null)
+        .message,
+      'e2ee_recovery_mobile-bundle'
+    )
+
+    const oversizedBundleJson = new TextEncoder().encode(
+      JSON.stringify({ cipher: 'a'.repeat(5200), v: 2, kind: 'lody-e2ee-recovery-bundle' })
+    )
+    const oversizedMobile = await withClient(service, (store) =>
+      Effect.runPromise(
+        Effect.exit(
+          inspectRecoveryFile({ journalPath, store, locator: SITE, file: oversizedBundleJson })
+        )
+      )
+    )
+    assert.equal(Exit.isFailure(oversizedMobile), true)
+    assert.equal(
+      recoveryVaultFailure(
+        Exit.isFailure(oversizedMobile) ? oversizedMobile.cause.reasons[0]?.error : null
+      ).message,
+      'e2ee_recovery_mobile-bundle'
+    )
+
+    const mobileBundlePath = join(dir, 'mobile-bundle.json')
+    writeFileSync(mobileBundlePath, oversizedBundleJson)
+    await assert.rejects(() => readRecoveryFile(mobileBundlePath), {
+      message: 'e2ee_recovery_mobile-bundle'
+    })
+
+    const nestedKindJson = new TextEncoder().encode(
+      JSON.stringify({
+        payload: { kind: 'lody-e2ee-recovery-bundle' },
+        pad: 'b'.repeat(5200)
+      })
+    )
+    const nestedKindInspect = await withClient(service, (store) =>
+      Effect.runPromise(
+        Effect.exit(
+          inspectRecoveryFile({ journalPath, store, locator: SITE, file: nestedKindJson })
+        )
+      )
+    )
+    assert.equal(Exit.isFailure(nestedKindInspect), true)
+    assert.equal(
+      recoveryVaultFailure(
+        Exit.isFailure(nestedKindInspect) ? nestedKindInspect.cause.reasons[0]?.error : null
+      ).message,
+      'e2ee_recovery_invalid-input'
+    )
+
+    const nestedKindPath = join(dir, 'nested-kind.json')
+    writeFileSync(nestedKindPath, nestedKindJson)
+    await assert.rejects(() => readRecoveryFile(nestedKindPath), {
+      message: 'e2ee_recovery_invalid-input'
+    })
+
+    const unrelatedJson = new TextEncoder().encode(JSON.stringify({ hello: 'world' }))
+    const unrelatedFormat = await withClient(service, (store) =>
+      Effect.runPromise(
+        Effect.exit(inspectRecoveryFile({ journalPath, store, locator: SITE, file: unrelatedJson }))
+      )
+    )
+    assert.equal(Exit.isFailure(unrelatedFormat), true)
+    assert.equal(
+      recoveryVaultFailure(
+        Exit.isFailure(unrelatedFormat) ? unrelatedFormat.cause.reasons[0]?.error : null
+      ).message,
+      'e2ee_recovery_invalid-input'
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1535,11 +1616,46 @@ void test('a passkey without PRF is reported plainly and enrolls nothing', async
   }
 })
 
-void test('a dismissed system prompt is a cancellation, not a failure', () => {
-  assert.equal(
-    recoveryVaultFailure(new E2eePasskeyCancelled('e2ee_passkey_cancelled')).message,
-    'e2ee_recovery_cancelled'
-  )
+void test('a Mac without local passkey creation offers alternatives while dismissal stays quiet', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-recovery-vault-'))
+  try {
+    const service = syntheticService()
+    for (const preferLocalRegistration of [true, false]) {
+      const port = makeMacosPasskeyPort({
+        preferLocalRegistration,
+        window: () => Buffer.alloc(8),
+        load: () => ({
+          available: () => true,
+          register: async (request) => {
+            const code = request.preferLocalRegistration ? 'passkey-not-configured' : 'cancelled'
+            throw Object.assign(new Error('private native detail'), { code })
+          }
+        })
+      })
+      await assert.rejects(
+        withClient(service, (store) =>
+          Effect.runPromise(
+            createAccountRecoveryVaultWithPasskey({
+              journalPath: join(dir, 'recovery-vault.sqlite'),
+              store,
+              exists: Effect.succeed(false),
+              locator: SITE,
+              port,
+              label: 'Work Mac'
+            })
+          )
+        ),
+        (error) =>
+          recoveryVaultFailure(error).message ===
+          (preferLocalRegistration
+            ? 'e2ee_recovery_passkey-not-configured'
+            : 'e2ee_recovery_cancelled')
+      )
+      assert.equal(service.entries.size, 0)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 void test('account security events show known kinds, newest first, and nothing else', async () => {
@@ -1953,6 +2069,69 @@ for (const missingReadEntries of [false, true]) {
     }
   })
 }
+
+void test('creates a passkey vault and backs up this workspace with only two passkey prompts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-recovery-vault-'))
+  try {
+    const service = syntheticService()
+    const port = syntheticAuthenticator()
+    const prompts = []
+    const counted = {
+      ...port,
+      register: async (request) => {
+        prompts.push('register')
+        return port.register(request)
+      },
+      authenticate: async (request) => {
+        prompts.push('authenticate')
+        return port.authenticate(request)
+      }
+    }
+    const log = []
+    const created = await withClient(service, (store) =>
+      Effect.runPromise(
+        createAccountRecoveryVaultWithPasskey({
+          journalPath: join(dir, 'recovery-vault.sqlite'),
+          store,
+          exists: Effect.succeed(false),
+          locator: SITE,
+          port: counted,
+          label: 'Work Mac',
+          targets: [{ ...fakeTarget(log), id: 'here' }]
+        })
+      )
+    )
+    // Register once and assert once to prove the PRF secret; the setup reuses that open
+    // vault instead of asking for a third passkey prompt.
+    assert.deepEqual(prompts, ['register', 'authenticate'])
+    assert.deepEqual(created.results, [
+      { workspaceId: 'here', outcome: 'Committed', recoverable: true }
+    ])
+    assert.deepEqual(log, ['setup'])
+    // A target that cannot be set up is reported; the vault still exists.
+    const failed = await withClient(syntheticService(), (store) =>
+      Effect.runPromise(
+        createAccountRecoveryVaultWithPasskey({
+          journalPath: join(dir, 'second.sqlite'),
+          store,
+          exists: Effect.succeed(false),
+          locator: SITE,
+          port: syntheticAuthenticator(),
+          label: 'Work Mac',
+          targets: [
+            { ...fakeTarget([]), id: 'broken', owner: () => Effect.fail({ code: 'missing' }) }
+          ]
+        })
+      )
+    )
+    assert.equal(typeof failed.vaultId, 'string')
+    assert.deepEqual(failed.results, [
+      { workspaceId: 'broken', outcome: 'Failed', recoverable: false }
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 void test('creates a passkey-first vault, saves an offline recovery file later, and rotates a password', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lody-recovery-vault-'))

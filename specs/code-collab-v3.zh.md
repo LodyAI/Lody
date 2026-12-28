@@ -1,15 +1,15 @@
-# Code Collab v3 协议提案
+# Code Collab v3 协议
 
 Status: draft
 Translation: current
 
-[English](code-collab-v3.md) · [五个设计问题、42 条一手资料与大小推导](../.agents/notes/proposed/architecture/2026-12-14-code-collab-v3.zh.md)
+[English](code-collab-v3.md) · [五个设计问题、42 条一手资料与大小推导](../.agents/notes/implemented/architecture/2026-12-14-code-collab-v3.zh.md)
 
 用户展开含十万项的目录，只取第一屏。打开其中一个文件，只取可见字节。浏览 Turn 时只取路径。已知路径时可直接打开该文件的小补丁。保存遇到冲突，编辑器保留草稿，用户选择比较时才拉取磁盘版本。以上操作每次请求和每次响应都各自不超过 **262,144 字节**。
 
 建议新增五个严格类型的数据方法和一个本机握手方法，沿用 Machine RPC 路由、身份与加密。旧协议继续独立工作。上限适用于协商成功的 v3 调用，旧端全量接口无法同时保证原有行为和新上限。以下是待审议的契约，尚未上线。
 
-**实施范围。** Rust 和 Node/TS 主机都可以提供 v3 读取。Node 保留旧协议，可显式开启本机及普通工作区 Streams 的 v3 只读服务。远程读取仅限机主访问已配对的本人机器。桌面、Web、移动客户端及共享契约支持新旧协商。Turn Diff 使用同一套 v3 方法和现有 LTD1 证据库，不另建 Turn Diff v2 协议。
+**实施范围。** Rust 和 Node/TS 主机都可以提供 v3 读取。Node 保留旧协议，可显式开启本机及普通工作区 Streams 的 v3 只读服务。Node 的远程读取仅限机主访问已配对的本人机器，且在 E2EE 工作区不提供任何 v3 方法。在 E2EE 工作区，只有可选的 Rust 守护进程提供 v3：`query`、`read` 和 `save` 只供机主使用，`diff` 和 `diff-read` 按 sessionRead 授权。机主限制这项保证目前还不涵盖该守护进程；该规则仍是对它的要求。桌面、Web、移动客户端及共享契约支持新旧协商。Turn Diff 使用同一套 v3 方法和现有 LTD1 证据库，不另建 Turn Diff v2 协议。
 
 ## 1. 从用户操作到 RPC
 
@@ -68,7 +68,7 @@ Translation: current
 
 **普通工作区。** 能读会话的用户（包括 Guest）可浏览、搜索、检查和读取该会话已注册根内的文件，查看实时 Diff 和历史 Turn Diff。无需额外的机器读授权，也不要求目录独占。共享目录中的实时内容包括其他会话或用户尚未提交的改动，分享会话时应说明这一范围。该权限不扩展到其他会话的历史、根外路径或其他机器方法。
 
-**E2EE 工作区。** 复用 Feature RPC 已签名的请求帧。Host 验签后，从已验证的当前账本解析签名设备和成员身份，再检查对应的授权。无需在业务参数重复签名，不信任自报用户或角色。文件查询和读取保留 machineRead。sessionRead 可以查看本会话的 Turn 证据和确属该会话独占根的实时 Diff。共享或隔离不明的根查看实时 Diff 还需 machineRead。逐根验证，不能只看 worktree 标记。
+**E2EE 工作区。** 复用 Feature RPC 已签名的请求帧。Host 验签后，从已验证的当前账本解析签名设备和成员身份，再检查对应的授权。无需在业务参数重复签名，不信任自报用户或角色。文件查询和读取保留 machineRead，且 v3 规定只供机主使用。sessionRead 可以查看本会话的 Turn 证据和确属该会话独占根的实时 Diff。共享或隔离不明的根查看实时 Diff 还需 machineRead。逐根验证，不能只看 worktree 标记。
 
 **共同约束。** 读操作无需执行登记。所有 save 变体单独验证写权并执行登记，Guest 禁写。远端保留敏感路径拒绝规则，列表、统计、详情、内联、引用读取和重放执行相同权限检查。单文件 Diff 必须验证路径属于变化集合或历史证据。禁止用旧接口重试拒绝的操作。
 
@@ -191,7 +191,7 @@ v3 的 Files 和 Diff 必须在不打开、不初始化、不发布 `:fi:` 和 `
 
 **迁移顺序**
 
-1. 只在 apps/cli-rs 实现 v3 Host。apps/cli 冻结在旧协议，保留兼容与必要修复，不发布 v3 能力。共享 TS 类型、传输适配器和客户端仍要识别 v3，按目标机器和平面协商。
+1. apps/cli-rs 实现 v3 Host。apps/cli 保留旧协议，并通过 `CodeCollabV3Reader` 提供只读 v3，在本地访问和普通 Streams 上发布该能力。共享 TS 类型、传输适配器和客户端仍要识别 v3，按目标机器和平面协商。
 2. [#4430](https://github.com/LodyAI/Lody/pull/4430) 已将 Rust 本地 Code Collab IPC 从四个入口扩至十个，即上表前四组，含 save-text、check-paths、open-diff-manifest 和 read-blob。保留这些入口及 v1 能力。最新核对的 [#4454](https://github.com/LodyAI/Lody/pull/4454) 也有 E2EE 分发分支。路由存在不能代替逐平面的能力发布、授权、实际封装大小及端到端验收。
 3. wire 定义契约，entry 校验路由，ports 定义接口，runtime 管理授权、比较和并发，worktree 读取 LTD1。v1 与 v3 复用底层能力，保留各自的封装与权限。首版先做只读描述符和按范围重建，列表不得调用逐文件双侧正文读取。存储分块与传输分块独立，保持 schema、快照格式、保留及 GC 语义。
 4. 以 1.0 Rust daemon 切换为发布目标，提前在 Nightly 或 Beta 逐平面验证 Files、Diff、Save，独立开启和回滚。未达标的组合在兼容模式下保留已验证旧路径，不阻塞其他组合。需要旧全量 Diff 的客户端留在兼容 TS Host，或在切换前补齐必要适配。每台机器只运行一个写入方，回滚不能将未决保存重发给 TS。

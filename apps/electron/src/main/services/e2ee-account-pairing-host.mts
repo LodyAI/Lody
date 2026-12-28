@@ -1,3 +1,5 @@
+import type { AccountIdentityPin, AccountReplacement, AccountApproval } from './e2ee-bootstrap.mjs'
+import type { PersonalPairingOffer } from './e2ee-personal-pairing.mjs'
 import type { DatabaseSync } from 'node:sqlite'
 import { Effect, Exit, Result } from 'effect'
 import type {
@@ -87,7 +89,7 @@ export interface KeyRoundServices {
 export interface AccountPairingOwner {
   readonly accountId: string
   /** Window readers per workspace; an entry nobody reads is closed after use. */
-  readonly readers: ReadonlyMap<string, ReadonlyMap<number, number>>
+  readonly readers: Map<string, Map<number, number>>
   readonly host: {
     status(workspaceId: string): Effect.Effect<
       {
@@ -129,6 +131,11 @@ export interface AccountPairingOwner {
       workspaceId: string,
       record: Uint8Array
     ): Effect.Effect<boolean, unknown>
+    installAccountReplacement(
+      offer: PersonalPairingOffer,
+      replacement: AccountReplacement,
+      proof: AccountApproval
+    ): Effect.Effect<unknown, unknown>
     open(workspaceId: string): Effect.Effect<unknown, unknown>
     beginCloseWorkspace?(workspaceId: string): Effect.Effect<Effect.Effect<void, unknown>, unknown>
     closeWorkspace(workspaceId: string): Effect.Effect<unknown, unknown>
@@ -141,12 +148,19 @@ export interface AccountPairingOwner {
     ): Effect.Effect<unknown, unknown>
   }
   readonly bootstrap: {
-    deviceCredential(workspaceId: string, genesisHash?: string): Effect.Effect<string, unknown>
-    accountPairingIdentity(pin: {
-      genesisHash: string
-      genesisRecordHex: string
-      membershipId: string
-    }): Effect.Effect<{ possessionEvidence: Uint8Array; credentialHash: Uint8Array }, unknown>
+    deviceCredential(
+      workspaceId: string,
+      genesisHash?: string,
+      purpose?: 'pairing'
+    ): Effect.Effect<string, unknown>
+    accountPairingIdentity(pin: AccountIdentityPin): Effect.Effect<
+      {
+        possessionEvidence: Uint8Array
+        credentialHash: Uint8Array
+        replacement?: AccountReplacement
+      },
+      unknown
+    >
     preparePersonalJoin(pin: {
       version: 1
       workspaceId: string
@@ -564,51 +578,67 @@ export function makeDesktopAccountPairingWorkspaces(
    * this listing's identity step proved possession for. */
   const identityHost = (hint: AccountPairingWorkspaceHint): AccountPairingIdentityHost => {
     const workspaceId = hint.workspaceId
-    let proven: { membershipId: string; genesisRecordHex: string } | undefined
+    let replacement: AccountReplacement | undefined
     const install = (
       pin: {
-        endorser: string
+        endorser?: string
         membershipId: string
         genesisRecordHex: string
         pairingSessionId: string
       },
-      accept: (current: AccountPairingOwner) => Effect.Effect<unknown, unknown>
+      proof: AccountApproval
     ) =>
       Effect.gen(function* () {
-        yield* owner(
+        if (!pin.endorser) return yield* Effect.fail(fail('invalid-ledger'))
+        const offer: PersonalPairingOffer = {
+          version: 1,
           workspaceId,
-          (current) =>
-            current.bootstrap.preparePersonalJoin({
-              version: 1,
-              workspaceId,
-              genesisHash: hint.genesisHash,
-              genesisRecordHex: proven?.genesisRecordHex ?? pin.genesisRecordHex,
-              // The signer of the tag-authenticated admission record in the verified ledger.
-              endorser: pin.endorser,
-              membershipId: proven?.membershipId ?? pin.membershipId,
-              // A stable, request-independent session for the existing join journal.
-              pairingSessionId: pin.pairingSessionId
-            }),
-          true
+          genesisHash: hint.genesisHash,
+          genesisRecordHex: pin.genesisRecordHex,
+          endorser: pin.endorser,
+          membershipId: pin.membershipId,
+          pairingSessionId: pin.pairingSessionId
+        }
+        const candidate = replacement
+        if (candidate) {
+          const drain = yield* owner(workspaceId, (current) =>
+            current.host.beginCloseWorkspace
+              ? current.host.beginCloseWorkspace(workspaceId)
+              : Effect.succeed(current.host.closeWorkspace(workspaceId))
+          )
+          yield* promise(() => input.run(drain))
+          yield* owner(workspaceId, (current) =>
+            current.host
+              .installAccountReplacement(offer, candidate, proof)
+              .pipe(Effect.tap(() => Effect.sync(() => current.readers.delete(workspaceId))))
+          )
+          return
+        }
+        yield* owner(workspaceId, (current) => current.bootstrap.preparePersonalJoin(offer), true)
+        yield* owner(workspaceId, (current) =>
+          'pages' in proof
+            ? current.bootstrap.acceptPersonalHistory(workspaceId, proof.pages)
+            : current.bootstrap.acceptPersonalCheckpoint(workspaceId, proof.joined)
         )
-        yield* owner(workspaceId, accept)
       })
     return {
       workspaceId,
       genesisHash: hint.genesisHash,
-      prepareAccountIdentity: (pin) => {
-        proven = { membershipId: pin.membershipId, genesisRecordHex: pin.genesisRecordHex }
-        return owner(
-          workspaceId,
-          (current) =>
-            current.bootstrap.accountPairingIdentity({
-              genesisHash: hint.genesisHash,
-              genesisRecordHex: pin.genesisRecordHex,
-              membershipId: pin.membershipId
-            }),
-          true
-        )
-      },
+      prepareAccountIdentity: (pin) =>
+        Effect.gen(function* () {
+          const identity = yield* owner(
+            workspaceId,
+            (current) =>
+              current.bootstrap.accountPairingIdentity({
+                ...pin,
+                workspaceId,
+                genesisHash: hint.genesisHash
+              }),
+            true
+          )
+          replacement = identity.replacement
+          return identity
+        }),
       // An unrelated unfinished per-workspace exchange keeps its own journal row: the
       // shared requester reports this workspace as blocked instead of overwriting it.
       pendingPersonalJoin: () =>
@@ -617,22 +647,8 @@ export function makeDesktopAccountPairingWorkspaces(
           (pending) => (pending ? { pairingSessionId: pending.offer.pairingSessionId } : null)
         ),
       // Every v2 approval installs from verified history (formats-v1 §17.2).
-      acceptAccountHistory: (accepted) =>
-        accepted.endorser
-          ? Effect.asVoid(
-              install({ ...accepted, endorser: accepted.endorser }, (current) =>
-                current.bootstrap.acceptPersonalHistory(workspaceId, accepted.pages)
-              )
-            )
-          : Effect.fail(fail('invalid-ledger')),
-      acceptAccountCheckpoint: (accepted) =>
-        accepted.endorser
-          ? Effect.asVoid(
-              install({ ...accepted, endorser: accepted.endorser }, (current) =>
-                current.bootstrap.acceptPersonalCheckpoint(workspaceId, accepted.joined)
-              )
-            )
-          : Effect.fail(fail('invalid-ledger')),
+      acceptAccountHistory: (accepted) => install(accepted, { pages: accepted.pages }),
+      acceptAccountCheckpoint: (accepted) => install(accepted, { joined: accepted.joined }),
       // Like the per-workspace claim: open, refresh and install current keys now. Best
       // effort: the shared requester only records a failure, and opening repeats this.
       activate: (preview) => Effect.asVoid(activate(workspaceId, preview)),
@@ -649,7 +665,9 @@ export function makeDesktopAccountPairingWorkspaces(
   const localCredential = (workspaceId: string, genesisHash?: string) =>
     transient(
       workspaceId,
-      owner(workspaceId, (current) => current.bootstrap.deviceCredential(workspaceId, genesisHash))
+      owner(workspaceId, (current) =>
+        current.bootstrap.deviceCredential(workspaceId, genesisHash, 'pairing')
+      )
     ).pipe(
       Effect.catch((error) => {
         const code =

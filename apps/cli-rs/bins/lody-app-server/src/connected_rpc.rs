@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub(crate) struct ProfileE2eeCloudRpc {
     control_api_url: ControlApiUrl,
     server_id: ServerId,
+    target_origin: Option<String>,
     broker: ConvexJwtBroker,
     host: Arc<dyn ClientHostBridge>,
     bearer_token: Option<String>,
@@ -25,9 +26,11 @@ impl ProfileE2eeCloudRpc {
         host: Arc<dyn ClientHostBridge>,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
+        let target_origin = profile.auth_target_origin();
         Ok(Self {
             control_api_url: profile.control_api_url()?,
             server_id: profile.server_id.clone(),
+            target_origin,
             broker: ConvexJwtBroker::new(profile, clock)?,
             host,
             bearer_token,
@@ -43,7 +46,7 @@ impl ConvexAuthProvider for ProfileE2eeCloudRpc {
         }
         let session = self
             .host
-            .current_auth_token(&self.server_id)
+            .current_auth_token_for_origin(&self.server_id, self.target_origin.as_deref())
             .await?
             .filter(|token| !token.trim().is_empty())
             .ok_or_else(|| PortError::auth_revoked("desktop host is signed out"))?;
@@ -55,8 +58,31 @@ impl ConvexAuthProvider for ProfileE2eeCloudRpc {
         Ok(Some(jwt))
     }
 
+    async fn host_session_token(&self) -> PortResult<Option<String>> {
+        if self.bearer_token.is_some() {
+            return Ok(None);
+        }
+        let session = self
+            .host
+            .current_auth_token_for_origin(&self.server_id, self.target_origin.as_deref())
+            .await?;
+        Ok(session
+            .map(|token| token.trim().to_string())
+            .filter(|token| {
+                !token.is_empty() && !lody_backend::convex_auth::is_three_segment_jwt(token)
+            }))
+    }
+
+    fn cached_convex_bearer(&self) -> Option<String> {
+        self.broker.cached_jwt()
+    }
+
     fn invalidate(&self, rejected: &str) -> bool {
         self.broker.invalidate_if_matches(rejected)
+    }
+
+    fn clear_cache(&self) {
+        self.broker.clear();
     }
 }
 
@@ -86,11 +112,10 @@ impl E2eeCloudRpcPort for ProfileE2eeCloudRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_convex_server::{CapturedHttpRequest, MockConvexServer, MockHttpResponse};
     use lody_ports::{PortErrorKind, VirtualClock};
     use parking_lot::Mutex;
     use serde_json::json;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
 
     struct Host {
         server: ServerId,
@@ -105,9 +130,17 @@ mod tests {
         }
     }
 
-    async fn desktop() -> (ProfileE2eeCloudRpc, Arc<Host>, TcpListener) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
+    async fn desktop(
+        responses: Vec<(u16, Value)>,
+    ) -> (ProfileE2eeCloudRpc, Arc<Host>, MockConvexServer) {
+        let server = MockConvexServer::from_responses(
+            responses
+                .into_iter()
+                .map(|(status, body)| MockHttpResponse::json(status, "Test", body))
+                .collect(),
+        )
+        .await;
+        let origin = server.url().to_string();
         let profile = ServerProfile::from_discovery_json(
             &origin,
             &json!({
@@ -127,7 +160,7 @@ mod tests {
         let rpc =
             ProfileE2eeCloudRpc::new(&profile, None, host.clone(), Arc::new(VirtualClock::new(0)))
                 .unwrap();
-        (rpc, host, listener)
+        (rpc, host, server)
     }
 
     fn describe() -> E2eeConvexEndpoint {
@@ -136,70 +169,38 @@ mod tests {
         }
     }
 
-    async fn respond(listener: &TcpListener, token: &str, status: u16, body: Value) {
-        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+    fn assert_expected_requests(reqs: &[CapturedHttpRequest], expected_tokens: &[&str]) {
+        assert_eq!(reqs.len(), expected_tokens.len(), "request count mismatch");
+        for (req, token) in reqs.iter().zip(expected_tokens.iter()) {
+            assert_eq!(
+                req.header("authorization"),
+                Some(format!("Bearer {token}").as_str())
+            );
+            if *token == "host-session" {
+                assert_eq!(req.method, "GET");
+                assert_eq!(req.path, "/api/auth/convex/token");
+            } else {
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/api/query");
+                assert!(!req.body_str().contains("host-session"));
+            }
         }
-        let headers = headers.to_lowercase();
-        assert!(
-            headers
-                .lines()
-                .any(|line| line == format!("authorization: bearer {token}"))
-        );
-        if token == "host-session" {
-            assert!(headers.starts_with("get /api/auth/convex/token "));
-        } else {
-            assert!(headers.starts_with("post /api/query "));
-            let size = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut bytes = vec![0; size];
-            stream.read_exact(&mut bytes).await.unwrap();
-            assert!(!String::from_utf8(bytes).unwrap().contains("host-session"));
-        }
-        let body = body.to_string();
-        let response = format!(
-            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .get_mut()
-            .write_all(response.as_bytes())
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
     async fn host_session_is_exchanged_once_per_cached_jwt_and_sign_out_fails_closed() {
-        let (rpc, host, listener) = desktop().await;
-        let requests = async {
-            respond(&listener, "host-session", 200, json!({"token":"jwt-a"})).await;
-            respond(
-                &listener,
-                "jwt-a",
-                200,
-                json!({"status":"success","value":"vault"}),
-            )
-            .await;
-            respond(&listener, "jwt-a", 401, json!({})).await;
-            respond(&listener, "host-session", 200, json!({"token":"jwt-b"})).await;
-            respond(
-                &listener,
-                "jwt-b",
-                200,
-                json!({"status":"success","value":"refreshed"}),
-            )
-            .await;
-            respond(&listener, "jwt-b", 401, json!({})).await;
-            respond(&listener, "host-session", 200, json!({"token":"jwt-c"})).await;
-            respond(&listener, "jwt-c", 401, json!({})).await;
-        };
-        let calls = async {
+        let (rpc, host, server) = desktop(vec![
+            (200, json!({"token":"jwt-a"})),
+            (200, json!({"status":"success","value":"vault"})),
+            (401, json!({})),
+            (200, json!({"token":"jwt-b"})),
+            (200, json!({"status":"success","value":"refreshed"})),
+            (401, json!({})),
+            (200, json!({"token":"jwt-c"})),
+            (401, json!({})),
+        ])
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             assert_eq!(rpc.call_e2ee_endpoint(describe()).await.unwrap(), "vault");
             assert_eq!(
                 rpc.call_e2ee_endpoint(describe()).await.unwrap(),
@@ -214,12 +215,22 @@ mod tests {
                 rpc.call_e2ee_endpoint(describe()).await.unwrap_err().kind,
                 PortErrorKind::Unauthorized
             );
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(requests, calls);
         })
         .await
         .expect("unexpected exchange or retry sequence");
+        assert_expected_requests(
+            &server.requests(),
+            &[
+                "host-session",
+                "jwt-a",
+                "jwt-a",
+                "host-session",
+                "jwt-b",
+                "jwt-b",
+                "host-session",
+                "jwt-c",
+            ],
+        );
     }
 
     #[tokio::test]
@@ -228,12 +239,104 @@ mod tests {
             (401, PortErrorKind::Unauthorized),
             (404, PortErrorKind::Unavailable),
         ] {
-            let (rpc, _host, listener) = desktop().await;
-            let ((), result) = tokio::join!(
-                respond(&listener, "host-session", status, json!({})),
-                rpc.call_e2ee_endpoint(describe())
-            );
+            let (rpc, _host, server) = desktop(vec![(status, json!({}))]).await;
+            let result = rpc.call_e2ee_endpoint(describe()).await;
             assert_eq!(result.unwrap_err().kind, kind);
+            assert_expected_requests(&server.requests(), &["host-session"]);
         }
+    }
+
+    #[tokio::test]
+    async fn split_origin_profile_requests_auth_issuer_origin_not_web_site_origin() {
+        struct SplitOriginHost {
+            server: ServerId,
+            auth_origin: String,
+            control_origin: String,
+            seen_origins: Mutex<Vec<Option<String>>>,
+        }
+
+        #[async_trait]
+        impl ClientHostBridge for SplitOriginHost {
+            async fn current_auth_token(&self, server: &ServerId) -> PortResult<Option<String>> {
+                self.current_auth_token_for_origin(server, None).await
+            }
+
+            async fn current_auth_token_for_origin(
+                &self,
+                server: &ServerId,
+                target_origin: Option<&str>,
+            ) -> PortResult<Option<String>> {
+                self.seen_origins
+                    .lock()
+                    .push(target_origin.map(str::to_string));
+                let accepted = server == &self.server
+                    && target_origin.is_some_and(|raw| {
+                        let norm = lody_core::canonical_http_origin(raw);
+                        norm.as_deref() == Some(self.auth_origin.as_str())
+                            || norm.as_deref() == Some(self.control_origin.as_str())
+                    });
+                Ok(accepted.then(|| "host-session".to_string()))
+            }
+        }
+
+        let control_server = MockConvexServer::from_responses(vec![MockHttpResponse::json(
+            200,
+            "Test",
+            json!({"status":"success","value":"split-ok"}),
+        )])
+        .await;
+        let control_origin = control_server.url().to_string();
+        let auth_server = MockConvexServer::from_responses(vec![MockHttpResponse::json(
+            200,
+            "Test",
+            json!({"token":"jwt-split"}),
+        )])
+        .await;
+        let auth_origin = auth_server.url().to_string();
+        let site_origin = "http://127.0.0.1:1".to_string();
+
+        let profile = ServerProfile::from_discovery_json(
+            &control_origin,
+            &json!({
+                "schemaVersion": 1,
+                "instanceId": "split-desktop",
+                "controlApiUrl": control_origin,
+                "authIssuerUrl": auth_origin,
+                "siteOrigin": site_origin
+            })
+            .to_string(),
+            Default::default(),
+        )
+        .unwrap();
+        let host = Arc::new(SplitOriginHost {
+            server: profile.server_id.clone(),
+            auth_origin: auth_origin.clone(),
+            control_origin: control_origin.clone(),
+            seen_origins: Mutex::new(Vec::new()),
+        });
+        let rpc =
+            ProfileE2eeCloudRpc::new(&profile, None, host.clone(), Arc::new(VirtualClock::new(0)))
+                .unwrap();
+
+        assert_eq!(
+            rpc.host_session_token().await.unwrap().as_deref(),
+            Some("host-session")
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            rpc.call_e2ee_endpoint(describe()),
+        )
+        .await
+        .expect("split-origin exchange sequence");
+
+        assert_eq!(result.unwrap(), "split-ok");
+        assert_expected_requests(&auth_server.requests(), &["host-session"]);
+        assert_expected_requests(&control_server.requests(), &["jwt-split"]);
+        let seen = host.seen_origins.lock().clone();
+        assert_eq!(
+            seen,
+            vec![Some(auth_origin.clone()), Some(auth_origin)],
+            "host/auth-token must target authIssuerUrl, never the distinct web siteOrigin"
+        );
     }
 }

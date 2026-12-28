@@ -70,7 +70,7 @@ Roost SDK 的事件日志和通用消息视图支持增量重放，但通用视�
 每个发布的原生区间保留一条小型本地元数据记录，本次没有裁剪策略。存储和重放工作随变化区间增加，正文传输随受影响的缓存行增加。首次填充和覆盖未知仍按有限分页读取，分支改写可能影响较大后缀。[跨成员读取后续修复](2026-10-16-roost-peer-reader-readiness.zh.md)修复冷打开身份、持续读取能力并提供独立主机观察；[存储后续修复](2026-10-16-roost-storage-write-amplification.zh.md)单独消除热流式路径的重复整条正文批次收据。
 
 本决策补充
-[原生运行时决策](../../proposed/architecture/2026-10-09-roost-native-runtime.zh.md)
+[原生运行时决策](../architecture/2026-10-09-roost-native-runtime.zh.md)
 和[单一写入器](../architecture/2026-09-07-single-history-writer.zh.md)，
 不改变已接纳输入身份、提供方分发或原生存储格式。当前实现职责记录在
 [会话 README](../../../../apps/cli/src/session/README.md#incremental-replica-recovery)

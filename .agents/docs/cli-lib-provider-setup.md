@@ -2,20 +2,22 @@
 
 How the CLI creates a verified builtin agent config as durable, cancellable workspace
 state instead of an in-memory wizard. Managed builtins use the queue to prepare their
-runtime; Bub and Dimcode use it to verify their ACP process before publication.
+runtime; Bub, Dimcode, MiniMax Code and Lody Agent (`sorbet`) use it to verify their ACP process
+before publication.
 [`apps/cli/src/lib/AGENTS.md`](../../apps/cli/src/lib/AGENTS.md) requires this page to
 be read before `provider-setup-manager.ts` is changed, because the rules below bind it.
 
 ## Rows and ownership
 
-`provider-setup-manager.ts` owns durable builtin creation for managed runtimes, Bub, and Dimcode. The
+`provider-setup-manager.ts` owns durable builtin creation for managed runtimes, Bub, Dimcode, MiniMax Code, and Lody Agent. The
 in-progress config lives in the machine's `MachineAgentStore` under `['providerSetup', configId]` while
 runtime, auth, and live-probe work is incomplete, and only the target CLI may publish
 it — by writing `agentConfig` and deleting `providerSetup` in one commit. Setup rows
 with executable runtime overrides are invalid.
 
 Only managed builtins enter binary status/download handling. Bub and Dimcode use
-user-installed commands, so their queued setup advances directly to the live ACP probe.
+user-installed commands, while MiniMax Code and Lody Agent launch adapters bundled with the CLI,
+so their queued setup advances directly to the live ACP probe.
 Missing-executable or missing-ACP support leaves a failed, retryable setup row with
 `runtime-unavailable` and never publishes an `agentConfig`. The UI offers the Bub ACP
 preset installer or a copyable `npm install -g dimcode` command. Other startup/protocol failures

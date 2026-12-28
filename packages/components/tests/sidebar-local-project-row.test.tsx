@@ -12,8 +12,10 @@ import type {
 } from '@lody/shared';
 
 import { LocalProjectItem } from '../src/components/loro-app-sidebar';
+import type { SidebarPinSectionMenu } from '../src/components/pin-section-menu';
 import { SessionList, type SessionListRow } from '../src/components/session-list';
 import { initI18n } from '../src/i18n';
+import { clearSessionMentionDrag } from '../src/lib/session-mention-drag';
 import { Tooltip } from '@lody/ui/tooltip';
 
 // Under `act`, React drains effects and scheduled work before each call returns,
@@ -95,6 +97,8 @@ describe('sidebar local project row', () => {
     liveSessionStatuses?: ReadonlyMap<string, SessionStatus>;
     sessionSharingById?: Map<string, SessionSharingState>;
     onRenameSession?: (id: string, title: string) => void;
+    pinSectionMenu?: SidebarPinSectionMenu;
+    followingSessionIds?: ReadonlySet<string>;
   }) {
     act(() => {
       root?.render(
@@ -127,6 +131,8 @@ describe('sidebar local project row', () => {
             onNavigateSession={() => undefined}
             onArchive={() => undefined}
             onRenameSession={options.onRenameSession}
+            pinSectionMenu={options.pinSectionMenu}
+            followingSessionIds={options.followingSessionIds}
             sessionSharingById={options.sessionSharingById}
             collapsedOpenedBySessionIds={{}}
             onToggleOpenedBySessions={() => undefined}
@@ -176,6 +182,121 @@ describe('sidebar local project row', () => {
     expect(
       [...document.querySelectorAll('[role="menuitem"]')].some((item) =>
         /Rename|Archive|Delete/.test(item.textContent ?? '')
+      )
+    ).toBe(false);
+  });
+
+  it('offers a row its parent places no section of its own', async () => {
+    render({
+      onNavigateProject: () => {},
+      onNewChatInProject: () => {},
+      sessions: [localSession('following-local')],
+      followingSessionIds: new Set(['following-local']),
+      pinSectionMenu: {
+        sections: [{ id: null, name: 'Pinned' }],
+        currentSectionId: undefined,
+        onMove: vi.fn(),
+        labels: { moveToSection: 'Move to Section', newSection: 'New Section…' },
+      },
+    });
+    await act(async () => {
+      container!
+        .querySelector('[data-sidebar-session-id="following-local"]')!
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const menu = document.querySelector('[role="menu"]');
+    expect(menu).not.toBeNull();
+    expect(menu!.textContent).not.toContain('Move to Section');
+  });
+
+  it('exposes Move to Section on local project rows via right-click and More, and hides it for read-only snoozed rows', async () => {
+    const onMove = vi.fn();
+    const onCreate = vi.fn();
+    const pinSectionMenu: SidebarPinSectionMenu = {
+      sections: [
+        { id: null, name: 'Pinned' },
+        { id: 'ops', name: 'Ops' },
+      ],
+      currentSectionId: undefined,
+      onMove,
+      onCreate,
+      labels: { moveToSection: 'Move to Section', newSection: 'New Section…' },
+    };
+    render({
+      onNavigateProject: () => {},
+      onNewChatInProject: () => {},
+      sessions: [
+        localSession('active-local'),
+        localSession('ro-snoozed-local', { snoozedUntil: Date.now() + 3_600_000 }),
+      ],
+      pinSectionMenu,
+      sessionSharingById: new Map([
+        [
+          'ro-snoozed-local',
+          {
+            visibility: 'team',
+            access: 'read',
+            canManage: false,
+            machineId,
+            localProjectId: project.id,
+            machineName: null,
+            projectName: null,
+          },
+        ],
+      ]),
+    });
+
+    const activeRow = container!.querySelector('[data-sidebar-session-id="active-local"]')!;
+    await act(async () => {
+      activeRow.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+      );
+    });
+    await act(async () => {
+      const trigger = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'Move to Section'
+      );
+      expect(trigger).toBeDefined();
+      trigger!.click();
+    });
+    await act(async () => {
+      const ops = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'Ops'
+      );
+      expect(ops).toBeDefined();
+      ops!.click();
+    });
+    expect(onMove).toHaveBeenCalledWith('active-local', 'ops');
+
+    const moreButton = activeRow.querySelector<HTMLButtonElement>(
+      'button[aria-label="More actions"]'
+    )!;
+    await act(async () => moreButton.click());
+    await act(async () => {
+      const trigger = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'Move to Section'
+      );
+      expect(trigger).toBeDefined();
+      trigger!.click();
+    });
+    await act(async () => {
+      const create = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'New Section…'
+      );
+      expect(create).toBeDefined();
+      create!.click();
+    });
+    expect(onCreate).toHaveBeenCalledWith('active-local');
+
+    const snoozedRow = container!.querySelector('[data-sidebar-session-id="ro-snoozed-local"]')!;
+    await act(async () => {
+      snoozedRow.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+      );
+    });
+    expect(
+      [...document.querySelectorAll('[role="menuitem"]')].some(
+        (item) => item.textContent === 'Move to Section'
       )
     ).toBe(false);
   });
@@ -427,5 +548,333 @@ describe('sidebar project group row', () => {
     expect(old?.querySelector('button[aria-label="Reorder project"]')).toBeNull();
     act(() => old?.click());
     expect(handlers.onNewInProjectGroup).not.toHaveBeenCalled();
+  });
+});
+
+describe('sidebar repo row menu', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  const repoSession = (overrides: Partial<SessionListRow> = {}): SessionListRow => ({
+    sessionId: 'gh-1',
+    title: 'GitHub session',
+    repoFullName: 'LodyAI/Lody',
+    repoProvider: 'github',
+    branchName: '',
+    latestMessageAt: '2026-10-18T00:00:00.000Z',
+    addedLines: 0,
+    deletedLines: 0,
+    isWorking: false,
+    hasUnreadMessages: false,
+    isOffline: false,
+    isWaitingPermission: false,
+    ...overrides,
+  });
+
+  beforeEach(async () => {
+    await initI18n('en');
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    if (root) act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it('starts a new chat for GitHub and GitLab repos from the repo row menu', async () => {
+    const onNavigateToNewSession = vi.fn();
+    const onViewRepoPullRequests = vi.fn();
+
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[
+            repoSession(),
+            repoSession({
+              sessionId: 'gl-1',
+              title: 'GitLab session',
+              repoFullName: 'group/sub/app',
+              repoProvider: 'gitlab',
+              repoBaseUrl: 'https://gitlab.example.com',
+              machineId: 'machine-1',
+            }),
+          ]}
+          repos={[
+            { repoFullName: 'LodyAI/Lody', collapsed: false },
+            { repoFullName: 'group/sub/app', collapsed: false },
+          ]}
+          onNavigateToNewSession={onNavigateToNewSession}
+          onViewRepoPullRequests={onViewRepoPullRequests}
+        />
+      );
+    });
+
+    const ghMore = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:LodyAI/Lody"] button[aria-label="More actions"]'
+    );
+    expect(ghMore).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => ghMore?.click());
+
+    const ghItems = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(ghItems.map((item) => item.textContent)).toEqual(['New chat', 'View Pull Requests']);
+    expect(document.querySelector('[role="separator"]')).not.toBeNull();
+
+    await act(async () => ghItems[0]?.click());
+    expect(onNavigateToNewSession).toHaveBeenCalledTimes(1);
+    expect(onNavigateToNewSession).toHaveBeenCalledWith({
+      provider: 'github',
+      repoFullName: 'LodyAI/Lody',
+    });
+
+    const glMore = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:group/sub/app"] button[aria-label="More actions"]'
+    );
+    expect(glMore).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => glMore?.click());
+
+    const glNewChat = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === 'New chat'
+    );
+    expect(glNewChat).toBeDefined();
+    await act(async () => glNewChat?.click());
+    expect(onNavigateToNewSession).toHaveBeenCalledTimes(2);
+    expect(onNavigateToNewSession).toHaveBeenLastCalledWith({
+      provider: 'gitlab',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://gitlab.example.com',
+        repoPath: 'group/sub/app',
+      },
+      machineId: 'machine-1',
+    });
+  });
+
+  it('keeps the repo menu reachable without a trailing separator when New chat is the only action', async () => {
+    const onNavigateToNewSession = vi.fn();
+
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[repoSession()]}
+          repos={[{ repoFullName: 'LodyAI/Lody', collapsed: false }]}
+          onNavigateToNewSession={onNavigateToNewSession}
+        />
+      );
+    });
+
+    const more = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:LodyAI/Lody"] button[aria-label="More actions"]'
+    );
+    expect(more).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => more?.click());
+
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(items.map((item) => item.textContent)).toEqual(['New chat']);
+    expect(document.querySelector('[role="separator"]')).toBeNull();
+  });
+
+  it('offers an inline hover New chat button beside More actions without double-activating the row', () => {
+    const onNavigateToNewSession = vi.fn();
+
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[repoSession()]}
+          repos={[{ repoFullName: 'LodyAI/Lody', collapsed: false }]}
+          onNavigateToNewSession={onNavigateToNewSession}
+          onViewRepoPullRequests={vi.fn()}
+        />
+      );
+    });
+
+    const newChatButton = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:LodyAI/Lody"] button[aria-label="New chat"]'
+    );
+    expect(newChatButton).toBeInstanceOf(HTMLButtonElement);
+
+    act(() => newChatButton?.click());
+    expect(onNavigateToNewSession).toHaveBeenCalledTimes(1);
+    expect(onNavigateToNewSession).toHaveBeenCalledWith({
+      provider: 'github',
+      repoFullName: 'LodyAI/Lody',
+    });
+  });
+
+  it('does not let headerRow keydown hijack Enter or Space on nested repo header buttons', () => {
+    const onNew = vi.fn();
+    const onToggleRepoCollapsed = vi.fn();
+
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[repoSession()]}
+          repos={[{ repoFullName: 'LodyAI/Lody', collapsed: false }]}
+          onNew={onNew}
+          onToggleRepoCollapsed={onToggleRepoCollapsed}
+        />
+      );
+    });
+
+    const newChatButton = container?.querySelector<HTMLButtonElement>(
+      '[data-id="group:LodyAI/Lody"] button[aria-label="New chat"]'
+    )!;
+    const enterEvent = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    const spaceEvent = new KeyboardEvent('keydown', {
+      key: ' ',
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      newChatButton.dispatchEvent(enterEvent);
+      newChatButton.dispatchEvent(spaceEvent);
+    });
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(spaceEvent.defaultPrevented).toBe(false);
+    expect(onToggleRepoCollapsed).not.toHaveBeenCalled();
+  });
+});
+
+describe('long sidebar titles', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    // Browsers parse the title's transform; jsdom has no DOMMatrix.
+    vi.stubGlobal(
+      'DOMMatrixReadOnly',
+      class {
+        m41 = 0;
+      }
+    );
+    // Desktop layout: the title swipe is a desktop-row gesture.
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    // These tests start a drag but never end it; the drag state is shared by every file in the worker.
+    clearSessionMentionDrag();
+    if (root) act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  /** A row whose title overflows its clip by 200px, laid out the way a browser would. */
+  function renderLongTitleRow() {
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[
+            {
+              sessionId: 'long',
+              title: 'Polish the animated sidebar title for long conversations',
+              repoFullName: 'acme/web',
+              branchName: '',
+              latestMessageAt: '2026-10-18T00:00:00.000Z',
+              addedLines: 0,
+              deletedLines: 0,
+              isWorking: false,
+              hasUnreadMessages: false,
+              isOffline: false,
+              isWaitingPermission: false,
+            },
+          ]}
+          repos={[{ repoFullName: 'acme/web', collapsed: false }]}
+        />
+      );
+    });
+    const row = container?.querySelector<HTMLElement>('[data-sidebar-session-id="long"]');
+    const clip = row?.querySelector<HTMLElement>('[data-sidebar-title-clip]');
+    const title = row?.querySelector<HTMLElement>('[data-sidebar-session-title]');
+    if (!row || !clip || !title) throw new Error('long title row did not render');
+    Object.defineProperty(title, 'scrollWidth', { configurable: true, value: 400 });
+    Object.defineProperty(clip, 'clientWidth', { configurable: true, value: 200 });
+    clip.getBoundingClientRect = () => new DOMRect(0, 0, 200, 20);
+    row.setPointerCapture = vi.fn();
+    return row;
+  }
+
+  function pointer(target: HTMLElement, type: string, pointerType: string, clientX: number) {
+    const event = new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      clientX,
+      clientY: 10,
+      pointerId: 1,
+      pointerType,
+    });
+    act(() => {
+      target.dispatchEvent(event);
+    });
+  }
+
+  /** Pulls the title sideways, then lets the browser start its drag. */
+  function pullTitleSideways(row: HTMLElement, pointerType: string) {
+    pointer(row, 'pointerdown', pointerType, 20);
+    for (const x of [28, 40, 60]) pointer(row, 'pointermove', pointerType, x);
+    const setData = vi.fn();
+    const dragStart = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(dragStart, 'dataTransfer', {
+      value: { setData, effectAllowed: 'none', types: [] },
+    });
+    act(() => {
+      row.dispatchEvent(dragStart);
+    });
+    return { dragStart, setData };
+  }
+
+  it('drags the conversation, not its title, when a mouse pulls it sideways', () => {
+    const row = renderLongTitleRow();
+    const { dragStart, setData } = pullTitleSideways(row, 'mouse');
+    expect(row.hasAttribute('data-sidebar-title-swiping')).toBe(false);
+    expect(dragStart.defaultPrevented).toBe(false);
+    expect(setData).toHaveBeenCalledWith('application/x-lody-session-mention', 'long');
+  });
+
+  it('keeps sliding the title under a finger', () => {
+    const row = renderLongTitleRow();
+    const { dragStart } = pullTitleSideways(row, 'touch');
+    expect(row.hasAttribute('data-sidebar-title-swiping')).toBe(true);
+    expect(dragStart.defaultPrevented).toBe(true);
   });
 });

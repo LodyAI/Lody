@@ -21,8 +21,10 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import { Identity } from '@loro-dev/roost';
 import { RoostNativeClient } from '@loro-dev/roost-node';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
+import { nativeRoostOwnerFromLegacySeed } from '@lody/shared/node/native-roost-client';
 import { RepoRoostNativeClient } from '../src/session/roost-native-repo-adapter';
 import { defaultRoostDatabasePath } from '../src/session/roost-node-session';
 import { createHistoryWriter } from '@lody/shared/history-writer';
@@ -1359,12 +1361,12 @@ describe('native Workspace Meta in the CLI daemon', () => {
     const streamId = getLoroSessionHistoryStreamId(ws, sessionId);
     const roostDbPath = defaultRoostDatabasePath();
     const seed = new Uint8Array(32).fill(0x55);
-    await loadRoostOwnerSeedLegacy(roostDbPath, seed);
+    await loadRoostOwnerLegacy(roostDbPath, seed);
 
     // 1. Seed a legacy Roost stream before enabling native mode.
     const legacyRoost = new RoostNativeClient({
       dbPath: roostDbPath,
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -1399,7 +1401,11 @@ describe('native Workspace Meta in the CLI daemon', () => {
     expect(await fs.readFile(markerPath(ws), 'utf8')).toBe(ws);
 
     // Verify legacy Roost turn migrated into the native engine and write a second turn natively.
-    const nativeAdapter = new RepoRoostNativeClient(opened.roost!.client, ws, seed);
+    const nativeAdapter = new RepoRoostNativeClient(
+      opened.roost!.client,
+      ws,
+      nativeRoostOwnerFromLegacySeed(seed)
+    );
     let nativeTurnId!: Uint8Array;
     try {
       expect((await nativeAdapter.stream(streamId).readTurnHeader(legacyTurnId)).kind).toBe(
@@ -1492,7 +1498,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
 
     const verifyLegacy = new RoostNativeClient({
       dbPath: roostDbPath,
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -1514,12 +1520,12 @@ describe('native Workspace Meta in the CLI daemon', () => {
     const roostDbPath = defaultRoostDatabasePath();
     const seedA = new Uint8Array(32).fill(0x58);
     const seedB = new Uint8Array(32).fill(0x59);
-    await loadRoostOwnerSeedLegacy(roostDbPath, seedA);
+    await loadRoostOwnerLegacy(roostDbPath, seedA);
 
     // 1. Seed a legacy Roost turn while offline before enabling native mode.
     const legacyRoost = new RoostNativeClient({
       dbPath: roostDbPath,
-      seed: seedA,
+      owner: Identity.fromLegacySeed(seedA).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -1588,13 +1594,18 @@ describe('native Workspace Meta in the CLI daemon', () => {
         streamsToken: tokenSource,
         webSocket: false,
       });
-      const adapterA = new RepoRoostNativeClient(opened.roost!.client, ws, seedA, {
-        expectsCloudSync: true,
-      });
+      const adapterA = new RepoRoostNativeClient(
+        opened.roost!.client,
+        ws,
+        nativeRoostOwnerFromLegacySeed(seedA),
+        {
+          expectsCloudSync: true,
+        }
+      );
       const adapterB = new RepoRoostNativeClient(
         peerConn.client as NativeRoostRepoClient,
         ws,
-        seedB,
+        nativeRoostOwnerFromLegacySeed(seedB),
         { expectsCloudSync: true }
       );
       try {
@@ -1642,11 +1653,11 @@ describe('native Workspace Meta in the CLI daemon', () => {
     const roostDbPath = defaultRoostDatabasePath();
     const seedA = new Uint8Array(32).fill(0x5a);
     const seedB = new Uint8Array(32).fill(0x5b);
-    await loadRoostOwnerSeedLegacy(roostDbPath, seedA);
+    await loadRoostOwnerLegacy(roostDbPath, seedA);
 
     const legacyRoost = new RoostNativeClient({
       dbPath: roostDbPath,
-      seed: seedA,
+      owner: Identity.fromLegacySeed(seedA).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -1745,7 +1756,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
         const adapterA = new RepoRoostNativeClient(
           sharedCloudConn.client as NativeRoostRepoClient,
           ws,
-          seedA,
+          nativeRoostOwnerFromLegacySeed(seedA),
           { expectsCloudSync: true }
         );
         const cloudB = await attachNativeCloudWorkspace({
@@ -1762,7 +1773,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
         const adapterB = new RepoRoostNativeClient(
           peerConn.client as NativeRoostRepoClient,
           ws,
-          seedB,
+          nativeRoostOwnerFromLegacySeed(seedB),
           { expectsCloudSync: true }
         );
         try {

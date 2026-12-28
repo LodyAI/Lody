@@ -1,3 +1,4 @@
+import i18next from 'i18next';
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.api.js';
 import {
   normalizeSessionMonacoSelectedLines,
@@ -187,7 +188,7 @@ export class SessionMonacoEditorController {
     this.disposables.push(
       this.editor.addAction({
         id: 'lody.codeCollab.goToDefinition',
-        label: 'Go to Definition (Code Collab)',
+        label: i18next.t('sessions.codeEditor.goToDefinition', 'Go to Definition (Code Collab)'),
         keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.F12, monaco.KeyCode.F12],
         contextMenuGroupId: 'navigation',
         contextMenuOrder: 1.1,
@@ -204,7 +205,7 @@ export class SessionMonacoEditorController {
     this.disposables.push(
       this.editor.addAction({
         id: 'lody.codeCollab.findReferences',
-        label: 'Find References (Code Collab)',
+        label: i18next.t('sessions.codeEditor.findReferences', 'Find References (Code Collab)'),
         keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F12],
         contextMenuGroupId: 'navigation',
         contextMenuOrder: 1.2,

@@ -6,13 +6,13 @@ import {
 } from '@lody/shared/session-data';
 import { Identity } from '@loro-dev/roost';
 import { RoostNativeClient } from '@loro-dev/roost-node';
-import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
+import { fromApplicationJson, NodeLodyHistory } from '@loro-dev/roost/lody-history';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { MessageHandler } from '../src/lib/message-handler';
 import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import {
   invalidateGoalIndex,
   nativeAssistant,
@@ -81,11 +81,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       turn: { ...nativeAssistant('newer-goal'), items: [goal('paused')] } as never,
     });
     const reference = resolveLatestSessionGoalFromHistory(await fixture.backend.readHistory());
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner,
+      allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
@@ -300,8 +300,8 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       objective: 'Keep active',
       status: 'active',
     };
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const generation = new RoostHistoryGeneration(client, Identity.fromSeed(seed).owner(), id);
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
+    const generation = new RoostHistoryGeneration(client, owner, id);
     await generation.replace(
       [{ ...nativeAssistant('goal-pointer-new'), items: [goal] }],
       'goal-pointer-stage'
@@ -664,6 +664,71 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     });
   });
 
+  it('routes permission requests past queued user tails and onto explicit finalized continuations via Roost index', async () => {
+    const fixture = await nativeFixture();
+    await fixture.backend.appendHistoryTurn(nativeUser('u-1'));
+    await fixture.backend.appendHistoryTurn({
+      ...nativeAssistant('a-1'),
+      items: [{ type: 'tool_call', toolCallId: 'tc-shared', status: 'completed' }],
+    });
+    await fixture.backend.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a-1',
+      endedAt: 100,
+    });
+    await fixture.backend.appendHistoryTurn(nativeUser('u-2'));
+    await fixture.backend.appendHistoryTurn(nativeAssistant('a-2'));
+    await fixture.backend.appendHistoryTurn({ ...nativeUser('u-queued'), status: 'pending' });
+
+    const applyPerm = (
+      requestId: string,
+      toolCallId: string,
+      target?: { mode: 'active' | 'finalized-continuation'; assistantEntryId: string }
+    ) =>
+      fixture.backend
+        .applyHistoryAction({
+          kind: 'permission-request',
+          requestId,
+          request: {
+            sessionId: 'acp-test',
+            toolCall: { toolCallId, title: 'Bash', kind: 'execute' },
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+          ...(target ? { target } : {}),
+        })
+        .then((r) => r.matched);
+
+    expect(await applyPerm('req-queued', 'tc-queued')).toBe(true);
+    await fixture.backend.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a-2',
+      endedAt: 200,
+    });
+    expect(
+      await applyPerm('req-refused', 'tc-shared', { mode: 'active', assistantEntryId: 'a-2' })
+    ).toBe(false);
+    expect(
+      await applyPerm('req-bg', 'tc-shared', {
+        mode: 'finalized-continuation',
+        assistantEntryId: 'a-2',
+      })
+    ).toBe(true);
+    expect(await fixture.backend.readTurn('a-1')).toMatchObject({
+      state: 'ready',
+      turn: { items: [{ type: 'tool_call', toolCallId: 'tc-shared', status: 'completed' }] },
+    });
+    expect(await fixture.backend.readTurn('a-2')).toMatchObject({
+      state: 'ready',
+      turn: {
+        finished: true,
+        items: [
+          { toolCallId: 'tc-queued', permissionRequest: { requestId: 'req-queued' } },
+          { toolCallId: 'tc-shared', permissionRequest: { requestId: 'req-bg' } },
+        ],
+      },
+    });
+  });
+
   it('copies a held source snapshot with a new Fork notice before target initialization', async () => {
     const source = await nativeFixture();
     const target = await nativeFixture();
@@ -850,5 +915,210 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const reopened = await nativeFixture(sessionId);
     await reopened.backend.applyAgentBatch(input);
     expect(await reopened.backend.readTurn('sparse-tools')).toMatchObject(expected);
+  });
+
+  it('keeps incremental reload bounded after resumed state-segment edits, >256 streamed edits, and remote window state edits', async () => {
+    let fixture = await nativeFixture();
+    const id = fixture.doc.sessionId;
+    for (let i = 0; i < 45; i += 1) {
+      await fixture.backend.appendHistoryTurn(nativeUser(`prefix-${i}`));
+    }
+    await fixture.backend.appendHistoryTurn(nativeUser('active-user'));
+    await fixture.backend.appendHistoryTurn({
+      ...nativeAssistant('active-assistant'),
+      finished: false,
+      items: [{ type: 'text', text: '' }],
+    });
+    await fixture.backend.flushLocalWrites();
+    await fixture.close();
+
+    fixture = await nativeFixture(id);
+    // Stream >256 events through commitTurnChanges before creating the next turn so
+    // previousRawWindowState must advance across non-structural local edits.
+    const streamedChunks = Array.from({ length: 265 }, (_, i) => `[${i}]`);
+    for (const [i, chunkText] of streamedChunks.entries()) {
+      await fixture.backend.applyAgentBatch({
+        targetAssistantEntryId: 'active-assistant',
+        notifications: [
+          {
+            sessionId: 'synthetic-acp',
+            update: {
+              sessionUpdate: 'agent_message_chunk' as const,
+              content: { type: 'text' as const, text: chunkText },
+            },
+          },
+        ],
+        operationIds: [`stream-chunk-${i}`],
+      });
+    }
+    await fixture.backend.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'active-assistant',
+      endedAt: 42,
+    });
+    await fixture.backend.openAssistantTurn({
+      turnId: 'active-assistant',
+      userTurnId: 'active-user',
+      timestamp: '2026-10-22T00:01:00.000Z',
+    });
+    await fixture.backend.applyAgentBatch({
+      targetAssistantEntryId: 'active-assistant',
+      notifications: [
+        {
+          sessionId: 'synthetic-acp',
+          update: {
+            sessionUpdate: 'agent_message_chunk' as const,
+            content: { type: 'text' as const, text: '-resumed' },
+          },
+        },
+      ],
+      operationIds: ['resumed-chunk'],
+    });
+    await fixture.backend.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'active-assistant',
+      endedAt: 84,
+    });
+
+    const originalReadPage = NodeLodyHistory.prototype.readVisiblePrimaryPage;
+    const guardOlderPages = vi
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage')
+      .mockImplementation(async function (this: NodeLodyHistory, input) {
+        if ('before' in input) {
+          throw new Error('Unexpected full-history primary page scan');
+        }
+        return originalReadPage.call(this, input);
+      });
+    try {
+      await fixture.backend.appendHistoryTurn(nativeUser('next-user'));
+      await fixture.backend.appendHistoryTurn({
+        ...nativeAssistant('next-assistant'),
+        finished: false,
+        items: [{ type: 'text', text: '' }],
+      });
+      expect(await fixture.backend.readHistoryCount()).toBe(49);
+      expect(await fixture.backend.readTurn('active-assistant')).toMatchObject({
+        state: 'ready',
+        turn: {
+          finished: true,
+          items: [{ type: 'text', text: `${streamedChunks.join('')}-resumed` }],
+        },
+      });
+      expect(await fixture.backend.readTurn('next-user')).toMatchObject({
+        state: 'ready',
+        turn: { id: 'next-user' },
+      });
+
+      // Simulate an external state-segment creation + seq>0 edit on a turn in the current window
+      // without going through local publishCursor, then verify the next reload still avoids
+      // scanning older pages.
+      const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
+      const externalClient = new RoostNativeClient({
+        dbPath: join(nativeDirectory, 'history.db'),
+        owner,
+        allowedOwners: 'any',
+        maxQueuedRequests: 32,
+        maxQueuedBytes: 8 * 1024 * 1024,
+      });
+      await externalClient.ready;
+      try {
+        const externalHistory = new NodeLodyHistory(
+          externalClient.stream(`lody-session:${id}`),
+          owner
+        );
+        const target = (await externalHistory.readVisibleByBusinessId('next-user')).at(-1);
+        if (!target?.primary.sealedHash) throw new Error('Expected sealed next-user primary');
+        const createdState = await externalHistory.acceptState({
+          businessId: 'next-user',
+          primaryTurnId: target.primary.turnId,
+          suffix: 'external-state',
+          parents: [{ id: target.primary.turnId, hash: target.primary.sealedHash }],
+          content: fromApplicationJson({
+            version: 1,
+            primaryTurnId: Buffer.from(target.primary.turnId).toString('hex'),
+            patches: [],
+          }),
+          seal: false,
+        });
+        await externalHistory.finish(createdState.turnId, 1n);
+      } finally {
+        await externalClient.close();
+      }
+
+      await fixture.backend.appendHistoryTurn(nativeUser('after-external-state'));
+      expect(await fixture.backend.readHistoryCount()).toBe(50);
+    } finally {
+      guardOlderPages.mockRestore();
+    }
+  });
+
+  it('still falls back to exact recount when an out-of-window primary changes validity via seq>0 edit', async () => {
+    let fixture = await nativeFixture();
+    const id = fixture.doc.sessionId;
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
+    const rawClient = new RoostNativeClient({
+      dbPath: join(nativeDirectory, 'history.db'),
+      owner,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    await rawClient.ready;
+    let invalidTurnId: Uint8Array;
+    try {
+      const rawHistory = new NodeLodyHistory(rawClient.stream(`lody-session:${id}`), owner);
+      // Missing required timestamp -> excluded by isValidPrimary until repaired in place.
+      const accepted = await rawHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'old-invalid-primary',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'old-invalid-primary',
+            role: 'user',
+            items: [{ type: 'text', text: 'pending timestamp' }],
+          }),
+        },
+        { seal: false }
+      );
+      invalidTurnId = accepted.turnId;
+    } finally {
+      await rawClient.close();
+    }
+
+    for (let i = 0; i < 45; i += 1) {
+      await fixture.backend.appendHistoryTurn(nativeUser(`valid-after-invalid-${i}`));
+    }
+    await fixture.backend.flushLocalWrites();
+    await fixture.close();
+
+    fixture = await nativeFixture(id);
+    expect(await fixture.backend.readHistoryCount()).toBe(45);
+
+    const repairClient = new RoostNativeClient({
+      dbPath: join(nativeDirectory, 'history.db'),
+      owner,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    await repairClient.ready;
+    try {
+      const repairHistory = new NodeLodyHistory(repairClient.stream(`lody-session:${id}`), owner);
+      await repairHistory.append(invalidTurnId, 1n, [
+        {
+          kind: 'set',
+          path: [{ key: 'timestamp' }],
+          contentJson: JSON.stringify('2026-10-22T00:00:00.000Z'),
+        },
+      ]);
+      await repairHistory.finish(invalidTurnId, 2n);
+    } finally {
+      await repairClient.close();
+    }
+
+    await fixture.backend.appendHistoryTurn(nativeUser('trigger-recount'));
+    expect(await fixture.backend.readHistoryCount()).toBe(47);
   });
 });

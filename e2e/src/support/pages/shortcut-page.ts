@@ -57,13 +57,11 @@ export class ShortcutPage {
     await settings.locator('[data-settings-subpage="keyboard-shortcuts"]').click();
 
     const label = settings.getByText(/^(Toggle Sidebar|切换侧边栏)$/u, { exact: true });
-    // Find the containing command row by its recorder, independent of label wrappers.
-    const row = label.locator('xpath=ancestor::div[.//button[@title]][1]');
-    await row.getByTitle(/^(Click to record a new shortcut|点击录制新的快捷键)$/u).click();
+    const recordButton = /^(Click to record a new shortcut|点击录制新的快捷键)$/u;
+    const row = label.locator('xpath=ancestor::div[@data-shortcut-row][1]');
+    await row.getByTitle(recordButton).click();
     await this.page.keyboard.press(USER_SIDEBAR_BINDING);
-    await expect(
-      row.getByTitle(/^(Click to record a new shortcut|点击录制新的快捷键)$/u)
-    ).toBeVisible();
+    await expect(row.getByTitle(recordButton)).toBeVisible();
 
     await this.closeSettings(this.page, settings);
     await this.waitForCommandDispatch(this.page);

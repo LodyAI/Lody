@@ -28,9 +28,9 @@ this page is the full text of the rules summarised there.
   active presence, old unanswered history must not relight activity.
 - Explicit `running + phase: finalizing` presence displays “Finalizing…” /
   “收尾中…” until the execution owner clears presence or starts another phase.
-  It still counts as busy for submission routing and Stop; a finished history
+  It still counts as busy for submission routing. A finished history
   row alone never selects this label. See [finalizing status note](../notes/implemented/bug-fix/2026-10-06-finalizing-status-label.md).
-- Live working/waiting UI (spinners, permission badges, Stop visibility, tab/dock
+- Live working/waiting UI (spinners, permission badges, tab/dock
   status) must use presence (`sessionLiveStatusAtomFamily` or an explicit
   `liveSessionStatuses` map), not `SessionMeta.status` / `lastRunningSeen`.
   Session meta status is durable/historical state and can be stale until a write
@@ -73,10 +73,13 @@ this page is the full text of the rules summarised there.
   [history-write contract](../../specs/session-history-writes.md). This barrier
   affects busy-send routing only; it must not relight Working UI. Stop
   availability and its target turn are resolved together by
-  `resolveSessionStopAction` (`session-context-compaction.ts`), which exposes
-  Stop for an unfinished assistant turn (so a dead turn can still be closed),
-  for live presence including out-of-turn activity, or for a pausable goal —
-  never for the time-bounded `hasPendingDispatch` pre-start window. That
+  `resolveSessionStopAction` (`session-context-compaction.ts`), reading the
+  latest active assistant ID and completion fields directly from the
+  conversation index (even across a body loading gap) and exposing Stop for an
+  unfinished assistant turn (so the daemon can close a dead turn without
+  presence), for live presence including out-of-turn activity, or for a pausable
+  goal — never for the time-bounded `hasPendingDispatch` pre-start window.
+  Automatic steering requires fresh presence and an unfinished assistant. The
   pre-start label is additionally suppressed whenever the status chip has an
   active connection/machine problem (`statusStripState != null`: browser
   offline, machine removed or offline) — the chip owns that story, and
@@ -87,7 +90,12 @@ this page is the full text of the rules summarised there.
 ## Stop and retained queue drafts
 
 Stop pauses existing queue rows without removing their content or adding them to model context.
-The queue keeps editing and removal, and offers Send while idle or Steer while working. Explicitly
+The queue keeps editing and removal, and offers Send while idle. The first queued row
+and paused drafts offer Interrupt & Send whenever the latest assistant is unfinished,
+including when native Steer is available. A normal row keeps its ID and position
+until daemon promotion. A missing cancellation reply leaves the action retryable.
+The [owner handles cleanup and queue wakeup](../../apps/cli/src/session/README.md#dead-turns).
+Explicitly
 sending a paused row creates a fresh input with its frozen configuration; other paused rows stay
 out of automatic dispatch even when a later message clears the Inbox pause. Host cancellation
 receipts remain final. The [Inbox decision](../notes/implemented/architecture/2026-10-12-operation-inbox.md)

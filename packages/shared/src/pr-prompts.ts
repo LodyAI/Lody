@@ -106,8 +106,17 @@ const mergeMethodPhrase = (method: MergePrMethod | undefined): string => {
 };
 
 /** English text of the Fix CI request; the UI sends its localized copy. */
-export const buildFixCiRequest = (target: PrPromptTarget): string =>
-  `Fix the failing CI checks of ${prSubject(target)}`;
+export const buildFixCiRequest = (
+  target: PrPromptTarget & { mergeQueueFailure?: { commitSha?: string | null } }
+): string => {
+  if (target.mergeQueueFailure) {
+    const commitSuffix = target.mergeQueueFailure.commitSha
+      ? ` (merge queue commit ${target.mergeQueueFailure.commitSha})`
+      : '';
+    return `Fix the failing merge queue CI checks of ${prSubject(target)}${commitSuffix}`;
+  }
+  return `Fix the failing CI checks of ${prSubject(target)}`;
+};
 
 /** English text of the Resolve Conflicts request; the UI sends its localized copy. */
 export const buildResolveConflictsRequest = (target: PrPromptTarget): string =>

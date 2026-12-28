@@ -1,6 +1,5 @@
-import type { CliE2eeRemoteActivation } from '@/lib/e2ee/workspace-legacy';
+import type { loadCliE2eeMachineBootstrapLegacy } from '@/lib/e2ee/workspace-legacy';
 import { ManagedDaemonUpgradeOptionsSchema } from '@lody/shared';
-import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
 import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
 import {
   confirmManagedProcessTreesGone,
@@ -24,7 +23,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import { randomUUID } from 'node:crypto';
 import { version } from '@/pkg';
-import { Logger, createHybridLogger, getLogger } from '../utils/logger';
+import { Logger, createHybridLogger, getLogger, routeLoggerToStderr } from '../utils/logger';
 import { registerProcessCleanup, reportError, unregisterProcessCleanup } from '../utils/telemetry';
 import {
   AuthClient,
@@ -49,7 +48,11 @@ import {
 } from '@/lib/cli-platform';
 import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource-profile';
 import { startEventLoopLagMonitor } from '@/utils/event-loop-lag-monitor';
-import { installWasmFaultMonitor, startWasmHeapMonitor } from '@/lib/loro/wasm-runtime-health';
+import {
+  configureCliLoroWasmBudget,
+  installWasmFaultMonitor,
+  startWasmHeapMonitor,
+} from '@/lib/loro/wasm-runtime-health';
 import {
   loroMemoryRestartDrainMs,
   loroWasmMemoryRecovery,
@@ -79,17 +82,21 @@ import {
   type LocalCliHostLease,
 } from '@lody/shared/node/local-cli-host-lease';
 import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+} from '@/lib/rust-daemon-detect';
+import {
   acquireLocalCliWorkerLease,
   type LocalCliWorkerLease,
 } from '@lody/shared/node/local-cli-worker-lease';
 import { traceAsync } from '@/utils/trace-span';
 import {
   captureAgentServiceEvent,
-  captureCliActivePing,
   createCliDailyActiveTracker,
   ACTIVE_PING_MIN_INTERVAL_MS,
 } from './analytics-events';
 import {
+  describePairedWorkspaceFailure,
   resolveBootstrapLoginFailure,
   resolveRejectedCredentialRecovery,
   type RejectedCredentialRecovery,
@@ -103,6 +110,8 @@ import { hasBuiltinAgentCredentials } from './builtin-agent-credentials';
 
 const { protocol: managedDaemonProtocol, candidate: managedCandidate } =
   getManagedWorkerLaunchContext();
+
+type PairedWorkspace = Awaited<ReturnType<typeof loadCliE2eeMachineBootstrapLegacy>>;
 
 type StartAuthMethod =
   | 'e2ee_machine_service'
@@ -156,7 +165,7 @@ export const startCommand = new Command('start')
   )
   .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
   .action(async (options: StartOptions) => {
-    configureLoroWasmBudget();
+    configureCliLoroWasmBudget();
     createHybridLogger({ level: options.debug ? 'debug' : 'info' });
     const logger = getLogger('start');
     registerProcessExitTrace({ scope: 'start' });
@@ -194,9 +203,11 @@ export const startCommand = new Command('start')
     await traceAsync(logger, 'startup.process_resource_profile', undefined, async () =>
       normalizeCurrentProcessResourceProfile(logger)
     );
-    for (const diagnostic of getRuntimeDiagnostics(version)) {
-      logger.info(diagnostic);
-    }
+    // Runtime diagnostics include local paths. Defer them until paired startup is verified.
+    const logRuntimeDiagnostics = () => {
+      for (const diagnostic of getRuntimeDiagnostics(version)) logger.info(diagnostic);
+    };
+    if (!options.pairedWorkspace) logRuntimeDiagnostics();
 
     if (options.heartbeatLog) {
       logger.info('Heartbeat log mode enabled. Press Ctrl+C to stop.');
@@ -225,6 +236,11 @@ export const startCommand = new Command('start')
 
     let foregroundHostLease: LocalCliHostLease | null = null;
     if (!supervisorIdentity) {
+      const rustDaemon = await detectRunningRustDaemon();
+      if (rustDaemon) {
+        logger.error(`Cannot start: ${formatRustDaemonOwnershipMessage(rustDaemon)}`);
+        process.exit(EXIT_CODE_ALREADY_RUNNING);
+      }
       const leaseResult = await acquireLocalCliHostLease({
         instanceId: randomUUID(),
         mode: 'foreground',
@@ -415,10 +431,20 @@ export const startCommand = new Command('start')
       process.exit(1);
     }
 
+    let paired: PairedWorkspace | undefined;
     if (options.pairedWorkspace) {
       const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
       machineId = getOrCreateMachineId();
-      const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+      try {
+        paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+      } catch (error) {
+        routeLoggerToStderr();
+        logger.error(describePairedWorkspaceFailure(error));
+        await workerLease?.close();
+        await foregroundHostLease?.close();
+        process.exit(1);
+      }
+      logRuntimeDiagnostics();
       token = '';
       userId = paired.bootstrap.accountId;
       machineName = defaultMachineName;
@@ -553,7 +579,7 @@ export const startCommand = new Command('start')
         : undefined;
     try {
       await startAgentService(
-        options,
+        paired,
         token,
         userId,
         machineName,
@@ -596,7 +622,7 @@ export const startCommand = new Command('start')
  * 启动代理服务（前台模式）
  */
 async function startAgentService(
-  options: StartOptions,
+  paired: PairedWorkspace | undefined,
   token: string,
   userId: string,
   machineName: string,
@@ -641,11 +667,8 @@ async function startAgentService(
     null;
 
   let cloudPort: CloudPort;
-  let pendingRemoteActivation: CliE2eeRemoteActivation | undefined;
-  if (options.pairedWorkspace) {
-    const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
-    const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
-    pendingRemoteActivation = paired.pendingActivation;
+  const pendingRemoteActivation = paired?.pendingActivation;
+  if (paired) {
     const serverBaseUrl = paired.bootstrap.ingressUrl ?? LODY_SERVER_URL;
     if (!serverBaseUrl) {
       throw new Error('Cloud platform startup requires LODY_SERVER_URL');
@@ -710,7 +733,7 @@ async function startAgentService(
       machineName,
       runtimeStateReporter,
       cloudPort,
-      ...(options.pairedWorkspace ? { localFirstBootstrap: false } : {}),
+      ...(paired ? { localFirstBootstrap: false } : {}),
       ...(pendingRemoteActivation ? { pendingRemoteActivation } : {}),
       startupTimeSync: startupTimeSync?.ready,
       machineLifecycleCapability,
@@ -1009,11 +1032,6 @@ async function startAgentService(
       const snapshot = runtimeStateReporter.snapshot();
       if ((snapshot.activeSessionCount ?? 0) <= 0) return;
       dailyActive.recordIfNewDay({ auth_method: authMethod });
-      captureCliActivePing({
-        active_context: 'cli_agent_service',
-        active_session_count: snapshot.activeSessionCount,
-        connected_room_count: snapshot.connectedRoomCount,
-      });
     }, ACTIVE_PING_MIN_INTERVAL_MS);
     activePingTimer.unref?.();
 

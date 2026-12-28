@@ -1,161 +1,148 @@
 ---
 title: 第一次会话
-description: 完整跑通一次 Lody 会话——启动会话、引导 Agent、审阅 diff，并决定结果怎么处理。
+description: 从一句「Lody 可以做什么」开始你的第一次对话（由内置 MCP 自动加载 Lody Skill），再顺势体验发小任务、审阅当轮 Diff、留行评论追问与归档收尾。
 ---
 
 # 第一次会话
 
-[快速开始](/zh/docs/quickstart)会帮你装好并连上 Lody。这一页补上它没讲的部分：一次完整的会话，
-从空的输入框，到一个你已经审阅过的结果。这里的内容在本地项目上就能完成，不需要 GitHub，也不需要
-同时跑多个 Agent。
+[快速开始](/zh/docs/quickstart)帮你完成了安装与连接。这一页带你走通第一次对话——先从零门槛的一句 **`Lody 可以做什么`** 认识工作区能力，再在一个本地项目里完整体验一次代码改动、审阅 Diff 与交付收尾。
 
 <Callout type="info" title="开始之前">
-- Lody 已安装并登录。如果没有，请先看[快速开始](/zh/docs/quickstart)。
-- 你已经添加了一个项目——普通本地目录就可以。见[本地项目](/zh/docs/local-project)。
-- 你已经有一个在该机器上 **Test** 通过的 Agent Config。见 [Agent Config](/zh/docs/quickstart)。
+- 已安装并登录 Lody（[快速开始](/zh/docs/quickstart)）。
+- 在 **设置 → AI Providers** 中已配置至少一个测试通过的 Provider（[AI Providers](/zh/docs/ai-providers)）。
+- 准备体验代码改动时，添加一个本地项目即可（[本地项目](/zh/docs/local-project)）。
 </Callout>
 
-## 选一个足够小的任务
+## 从一句「Lody 可以做什么」开始
 
-会话就是你和某个 Agent 围绕一个任务的一段对话。任务足够小时，你很快就能审阅结果，Agent 也有足够
-上下文把它做完。适合第一次会话的任务长这样：
+第一次打开输入框，不需要先想复杂的开发任务，直接发送 **`Lody 可以做什么`** 即可。
 
-- “加一个 `/health` 接口，返回应用版本号。”
-- “修掉 `src/parser.test.ts` 里失败的测试，并解释原因。”
-- “把包里的 `fetchUser` 重命名为 `getUser`，并更新调用方。”
+Lody 会在内置 MCP 中自动加载 **Lody Skill**，Agent 会直接读取这份 Skill，结合你的工作区介绍 Lody 的核心能力（并行 Worktree、浏览器/模拟器预览、Today 每日笔记、定时任务、跨会话协作等），并带你按需上手。
 
-第一次会话不要一上来就做一个完整的功能模块。当你发现一个会话装不下时，[推荐工作流](/zh/docs/workflow)
-会告诉你怎样拆任务。
+等你准备让 Agent 真正改代码时，再挑一个几分钟就能验证的小改动：
+
+- 「加一个 `/health` 接口，返回应用版本号并补上单测。」
+- 「修复 `src/parser.test.ts` 里失败的测试，并解释根因。」
+- 「把 `fetchUser` 重命名为 `getUser` 并更新所有调用方。」
 
 <Callout title="一个会话，一个任务" type="idea">
-后面所有文档都建立在这个习惯上。如果一个会话开始同时做两件不相关的事，停掉它，另开一个会话，而不是
-把第一个会话越拉越长。
+Lody 后续所有的并行开发与协作技巧都建立在这个习惯上。当一个会话开始掺杂不相关需求时，新开一个会话远比把上下文越拉越长更高效。
 </Callout>
 
-## 走完一次会话
+## 5 步走通一次会话
 
 <Steps>
 <Step>
 
-### 1. 从主页输入框启动
+### 1. 在主页输入框发起第一次对话
 
-打开 Lody，用主页的输入框开始。发送前先选好：
+确认输入框周围的 4 项配置（纯聊天了解 Lody 时甚至可以不选项目；要改代码时再选好项目与分支）：
 
-- **项目**（Git 项目还要选分支）；
-- **Agent Config** 和**模型**；
-- 你放心的**权限范围**。
-
-然后写清楚任务，包括你关心的文件或行为，以及你会怎样判断它做完了。
-
-```text
-加一个 /health 接口，返回 { "status": "ok", "version": <package version> }。
-补一个测试，断言 status 和 version 字段。不要改其它路由。
-```
-
-</Step>
-<Step>
-
-### 2. 看这一轮的进展
-
-Lody 会创建会话并实时展示 Agent 的工作。一个**轮次（round）**就是一次 Agent 回复加上它产生的文件
-改动。一轮进行中，你可以：
-
-- 发一条消息[**引导（steer）**](/zh/docs/claude-codex-capabilities#steer-运行中的任务)正在跑的任务，而不是等它跑完；
-- 在[**侧边对话（Side Chat）**](/zh/docs/session#右侧栏浏览器和侧边对话)里问一个问题，不打断主任务（需要 Agent 支持原生 Fork）；
-- 如果方向不对，直接停止这一轮。
-
-</Step>
-<Step>
-
-### 3. 审阅 diff
-
-一轮结束后，回复下方会列出改动的文件和增删行数。点击任意文件就能在 [diff 标签页](/zh/docs/diff-viewer)
-里打开，也可以用 **Files** 和 **Changes** 侧栏浏览整个会话的改动。
-
-</Step>
-<Step>
-
-### 4. 继续下一轮
-
-在同一个会话里接着聊。每条追问只聚焦一件事：
+1. **项目与分支**（Git 仓库可勾选 **Worktree**，让本次改动完全隔离）。
+2. **AI Provider** 与 **模型**。
+3. **权限范围**（例如需要确认、`Plan` 或 `Agent（完全访问）`）。
+4. 直接发送第一句话：
 
 ```text
-测试通过了，但版本号是在请求时从 package.json 读的。
-改成模块常量只读一次，保持响应结构不变。
+Lody 可以做什么
 ```
 
-“看进展、审 diff、继续追问”可以按任务需要重复多次。如果对话变得很长，或者 Agent 开始跟丢上下文，
-不如用一段简短总结新开一个会话。
+<GithubRepoPickerPreview locale="zh" initialDraft="Lody 可以做什么" />
 
 </Step>
 <Step>
 
-### 5. 决定结果怎么处理
+### 2. 接着派一个小改动，观察进展并中途引导
 
-改动看起来没问题之后，你有几种选择：
+了解完能力后，直接在同一个项目里发一个可验证的小任务（例如「加一个 `/health` 接口，返回版本号并补单测」）。Lody 会实时流式展示 Agent 的思考步骤、命令输出与文件改动。一个**轮次（Round）**指一次 Agent 回复及其产生的文件变更。运行过程中你可以：
 
-- **保留分支。** 从会话里复制当前分支名，在你自己的编辑器里测试或推送。
-- **在本地打开。** 桌面端可以用 **Open in** 把工作树用编辑器打开。
-- **创建 Pull Request。** GitHub 会话可以在对话上方点 **Create PR**。Lody 会把 PR 关联回会话并同步
-  CI 状态。这也是[推荐工作流](/zh/docs/workflow)的起点。
-- **归档会话。** 工作完成后从侧边栏归档。归档会回收工作树，但保留分支和对话，之后随时可以恢复。
-  见[归档会话](/zh/docs/session#归档会话)。
+- 直接发送追问来[**引导（Steer）**](/zh/docs/claude-codex-capabilities#steer-运行中的任务)正在执行的任务，无需等它跑完；
+- 如果方向偏离，点击输入框中的停止按钮立刻中止当前轮次。
+
+</Step>
+<Step>
+
+### 3. 审阅当轮 Diff 并留评论
+
+一轮结束后，回复正下方会列出本轮改动的所有文件及增删行数。点击任意文件即可展开差异视图，也可以打开右侧 **文件 / 变更** 面板浏览整次会话的改动。
+
+<ConversationDiffPreview locale="zh" />
+
+发现细节需要微调时，把鼠标移到行号旁点 `+` 添加行评论，再点 **发送到聊天** 交给 Agent 处理，或在输入框直接追问：
+
+<DiffViewerPreview locale="zh" />
+
+</Step>
+<Step>
+
+### 4. 聚焦追问下一轮
+
+```text
+测试通过了，但版本号目前是在每次请求时读 package.json。
+请改为模块加载时只读取一次，响应结构保持不变。
+```
+
+按需要重复「看进展 → 审 Diff → 追问」。如果上下文已经很长，用简短总结新开一个会话效果更好。
+
+</Step>
+<Step>
+
+### 5. 交付或归档收尾
+
+改动确认无误后，可以按需收尾：
+
+- **在本地编辑器打开：** 点击桌面端会话顶部的 **在…中打开**，用 VS Code / Zed / Xcode 等继续调试。
+- **创建 PR / MR：** 在 [GitHub](/zh/docs/github) 或 [GitLab](/zh/docs/gitlab) 会话顶部点击 **创建 PR** / **创建 MR**，自动关联 CI 状态与代码评审。
+- **归档会话：** 完成后在侧边栏归档。归档会回收托管[工作树](/zh/docs/worktrees)占用的磁盘空间，同时保留对话历史与 Git 分支，随时可恢复。
 
 </Step>
 </Steps>
 
-## 第一次会话常见的坑
+## 新手常见的 4 个坑
 
 <Accordions>
-<Accordion title="一次要得太多">
-又长又多的要求会让 Agent 和审阅都变难。把工作拆成一次只产出一个可审阅改动的会话。见[并行 Coding Agents](/zh/docs/parallel-agents)。
-</Accordion>
-<Accordion title="没选项目或 Agent Config">
-项目为空或选错，Agent 就会在错误的目录里工作。发送前检查输入框里的项目、分支、Agent Config 和模型。
-</Accordion>
-<Accordion title="只在最后才审阅">
-当轮 diff 读起来便宜，也容易评论。每轮都审，错误方向就不会蔓延到整个改动里。
-</Accordion>
-<Accordion title="从不归档">
-完成的会话会一直占着工作树。合并或放弃之后及时归档，让机器回收空间。
-</Accordion>
+  <Accordion title="一次塞进太多不相关需求">
+    多需求混在同一会话里会让 Diff 膨胀难审。把独立任务拆成多个并行会话，见[日常开发工作流](/zh/docs/workflow)。
+  </Accordion>
+  <Accordion title="发送前没核对项目或分支">
+    发出前瞄一眼输入框上方的项目与分支标签，避免 Agent 在错误目录里修改文件。
+  </Accordion>
+  <Accordion title="攒到最后才看 Diff">
+    每轮结束后花 20 秒扫一遍当轮 Diff，能第一时间纠偏，避免返工。
+  </Accordion>
+  <Accordion title="任务做完从不归档">
+    已结束的 Worktree 会话不归档会持续占用磁盘与侧边栏视野。合入或放弃后顺手归档即可。
+  </Accordion>
 </Accordions>
 
 ## 常见问题
 
-### 第一次会话需要 GitHub 吗？
+### 第一次会话需要接入 GitHub 或 GitLab 吗？
 
-不需要。GitHub 带来 Pull Request、CI 状态和 review 评论同步；而本地项目会话本身就能聊天、改文件、
-看 diff 并完成审阅。见[本地项目](/zh/docs/local-project)。
+不需要。本地项目会话同样支持完整对话、编辑文件、逐轮 Diff、行级评论与内嵌终端。后续接入 GitHub / GitLab 可额外获得 PR/MR、CI 与评审同步。
 
-### 什么是“轮次（round）”？
+### 什么是「轮次（Round）」？
 
-轮次就是一次 Agent 回复加上这次回复产生的文件改动。Lody 会在每轮结束后给出 diff，让你持续审阅，
-而不是等到最后读一整份巨大的 diff。见[差异查看](/zh/docs/diff-viewer)。
+一次 Agent 回复加上这次回复产生的精确文件改动，就是一个轮次。按轮次审阅比最后一次性看上千行改动轻松得多。
 
-### Agent 改了我没让它改的东西怎么办？
+### 能随时停止正在运行的会话吗？
 
-打开那个文件的 diff，留一条评论，或者在同一个会话里追问，让 Agent 改回来。如果改动和任务无关，直接
-让它撤销，并让会话保持聚焦。
-
-### 能停止正在跑的会话吗？
-
-可以。用输入框里的停止按钮取消当前轮次。被停止的会话会留在列表里，你可以再发一条消息继续。
+可以。点击输入框中的停止按钮即可中止当前轮次；会话不会丢失，你可以立刻发新消息调整方向。
 
 ### 归档后的会话去哪儿了？
 
-会进入侧边栏右下角的归档列表。对话和分支都会保留；恢复会话时会自动重建工作树。见[归档会话](/zh/docs/session#归档会话)。
+点击左侧边栏底部的归档列表即可按搜索或时间找回。对话历史与 Git 分支均会保留，点击撤销即可恢复并重建工作树。详见[会话归档与删除](/zh/docs/session#归档恢复与删除)。
 
 ## 下一步
 
 <Cards>
-  <Card href="/zh/docs/concepts" title="概念与术语表">
-    理解会话、Agent Config、角色、运行时和工作树之间的关系。
+  <Card href="/zh/docs/concepts" title="心智模型与术语">
+    用一张可交互结构图理清工作区、机器、项目、会话与工作树。
   </Card>
-  <Card href="/zh/docs/workflow" title="推荐工作流">
-    把一次会话变成可复用的“从需求到 PR”流程。
+  <Card href="/zh/docs/workflow" title="日常开发工作流">
+    把单次会话扩展为并行多任务、PR 评审循环与自动交付。
   </Card>
-  <Card href="/zh/docs/diff-viewer" title="差异查看">
-    更细致地审阅当轮和整个会话的改动。
+  <Card href="/zh/docs/slash-commands" title="Slash Command Hub">
+    用 / 键盘命令中心快速切换模型、角色、MCP 与会话操作。
   </Card>
 </Cards>

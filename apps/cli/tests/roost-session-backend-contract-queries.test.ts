@@ -25,7 +25,7 @@ import { createLocalRoostSessionDataFactory } from '../../../packages/components
 import { AGENT_RECEIPTS_TABLE } from '../src/session/roost-content-patches';
 import { installRendererCache } from './roost-session-backend-contract-queries-helpers';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import { createSessionBackend } from '../src/session/session-backend';
 import {
   getSessionHistoryRpcRejection,
@@ -666,11 +666,11 @@ describe('Production Roost history semantics (replica sync and bounded stream)',
       expect(streamed.turn.items?.[0]).toMatchObject({ rawOutput: { text: untouched } });
     }
     const dbPath = join(nativeDirectory, 'history.db');
-    const seed = await loadRoostOwnerSeedLegacy(dbPath);
+    const { ownerId: owner } = await loadRoostOwnerLegacy(dbPath);
     const reader = new RoostNativeClient({
       dbPath,
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner,
+      allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });

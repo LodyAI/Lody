@@ -244,9 +244,40 @@ export const verifyRemoteMachineCommandV2 = (
     ) satisfies RemoteMachineCommandV2;
   });
 
+/** Optional location details returned when `includeDetails: true` is sent on claim. */
+export const RemoteMachineLocationV2Schema = z
+  .object({
+    country: z.string().max(80).nullable(),
+    region: z.string().max(80).nullable().optional(),
+    city: z.string().max(80).nullable(),
+  })
+  .strict();
+export type RemoteMachineLocationV2 = z.infer<typeof RemoteMachineLocationV2Schema>;
+
+/** Unverified machine-reported display fields returned when `includeDetails: true` is requested. */
+export const RemoteMachineReportedSchema = z
+  .object({
+    hostname: z.string().max(64).nullable(),
+    os: z.string().max(64).nullable(),
+  })
+  .strict();
+export type RemoteMachineReported = z.infer<typeof RemoteMachineReportedSchema>;
+
+/** Pre-claim display summary returned by `POST /api/e2ee/machine-pairing/describe`. */
+export const RemoteMachineDescribeResponseSchema = z
+  .object({
+    pairingSessionId: hex16,
+    accountEmail: z.string().max(320).nullable(),
+    workspaceName: z.string().max(200).nullable(),
+  })
+  .strict();
+export type RemoteMachineDescribeResponse = z.infer<typeof RemoteMachineDescribeResponseSchema>;
+
 /** `RemoteMachineStatus` carrying v2 machine material and optional out-of-band claim MAC. */
 export const RemoteMachineStatusV2Schema = RemoteMachineStatusSchema.extend({
   material: LocalE2eePrepareResponseV2Schema.nullable(),
+  location: RemoteMachineLocationV2Schema.nullable(),
+  reported: RemoteMachineReportedSchema.nullable().optional(),
   claimMac: hash.nullable().optional(),
 }).strict();
 export type RemoteMachineStatusV2 = z.infer<typeof RemoteMachineStatusV2Schema>;

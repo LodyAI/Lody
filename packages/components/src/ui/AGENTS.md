@@ -81,14 +81,12 @@ Trigger/Content`, `render` instead of `asChild`, `delay` on the trigger or
   `aria-describedby` — so an icon-only trigger names itself with `aria-label`
   (keep it static on `aria-pressed` `Toggle`s). Pass `disabled={open}` on
   `Menu.Trigger`/`Popover.Trigger` tooltips.
-- Overlay list hover (menus, command palette, select) is
-  `bg-foreground/[0.05]` in light and `bg-white/[0.10]` in dark. Do not use
-  `--hover` on popovers — it is sized for the page/sidebar and vanishes on the
-  near-black dark menu fill. Kbd chips use the same 6% ink fill and muted text
-  as the workspace Plus badge.
+- Overlay list hover (menus, command palette, select) is `popup.highlight`. Do not
+  use `--hover` on popovers — it is sized for the page/sidebar and vanishes on the
+  near-black dark menu fill.
 - Product menu extras live in `menu-styles.ts` (group label, separator, search
-  shell); the surface and rows are `@lody/ui`'s popup surface. Rows track
-  `0.9em` of `--ui-font-size` at weight 400, including composer pickers and
+  shell); the surface and rows are `@lody/ui`'s popup surface. Rows use
+  `popup.text` (13/14 of `--ui-font-size`) at weight 400, including composer pickers and
   mention menus; the edge is a `0.5px` shadow ring, never a 1px
   border.
 
@@ -119,15 +117,12 @@ Trigger/Content`, `render` instead of `asChild`, `delay` on the trigger or
 
 - `ui/slider.tsx` is the native range input, not a library: the platform supplies
   keyboard stepping, Home/End, the ARIA role and value, and an OS-correct touch
-  target. Two global rules in `style/index.css` must be worked around, and both
-  are why this is a primitive rather than an inline `<input type="range">`.
+  target. One global rule in `style/index.css` must be worked around, and it
+  is why this is a primitive rather than an inline `<input type="range">`.
   The "Pro focus style" paints an inset `box-shadow` on any focused input through
   a zero-specificity `:where(…)`, which on a range input outlines the whole
   control, so the input neutralizes its `:focus-visible` shadow and the focus ring
-  lives on the thumb. The global `*:focus-visible` reset forces `--tw-ring-shadow`
-  to none with `!important` and custom properties inherit into pseudo-elements, so
-  `ring-*` utilities are dead on the thumb too — its ring is an explicit
-  `box-shadow`.
+  lives on the thumb as an explicit `box-shadow`.
 - Declare `::-webkit-slider-*` and `::-moz-range-*` as separate static StyleX
   selectors, including their hover and focus states. Verify both browser engines;
   Chromium cannot validate the Mozilla selectors. The track fill is a
@@ -139,4 +134,4 @@ Trigger/Content`, `render` instead of `asChild`, `delay` on the trigger or
 - Preserve Slot, refs, events and actual in-repository caller behavior. Compose
   caller styles through typed `xstyle`; migrate callers with the owner. Do not
   retain Tailwind for arbitrary hypothetical utility collisions. See
-  [migration](../style/MIGRATION.md).
+  [composing props](../style/README.md#composing-props).

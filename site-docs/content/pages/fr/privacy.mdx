@@ -5,91 +5,224 @@ description: "Comment Lody collecte, utilise et protège les données personnell
 
 # Politique de confidentialité
 
-Dernière mise à jour : 5 décembre 2026
+<CookiePreferences id="cookie-preferences" locale="fr" />
+
+Dernière mise à jour : 20 décembre 2026
 
 La présente Politique de confidentialité explique comment LoroHub LLC (« Lody », « nous », « notre » ou « nos ») collecte, utilise, stocke et protège vos informations lorsque vous utilisez nos Services, notamment notre site web, notre application web, notre application de bureau, nos applications mobiles et notre CLI.
 
 ## 1. Responsable du traitement et contact
 
-- Société : LoroHub LLC
-- E-mail : contact@lody.ai
+LoroHub LLC est responsable des traitements dont elle détermine les finalités et les moyens,
+notamment la gestion des comptes et la facturation. Écrivez-nous à
+[contact@lody.ai](mailto:contact@lody.ai). Si votre organisation décide de l’utilisation des données
+de l’espace de travail et que nous suivons ses instructions, vous pouvez aussi lui adresser vos
+demandes.
+
+L’App Store iOS indique Shanghai Zhouchan Information Technology Co., Ltd. comme développeur. Cette
+mention ne suffit pas à déterminer qui a accès aux données du service.
 
 ## 2. Informations que nous collectons
 
-Selon le comportement actuel du produit, nous collectons les catégories de données suivantes :
+Les informations reçues dépendent de votre mode de connexion, de votre espace de travail, de vos
+appareils et des fonctions utilisées.
 
-### 2.1 Données de compte et d'authentification
+### 2.1 Compte, connexion et facturation
 
-- Identifiants de compte, informations de profil de base et adresse e-mail fournis via GitHub OAuth ou l'authentification par e-mail
-- Métadonnées de facturation et d'état d'abonnement (les données de carte bancaire sont traitées directement par Stripe et ne sont pas stockées par Lody)
+Vous ou votre fournisseur d’identité nous communiquez des identifiants, des informations de profil
+et votre adresse électronique. Vos collègues peuvent nous transmettre votre adresse d’invitation,
+votre rôle et des contenus partagés. Ces données servent à vous authentifier et à vous donner accès
+aux Services. Sans les informations nécessaires, nous ne pouvons pas créer le compte ou connecter le
+service demandé.
+
+Nous traitons les données de formule, de sièges, de paiement, de facturation, de réduction et de
+parrainage pour gérer les abonnements. Stripe traite les coordonnées de paiement. Lody ne conserve
+pas les numéros complets des cartes. Les fonctions payantes nécessitent des informations de
+facturation.
 
 ### 2.2 Données d'appareil, d'analyse et données techniques
 
-- Sauf si vous désactivez le partage des données d'utilisation dans Paramètres → À propos, les clients cloud envoient des événements d'utilisation du produit (tels que les inscriptions, les envois de messages, les démarrages de sessions, ainsi que les exécutions et échecs d'agents) avec leurs détails : identifiants opaques de compte, d'espace de travail, de session et de machine, plateforme ou système d'exploitation générique, fournisseur et type d'agent (y compris les identifiants d'agents personnalisés), choix du modèle et du mode, compteurs, durées, codes de résultat et de motif, ainsi que des catégories d'erreurs expurgées. Les identifiants de connexion, adresses e-mail, URL, chemins de fichiers et de dépôts, noms de branches et textes des messages d'erreur sont supprimés avant l'envoi ; les noms de dépôts privés ne sont envoyés que sous forme d'empreintes et le contenu des conversations n'est pas transmis à l'analyse produit. Les versions locales open source désactivent entièrement l'analyse produit.
-- L'analyse produit détermine une région approximative au niveau du pays avant de supprimer les adresses IP brutes des clients préalablement au stockage.
-- Sur notre site web public, les cookies d'analyse facultatifs sont désactivés par défaut dans l'Espace économique européen (EEE), au Royaume-Uni et en Suisse jusqu'à ce que vous les acceptiez via la bannière de consentement aux cookies. Les visiteurs d'autres régions peuvent désactiver les cookies d'analyse facultatifs à tout moment via **Paramètres des cookies** dans le pied de page du site.
+Les applications cloud partagent par défaut des données d’utilisation avec PostHog. Vous pouvez
+désactiver ce partage (section 8). Les inscriptions, envois de messages, débuts de session,
+exécutions d’agents et échecs peuvent être associés à votre compte. Les versions locales open source
+désactivent l’analyse du produit.
 
-### 2.3 Journaux de service
+- Les événements peuvent inclure les identifiants de compte, d’espace de travail, de session et de
+  machine, la plateforme et le système, le fournisseur et le type d’agent (y compris les
+  identifiants personnalisés), le modèle, le mode, les décomptes, les durées, les résultats, les
+  codes de motif et les catégories d’erreur expurgées.
+- Nous excluons de ces événements les conversations, secrets de connexion, adresses électroniques,
+  URL, chemins de fichiers et de dépôts, noms de branches et messages d’erreur bruts. Seules des
+  empreintes des noms de dépôts privés sont envoyées. Pour l’analyse du produit, l’adresse IP brute
+  du client est écartée après identification du pays, avant l’enregistrement.
 
-- Journaux opérationnels et journaux de sécurité nécessaires au fonctionnement, au débogage et à la sécurisation des Services
+[Android Nightly](/fr/docs/mobile) dispose d’un système distinct de rapports de plantage. Si le
+partage est activé, des rapports complets sont envoyés à Firebase Crashlytics à la réouverture de
+l’application après vérification du même compte. Ils peuvent inclure des messages d’exception, des
+chemins et des données sur l’appareil. Désactiver le partage arrête les nouveaux envois. Des
+rapports peuvent rester stockés localement.
 
-### 2.4 Contenu utilisateur
+### 2.3 Exploitation, notifications et assistance
 
-- Contenu des conversations et contexte de workflow associé que vous soumettez via les Services (les espaces de travail avec chiffrement de bout en bout activé conservent le contenu des conversations chiffré sur vos appareils)
+- Pour exploiter et sécuriser les Services, nous traitons les adresses IP, données d’appareil et de
+  connexion, horodatages, erreurs et journaux de sécurité.
+- Si vous activez les notifications, les prestataires de diffusion peuvent traiter des jetons
+  d’appareil. Dans un espace ordinaire, la notification peut inclure le nom du projet, le titre de
+  la session et jusqu’à 200 caractères d’une réponse de l’agent. Les aperçus peuvent apparaître sur
+  l’écran verrouillé. Les réglages de l’appareil permettent de les masquer ou de désactiver les
+  notifications.
+- L’assistance reçoit vos messages et les pièces jointes, diagnostics et journaux du client et de la
+  machine que vous choisissez d’envoyer. Vérifiez au préalable s’ils contiennent des données
+  sensibles.
 
-## 3. Bases légales du traitement (RGPD)
+### 2.4 Contenus et accès
 
-Lorsque le Règlement général sur la protection des données (RGPD) de l'UE ou du Royaume-Uni s'applique, nous traitons les données personnelles sur les bases légales suivantes :
+- **Espaces de travail.** Dans les espaces ordinaires, les serveurs de Lody et les membres autorisés
+  peuvent lire les conversations, le code, les pièces jointes et le contexte des tâches. Dans les
+  espaces chiffrés de bout en bout, les contenus protégés sont
+  chiffrés pour la synchronisation et le stockage sur le serveur. Les appareils et machines
+  autorisés peuvent les déchiffrer. Le service voit toujours les appartenances, identifiants
+  d’appareil, horodatages et données de connexion. Les fichiers et caches locaux peuvent contenir du
+  texte en clair. La perte de toutes les clés et méthodes de récupération peut rendre le contenu
+  irrécupérable.
+- **Machines.** Les machines personnelles sont privées par défaut. En partageant une machine, vous
+  pouvez permettre à d’autres membres d’y lancer des tâches. Cloud Machine
+  fonctionne actuellement dans les espaces ordinaires, peut cloner les dépôts autorisés et conserve
+  l’état du disque et de la mémoire en veille.
+- **Partage.** Les [membres autorisés](/fr/docs/team) peuvent reprendre une session en cours. Toute
+  personne disposant du lien public complet peut consulter la copie publiée, qui peut inclure des
+  messages, du raisonnement, des résultats d’outils et des images. Révoquer le lien ne supprime pas
+  les copies enregistrées.
+- **Utilisation.** Les membres peuvent consulter par personne les modèles utilisés, les volumes de
+  jetons et les coûts estimés, y compris dans les espaces chiffrés. Désactiver l’analyse du produit
+  ne désactive ni ces relevés ni les journaux d’exploitation nécessaires.
+- **Services connectés.** Les modèles, agents, dépôts et outils connectés par vous ou votre équipe,
+  y compris les serveurs MCP, peuvent recevoir selon les réglages des instructions, du code, des
+  pièces jointes et des entrées ou résultats d’outils, y compris depuis un appareil autorisé d’un
+  espace chiffré.
 
-- **Exécution du contrat (art. 6(1)(b))** : authentification de votre compte, fourniture des fonctionnalités principales d'espace de travail et de collaboration, et gestion des abonnements payants
-- **Consentement (art. 6(1)(a))** : cookies d'analyse facultatifs du site web dans l'EEE, au Royaume-Uni et en Suisse ; vous pouvez retirer votre consentement à tout moment sans affecter la licéité du traitement antérieur
-- **Intérêts légitimes (art. 6(1)(f))** : sécurisation des Services, prévention des abus, diagnostic des pannes opérationnelles, et collecte de compteurs d'utilisation du produit minimisés et sans cookies ainsi que de catégories d'erreurs expurgées (que vous pouvez désactiver à tout moment via le paramètre unifié de votre compte)
-- **Obligations légales (art. 6(1)(c))** : obligations fiscales, comptables et de conformité exigées par la loi
+**Lody n’utilise pas vos conversations, votre code, vos pièces jointes ni les résultats des agents
+pour entraîner des modèles.** Les prestataires que vous connectez peuvent avoir leurs propres règles
+de conservation et d’entraînement. Vérifiez leurs conditions et les paramètres de votre compte avant
+tout envoi.
+
+## 3. Finalités et bases légales
+
+Lorsque le RGPD de l’UE ou du Royaume-Uni s’applique, nos traitements reposent sur l’article 6,
+paragraphe 1.
+
+- **Exécution du contrat (b)** pour la connexion, les fonctionnalités demandées, la synchronisation,
+  la collaboration, la facturation, les réductions applicables et l’assistance.
+- **Consentement (a)** pour les cookies d’analyse facultatifs lorsqu’il est requis et les autres
+  traitements nécessitant votre autorisation.
+- **Intérêts légitimes (f)** pour la fiabilité et la sécurité, la prévention des abus, le diagnostic
+  des pannes et une analyse limitée du produit, si la loi le permet et si vos droits ne prévalent
+  pas.
+- **Obligations légales (c)** pour les exigences fiscales, comptables et autres obligations prévues
+  par la loi.
+
+Le stockage d’informations sur un appareil ou leur lecture peuvent nécessiter un consentement
+distinct selon la loi applicable.
 
 ## 4. Cookies et stockage local
 
-- **Cookies et stockage essentiels** : nécessaires pour maintenir les sessions de connexion, les paramètres de thème et de langue, ainsi que l'état de base de l'application.
-- **Cookies d'analyse du site web (facultatifs)** : désactivés par défaut dans l'EEE, au Royaume-Uni et en Suisse jusqu'à ce que vous les acceptiez dans la bannière de consentement aux cookies (le stockage lié à la publicité et à la personnalisation des annonces reste désactivé partout). Les visiteurs de toutes les régions peuvent modifier ou désactiver les cookies d'analyse facultatifs à tout moment via **Paramètres des cookies** dans le pied de page du site.
-- **Stockage lié à l'analyse produit** : les applications Lody ne déposent pas de cookies d'analyse produit et effacent immédiatement l'état local d'analyse lorsque vous désactivez le partage des données d'utilisation.
+- **Fonctions du site.** Les cookies et le stockage local conservent la connexion, la langue, le
+  thème, les préférences de cookies et l’état de l’application.
+- **Analyse du site.** Google Analytics peut recevoir les URL des pages, les pages d’origine et les
+  interactions comme les téléchargements. Les cookies d’analyse sont désactivés jusqu’à votre accord
+  dans l’Espace économique européen, au Royaume-Uni et en Suisse. Ils sont activés par défaut
+  ailleurs. Même en cas de refus, la balise Google peut se charger et envoyer des signaux de mesure
+  sans cookies. Le stockage publicitaire, les données utilisateur à des fins publicitaires et la
+  personnalisation des annonces restent désactivés.
+- **Analyse de l’application.** L’application web utilise le stockage local plutôt que des cookies
+  d’analyse. L’état local de l’analyse est effacé à la prise d’effet de la désactivation du partage.
+- **Parrainage.** Ouvrir un lien de parrainage peut enregistrer le code et l’heure du clic dans ce
+  navigateur avant votre choix de cookies. Le dernier code valide est utilisable pendant 30 jours à
+  compter du clic. La copie locale peut subsister après son expiration. Il peut être associé à votre
+  compte après connexion et à un espace de travail au paiement pour attribuer réductions et
+  récompenses. Refuser les cookies d’analyse n’efface pas les données de parrainage. Effacer les
+  données du site supprime la copie locale et vos préférences de cookies, sans annuler une
+  association au compte ou une écriture de facturation existante.
 
 ## 5. Services tiers et sous-traitance
 
-Nous faisons appel à des prestataires de services de confiance (sous-traitants) pour exploiter certaines parties des Services :
+Nous recourons aux prestataires suivants, dans le cadre des accords de traitement applicables.
 
-- Cloudflare Pages et Cloudflare R2 (hébergement et stockage)
-- Convex (infrastructure backend)
-- GitHub (connexion tierce et intégration de dépôts)
-- Stripe (facturation des abonnements et traitement des paiements)
-- Google Analytics (analyse facultative du site web public)
-- PostHog (analyse produit minimale et signalement d'erreurs expurgé, configurable dans Paramètres → À propos)
+- Cloudflare Pages, Cloudflare R2, Convex et les prestataires d’hébergement ou de relais assurent la
+  diffusion, le stockage, l’infrastructure, les machines cloud et les connexions.
+- Resend envoie les courriels liés aux comptes. Stripe traite les paiements et abonnements.
+- Google Analytics mesure le trafic du site. PostHog traite les données d’analyse de l’application.
+  Firebase Crashlytics reçoit les rapports d’Android Nightly décrits à la section 2.2.
+- Selon l’appareil et les réglages, OneSignal, le service de notifications push d’Apple, Firebase
+  Cloud Messaging ou les services de notification des navigateurs transmettent les notifications.
 
-Ces prestataires traitent les données conformément à leurs propres conditions, politiques de confidentialité et accords de traitement des données (DPA) applicables.
+Si vous vous connectez avec GitHub, Google, Apple ou Discord ou intégrez des services comme GitHub,
+GitLab ou un fournisseur d’IA, ces services traitent aussi des données conformément à leurs propres
+politiques et à vos autorisations.
 
 ## 6. Transferts internationaux de données
 
-Notre infrastructure cloud et nos prestataires de services (notamment PostHog, Convex, Cloudflare, Stripe et Google) peuvent traiter des données aux États-Unis ou dans d'autres juridictions où ils exercent leurs activités. Lorsque le RGPD ou d'autres lois applicables l'exigent, nous nous appuyons sur des mécanismes de transfert reconnus tels que les clauses contractuelles types (CCT), le cadre de protection des données UE-États-Unis (EU-U.S. Data Privacy Framework, DPF), les DPA des fournisseurs et des contrôles stricts de minimisation des données.
+Nous et nos prestataires pouvons traiter des informations aux États-Unis et dans d’autres pays où
+nous exerçons nos activités. Si les transferts sont soumis à des restrictions, nous nous appuyons
+sur une décision d’adéquation applicable ou sur des garanties telles que les clauses contractuelles
+types. Le cadre de protection des données UE–États-Unis ne s’applique qu’aux transferts couverts
+vers les destinataires participants. Pour connaître les garanties applicables ou en obtenir une
+copie, écrivez à [contact@lody.ai](mailto:contact@lody.ai).
 
 ## 7. Conservation des données
 
-- **Données de compte et d'espace de travail** : conservées tant que votre compte reste actif ; supprimées définitivement dans un délai de 30 jours suivant une demande de suppression confirmée.
-- **Analyse produit (PostHog)** : les événements d'utilisation minimaux sont conservés jusqu'à 12 mois (ou supprimés plus tôt en cas de demande de suppression de compte) ; les adresses IP brutes des clients sont supprimées avant le stockage.
-- **Journaux opérationnels et de sécurité** : conservés jusqu'à 90 jours, sauf si une durée de conservation plus longue est requise pour une enquête de sécurité ou une obligation légale.
-- **Données de facturation** : conservées conformément aux exigences légales fiscales et comptables applicables.
+Nous conservons les données de compte et d’espace de travail le temps nécessaire pour fournir
+les Services.
+
+Nous traitons les demandes de suppression rapidement dès leur réception et respectons les délais
+de réponse et de suppression prévus par la loi applicable. Cette mise à jour ne modifie pas les
+engagements qui s’appliquent déjà à votre demande.
+
+Sous réserve des exceptions de conservation décrites sur cette page, nous supprimons les données
+de compte et d’espace de travail concernées qui sont sous notre contrôle ou, si la loi le
+permet, nous les anonymisons de façon irréversible.
+
+La suppression de votre compte dans l’application n’efface pas automatiquement toutes les
+données traitées pour notre compte par nos prestataires. Nous informons les prestataires
+concernés lorsque la loi l’exige. Les services indépendants connectés par vous ou votre
+organisation gèrent leurs copies selon leurs propres politiques.
+
+Les contenus partagés dans des espaces ayant d’autres propriétaires, les copies de tiers et les
+fichiers hors ligne ou exportés peuvent subsister. Nous ne conservons que les traces nécessaires aux
+obligations légales, aux litiges, à la sécurité et à la prévention des fraudes. Cela comprend les
+identifiants minimaux pour empêcher le rétablissement d’un accès révoqué ou la recréation de données
+supprimées par des écritures tardives. Les sauvegardes peuvent subsister jusqu’à leur remplacement
+au cours du cycle de rotation.
+
+- Les événements PostHog sont conservés au maximum **12 mois**. Vous pouvez nous demander par
+  e-mail de supprimer les événements que nous pouvons associer à votre compte. Il peut être
+  impossible de rattacher certains événements des machines à un compte précis.
+- Les journaux d’exploitation et de sécurité sont conservés au maximum **90 jours**, sauf
+  prolongation requise pour une enquête ou une obligation légale.
+- Les données de facturation et de parrainage sont conservées le temps nécessaire pour appliquer les
+  avoirs, régler les litiges et satisfaire aux exigences fiscales et comptables. Les rapports
+  d’assistance et de plantage sont conservés le temps d’examiner et de résoudre les problèmes.
 
 ## 8. Vos choix et vos droits
 
-Vous disposez des droits suivants :
+- **Cookies du site.** Utilisez les [Préférences de cookies](#cookie-preferences) en haut de cette
+  page ou le lien du même nom au bas de la page d’accueil pour accepter ou refuser les cookies
+  d’analyse à tout moment. Nous enregistrons votre choix dans ce navigateur si le stockage est
+  autorisé. Répétez l’opération sur les autres appareils et navigateurs. Les réglages du navigateur
+  permettent de supprimer les cookies existants.
+- **Utilisation de l’application.** Modifiez **Paramètres → À propos → Partager les données
+  d'utilisation de l'application** sur ordinateur ou sur le web, ou **Paramètres → Préférences**
+  dans les applications mobiles natives. Le choix du compte s’applique aux clients synchronisés, y
+  compris la CLI. Pour désactiver uniquement la collecte de la CLI, définissez
+  `LODY_DISABLE_USAGE_SHARING=1` ou `DO_NOT_TRACK=1`.
+- **Vos données.** Selon la loi applicable, vous pouvez demander l’accès, la rectification, une
+  copie portable, l’effacement ou la limitation, vous opposer au traitement fondé sur les intérêts
+  légitimes et saisir l’autorité de protection des données compétente. Vous pouvez retirer votre
+  consentement à tout moment sans affecter la licéité du traitement antérieur.
 
-- **Contrôler le partage des données d'utilisation de manière uniforme sur votre compte** : activez ou désactivez le partage des données d'utilisation à tout moment dans Paramètres → À propos → **Partager les données d'utilisation de l'application** (s'applique aux applications de bureau, web et mobile ainsi qu'à la CLI synchronisée), ou outrepasser ce réglage pour la télémétrie de la CLI via `LODY_DISABLE_USAGE_SHARING=1` ou `DO_NOT_TRACK=1`
-- **Gérer les cookies du site web** : acceptez ou refusez les cookies d'analyse facultatifs via la bannière de consentement aux cookies ou **Paramètres des cookies** dans le pied de page du site
-- **Accéder à** une copie de vos données personnelles et les **exporter** (art. 15 et art. 20, droit à la portabilité des données)
-- **Rectifier** des données personnelles inexactes (art. 16)
-- **Effacer** votre compte et vos données personnelles (art. 17)
-- **Limiter** le traitement ou vous y **opposer** lorsqu'il repose sur des intérêts légitimes (art. 18 et art. 21)
-- **Retirer votre consentement** à tout moment pour les traitements fondés sur le consentement (art. 7(3))
-- **Introduire une réclamation** auprès de votre autorité locale de contrôle de la protection des données (art. 77)
-
-Pour effectuer une demande relative à la confidentialité, utilisez la [page de suppression de compte et de données](/fr/account-deletion) ou écrivez à contact@lody.ai.
+Consultez la page [Suppression du compte et des données](/fr/account-deletion) ou écrivez à
+[contact@lody.ai](mailto:contact@lody.ai) pour exercer vos droits. Nous pouvons avoir besoin de
+vérifier votre identité.
 
 ## 9. Sécurité
 
@@ -102,8 +235,9 @@ Les Services ne s'adressent pas aux enfants de moins de 16 ans (ou à l'âge min
 
 ## 11. Modifications de la présente Politique de confidentialité
 
-Nous pouvons mettre à jour la présente Politique de confidentialité de temps à autre.
-Lorsque nous apportons des modifications importantes, nous mettons à jour la date de « Dernière mise à jour » et pouvons fournir une notification supplémentaire.
+Nous pouvons modifier cette politique. En cas de modification importante, nous mettrons à jour la
+date ci-dessus et vous informerons ou solliciterons votre consentement conformément aux exigences
+légales.
 
 ## 12. Contact
 

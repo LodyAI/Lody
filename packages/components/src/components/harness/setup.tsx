@@ -36,9 +36,20 @@ import { useSorbetState, useSorbetTarget } from './sorbet';
 import { deviceSetupStep, harness, storeMirrored, useHarness } from './store';
 import { setupStyles as s } from './setup.styles';
 
-const isAppleShortcutPlatform = (): boolean =>
+const isTouchPrimaryDevice = (): boolean => {
+  if (typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+    return true;
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(pointer: coarse)').matches;
+  }
+  return false;
+};
+
+const isAppleDesktopPlatform = (): boolean =>
   typeof navigator !== 'undefined' &&
-  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  !isTouchPrimaryDevice() &&
+  /Mac/i.test(navigator.platform || navigator.userAgent);
 
 const STEP_IDS = ['providers', 'models', 'plugins', 'permissions', 'review'] as const;
 type StepId = (typeof STEP_IDS)[number];
@@ -239,7 +250,13 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
                     <Review
                       onEdit={go}
                       onChecked={() => setReviewRevealed(true)}
-                      deviceName={device?.name}
+                      deviceName={
+                        device
+                          ? !device.name.trim() || device.unnamed
+                            ? t('harness.devices.unnamed', 'Unnamed device')
+                            : device.name
+                          : undefined
+                      }
                     />
                   ) : null}
                 </motion.div>
@@ -285,10 +302,10 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
               {current.id === 'review'
                 ? t('lodyAgentSetting.openChat', 'Open chat')
                 : t('harness.setup.continue', 'Continue')}
-              {current.id === 'review' ? (
+              {current.id === 'review' || isTouchPrimaryDevice() ? (
                 <ArrowRight size={14} />
               ) : (
-                <Kbd>{isAppleShortcutPlatform() ? '⌘↵' : 'Ctrl+↵'}</Kbd>
+                <Kbd>{isAppleDesktopPlatform() ? '⌘↵' : 'Ctrl+↵'}</Kbd>
               )}
             </Button>
           </footer>
@@ -472,8 +489,10 @@ function Review({
       sorbet.customs.map((custom) => custom.id)
     )
       .filter((p) => sorbet.credentials[p.id])
-      .map((p) => p.name),
-    ...sorbet.customs.filter((c) => sorbet.credentials[c.id]).map((c) => c.name),
+      .map((p) => p.name.trim() || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider')),
+    ...sorbet.customs
+      .filter((c) => sorbet.credentials[c.id])
+      .map((c) => c.name.trim() || t('lodyAgentConnections.unnamedEndpoint', 'Unnamed endpoint')),
   ];
   const providersValue = providers.length
     ? providers.join(', ')
@@ -487,7 +506,9 @@ function Review({
     (option) => option.value === defaults.values.effort
   )?.name;
   const attached = servers.filter((server) => mcpDefaults.isDefaultEnabled(server.id)).length;
-  const failed = checks.filter((check) => !check.ok && !check.unknown).length;
+  const failed = checks.filter(
+    (check) => check.required !== false && !check.ok && !check.unknown
+  ).length;
   const unknown = checks.filter((check) => check.unknown === true).length;
   const done = at >= checks.length;
   const targetDevice = deviceName ?? t('harness.review.yourDevice', 'your device');
@@ -542,7 +563,9 @@ function Review({
             {...stylex.props(panel.summaryRow, index > 0 && panel.summaryRowRuled)}
           >
             <dt {...stylex.props(panel.summaryTerm)}>{row.label}</dt>
-            <dd {...stylex.props(panel.summaryValue)}>{row.value}</dd>
+            <dd {...stylex.props(panel.summaryValue)}>
+              <bdi dir="auto">{row.value}</bdi>
+            </dd>
             <button type="button" {...stylex.props(parts.link)} onClick={() => onEdit(row.step)}>
               {t('common.edit', 'Edit')}
             </button>
@@ -588,7 +611,8 @@ function Review({
           {checks.map((check, index) => {
             const shown = index < at;
             const ok = shown && check.ok;
-            const isUnknown = shown && !check.ok && check.unknown === true;
+            const isUnknown =
+              shown && !check.ok && (check.unknown === true || check.required === false);
             return (
               <li key={check.id} {...stylex.props(panel.checkRow, ok && panel.checkRowDone)}>
                 <span {...stylex.props(panel.checkIcon, ok && panel.checkIconDone)}>

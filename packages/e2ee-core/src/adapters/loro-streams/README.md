@@ -2,7 +2,7 @@
 
 `@lody/e2ee-core/adapters/loro-streams` implements the two backend ledger
 ports over one control stream of u32be-framed signed records. Both take the
-released streams-client 0.9 shape structurally: the caller owns the SDK
+released `@loro-dev/streams-client` shape structurally: the caller owns the SDK
 package and client, URL, credentials and timeouts. Nothing here starts a
 Runtime, timer or background fiber.
 
@@ -10,6 +10,10 @@ Runtime, timer or background fiber.
 | ------------------------------------------------------------ | ------------------ | ----------------------- |
 | `streamsLedgerLog(options)` / `makeStreamsLedgerLog`         | `LedgerLog`        | `ledger-log.ts`         |
 | `streamsLedgerFeedSource(stream)` / `makeLedgerStreamReader` | `LedgerFeedSource` | `ledger-feed-source.ts` |
+
+The entry also exports the document bindings `streamsDocumentBinding` /
+`makeStreamsUpdateBinding` (`document-binding.ts`), which protect document updates and
+snapshots, and `makeRealtimeContentBinding` (`realtime-binding.ts`).
 
 ## LedgerLog: full audit and CAS
 
@@ -20,7 +24,7 @@ validates the endpoint, which the caller selects independently through
 last hashes and up-to-date flags never select checkpoint trust. A budget
 failure, corrupted history, incomplete or cyclic positions, or closure never
 replace that mapping. Empty pages cannot jump position. Budgets allow up to
-one million records / 64 MiB; SDK 0.9 buffers responses upstream, so these
+one million records / 64 MiB; the SDK buffers response bodies, so these
 bounds do not cap SDK allocations.
 
 The concrete `read` also returns the genuine `view` from the same audit. The
@@ -28,16 +32,18 @@ generic `LedgerLog` port exposes only records and checkpoint, and
 `LedgerSubmission` verifies them independently.
 
 `appendCas` requires a matching verified mapping, an ordinary signed record
-that extends that history, and original u32be framing. There is no retry
-producer, unconditional append fallback or offset ordering. A mismatch,
-unsupported response or uncertain acknowledgement is a `LedgerLogError`. Even a
+that extends that history, and original u32be framing. A record that admits a device
+also carries its possession evidence as a second frame; the adapter checks it first.
+There is no retry producer, unconditional append fallback or offset ordering. A mismatch,
+unsupported response or uncertain acknowledgement is a `LedgerLogError`; an explicit
+quota refusal has reason `self-service-rate-limited` with `retryAt`. Even a
 successful append leaves the mapping unchanged: `LedgerSubmission` reads back
 and decides Committed or Conflict.
 
 ## Cancellation
 
-The reader cancels AbortSignal-enabled reads and awaits their settlement. SDK
-0.9 `appendCas` has no per-call AbortSignal, so the adapter keeps and awaits the
+The reader cancels AbortSignal-enabled reads and awaits their settlement. The
+SDK's `appendCas` ignores a per-call AbortSignal, so the adapter keeps and awaits the
 exact request on interruption or Scope close and rejects late completion.
 Bound the SDK's timeouts. Close this Scope before destroying the borrowed SDK.
 

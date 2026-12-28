@@ -116,6 +116,7 @@ export type RunConfigFace = {
   modelId: string | null;
   modelLabel: string | null;
   reasoningLabel: string | null;
+  speedTierLabel: string | null;
   planOn: boolean;
   fastOn: boolean;
 };
@@ -173,6 +174,11 @@ export function describeRunConfigSelection({
         configOptionValues?.[speedTierSelector.configId]
       ) as string) ?? null)
     : null;
+  const speedTierLabel =
+    speedTierSelector && speedTierValue && speedTierValue !== 'off'
+      ? (speedTierSelector.options.find((option) => option.value === speedTierValue)?.label ??
+        speedTierValue)
+      : null;
   return {
     modelId: modelOptions.length > 0 ? selectedModelId : null,
     modelLabel:
@@ -181,6 +187,7 @@ export function describeRunConfigSelection({
     reasoningLabel:
       thinkingSelector?.options.find((option) => option.value === thinkingValue)?.label ??
       thinkingValue,
+    speedTierLabel,
     planOn: planSelector
       ? resolvePlanModeSelectorEnabled(planSelector, configOptionValues?.[planSelector.configId])
       : false,

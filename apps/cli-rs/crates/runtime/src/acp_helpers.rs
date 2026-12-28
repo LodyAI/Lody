@@ -9,48 +9,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const CLAUDE_EXPLICIT_INTENT_TRIGGERS: [&str; 10] = [
-    "CLAUDE_CONFIG_DIR",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_BEDROCK_BASE_URL",
-    "ANTHROPIC_VERTEX_BASE_URL",
-    "ANTHROPIC_FOUNDRY_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-];
-
-const CLAUDE_AUTH_ROUTING_KEYS: [&str; 26] = [
-    "CLAUDE_CONFIG_DIR",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_BEDROCK_BASE_URL",
-    "ANTHROPIC_VERTEX_BASE_URL",
-    "ANTHROPIC_FOUNDRY_BASE_URL",
-    "ANTHROPIC_FOUNDRY_RESOURCE",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
-    "CLAUDE_CODE_SKIP_VERTEX_AUTH",
-    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "ANTHROPIC_VERTEX_PROJECT_ID",
-    "CLOUD_ML_REGION",
-    "ANTHROPIC_MODEL",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_SMALL_FAST_MODEL",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-    "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
-];
-
 /// Merges host spawn environment (`ELECTRON_RUN_AS_NODE` and test-injected host env) underneath
 /// `resolve_acp_launch_spec` output without re-introducing scrubbed inherited Claude auth/routing
 /// environment variables when the agent config specifies explicit Claude auth/endpoint overrides.
@@ -59,20 +17,16 @@ pub(crate) fn merge_agent_spawn_env(
     mut host_env: BTreeMap<String, String>,
     resolved_env: BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let is_claude = (cfg.cli_type == "builtin" && cfg.agent_type == "claude")
-        || (cfg.cli_type == "registry" && cfg.agent_type == "claude-p");
-    if is_claude
-        && CLAUDE_EXPLICIT_INTENT_TRIGGERS
-            .iter()
-            .any(|k| cfg.env.contains_key(*k))
-    {
-        for key in CLAUDE_AUTH_ROUTING_KEYS {
-            if !cfg.env.contains_key(key) {
-                host_env.remove(key);
-            }
-        }
+    if lody_agent::launch::env_pipeline::should_scrub_claude_auth_env(
+        &cfg.cli_type,
+        &cfg.agent_type,
+    ) {
+        lody_agent::launch::env_pipeline::scrub_inherited_claude_auth_env(&mut host_env, &cfg.env);
     }
     host_env.extend(resolved_env);
+    if let Some(home) = lody_env::home_dir() {
+        crate::memory_providers::everme_node::append_everme_node_to_path(&mut host_env, &home);
+    }
     host_env
 }
 
@@ -262,6 +216,8 @@ fn normalize_cli_and_agent_type(
 }
 
 pub(crate) fn parse_agent_config_record(config_id: &str, raw: &Value) -> AgentConfigRecord {
+    let raw = lody_ports::strip_managed_profile_legacy_guards(raw);
+    let raw = &raw;
     let (cli_type, agent_type) = normalize_cli_and_agent_type(
         raw.get("cliType").and_then(Value::as_str),
         raw.get("agentType").and_then(Value::as_str),
@@ -396,23 +352,34 @@ pub(crate) fn build_acp_capability_cache_entry(
     if !outcome.goal_actions.is_empty() {
         entry.insert("goalActions".to_string(), json!(outcome.goal_actions));
     }
+    if outcome.rate_limits_query {
+        entry.insert(
+            "rateLimits".to_string(),
+            json!({ "version": 1, "query": true }),
+        );
+    }
     entry.insert("fetchedAt".to_string(), json!(fetched_at_ms));
     Value::Object(entry)
 }
 
-pub(crate) fn has_empty_model_select_option_json(config_options: Option<&Value>) -> bool {
-    config_options
-        .and_then(Value::as_array)
-        .is_some_and(|opts| {
-            opts.iter().any(|opt| {
-                opt.get("category").and_then(Value::as_str) == Some("model")
-                    && opt.get("type").and_then(Value::as_str) == Some("select")
-                    && opt
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty)
-            })
-        })
+/// Reads a machine's persisted `acpCapability` row from Machine Flock, returning `None`
+/// if `config_id` is empty, the row is missing, or the read fails.
+pub(crate) fn read_cached_acp_capability(
+    data_plane: &dyn DataPlaneSyncPort,
+    machine_id: &str,
+    workspace_id: &WorkspaceId,
+    config_id: &str,
+) -> Option<Value> {
+    if config_id.trim().is_empty() {
+        return None;
+    }
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{machine_id}", workspace_id.0),
+    };
+    data_plane
+        .flock_get_value(workspace_id, &mf_room, &["acpCapability", config_id])
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]
@@ -442,7 +409,9 @@ pub(crate) fn acp_capability_cache_entry_needs_refresh_for_source(
     if !obj.get("acknowledgedSteer").is_some_and(Value::is_boolean) {
         return true;
     }
-    if has_empty_model_select_option_json(obj.get("configOptions")) {
+    if let Some(prev) = existing
+        && lody_ports::AcpCatalogSummary::from_json(prev).has_empty_model_select()
+    {
         return true;
     }
     if let Some(expected) = expected_source_version
@@ -491,13 +460,7 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         return false;
     }
     let mid = &deps.machine_id.0;
-    let mf_room = DataPlaneRoom::FlockDoc {
-        flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
-    };
-    let existing = data_plane
-        .flock_get_value(workspace_id, &mf_room, &["acpCapability", &cfg.id])
-        .ok()
-        .flatten();
+    let existing = read_cached_acp_capability(data_plane, mid, workspace_id, &cfg.id);
     if !acp_capability_cache_entry_needs_refresh_for_source(
         existing.as_ref(),
         cfg,
@@ -508,6 +471,12 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
 
     let outcome = observed.into_refresh_outcome(cfg);
     let mut entry = build_acp_capability_cache_entry(&outcome, deps.clock.now_epoch_ms().as_u64());
+    if let Some(prev) = existing.as_ref()
+        && prev.get("sourceVersion") == entry.get("sourceVersion")
+        && lody_ports::is_degraded_acp_capability_regression(&entry, prev)
+    {
+        return false;
+    }
     if let (Some(entry_obj), Some(existing_obj)) = (
         entry.as_object_mut(),
         existing.as_ref().and_then(Value::as_object),
@@ -574,22 +543,129 @@ pub(crate) fn run_authenticate_acp(
             "agent session principal cannot authenticate host ACP providers",
         ));
     }
-    let cfg = match &request.action {
+    let (cfg, profile, setup_attempt) = match &request.action {
         lody_ports::AcpAuthenticateAction::Start { config_id, .. } => {
-            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?)
+            let (cfg, profile) = runtime.resolve_agent_config_with_profile(
+                &request.workspace_id,
+                config_id,
+                true,
+            )?;
+            let setup_attempt = crate::machine_agent_config::pending_provider_setup_attempt(
+                runtime,
+                &request.workspace_id,
+                config_id,
+            );
+            (Some(cfg), profile, setup_attempt)
         }
         lody_ports::AcpAuthenticateAction::Cancel { .. }
         | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
-        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => None,
+        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None, None),
     };
-    let mut outcome =
-        runtime
-            .deps
-            .artifacts
-            .authenticate_acp(cfg.as_ref(), request, on_progress)?;
+    let mut outcome = match &request.action {
+        lody_ports::AcpAuthenticateAction::Cancel {
+            authentication_request_id,
+        } if crate::managed_profile::try_complete_codex_api_key_auth(
+            authentication_request_id,
+            None,
+        ) =>
+        {
+            lody_ports::AcpAuthenticateOutcome {
+                request_id: request.request_id.clone(),
+                agent_type: "codex".to_string(),
+                success: true,
+                disposition: "cancelled".to_string(),
+                capabilities_refreshed: None,
+                auth_required: None,
+                auth_methods: None,
+                error: None,
+            }
+        }
+        lody_ports::AcpAuthenticateAction::SubmitInput {
+            authentication_request_id,
+            authentication_input,
+            ..
+        } if crate::managed_profile::try_complete_codex_api_key_auth(
+            authentication_request_id,
+            Some(authentication_input.clone()),
+        ) =>
+        {
+            lody_ports::AcpAuthenticateOutcome {
+                request_id: request.request_id.clone(),
+                agent_type: "codex".to_string(),
+                success: true,
+                disposition: "accepted".to_string(),
+                capabilities_refreshed: None,
+                auth_required: None,
+                auth_methods: None,
+                error: None,
+            }
+        }
+        lody_ports::AcpAuthenticateAction::Start { .. }
+            if matches!(
+                profile,
+                Some(crate::managed_profile::ResolvedManagedProfile::Codex(ref c))
+                    if !c.profile.is_chatgpt()
+            ) =>
+        {
+            let Some(ref c_cfg) = cfg else {
+                return Err(lody_ports::PortError::new(
+                    lody_ports::PortErrorKind::InvalidInput,
+                    "Missing provider configuration",
+                ));
+            };
+            let Some(crate::managed_profile::ResolvedManagedProfile::Codex(ref codex)) = profile
+            else {
+                unreachable!()
+            };
+            runtime.authenticate_codex_api_key_interactive(
+                c_cfg,
+                codex,
+                &request.request_id,
+                on_progress,
+            )?
+        }
+        _ => {
+            let auth_lease = if let Some(ref resolved) = profile
+                && resolved.uses_lease()
+            {
+                Some(
+                    crate::managed_profile::process_lease::register_profile_process(
+                        resolved.profile_dir(),
+                        true,
+                        false,
+                        resolved.error_subject(),
+                    )?,
+                )
+            } else {
+                None
+            };
+            let res =
+                runtime
+                    .deps
+                    .artifacts
+                    .authenticate_acp(cfg.as_ref(), request, on_progress)?;
+            if let Some(mut lease) = auth_lease {
+                lease.abandon_before_spawn();
+            }
+            res
+        }
+    };
     if outcome.disposition == "authenticated"
-        && let lody_ports::AcpAuthenticateAction::Start { config_id, .. } = &request.action
+        && let lody_ports::AcpAuthenticateAction::Start {
+            config_id,
+            method_id,
+        } = &request.action
     {
+        if let Some(ref resolved) = profile {
+            runtime.mark_agent_profile_ready(resolved)?;
+        }
+        if outcome.agent_type == "sorbet" {
+            crate::sorbet_rpc::after_sorbet_sign_in(
+                runtime,
+                &request.workspace_id,
+                method_id.as_deref(),
+            );
+        }
         let refresh_req = lody_ports::AcpCapabilityRefreshRequest {
             workspace_id: request.workspace_id.clone(),
             config_id: config_id.clone(),
@@ -599,11 +675,12 @@ pub(crate) fn run_authenticate_acp(
         let noop = |_prog: lody_ports::AcpBinaryProgress| {};
         match runtime.run_acp_capability_refresh(&refresh_req, &noop) {
             Ok(probe) => {
-                let empty_models = probe.config_options.iter().any(|o| {
-                    o.category.as_deref() == Some("model")
-                        && o.option_type == "select"
-                        && o.options.is_empty()
-                });
+                let empty_models = lody_ports::AcpCatalogSummary::from_parts(
+                    !probe.modes.is_empty(),
+                    !probe.models.is_empty(),
+                    &probe.config_options,
+                )
+                .has_empty_model_select();
                 let refreshed = probe.success && !probe.auth_required && !empty_models;
                 outcome.auth_required = Some(probe.auth_required);
                 if !probe.auth_methods.is_empty() {
@@ -630,8 +707,47 @@ pub(crate) fn run_authenticate_acp(
                 outcome.error = Some(err.message().to_string());
             }
         }
+        if let Some(attempt) = setup_attempt {
+            let status = if outcome.capabilities_refreshed == Some(true) {
+                "verified"
+            } else if outcome.auth_required == Some(true) {
+                "awaiting-auth"
+            } else {
+                "failed"
+            };
+            crate::machine_agent_config::settle_provider_setup_after_auth(
+                runtime,
+                &request.workspace_id,
+                config_id,
+                attempt,
+                status,
+            );
+        }
     }
     Ok(outcome)
+}
+
+pub(crate) fn is_fast_mode_config_id(config_id: &str) -> bool {
+    matches!(
+        config_id.trim().to_ascii_lowercase().as_str(),
+        "fast-mode" | "fast" | "fast_mode"
+    )
+}
+
+pub(crate) fn fast_mode_tier_state(value: &Value) -> Option<&'static str> {
+    if let Some(b) = value.as_bool() {
+        return Some(if b { "fast" } else { "off" });
+    }
+    match value
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("fast" | "on" | "priority") => Some("fast"),
+        Some("ultrafast") => Some("ultrafast"),
+        Some("off" | "normal" | "standard" | "default") => Some("off"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -728,6 +844,7 @@ mod tests {
             session_title: false,
             acknowledged_steer: false,
             goal_actions: Vec::new(),
+            rate_limits_query: false,
             error: None,
         };
         let unsupported = build_acp_capability_cache_entry(&outcome, 1_000);

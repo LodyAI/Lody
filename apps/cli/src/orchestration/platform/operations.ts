@@ -23,6 +23,9 @@ export const operationRepositoryLayer = (store: LodyOperationStore) => {
     claimItemMaterialization: (s, id, n, t) =>
       io(() => store.claimItemMaterialization(s, id, n, t)),
     markItemInputDurable: (s, id, n, t) => io(() => store.markItemInputDurable(s, id, n, t)),
+    readBotChildWatermarks: (s) => io(() => store.readBotChildWatermarks(s)),
+    inspectBotTarget: (c, t, u) => io(() => store.inspectBotTarget(c, t, u)),
+    recordBotDirectChildCompletion: (args) => io(() => store.recordBotDirectChildCompletion(args)),
   });
 };
 

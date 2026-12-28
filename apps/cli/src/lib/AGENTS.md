@@ -5,7 +5,7 @@
 [code-collab](code-collab/AGENTS.md), [file-preview](file-preview/AGENTS.md),
 [loro](loro/AGENTS.md), [pr-poller](pr-poller/AGENTS.md), [today](today/AGENTS.md).
 
-**Before dispatch/sync read context/message-flow.md; before catalog/Fleet changes read [E2EE rules](e2ee/AGENTS.md).** WS/DO is deprecated; do not extend it.
+**Before dispatch/sync read the [session dispatch overview](../session/README.md); before catalog/Fleet changes read [E2EE rules](e2ee/AGENTS.md).** WS/DO is deprecated; do not extend it.
 
 Credential JSON publication creates an exclusive 0600 temporary file and atomically
 replaces its destination on every platform; never write one in place. New state roots
@@ -127,8 +127,7 @@ never pushed to renderers as local room health.
 - [acp/AGENTS.md](acp/AGENTS.md) specifies ACP buffering/flush in `message-handler.ts`,
   turn-evidence persistence, shutdown ordering, the non-expiring late-ACP target in
   `session-transient-store.ts`, and the `awaitTurnHistoryGate` requirement for
-  turn-scoped history LIST writes. Read it before changing any of them. The
-  `replay-prompt-builder` resume fallback is in `context/hotspots.md`.
+  turn-scoped history LIST writes. Read it before changing any of them.
 - External host delivery obeys [Ryugi delivery](../../../../specs/ryugi-feedback-delivery.md): read-only host merge, conflict yield, and unchanged text.
 
 ## Projects, providers, tasks

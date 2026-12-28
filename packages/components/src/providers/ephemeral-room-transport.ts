@@ -8,6 +8,7 @@ import {
 import type { EphemeralStore } from 'loro-crdt';
 import {
   LORO_STREAMS_BUCKET_ID,
+  LORO_STREAMS_PRESENCE_SHARD_IDS,
   createLoroStreamUrl,
   loroStreamsWebSocketOptions,
   type LoroStreamsWebSocketOptions,
@@ -67,20 +68,35 @@ export const EPHEMERAL_STATUS_TO_SYNC_STATE: Record<string, RoomSyncState> = {
 const EPHEMERAL_JOIN_WATCHDOG_BASE_MS = 20_000;
 const EPHEMERAL_JOIN_WATCHDOG_MAX_MS = 120_000;
 
-export type EphemeralRoomStartArgs = {
-  /** Workspace-authorized bucket; ordinary callers retain the default. */
-  bucketId?: string;
-  baseUrl: string;
-  webSocketEnabled?: boolean;
-  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
-  auth: EphemeralRoomAuthCallback;
-  /** Hosted shard topology (bare host suffix) injected at runtime; absent for unsharded gateways. */
-  shardHostSuffix?: string;
-};
+const noopEphemeralAuth: EphemeralRoomAuthCallback = async () => undefined;
+
+export type EphemeralRoomTransportMode = 'streams' | 'app-server';
+
+export type EphemeralRoomStartArgs =
+  | {
+      mode: 'app-server';
+    }
+  | {
+      mode?: 'streams';
+      /** Workspace-authorized bucket; ordinary callers retain the default. */
+      bucketId?: string;
+      baseUrl: string;
+      webSocketEnabled?: boolean;
+      webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
+      auth: EphemeralRoomAuthCallback;
+      /** Hosted shard topology (bare host suffix) injected at runtime; absent for unsharded gateways. */
+      shardHostSuffix?: string;
+    };
 
 export type EphemeralRoomBaseOptions = {
   workspaceId: WorkspaceId;
   authPoolKey?: string;
+  /**
+   * Transport backend for this room. Defaults to `'streams'` (direct Loro Streams).
+   * `'app-server'` delegates URLs, sharding, auth, and reconnect to `lody-app-server`,
+   * skipping random shard selection and the join watchdog timer.
+   */
+  mode?: EphemeralRoomTransportMode;
   /**
    * Presence subdomain shard for this tab. Defaults to a random shard so multiple
    * tabs spread across hosts and don't exhaust the browser's per-host connection
@@ -117,12 +133,16 @@ export abstract class EphemeralRoomTransport<
   protected presenceShardId: LoroStreamsPresenceShardId;
   private syncState: RoomSyncState = 'idle';
   private readonly syncStateListeners = new Set<(state: RoomSyncState) => void>();
+  private isAppServerMode: boolean;
   private joinWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private joinWatchdogAttempt = 0;
   private lastStartArgs: EphemeralRoomStartArgs | null = null;
 
   constructor(protected readonly options: TOptions) {
-    this.presenceShardId = options.presenceShardId ?? pickLoroStreamsPresenceShardId();
+    this.isAppServerMode = options.mode === 'app-server';
+    this.presenceShardId = this.isAppServerMode
+      ? (options.presenceShardId ?? LORO_STREAMS_PRESENCE_SHARD_IDS[0])
+      : (options.presenceShardId ?? pickLoroStreamsPresenceShardId());
   }
 
   getSyncState(): RoomSyncState {
@@ -147,28 +167,40 @@ export abstract class EphemeralRoomTransport<
     void this.teardownResources(`failed to close previous ${this.roomLabel}`);
     this.lastStartArgs = args;
     const generation = (this.generation += 1);
-    const durableStreamUrl = createLoroStreamUrl({
-      bucketId: args.bucketId ?? LORO_STREAMS_BUCKET_ID,
-      streamId: getLoroMetaStreamId(this.options.workspaceId),
-      baseUrl: getLoroStreamsPresenceBaseUrl(
-        args.baseUrl,
-        this.presenceShardId,
-        args.shardHostSuffix
-      ),
-    });
     const store = this.createStore();
-    const streamUrl = this.tagStreamUrl(durableStreamUrl);
-    const transport = this.createTransport({
-      streamUrl,
-      auth: args.auth,
-      store,
-      ...loroStreamsWebSocketOptions(
-        args.webSocketEnabled === true,
-        args.baseUrl,
-        this.options.authPoolKey ?? this.options.workspaceId,
-        args.webSocketAuth
-      ),
-    });
+    let streamUrl: string | null = null;
+    let transport: EphemeralRoomTransportLike;
+    if (args.mode === 'app-server') {
+      this.isAppServerMode = true;
+      transport = this.createTransport({
+        streamUrl: '',
+        auth: noopEphemeralAuth,
+        store,
+      });
+    } else {
+      this.isAppServerMode = false;
+      const durableStreamUrl = createLoroStreamUrl({
+        bucketId: args.bucketId ?? LORO_STREAMS_BUCKET_ID,
+        streamId: getLoroMetaStreamId(this.options.workspaceId),
+        baseUrl: getLoroStreamsPresenceBaseUrl(
+          args.baseUrl,
+          this.presenceShardId,
+          args.shardHostSuffix
+        ),
+      });
+      streamUrl = this.tagStreamUrl(durableStreamUrl);
+      transport = this.createTransport({
+        streamUrl,
+        auth: args.auth,
+        store,
+        ...loroStreamsWebSocketOptions(
+          args.webSocketEnabled === true,
+          args.baseUrl,
+          this.options.authPoolKey ?? this.options.workspaceId,
+          args.webSocketAuth
+        ),
+      });
+    }
     this.store = store;
     this.transport = transport;
     this.streamUrl = streamUrl;
@@ -178,7 +210,9 @@ export abstract class EphemeralRoomTransport<
 
     void Promise.resolve()
       .then(async () => {
-        await args.auth({ reason: 'request' });
+        if (args.mode !== 'app-server') {
+          await args.auth({ reason: 'request' });
+        }
         if (generation !== this.generation) return undefined;
         return transport.join({
           onStatusChange: (status) => {
@@ -237,7 +271,9 @@ export abstract class EphemeralRoomTransport<
   }
 
   private scheduleJoinWatchdog(): void {
-    if (this.joinWatchdogTimer !== null || this.lastStartArgs === null) return;
+    if (this.isAppServerMode || this.joinWatchdogTimer !== null || this.lastStartArgs === null) {
+      return;
+    }
     const generation = this.generation;
     const delayMs = Math.min(
       EPHEMERAL_JOIN_WATCHDOG_BASE_MS * 2 ** Math.min(this.joinWatchdogAttempt, 3),

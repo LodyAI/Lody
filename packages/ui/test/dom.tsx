@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { ReactNode } from 'react';
@@ -185,4 +186,17 @@ export function one(selector: string): HTMLElement {
 
 export function classesOf(element: Element): string[] {
   return [...element.classList];
+}
+
+/**
+ * The classes StyleX compiled a style into, which is what lands on the node.
+ *
+ * `stylex.props` types its arguments against compiled style objects and a
+ * variadic forward widens to `never`; centralizing it here avoids repeating
+ * the cast across suites.
+ */
+export function classesFor(...styles: readonly unknown[]): string[] {
+  // StyleX variadic forwarding widens to `never`; runtime `stylex.props` accepts compiled style objects.
+  const props = stylex.props as (...args: readonly unknown[]) => { className?: string };
+  return (props(...styles).className ?? '').split(' ').filter(Boolean);
 }

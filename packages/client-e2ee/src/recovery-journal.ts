@@ -106,7 +106,8 @@ export const clientRecoveryJournal = (
               }
             };
             try {
-              if (mode !== 'readonly' && tx.durability !== 'strict') throw fail();
+              if (mode !== 'readonly' && tx.durability !== undefined && tx.durability !== 'strict')
+                throw fail();
               work(
                 tx.objectStore('journal'),
                 (value) => {

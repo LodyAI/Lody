@@ -154,6 +154,7 @@ export type LandingAttribution = {
   entry_locale: SiteLocale;
   traffic_channel: TrafficChannel;
   referrer_host: string;
+  ai_engine?: string;
   utm_source?: string;
   utm_medium?: string;
   utm_campaign?: string;
@@ -175,19 +176,120 @@ const SEARCH_ENGINE_HOST_PATTERNS: readonly RegExp[] = [
   /(?:^|\.)seznam\.cz$/iu,
 ];
 
-const AI_ENGINE_HOST_PATTERNS: readonly RegExp[] = [
-  /(?:^|\.)chatgpt\.com$/iu,
-  /^chat\.openai\.com$/iu,
-  /(?:^|\.)perplexity\.ai$/iu,
-  /(?:^|\.)claude\.ai$/iu,
-  /^gemini\.google\.com$/iu,
-  /^copilot\.microsoft\.com$/iu,
-  /(?:^|\.)you\.com$/iu,
-  /(?:^|\.)phind\.com$/iu,
-  /^kimi\.moonshot\.cn$/iu,
-  /^chat\.deepseek\.com$/iu,
-  /(?:^|\.)doubao\.com$/iu,
+const AI_ENGINE_RULES: readonly {
+  engine: string;
+  hostPatterns: readonly RegExp[];
+  utmPattern: RegExp;
+}[] = [
+  {
+    engine: 'chatgpt',
+    hostPatterns: [/(?:^|\.)chatgpt\.com$/iu, /^chat\.openai\.com$/iu],
+    utmPattern: /^(?:chatgpt(?:\.com)?|chat\.openai\.com|openai)$/iu,
+  },
+  {
+    engine: 'perplexity',
+    hostPatterns: [/(?:^|\.)perplexity\.ai$/iu],
+    utmPattern: /^perplexity(?:\.ai)?$/iu,
+  },
+  {
+    engine: 'claude',
+    hostPatterns: [/(?:^|\.)claude\.ai$/iu],
+    utmPattern: /^claude(?:\.ai)?$/iu,
+  },
+  {
+    engine: 'gemini',
+    hostPatterns: [
+      /^gemini\.google\.com$/iu,
+      /^aistudio\.google\.com$/iu,
+      /^notebooklm\.google\.com$/iu,
+    ],
+    utmPattern: /^(?:gemini(?:\.google\.com)?|notebooklm(?:\.google\.com)?)$/iu,
+  },
+  {
+    engine: 'copilot',
+    hostPatterns: [/^copilot\.microsoft\.com$/iu],
+    utmPattern: /^copilot(?:\.microsoft\.com)?$/iu,
+  },
+  {
+    engine: 'grok',
+    hostPatterns: [/(?:^|\.)grok\.com$/iu, /(?:^|\.)x\.ai$/iu],
+    utmPattern: /^(?:grok(?:\.com)?|x\.ai)$/iu,
+  },
+  {
+    engine: 'deepseek',
+    hostPatterns: [/(?:^|\.)deepseek\.com$/iu],
+    utmPattern: /^(?:chat\.)?deepseek(?:\.com)?$/iu,
+  },
+  {
+    engine: 'kimi',
+    hostPatterns: [/^kimi\.moonshot\.cn$/iu, /(?:^|\.)kimi\.com$/iu],
+    utmPattern: /^(?:kimi(?:\.moonshot\.cn|\.com)?)$/iu,
+  },
+  {
+    engine: 'qwen',
+    hostPatterns: [/(?:^|\.)qwen\.ai$/iu],
+    utmPattern: /^(?:chat\.)?qwen(?:\.ai)?$/iu,
+  },
+  {
+    engine: 'mistral',
+    hostPatterns: [/^chat\.mistral\.ai$/iu],
+    utmPattern: /^(?:chat\.)?mistral(?:\.ai)?$/iu,
+  },
+  {
+    engine: 'meta_ai',
+    hostPatterns: [/(?:^|\.)meta\.ai$/iu],
+    utmPattern: /^meta\.ai$/iu,
+  },
+  {
+    engine: 'poe',
+    hostPatterns: [/(?:^|\.)poe\.com$/iu],
+    utmPattern: /^poe(?:\.com)?$/iu,
+  },
+  {
+    engine: 'you',
+    hostPatterns: [/(?:^|\.)you\.com$/iu],
+    utmPattern: /^you\.com$/iu,
+  },
+  {
+    engine: 'phind',
+    hostPatterns: [/(?:^|\.)phind\.com$/iu],
+    utmPattern: /^phind(?:\.com)?$/iu,
+  },
+  {
+    engine: 'doubao',
+    hostPatterns: [/(?:^|\.)doubao\.com$/iu],
+    utmPattern: /^doubao(?:\.com)?$/iu,
+  },
+  {
+    engine: 'yuanbao',
+    hostPatterns: [/^yuanbao\.tencent\.com$/iu],
+    utmPattern: /^yuanbao(?:\.tencent\.com)?$/iu,
+  },
+  {
+    engine: 'kagi',
+    hostPatterns: [/(?:^|\.)kagi\.com$/iu],
+    utmPattern: /^kagi(?:\.com)?$/iu,
+  },
+  {
+    engine: 'manus',
+    hostPatterns: [/(?:^|\.)manus\.im$/iu],
+    utmPattern: /^manus(?:\.im)?$/iu,
+  },
 ];
+
+function detectAiEngine(referrerHost: string, utmSource?: string): string | undefined {
+  if (referrerHost !== '(none)') {
+    const byHost = AI_ENGINE_RULES.find((rule) =>
+      rule.hostPatterns.some((pattern) => pattern.test(referrerHost))
+    );
+    if (byHost) return byHost.engine;
+  }
+  if (utmSource) {
+    const byUtm = AI_ENGINE_RULES.find((rule) => rule.utmPattern.test(utmSource));
+    if (byUtm) return byUtm.engine;
+  }
+  return undefined;
+}
 
 function isSameSiteHost(hostname: string, currentHost: string): boolean {
   const h = hostname.toLowerCase();
@@ -239,15 +341,16 @@ export function deriveLandingAttribution(input: {
     }
   }
 
+  const aiEngine = detectAiEngine(referrerHost, utmSource);
   let trafficChannel: TrafficChannel = 'direct';
   if (hasClickId || (utmMedium && /^(cpc|ppc|paid|paid[-_]?search|sem)$/iu.test(utmMedium))) {
     trafficChannel = 'paid_search';
+  } else if (aiEngine) {
+    trafficChannel = 'ai_referral';
   } else if (utmSource || utmMedium || utmCampaign) {
     trafficChannel = 'utm';
   } else if (referrerHost !== '(none)') {
-    if (AI_ENGINE_HOST_PATTERNS.some((pattern) => pattern.test(referrerHost))) {
-      trafficChannel = 'ai_referral';
-    } else if (SEARCH_ENGINE_HOST_PATTERNS.some((pattern) => pattern.test(referrerHost))) {
+    if (SEARCH_ENGINE_HOST_PATTERNS.some((pattern) => pattern.test(referrerHost))) {
       trafficChannel = 'organic_search';
     } else {
       trafficChannel = 'referral';
@@ -259,6 +362,7 @@ export function deriveLandingAttribution(input: {
     entry_locale: entryLocale,
     traffic_channel: trafficChannel,
     referrer_host: referrerHost,
+    ...(aiEngine ? { ai_engine: aiEngine } : {}),
     ...(utmSource ? { utm_source: utmSource } : {}),
     ...(utmMedium ? { utm_medium: utmMedium } : {}),
     ...(utmCampaign ? { utm_campaign: utmCampaign } : {}),
@@ -445,9 +549,9 @@ export type CtaSurface =
 
 export function resolveCtaSurface(element: Element | null): CtaSurface {
   if (!element || typeof element.closest !== 'function') return 'page_body';
-  if (element.closest('.underwater-hero')) return 'landing_hero';
-  if (element.closest('.uw-cta')) return 'landing_cta';
-  if (element.closest('.uw-cli')) return 'landing_cli';
+  if (element.closest('.landing-hero')) return 'landing_hero';
+  if (element.closest('.landing-close')) return 'landing_cta';
+  if (element.closest('.landing-cli')) return 'landing_cli';
   if (element.closest('.pricing-card')) return 'pricing_card';
   if (element.closest('.download-nightly')) return 'nightly_card';
   if (element.closest('.download-card')) return 'download_card';

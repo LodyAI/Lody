@@ -388,4 +388,15 @@ describe('WorkspaceAdmissionGate', () => {
     expect(gate!.textContent).toContain('Lockdown Mode');
     expect(gate!.textContent).toContain('native iOS');
   });
+
+  it('explains blocked browser storage and hides Retry on SecurityError', async () => {
+    fail({ errorType: 'SecurityError' });
+    await render();
+    const gate = container.querySelector('[data-testid="workspace-storage-blocked"]');
+    expect(gate).not.toBeNull();
+    expect(gate!.textContent).toContain('Browser storage is blocked');
+    expect(gate!.textContent).not.toContain('Retry');
+    const buttons = [...container.querySelectorAll('button')].map((b) => b.textContent);
+    expect(buttons).toEqual(['Back to workspaces']);
+  });
 });

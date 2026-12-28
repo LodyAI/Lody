@@ -62,6 +62,17 @@ export type ResolvedHttpMcpServer = {
 
 export type ResolvedMcpServer = ResolvedStdioMcpServer | ResolvedHttpMcpServer;
 
+/**
+ * Whether `candidate` is a NUL-free, fully qualified executable path accepted by
+ * ACP v2 `stdio` MCP servers (POSIX `/...`, Windows `C:\...`/`C:/...`, or UNC
+ * `\\host\share\...`; excludes relative and Windows drive-relative `\foo` paths).
+ */
+export const isAbsoluteMcpCommandPath = (candidate: string): boolean =>
+  !candidate.includes('\0') &&
+  (candidate.startsWith('/') ||
+    /^[A-Za-z]:[\\/]/.test(candidate) ||
+    /^\\\\[^\\/]+[\\/][^\\/]+/.test(candidate));
+
 export type McpResolutionProblem =
   | { kind: 'catalog_unavailable'; reason: string }
   | { kind: 'unknown_server'; mcpServerId: McpServerId }
@@ -84,6 +95,12 @@ export type McpResolutionProblem =
       mcpServerId: McpServerId;
       name: string;
       reason: string;
+    }
+  | {
+      kind: 'unresolvable_stdio_command';
+      name: string;
+      command: string;
+      reason: 'not_found_in_path' | 'not_absolute_path';
     };
 
 export type ResolveSessionMcpServersInput = {
@@ -372,6 +389,10 @@ export const formatMcpResolutionProblem = (problem: McpResolutionProblem): strin
       return `MCP server “${problem.name}” was not started because ${problem.field} needs \${${problem.variable}}. Set ${problem.variable} in the target machine daemon environment, or update the server in Settings → MCP.`;
     case 'invalid_connection':
       return `MCP server “${problem.name}” has an invalid connection (${problem.reason}). Fix it in Settings → MCP, or run \`lody mcp set ${problem.mcpServerId}\`.`;
+    case 'unresolvable_stdio_command':
+      return problem.reason === 'not_found_in_path'
+        ? `MCP server “${problem.name}” was not started because “${problem.command}” could not be found in PATH. Install it or set an absolute executable path in Settings → MCP.`
+        : `MCP server “${problem.name}” was not started because “${problem.command}” is not an absolute executable path. Install it or set an absolute executable path in Settings → MCP.`;
   }
   const exhaustive: never = problem;
   return exhaustive;

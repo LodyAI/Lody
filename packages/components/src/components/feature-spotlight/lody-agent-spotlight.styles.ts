@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from '@/components/harness/harness.tokens.stylex';
 
 const EASE_OUT = 'cubic-bezier(0.22, 1, 0.36, 1)';
@@ -20,7 +21,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
       'inset 0 0.5px 0 hsl(0 0% 100% / 0.08), 0 0 0 0.5px hsl(var(--foreground) / 0.11), 0 14px 34px -14px hsl(0 0% 0% / 0.32)',
     color: hx.text,
     fontFamily: 'var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif)',
-    fontSize: '13.5px',
+    fontSize: text.bodySize,
     lineHeight: 1.4,
     fontFeatureSettings: "'cv11', 'ss01', 'ss03'",
     overflow: 'hidden',
@@ -36,10 +37,39 @@ export const lodyAgentSpotlightStyles = stylex.create({
 
   headerTitle: {
     margin: 0,
-    fontSize: '13.5px',
+    fontSize: text.bodySize,
     fontWeight: 600,
     letterSpacing: '-0.01em',
     color: hx.ink,
+  },
+
+  headerActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+  },
+
+  pauseBtn: {
+    width: '28px',
+    height: '28px',
+    display: 'inline-grid',
+    placeItems: 'center',
+    borderRadius: '8px',
+    backgroundColor: hx.panel,
+    boxShadow: {
+      default: `0 0 0 0.5px hsl(var(--foreground) / 0.12), 0 1px 2px hsl(0 0% 0% / 0.06)`,
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    color: hx.muted,
+    cursor: 'pointer',
+    transitionProperty: 'background-color, color, box-shadow',
+    transitionDuration: '200ms',
+    transitionTimingFunction: EASE_OUT,
+    ':hover': {
+      color: hx.ink,
+      backgroundColor: `color-mix(in oklab, ${hx.ink} 3.5%, ${hx.panel})`,
+    },
   },
 
   switcher: {
@@ -50,9 +80,13 @@ export const lodyAgentSpotlightStyles = stylex.create({
     padding: '0 8px 0 5px',
     borderRadius: '8px',
     backgroundColor: hx.panel,
-    boxShadow: `0 0 0 0.5px hsl(var(--foreground) / 0.12), 0 1px 2px hsl(0 0% 0% / 0.06)`,
+    boxShadow: {
+      default: `0 0 0 0.5px hsl(var(--foreground) / 0.12), 0 1px 2px hsl(0 0% 0% / 0.06)`,
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     color: hx.ink,
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontWeight: 520,
     cursor: 'pointer',
     transitionProperty: 'background-color, box-shadow',
@@ -89,8 +123,10 @@ export const lodyAgentSpotlightStyles = stylex.create({
 
   nav: {
     minWidth: 0,
-    overflow: 'hidden',
-    maskImage: 'linear-gradient(90deg, #000 0%, #000 88%, transparent 100%)',
+    overflowX: 'auto',
+    overflowY: 'hidden',
+    scrollbarWidth: 'thin',
+    paddingBlockEnd: '2px',
   },
 
   tabs: {
@@ -99,6 +135,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
     alignItems: 'center',
     gap: '2px',
     width: 'max-content',
+    minWidth: '100%',
   },
 
   navItem: {
@@ -111,11 +148,13 @@ export const lodyAgentSpotlightStyles = stylex.create({
     gap: '6px',
     padding: '0 9px',
     borderRadius: '7px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     color: hx.muted,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${hx.accent}` },
     transitionProperty: 'color',
     transitionDuration: '250ms',
     transitionTimingFunction: EASE_OUT,
@@ -186,13 +225,13 @@ export const lodyAgentSpotlightStyles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: '7px',
-    fontSize: '13.5px',
+    fontSize: text.bodySize,
     fontWeight: 560,
     color: hx.ink,
   },
 
   provSub: {
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -200,7 +239,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
   },
 
   provCount: {
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontVariantNumeric: 'tabular-nums',
     color: hx.muted,
     whiteSpace: 'nowrap',
@@ -213,7 +252,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
     height: '20px',
     padding: '0 7px',
     borderRadius: '999px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     color: hx.ok,
     backgroundColor: hx.okSoft,
@@ -233,7 +272,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '7px',
-    fontSize: '13.5px',
+    fontSize: text.bodySize,
     fontWeight: 550,
     color: hx.ink,
   },
@@ -251,8 +290,12 @@ export const lodyAgentSpotlightStyles = stylex.create({
     padding: '0 9px 0 6px',
     borderRadius: '8px',
     backgroundColor: hx.sunken,
-    boxShadow: 'inset 0 0 0 0.5px hsl(var(--foreground) / 0.12)',
-    fontSize: '12px',
+    boxShadow: {
+      default: 'inset 0 0 0 0.5px hsl(var(--foreground) / 0.12)',
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    fontSize: text.footnoteSize,
     fontWeight: 520,
     color: hx.ink,
     cursor: 'pointer',
@@ -279,7 +322,11 @@ export const lodyAgentSpotlightStyles = stylex.create({
     borderRadius: '10px',
     textAlign: 'start',
     backgroundColor: hx.panel,
-    boxShadow: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
+    boxShadow: {
+      default: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     cursor: 'pointer',
     transitionProperty: 'background-color, box-shadow',
     transitionDuration: '250ms',
@@ -329,13 +376,13 @@ export const lodyAgentSpotlightStyles = stylex.create({
   },
 
   autoTitle: {
-    fontSize: '13.5px',
+    fontSize: text.bodySize,
     fontWeight: 580,
     color: hx.ink,
   },
 
   autoCaption: {
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.38,
     color: hx.muted,
   },
@@ -354,7 +401,11 @@ export const lodyAgentSpotlightStyles = stylex.create({
     padding: '11px 12px',
     borderRadius: '10px',
     backgroundColor: hx.panel,
-    boxShadow: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
+    boxShadow: {
+      default: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
   },
 
   miniCardLead: {

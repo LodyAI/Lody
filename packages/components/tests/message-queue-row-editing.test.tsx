@@ -111,8 +111,8 @@ describe('queued message editing commits', () => {
       items: [makeItem(), second],
       nativeSteerAvailable: true,
       sendWhileIdle: false,
-      onSteer: (item) => {
-        steered.push(item.$cid);
+      onSteer: (item, force) => {
+        steered.push(force ? 'interrupt:' + item.$cid : item.$cid);
       },
     });
     const actions = [
@@ -121,8 +121,20 @@ describe('queued message editing commits', () => {
       ),
     ];
     expect(actions.map((button) => button.textContent)).toEqual(['Steer', 'Steer']);
+    expect(actions.map((button) => button.getAttribute('data-variant'))).toEqual([
+      'secondary',
+      'secondary',
+    ]);
     await act(async () => actions[1]!.click());
     expect(steered).toEqual(['cid-1']);
+    const interrupts = view.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Interrupt the active response and send this message"]'
+    );
+    expect(interrupts).toHaveLength(1);
+    expect(interrupts[0]!.textContent).toBe('Send now');
+    expect(interrupts[0]!.getAttribute('data-variant')).toBe('ghost');
+    await act(async () => interrupts[0]!.click());
+    expect(steered).toEqual(['cid-1', 'interrupt:cid-0']);
   });
 
   it('labels the interrupt-and-send fallback when native steering is unavailable', async () => {
@@ -139,7 +151,8 @@ describe('queued message editing commits', () => {
     const fallback = view.querySelectorAll<HTMLButtonElement>(
       '[aria-label="Interrupt the active response and send this message"]'
     );
-    expect([...fallback].map((button) => button.textContent)).toEqual(['Interrupt & send']);
+    expect([...fallback].map((button) => button.textContent)).toEqual(['Send now']);
+    expect(fallback[0]!.getAttribute('data-variant')).toBe('secondary');
     const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
     expect(
       first!.querySelector('[aria-label="Interrupt the active response and send this message"]')
@@ -148,6 +161,26 @@ describe('queued message editing commits', () => {
     expect(later!.querySelector('[aria-label*="Interrupt"]')).toBeNull();
     await act(async () => fallback[0]!.click());
     expect(steered).toEqual(['cid-0']);
+  });
+
+  it('shows a disabled Sending state without firing onSteer while pendingSendCid matches the row', async () => {
+    const steered: string[] = [];
+    const view = await renderQueue({
+      showSteerAction: false,
+      nativeSteerAvailable: false,
+      sendWhileIdle: false,
+      pendingSendCid: 'cid-0',
+      onSteer: (item) => {
+        steered.push(item.$cid);
+      },
+    });
+    const sendingButton = view.querySelector<HTMLButtonElement>('[data-message-queue-sending]');
+    expect(sendingButton).not.toBeNull();
+    expect(sendingButton?.disabled).toBe(true);
+    expect(sendingButton?.textContent).toContain('Sending…');
+    expect(view.querySelector('[aria-label="Send"]')).toBeNull();
+    await act(async () => sendingButton!.click());
+    expect(steered).toEqual([]);
   });
 
   it('hides later-row steering and labels fallback when !isSessionActive gates native steering off', async () => {
@@ -162,7 +195,7 @@ describe('queued message editing commits', () => {
     expect(
       view.querySelector('[aria-label="Interrupt the active response and send this message"]')
         ?.textContent
-    ).toBe('Interrupt & send');
+    ).toBe('Send now');
     const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
     expect(
       first!.querySelector('[aria-label="Steer the active response with this message"]')
@@ -195,7 +228,7 @@ describe('queued message editing commits', () => {
       container!.querySelector<HTMLButtonElement>('[aria-label="More"]')!.click();
     });
     const action = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) =>
-      item.textContent?.includes('Interrupt & send')
+      item.textContent?.includes('Send now')
     );
     expect(action).toBeTruthy();
     expect(
@@ -322,6 +355,27 @@ describe('queued message editing commits', () => {
     });
     return container as HTMLDivElement;
   };
+
+  it('keeps a removal busy through native id assignment and allows retry if the row remains', async () => {
+    const drop = { ...makeItem(), $cid: 'pending:turn-0' };
+    const keep = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Keep' };
+    const removal = Promise.withResolvers<void>();
+    const onRemove = () => removal.promise;
+    const view = await renderQueue({ items: [drop, keep], onRemove });
+    const buttons = () =>
+      view.querySelectorAll<HTMLButtonElement>('[aria-label="Remove from queue"]');
+    await act(async () => buttons()[0]!.click());
+    expect(buttons()[0]!.disabled).toBe(true);
+    await renderQueue({ items: [makeItem(), keep], onRemove });
+    expect(buttons()[0]!.getAttribute('aria-busy')).toBe('true');
+    expect(buttons()[0]!.disabled).toBe(true);
+    expect(buttons()[1]!.disabled).toBe(false);
+    expect(view.textContent).toContain(ORIGINAL_TASK);
+    expect(view.textContent).toContain('Keep');
+    // The session error handler reports failure and returns with the row intact.
+    await act(async () => removal.resolve());
+    expect(buttons()[0]!.disabled).toBe(false);
+  });
 
   it('starts a composer edit from the row without opening an inline editor', async () => {
     const view = await renderQueue();
@@ -1035,6 +1089,50 @@ describe('composer edit of a queued message', () => {
       userId: 'editor',
       acpSessionConfig: { modelId: 'opus' },
     });
+  });
+
+  it('deletes by identity after reorder and restores the draft even if the snapshot arrives first', async () => {
+    const item = makeItem();
+    const other = { ...item, $cid: 'cid-1', task: 'Keep this' };
+    await render([item, other]);
+    await act(async () => current!.start(item));
+    let rows = [other, locked(item)];
+    await render(rows);
+    writes = [];
+    let resolve!: (success: boolean) => void;
+    const result = new Promise<boolean>((done) => {
+      resolve = done;
+    });
+    let pending!: Promise<void>;
+    await act(async () => {
+      pending = current!.remove((cid) => {
+        rows = rows.filter((row) => row.$cid !== cid);
+        return result;
+      });
+    });
+    await render(rows);
+    expect(rows).toEqual([other]);
+    expect(finished).toEqual([]);
+    await act(async () => {
+      resolve(true);
+      await pending;
+    });
+    expect(finished).toEqual(['restore']);
+    expect(current!.edit).toBeUndefined();
+    expect(writes).toEqual([]);
+    expect(saves).toEqual([]);
+  });
+
+  it('keeps the locked edit on deletion failure', async () => {
+    const item = makeItem();
+    await render([item]);
+    await act(async () => current!.start(item));
+    await render([locked(item)]);
+    writes = [];
+    await act(async () => current!.remove(async () => false));
+    expect(current!.edit?.cid).toBe(item.$cid);
+    expect(finished).toEqual([]);
+    expect(writes).toEqual([]);
   });
 
   it('keeps the edit as a draft when its row ran or was removed meanwhile', async () => {

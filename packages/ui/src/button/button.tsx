@@ -33,6 +33,8 @@ export interface ButtonProps extends Omit<BaseProps, 'className'> {
   fontWeight?: CSSProperties['fontWeight'];
   /** Constant label and currentColor glyph ink, independent of the variant's fills. */
   labelColor?: CSSProperties['color'];
+  /** Marks a button anchoring a floating popup so press does not translate it. */
+  'data-popup-trigger'?: string | boolean;
   xstyle?: stylex.StyleXStyles;
   className?: string;
 }
@@ -304,22 +306,111 @@ const styles = stylex.create({
     },
   },
   /**
-   * The segments sit a hairline apart rather than touching: each keeps its own
-   * edge, so the seam is drawn by the two edges meeting, the way a split
-   * action's divider reads in every desktop toolkit — and no border token is
-   * needed for it.
+   * The segments touch with zero gap so filled buttons never show a canvas-colored
+   * slit between halves. Non-first filled segments draw an inset-feeling 1px
+   * translucent hairline in `currentColor` (painted over the button's own fill);
+   * secondary segments fuse their hairline edges and keep a unified outer border
+   * even when one segment is disabled while its dropdown trigger stays enabled.
    */
   group: {
     display: 'inline-flex',
     flexShrink: 0,
     alignItems: 'stretch',
-    gap: '1px',
+    gap: 0,
+  },
+  segmentBase: {
+    position: 'relative',
+    zIndex: { default: 0, ':hover': 1, ':focus-visible': 2 },
+  },
+  segmentInkSeam: {
+    // Drop per-segment outer blur shadow (`shadow.inkEdge`) so a dark drop shadow
+    // never bleeds horizontally across the seam onto a bright sibling segment
+    // (especially white primary buttons in dark mode).
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': RING,
+      ':active': 'none',
+      ':disabled': 'none',
+    },
+    borderInlineStartWidth: {
+      default: '1px',
+      ':nth-child(1 of [data-ui-button-group-item])': 0,
+    },
+    borderInlineStartStyle: 'solid',
+    borderInlineStartColor: 'color-mix(in oklab, currentColor 14%, transparent)',
+  },
+  segmentSecondary: {
+    opacity: { default: 1, ':disabled': 1 },
+    color: { default: button.secondaryLabel, ':disabled': colors.tertiaryLabel },
+    marginInlineStart: {
+      default: '-0.5px',
+      ':nth-child(1 of [data-ui-button-group-item])': 0,
+    },
   },
   destructiveTone: {
     color: { default: colors.destructive, ':hover': colors.destructive },
     backgroundColor: { ':hover': `color-mix(in oklab, ${colors.destructive} 10%, transparent)` },
   },
+  /**
+   * Anchored popup triggers stay visually steady on press: dropping the sheen
+   * (`background-image`, non-transitionable) and swapping the raised shadow to
+   * `PRESSED_EDGE` flashes the button right as the menu/popover opens or closes.
+   * Restate the non-active conditions because StyleX replaces per property.
+   */
+  primaryPopupTrigger: {
+    backgroundImage: {
+      default: button.primarySheen,
+      ':disabled': button.primarySheenDisabled,
+    },
+    boxShadow: {
+      default: button.primaryEdge,
+      ':focus-visible': `${RING}, ${button.primaryEdge}`,
+      ':disabled': button.primaryEdgeDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
+  secondaryPopupTrigger: {
+    backgroundImage: {
+      default: button.secondarySheen,
+      ':disabled': button.secondarySheenDisabled,
+    },
+    boxShadow: {
+      default: button.secondaryShadow,
+      ':focus-visible': `${RING}, ${button.secondaryShadow}`,
+      ':disabled': button.secondaryShadowDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
+  solidPopupTrigger: {
+    backgroundImage: {
+      default: button.solidSheen,
+      ':disabled': button.solidSheenDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+  },
+  destructivePopupTrigger: {
+    backgroundImage: {
+      default: button.destructiveSheen,
+      ':disabled': button.destructiveSheenDisabled,
+    },
+    boxShadow: {
+      default: button.destructiveEdge,
+      ':focus-visible': `${RING}, ${button.destructiveEdge}`,
+      ':disabled': button.destructiveEdgeDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
 });
+
+const popupTriggerStyles: Partial<Record<ButtonVariant, stylex.StyleXStyles>> = {
+  primary: styles.primaryPopupTrigger,
+  secondary: styles.secondaryPopupTrigger,
+  solid: styles.solidPopupTrigger,
+  destructive: styles.destructivePopupTrigger,
+};
 
 const sizeStyles = {
   mini: styles.mini,
@@ -363,6 +454,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
     lineHeight,
     fontWeight,
     labelColor,
+    'data-popup-trigger': popupTrigger,
     xstyle,
     className,
     children,
@@ -371,13 +463,20 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
   ref
 ) {
   const segment = useContext(ButtonGroupContext);
+  const isPopupTrigger = popupTrigger != null && popupTrigger !== false;
   const sx = stylex.props(
     styles.base,
     sizeStyles[size],
     icon && iconStyles[size],
     shape === 'pill' && styles.pill,
+    segment && styles.segmentBase,
     segment && (shape === 'pill' ? styles.segmentPill : segmentStyles[size]),
     styles[variant],
+    isPopupTrigger && popupTriggerStyles[variant],
+    segment &&
+      (variant === 'primary' || variant === 'solid' || variant === 'destructive') &&
+      styles.segmentInkSeam,
+    segment && variant === 'secondary' && styles.segmentSecondary,
     tone === 'destructive' &&
       variant !== 'primary' &&
       variant !== 'solid' &&
@@ -406,6 +505,9 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
       data-variant={variant}
       data-size={size}
       {...rest}
+      data-popup-trigger={
+        isPopupTrigger ? (typeof popupTrigger === 'string' ? popupTrigger : '') : undefined
+      }
       data-ui-button-group-item={segment ? '' : undefined}
       className={className ? `${sx.className} ${className}` : sx.className}
       style={

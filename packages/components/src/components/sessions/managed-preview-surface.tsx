@@ -1,11 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Send, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
-import { Textarea } from '@lody/ui/textarea';
-import { field as fieldTokens } from '@lody/ui/field/field.tokens.stylex';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import type { SessionMeta, VisualAnnotationReferencePayload } from '@lody/shared';
@@ -13,6 +9,7 @@ import * as VA from '@lody/shared/visual-annotation-inspector';
 import { createVisualAnnotationReferenceFromPreviewComment as toRef } from '@lody/shared/preview-comment-types';
 import { userAtom } from '@/atoms';
 import { toast } from '@/lib/toast';
+import { VisualAnnotationDraftComposer } from '@/components/preview/visual-annotation-draft-composer';
 import { VisualAnnotationCommentsOverlay } from '@/components/preview/visual-annotation-comments-overlay';
 import { getVisiblePreviewVisualComments } from '@/components/preview/preview-visual-comments';
 import {
@@ -29,16 +26,9 @@ import {
   useManagedPreviewFrame,
   type ManagedPreviewFrameOptions,
 } from './use-managed-preview-frame';
-import {
-  useManagedPreviewFocus,
-  type DockedPreviewFocusTarget,
-} from './use-managed-preview-focus';
+import { useManagedPreviewFocus, type DockedPreviewFocusTarget } from './use-managed-preview-focus';
 
 const s = stylex.create({
-  ta: {
-    [fieldTokens.textareaMinHeight]: 'calc(var(--spacing) * 20)',
-    [fieldTokens.background]: 'hsl(var(--background) / 1)',
-  },
   root: {
     position: 'relative',
     minHeight: 0,
@@ -49,23 +39,14 @@ const s = stylex.create({
   host: { width: '100%', height: '100%' },
   spin: { position: 'absolute', top: 12, right: 12, zIndex: 10, pointerEvents: 'none' },
   muted: { color: colors.secondaryLabel },
-  draft: { position: 'absolute', zIndex: 30, width: 280, padding: 12, borderRadius: 6 },
-  draftMax: { maxWidth: 'calc(100% - 24px)' },
-  draftBox: { borderWidth: 1, borderStyle: 'solid', borderColor: colors.separator },
-  draftBg: { backgroundColor: 'hsl(var(--popover))', color: 'hsl(var(--popover-foreground))' },
-  shadow: { boxShadow: '0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1)' },
-  head: { display: 'flex', alignItems: 'flex-start', gap: 8, marginBottom: 8 },
-  hCol: { minWidth: 0, flex: 1 },
-  title: { fontSize: 12, lineHeight: '16px', fontWeight: 600 },
-  tgt: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 10 },
-  mono: { fontFamily: 'monospace' },
-  sub: { display: 'flex', justifyContent: 'flex-end', marginTop: 8 },
+  draft: { position: 'absolute', zIndex: 30, top: 12, left: 12 },
 });
 
 const DRAFT_ID = '__lody_visual_annotation_draft__';
 type Anchor = VA.ResolveVisualAnnotationAnchorsMessage['payload']['anchors'][number];
-const clamp = (v: number, m: number) =>
-  Math.round(Math.min(Math.max(v, 12), Math.max(12, m)) * 100) / 100;
+// Percentages in translate() use the rendered composer size, including font scaling.
+const draftOffset = (position: number, extent: number) =>
+  `clamp(0px, ${Math.round(position - 12)}px, ${extent - 24}px - 100%)`;
 const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 const isFin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const isStr = (v: unknown): v is string => typeof v === 'string';
@@ -104,7 +85,9 @@ const draftPos = (
   const [l, w, b] = r
     ? [r.x * vp.width, r.width * vp.width, (r.y + r.height) * vp.height]
     : [dp.target.rect.left * sx, dp.target.rect.width * sx, dp.target.rect.bottom * sy];
-  return { left: clamp(l + Math.min(w, 24), vp.width - 292), top: clamp(b + 12, vp.height - 220) };
+  const x = draftOffset(l + Math.min(w, 24), vp.width);
+  const y = draftOffset(b + 12, vp.height);
+  return { transform: `translate(${x}, ${y})` };
 };
 
 type Props = Omit<
@@ -310,50 +293,17 @@ export function ManagedPreviewSurface(p: Props) {
         resolvedAnchors={anchors}
       />
       {p.annotationEnabled && draft && draftVis && (
-        <div
-          data-lody-visual-comment-draft="true"
-          {...stylex.props(s.draft, s.draftMax, s.draftBox, s.draftBg, s.shadow)}
+        <VisualAnnotationDraftComposer
+          className={stylex.props(s.draft).className}
           style={draftPos(draft.target, vp, da)}
-        >
-          <div {...stylex.props(s.head)}>
-            <div {...stylex.props(s.hCol)}>
-              <div {...stylex.props(s.title)}>
-                {t('sessions.preview.annotation.addComment', 'Add comment')}
-              </div>
-              <div {...stylex.props(s.tgt, s.mono, s.muted)}>{label}</div>
-            </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="mini"
-              icon
-              aria-label={t('common.cancel', 'Cancel')}
-              onClick={() => setDraft(null)}
-            >
-              <X size={14} />
-            </Button>
-          </div>
-          <Textarea
-            value={draft.body}
-            onChange={(e) => setDraft((d) => d && { ...d, body: e.target.value })}
-            placeholder={t('sessions.preview.annotation.placeholder', 'Describe the change...')}
-            {...stylex.props(s.ta)}
-            resize="none"
-            style={{ fontSize: 'var(--text-xs)', lineHeight: 'var(--text-xs--line-height)' }}
-            autoFocus
-          />
-          <div {...stylex.props(s.sub)}>
-            <Button
-              type="button"
-              size="small"
-              disabled={!draft.body.trim() || draft.busy}
-              onClick={() => void submitDraft()}
-            >
-              {draft.busy ? <Spinner diameter="calc(var(--spacing) * 3.5)" /> : <Send size={14} />}
-              {t('sessions.preview.annotation.send', 'Send')}
-            </Button>
-          </div>
-        </div>
+          targetLabel={label}
+          value={draft.body}
+          submitting={draft.busy}
+          onChange={(body) => setDraft((d) => d && { ...d, body })}
+          onCancel={() => setDraft(null)}
+          onSubmit={() => void submitDraft()}
+          autoFocus
+        />
       )}
     </div>
   );

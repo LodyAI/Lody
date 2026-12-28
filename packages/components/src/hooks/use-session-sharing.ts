@@ -112,6 +112,16 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
         projectName: project?.name,
         isLoading,
       });
+      if (session.id.startsWith('ps1_')) {
+        return {
+          ...base,
+          visibility: 'private',
+          access: currentUserId === session.userId ? 'edit' : 'read',
+          sessionId: session.id,
+          ownerUserId: session.userId,
+          canManage: false,
+        };
+      }
       const grant = access.views.get(session.machineId);
       const root = resolveSessionReadRoot<SessionReadRootMeta>(session, sessionsById);
       const rootId = root.id;

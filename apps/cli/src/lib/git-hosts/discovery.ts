@@ -23,13 +23,34 @@ const DEFAULT_DISCOVERY_BUDGET_MS = 15_000;
 
 const SKIPPED_NON_GITLAB_HOSTS = new Set([
   'github.com',
-  'www.github.com',
   'bitbucket.org',
-  'www.bitbucket.org',
-  'ssh.dev.azure.com',
-  'dev.azure.com',
   'source.developers.google.com',
+  'gitee.com',
+  'codeberg.org',
+  'gitea.com',
+  'git.sr.ht',
 ]);
+
+const SKIPPED_NON_GITLAB_SUFFIXES = ['codeup.aliyun.com', 'coding.net', 'dev.azure.com'] as const;
+
+export function isSkippedNonGitLabHost(hostname: string): boolean {
+  const bare = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, '');
+  if (!bare) return false;
+  if (SKIPPED_NON_GITLAB_HOSTS.has(bare)) return true;
+  return SKIPPED_NON_GITLAB_SUFFIXES.some(
+    (suffix) => bare === suffix || bare.endsWith(`.${suffix}`)
+  );
+}
+
+const SOURCE_CONFIDENCE: Record<DiscoveredGitHostSource, 'explicit' | 'inferred'> = {
+  glab: 'explicit',
+  env: 'explicit',
+  'local-project': 'inferred',
+  'ssh-config': 'inferred',
+};
 
 export type LocalProjectDiscoveryHint = {
   name: string;
@@ -118,36 +139,100 @@ async function defaultReadRemoteUrls(rootPath: string): Promise<string[]> {
   }
 }
 
+type ParsedRemoteCandidate =
+  | { kind: 'explicit'; baseUrl: string }
+  | {
+      kind: 'ssh';
+      host: string;
+      hostname: string;
+      mappedHost?: string;
+      effectiveHost: string;
+      sshAlias?: string;
+    };
+
 function deriveCandidateFromRemoteUrl(
   remoteUrl: string,
   sshAliasToHost: ReadonlyMap<string, string>
-): { baseUrl: string; sshAlias?: string } | null {
+): ParsedRemoteCandidate | null {
   const parsed = parseGitRemoteUrl(remoteUrl);
   if (!parsed) return null;
 
   const hostname = parsed.hostname.toLowerCase();
-  if (SKIPPED_NON_GITLAB_HOSTS.has(hostname)) return null;
+  if (isSkippedNonGitLabHost(hostname)) return null;
 
   if (parsed.scheme === 'http' || parsed.scheme === 'https') {
     const origin = `${parsed.scheme}://${parsed.host}`;
     const segments = parsed.path.split('/').filter(Boolean);
     if (segments.length >= 3 && segments[0]?.toLowerCase() === 'gitlab') {
       const base = normalizeGitHostBaseUrl(`${origin}/${segments[0]}`);
-      if (base) return { baseUrl: base };
+      if (base) return { kind: 'explicit', baseUrl: base };
     }
     const base = normalizeGitHostBaseUrl(origin);
-    return base ? { baseUrl: base } : null;
+    return base ? { kind: 'explicit', baseUrl: base } : null;
   }
 
   const mappedHost = sshAliasToHost.get(hostname);
   const effectiveHost = mappedHost ?? hostname;
-  if (SKIPPED_NON_GITLAB_HOSTS.has(effectiveHost)) return null;
-  const base = normalizeGitHostBaseUrl(`https://${effectiveHost}`);
-  if (!base) return null;
+  if (isSkippedNonGitLabHost(effectiveHost)) return null;
   return {
-    baseUrl: base,
+    kind: 'ssh',
+    host: parsed.host.toLowerCase(),
+    hostname,
+    ...(mappedHost ? { mappedHost } : {}),
+    effectiveHost,
     ...(mappedHost && mappedHost !== hostname ? { sshAlias: hostname } : {}),
   };
+}
+
+type SshMatchTarget = {
+  baseUrl: string;
+  baseHostname: string;
+  sshHosts: ReadonlySet<string>;
+};
+
+function extractBaseHostname(baseUrl: string): string | null {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+function toSshMatchTarget(baseUrl: string, sshHosts?: readonly string[]): SshMatchTarget | null {
+  const baseHostname = extractBaseHostname(baseUrl);
+  if (!baseHostname) return null;
+  return {
+    baseUrl,
+    baseHostname,
+    sshHosts: new Set((sshHosts ?? []).map((entry) => entry.trim().toLowerCase()).filter(Boolean)),
+  };
+}
+
+function matchesSshTarget(
+  target: SshMatchTarget,
+  query: { host?: string; hostname: string; mappedHost?: string }
+): boolean {
+  if (query.hostname === target.baseHostname) return true;
+  if (query.mappedHost && query.mappedHost === target.baseHostname) return true;
+  if (query.host && target.sshHosts.has(query.host)) return true;
+  if (target.sshHosts.has(query.hostname)) return true;
+  if (query.mappedHost && target.sshHosts.has(query.mappedHost)) return true;
+  return false;
+}
+
+function collectMatchingBaseUrls(
+  targets: readonly SshMatchTarget[],
+  query: { host?: string; hostname: string; mappedHost?: string }
+): string[] {
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const target of targets) {
+    if (!seen.has(target.baseUrl) && matchesSshTarget(target, query)) {
+      seen.add(target.baseUrl);
+      matched.push(target.baseUrl);
+    }
+  }
+  return matched;
 }
 
 type CandidateAccumulator = {
@@ -248,38 +333,105 @@ export async function discoverGitLabHostCandidates(args: {
     }
   }
 
+  const pendingSshRemotes: Array<{
+    projectName: string;
+    remote: Extract<ParsedRemoteCandidate, { kind: 'ssh' }>;
+  }> = [];
+
   await mapWithConcurrency(args.localProjects ?? [], 6, async (project) => {
     const remotes = await readRemoteUrls(project.rootPath);
     for (const remoteUrl of remotes) {
       const derived = deriveCandidateFromRemoteUrl(remoteUrl, sshAliasToHost);
       if (!derived) continue;
-      addCandidate(candidates, {
-        baseUrl: derived.baseUrl,
-        sources: derived.sshAlias ? ['local-project', 'ssh-config'] : ['local-project'],
-        projectName: project.name,
-        ...(derived.sshAlias ? { sshHost: derived.sshAlias } : {}),
-      });
+      if (derived.kind === 'explicit') {
+        addCandidate(candidates, {
+          baseUrl: derived.baseUrl,
+          sources: ['local-project'],
+          projectName: project.name,
+        });
+      } else {
+        pendingSshRemotes.push({ projectName: project.name, remote: derived });
+      }
     }
   });
+
+  const storedEntries = args.store.listEntries();
+  const manualTargets = storedEntries
+    .filter((entry) => entry.source === 'manual')
+    .map((entry) => toSshMatchTarget(entry.config.baseUrl, entry.config.sshHosts))
+    .filter((target): target is SshMatchTarget => target !== null);
+  const secondaryTargets: SshMatchTarget[] = [];
+  for (const entry of storedEntries) {
+    if (entry.source === 'manual') continue;
+    const target = toSshMatchTarget(entry.config.baseUrl, entry.config.sshHosts);
+    if (target) secondaryTargets.push(target);
+  }
+  for (const acc of candidates.values()) {
+    const target = toSshMatchTarget(acc.baseUrl, [...acc.sshHosts]);
+    if (target) secondaryTargets.push(target);
+  }
+
+  const resolveSshBaseUrls = (query: {
+    host?: string;
+    hostname: string;
+    mappedHost?: string;
+    fallbackHost: string;
+  }): string[] => {
+    const manualMatches = collectMatchingBaseUrls(manualTargets, query);
+    if (manualMatches.length > 0) return manualMatches;
+    const secondaryMatches = collectMatchingBaseUrls(secondaryTargets, query);
+    if (secondaryMatches.length > 0) return secondaryMatches;
+    const fallback = normalizeGitHostBaseUrl(`https://${query.fallbackHost}`);
+    return fallback ? [fallback] : [];
+  };
+
+  for (const { projectName, remote } of pendingSshRemotes) {
+    const baseUrls = resolveSshBaseUrls({
+      host: remote.host,
+      hostname: remote.hostname,
+      mappedHost: remote.mappedHost,
+      fallbackHost: remote.effectiveHost,
+    });
+    const candidateSshHost = remote.sshAlias ?? remote.hostname;
+    for (const baseUrl of baseUrls) {
+      const baseHostname = extractBaseHostname(baseUrl);
+      const sshHost =
+        baseHostname && candidateSshHost !== baseHostname ? candidateSshHost : undefined;
+      addCandidate(candidates, {
+        baseUrl,
+        sources: remote.sshAlias ? ['local-project', 'ssh-config'] : ['local-project'],
+        projectName,
+        ...(sshHost ? { sshHost } : {}),
+      });
+    }
+  }
 
   for (const entry of sshEntries) {
     if (
       entry.hostName === 'gitlab.com' ||
       entry.hostName === 'www.gitlab.com' ||
-      SKIPPED_NON_GITLAB_HOSTS.has(entry.hostName)
+      isSkippedNonGitLabHost(entry.hostName)
     ) {
       continue;
     }
     if (entry.alias.includes('gitlab') || entry.hostName.includes('gitlab')) {
-      addCandidate(candidates, {
-        baseUrl: `https://${entry.hostName}`,
-        sources: ['ssh-config'],
-        ...(entry.alias !== entry.hostName ? { sshHost: entry.alias } : {}),
+      const baseUrls = resolveSshBaseUrls({
+        hostname: entry.alias,
+        mappedHost: entry.hostName,
+        fallbackHost: entry.hostName,
       });
+      for (const baseUrl of baseUrls) {
+        const baseHostname = extractBaseHostname(baseUrl);
+        const sshHost = baseHostname && entry.alias !== baseHostname ? entry.alias : undefined;
+        addCandidate(candidates, {
+          baseUrl,
+          sources: ['ssh-config'],
+          ...(sshHost ? { sshHost } : {}),
+        });
+      }
     }
   }
 
-  const storedEntries = args.store.listEntries();
   const manualIds = new Set(
     storedEntries.filter((entry) => entry.source === 'manual').map((entry) => entry.config.id)
   );
@@ -293,7 +445,7 @@ export async function discoverGitLabHostCandidates(args: {
   const resolved = await mapWithConcurrency(
     [...candidates.values()],
     4,
-    async (acc): Promise<DiscoveredGitHostCandidate> => {
+    async (acc): Promise<DiscoveredGitHostCandidate | null> => {
       const alreadyConfigured = manualIds.has(acc.id);
       const existing = storedById.get(acc.id);
       const instanceConfig: GitLabInstanceConfig =
@@ -322,7 +474,7 @@ export async function discoverGitLabHostCandidates(args: {
           timeoutMs: probeTimeoutMs,
           signal: budgetSignal,
         });
-        serverVersion = probe.serverVersion;
+        if ('serverVersion' in probe) serverVersion = probe.serverVersion;
         if (probe.status === 'connected') {
           probeStatus = 'gitlab-ready';
           account = probe.account;
@@ -330,8 +482,26 @@ export async function discoverGitLabHostCandidates(args: {
           probeStatus = 'gitlab-auth-required';
           error = probe.error;
         } else {
-          probeStatus = probe.tlsError ? 'tls-error' : 'unreachable';
-          error = probe.error;
+          switch (probe.reason) {
+            case 'not-gitlab': {
+              // Drop unconfigured inferred remotes whose HTTP probe confirms a non-GitLab server.
+              const isExplicitSource =
+                Boolean(existing) ||
+                [...acc.sources].some((source) => SOURCE_CONFIDENCE[source] === 'explicit');
+              if (!isExplicitSource) return null;
+              probeStatus = 'unreachable';
+              error = probe.error;
+              break;
+            }
+            case 'tls-error':
+              probeStatus = 'tls-error';
+              error = probe.error;
+              break;
+            case 'network-or-http':
+              probeStatus = 'unreachable';
+              error = probe.error;
+              break;
+          }
         }
       }
 
@@ -353,13 +523,15 @@ export async function discoverGitLabHostCandidates(args: {
     }
   );
 
-  return resolved.sort((a, b) => {
-    if (a.alreadyConfigured !== b.alreadyConfigured) return a.alreadyConfigured ? 1 : -1;
-    const statusDelta = PROBE_ORDER[a.probeStatus] - PROBE_ORDER[b.probeStatus];
-    if (statusDelta !== 0) return statusDelta;
-    if (b.projectNames.length !== a.projectNames.length) {
-      return b.projectNames.length - a.projectNames.length;
-    }
-    return a.baseUrl.localeCompare(b.baseUrl);
-  });
+  return resolved
+    .filter((item): item is DiscoveredGitHostCandidate => item !== null)
+    .sort((a, b) => {
+      if (a.alreadyConfigured !== b.alreadyConfigured) return a.alreadyConfigured ? 1 : -1;
+      const statusDelta = PROBE_ORDER[a.probeStatus] - PROBE_ORDER[b.probeStatus];
+      if (statusDelta !== 0) return statusDelta;
+      if (b.projectNames.length !== a.projectNames.length) {
+        return b.projectNames.length - a.projectNames.length;
+      }
+      return a.baseUrl.localeCompare(b.baseUrl);
+    });
 }

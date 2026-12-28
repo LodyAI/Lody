@@ -109,7 +109,8 @@ export class TodayImageUploads {
   /** Whether an upload is anchored on one of `nodeIds` (or the page end, with `null`). */
   hasPendingAt(store: TodayPageStore, nodeIds: ReadonlySet<TodayNodeId | null>): boolean {
     return this.entries.some(
-      (entry) => entry.store === store && entry.view.phase !== 'failed' && nodeIds.has(entry.view.anchor)
+      (entry) =>
+        entry.store === store && entry.view.phase !== 'failed' && nodeIds.has(entry.view.anchor)
     );
   }
 
@@ -199,7 +200,8 @@ export class TodayImageUploads {
           onProgress: (fraction) => {
             // Whole percents only: a re-render per progress event is wasted.
             const progress = Math.floor(Math.min(1, Math.max(0, fraction)) * 100) / 100;
-            if (!signal.aborted && progress !== entry.view.progress) this.update(entry, { progress });
+            if (!signal.aborted && progress !== entry.view.progress)
+              this.update(entry, { progress });
           },
         });
         if (signal.aborted) return;
@@ -225,14 +227,19 @@ export class TodayImageUploads {
       return Promise.resolve();
     const stored = live.filter((entry) => entry.view.phase === 'stored' && entry.ref);
     // Failed images stay, each written alone if retried.
-    for (const entry of live) if (entry.view.phase === 'failed') entry.batch = { ...batch, entries: [entry] };
+    for (const entry of live)
+      if (entry.view.phase === 'failed') entry.batch = { ...batch, entries: [entry] };
     batch.entries = stored;
     if (stored.length === 0) return Promise.resolve();
     const write = () => {
       const current = stored.filter((entry) => this.entries.includes(entry));
       if (current.length === 0) return;
       this.drop(current, () =>
-        this.deps.commit(batch.store, batch.anchor, current.map((entry) => entry.ref!))
+        this.deps.commit(
+          batch.store,
+          batch.anchor,
+          current.map((entry) => entry.ref!)
+        )
       );
     };
     const hold = this.deps.storedHoldMs();
@@ -254,7 +261,8 @@ export class TodayImageUploads {
   private drop(entries: Entry[], during?: () => void) {
     this.entries = this.entries.filter((entry) => !entries.includes(entry));
     during?.();
-    for (const entry of entries) if (entry.view.previewUrl) URL.revokeObjectURL(entry.view.previewUrl);
+    for (const entry of entries)
+      if (entry.view.previewUrl) URL.revokeObjectURL(entry.view.previewUrl);
     this.changed();
   }
 

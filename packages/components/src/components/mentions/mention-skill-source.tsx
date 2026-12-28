@@ -7,6 +7,7 @@ import {
   getRegisteredSkillDirs,
   getRegisteredSystemSkillDirs,
   isRegisteredSkillAgentType,
+  type AgentAccountKind,
   type AgentConfigCliType,
   type ProjectSkill,
   type ProjectSkillGroup,
@@ -52,6 +53,7 @@ export type SkillMentionAgent = {
   agentType: string;
   machineId?: string;
   magpieGatewayUrl?: string;
+  accountKind?: AgentAccountKind;
 };
 
 export type SkillMentionItem = {
@@ -210,10 +212,12 @@ export function getAllowedSkillMentionDirs(
     return null;
   }
   const agent = { cliType: skillAgent.cliType, agentType: skillAgent.agentType };
+  const isMagpieCodex =
+    agent.cliType === 'builtin' &&
+    agent.agentType === 'codex' &&
+    (Boolean(skillAgent.magpieGatewayUrl) || skillAgent.accountKind === 'gateway');
   return new Set([
-    ...(agent.cliType === 'builtin' && agent.agentType === 'codex' && skillAgent.magpieGatewayUrl
-      ? MAGPIE_CODEX_SKILLS.map((name) => '~/.codex/skills/' + name)
-      : []),
+    ...(isMagpieCodex ? MAGPIE_CODEX_SKILLS.map((name) => '~/.codex/skills/' + name) : []),
     ...getRegisteredSkillDirs([agent]),
     ...getRegisteredGlobalSkillDirs([agent]),
     ...getRegisteredSystemSkillDirs([agent]),

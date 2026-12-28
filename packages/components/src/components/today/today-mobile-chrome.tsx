@@ -144,7 +144,7 @@ const styles = stylex.create({
     borderRadius: radius.medium,
     background: { default: 'none', ':active': colors.hoverFill },
     color: colors.label,
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     fontWeight: 400,
     cursor: 'pointer',
     flexShrink: 0,
@@ -356,7 +356,7 @@ const styles = stylex.create({
     borderRadius: radius.small,
     background: 'none',
     color: colors.label,
-    fontSize: 11,
+    fontSize: text.captionSize,
     whiteSpace: 'nowrap',
     cursor: 'pointer',
   },
@@ -382,8 +382,8 @@ const styles = stylex.create({
     paddingInline: space[4],
     paddingTop: space[1],
     paddingBottom: space[3],
-    fontSize: '17px',
-    lineHeight: '24px',
+    fontSize: text.headlineSize,
+    lineHeight: text.headlineLeading,
     fontWeight: 600,
     textAlign: 'start',
   },
@@ -447,7 +447,7 @@ const styles = stylex.create({
     borderWidth: 0,
     backgroundColor: { default: 'transparent', ':active': colors.hoverFill },
     color: colors.label,
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     lineHeight: 1,
     fontVariantNumeric: 'tabular-nums',
     cursor: 'pointer',
@@ -486,12 +486,12 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     fontSize: text.footnoteSize,
-    lineHeight: '16px',
+    lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: colors.secondaryLabel,
   },
   mentionTitle: {
-    fontSize: '17px',
+    fontSize: text.headlineSize,
     fontWeight: 600,
     color: colors.label,
     lineHeight: '24px',
@@ -515,7 +515,7 @@ const styles = stylex.create({
     backgroundColor: { default: colors.hoverFill, ':active': colors.selectedFill },
     color: colors.label,
     fontSize: text.footnoteSize,
-    lineHeight: '16px',
+    lineHeight: text.footnoteLeading,
     fontWeight: 500,
     cursor: 'pointer',
     WebkitTapHighlightColor: 'transparent',
@@ -531,7 +531,7 @@ const styles = stylex.create({
     borderWidth: 0,
     backgroundColor: colors.accent,
     color: colors.onAccent,
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     fontWeight: 600,
     display: 'inline-flex',
     alignItems: 'center',
@@ -548,7 +548,7 @@ const styles = stylex.create({
     borderWidth: 0,
     backgroundColor: { default: colors.hoverFill, ':active': colors.selectedFill },
     color: colors.label,
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     fontWeight: 600,
     display: 'inline-flex',
     alignItems: 'center',
@@ -1321,7 +1321,7 @@ export function TodayMobileNodeMenuSheet(props: {
           },
         ]
       : []),
-    ...(node.block
+    ...(node.block || controller.readOnly
       ? []
       : [
           {
@@ -1329,7 +1329,7 @@ export function TodayMobileNodeMenuSheet(props: {
             icon: todo.icon,
             label: todo.label,
             onClick: () => {
-              store.undo.structural(() => store.outline.cycleTodo([nodeId]));
+              controller.cycleNodeTodo(store, nodeId);
               close(false);
             },
           },
@@ -1466,6 +1466,8 @@ export function TodayMobileSessionMentionSheet(props: {
   workspaceId: string | null;
   actions: TodayMentionStatusActions;
   canManage: boolean;
+  /** Its parent places it: no Later, and Move to Focus only out of Done. */
+  followsParent?: boolean;
   onOpenSession: (sessionId: SessionId) => void;
   onClose: () => void;
 }) {
@@ -1547,7 +1549,7 @@ export function TodayMobileSessionMentionSheet(props: {
                   </button>
                 )}
 
-                {props.canManage ? (
+                {props.canManage && !props.followsParent ? (
                   <button
                     type="button"
                     {...stylex.props(styles.statusChipBtn)}
@@ -1572,7 +1574,8 @@ export function TodayMobileSessionMentionSheet(props: {
                   </button>
                 ) : null}
 
-                {props.canManage && display.group !== 'focus' ? (
+                {props.canManage &&
+                (props.followsParent ? display.group === 'settled' : display.group !== 'focus') ? (
                   <button
                     type="button"
                     {...stylex.props(styles.statusChipBtn)}

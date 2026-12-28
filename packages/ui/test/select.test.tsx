@@ -1,12 +1,13 @@
 import type { ComponentProps, ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { useRef, useState } from 'react';
-import { afterEach, describe, expect, test } from 'vitest';
+import { act, useRef, useState } from 'react';
+import { afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { Field } from '../src/field/field';
 import { Select } from '../src/field/select';
 import { PopupContainerProvider } from '../src/popup/portal-container';
+import { surface, type PopupSide } from '../src/popup/surface';
 import { ThemeRoot, forcedThemeClassNames } from '../src/theme/theme';
-import { all, classesOf, click, mount, one, press, type Mounted } from './dom';
+import { all, classesFor, classesOf, click, mount, one, press, step, type Mounted } from './dom';
 
 const FRUIT = [
   { value: 'gala', label: 'Gala' },
@@ -18,14 +19,18 @@ const extension = stylex.create({ width: (value: number) => ({ width: value }) }
 
 function Fruit({
   children,
+  contentProps,
   ...rest
-}: { children?: ReactNode } & ComponentProps<typeof Select.Root<string>>) {
+}: {
+  children?: ReactNode;
+  contentProps?: Partial<ComponentProps<typeof Select.Content>>;
+} & ComponentProps<typeof Select.Root<string>>) {
   return (
     <Select.Root items={FRUIT} {...rest}>
       <Select.Trigger>
         <Select.Value placeholder="Pick a fruit" />
       </Select.Trigger>
-      <Select.Content>
+      <Select.Content {...contentProps}>
         {FRUIT.map((item) => (
           <Select.Item key={item.value} value={item.value}>
             {item.label}
@@ -232,5 +237,96 @@ describe('where the popup mounts', () => {
     // mounted outside its subtree as outside; naming the container puts the
     // list back inside it.
     expect(one('[data-host=""]').querySelector('[role="option"]')).not.toBeNull();
+  });
+});
+
+describe('Select popup transition by side', () => {
+  const popup = () => one('[role="listbox"]').parentElement as HTMLElement;
+
+  // Drain any real rAF left queued by earlier tests in Base UI's shared
+  // AnimationFrame scheduler before fake timers take over.
+  beforeAll(async () => {
+    await step(() => {});
+  });
+
+  test.each([
+    ['bottom', surface.popupHidden],
+    ['top', surface.popupHiddenAbove],
+    ['right', surface.popupHiddenAfter],
+    ['inline-end', surface.popupHiddenAfter],
+    ['left', surface.popupHiddenBefore],
+    ['inline-start', surface.popupHiddenBefore],
+  ] as const satisfies ReadonlyArray<readonly [PopupSide, unknown]>)(
+    'applies the %s hidden offset while starting and clears it once open',
+    async (side, expectedHidden) => {
+      vi.useFakeTimers();
+      try {
+        const contentProps = { side, collisionAvoidance: { side: 'none' as const } };
+        mounted = await mount(<Fruit open={false} contentProps={contentProps} />);
+        await act(async () => {
+          mounted!.root.render(<Fruit open contentProps={contentProps} />);
+        });
+
+        expect(popup().getAttribute('data-side')).toBe(side);
+        expect(popup().hasAttribute('data-starting-style')).toBe(true);
+        expect(classesOf(popup())).toEqual(classesFor(surface.popup, expectedHidden));
+        if (side !== 'bottom') {
+          expect(classesOf(popup())).not.toEqual(classesFor(surface.popup, surface.popupHidden));
+        }
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+
+        expect(popup().hasAttribute('data-starting-style')).toBe(false);
+        expect(classesOf(popup())).toEqual(classesFor(surface.popup));
+      } finally {
+        await mounted?.unmount();
+        mounted = undefined;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  test('fades in place without directional offset when alignItemWithTrigger reports side="none"', async () => {
+    vi.useFakeTimers();
+    const clientHeightSpy = vi
+      .spyOn(document.documentElement, 'clientHeight', 'get')
+      .mockReturnValue(800);
+    const clientWidthSpy = vi
+      .spyOn(document.documentElement, 'clientWidth', 'get')
+      .mockReturnValue(1024);
+    try {
+      mounted = await mount(<Fruit open={false} contentProps={{ alignItemWithTrigger: true }} />);
+      vi.spyOn(trigger(), 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 240, 160, 32));
+
+      await act(async () => {
+        mounted!.root.render(<Fruit open contentProps={{ alignItemWithTrigger: true }} />);
+      });
+
+      expect(popup().getAttribute('data-side')).toBe('none');
+      expect(popup().hasAttribute('data-starting-style')).toBe(true);
+      expect(classesOf(popup())).toEqual(classesFor(surface.popup, surface.popupHiddenInPlace));
+      expect(classesOf(popup())).not.toEqual(classesFor(surface.popup, surface.popupHidden));
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      expect(popup().hasAttribute('data-starting-style')).toBe(false);
+      expect(classesOf(popup())).toEqual(classesFor(surface.popup));
+    } finally {
+      await mounted?.unmount();
+      mounted = undefined;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      clientHeightSpy.mockRestore();
+      clientWidthSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

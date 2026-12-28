@@ -26,7 +26,7 @@ favor of on-demand agent initialization. The `canReferenceProjectRepository` gua
 partial clones, shallow copies, and linked worktrees, as well as unmaterialized-submodule
 archive and restore guarantees, remain active for configured submodule Members.
 
-The owning design is the [Project group decision](../../proposed/architecture/2026-10-16-multi-repo-projects.md).
+The owning design is the [Project group decision](../architecture/2026-10-16-multi-repo-projects.md).
 Source was inspected at `274d74a724de7bfb42c6ff0685c52c0abce7d487` and the
 installed desktop implementation was checked for the same command construction.
 Captured conversations and machine records are excluded from this note.

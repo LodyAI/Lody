@@ -28,3 +28,25 @@ export function encryptedRemoteEditAndResendAvailable(input: {
     )
   );
 }
+
+/**
+ * Encrypted workspaces close ordinary Machine RPC to remote machines, but
+ * `session/steer` rides the signed encrypted feature channel whenever this host
+ * has encrypted RPC ready and the target machine advertises `e2eeRemoteControl`.
+ * Unlike edit-and-resend, `session/steer` is session-scoped rather than
+ * machine-owner-only, so shared session writers can steer too.
+ */
+export function encryptedRemoteSteerAvailable(input: {
+  contentMode: string | undefined;
+  protectedRpcAvailable: boolean | undefined;
+  machine: { protocolCapabilities?: MachineProtocolCapabilities } | null | undefined;
+}): boolean {
+  return (
+    input.contentMode === 'e2ee' &&
+    input.protectedRpcAvailable === true &&
+    machineSupportsProtocolCapability(
+      input.machine,
+      MACHINE_PROTOCOL_CAPABILITIES.e2eeRemoteControl
+    )
+  );
+}

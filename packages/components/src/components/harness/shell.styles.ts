@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
@@ -22,7 +23,7 @@ export const shell = stylex.create({
     flexDirection: 'column',
     color: hx.text,
     fontFamily: 'var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif)',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1.45,
     fontFeatureSettings: "'cv11', 'ss01', 'ss03'",
     /**
@@ -46,7 +47,12 @@ export const shell = stylex.create({
     padding: '0 9px 0 6px',
     borderRadius: '9px',
     backgroundColor: hx.panel,
-    boxShadow: `${hx.raise}, inset 0 0 0 1px ${hx.lineSoft}`,
+    boxShadow: {
+      default: `${hx.raise}, inset 0 0 0 1px ${hx.lineSoft}`,
+      ':hover': `${hx.raise}, inset 0 0 0 1px ${hx.line}`,
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     color: hx.ink,
     fontWeight: 520,
     transitionProperty: 'box-shadow, transform, background-color',
@@ -54,7 +60,6 @@ export const shell = stylex.create({
     transitionTimingFunction: hx.ease,
     ':hover': {
       backgroundColor: `color-mix(in oklab, ${hx.ink} 3%, ${hx.panel})`,
-      boxShadow: `${hx.raise}, inset 0 0 0 1px ${hx.line}`,
     },
     ':active': { transform: 'scale(0.985)' },
   },

@@ -36,7 +36,7 @@ fragment。`trailingSlash: 'always'` 暴露了适配层原有的错误假设：�
 接收完整 href。TanStack 将 `to` 按路径解析，并在最后一段追加目录斜杠，即使
 该段实际包含 fragment。只检查 helper 的测试无法发现这个集成问题。
 
-`SiteFrameworkLink` 先规范化 href，再将 `url.pathname` 传给 `to`，将 router
+`SiteAnchor`（`site-docs/components/site-anchor.tsx`）先规范化 href，再将 `url.pathname` 传给 `to`，将 router
 解析后的 query 传给 `search`，将去掉 `#` 的 fragment 传给 `hash`。绝对站内
 href 保留原生导航，[App 路径导航边界](2026-09-14-docs-web-app-links-leave-the-spa.zh.md)
 继续生效。目录策略与 MDX 的含义不变；这是实现缺陷修复，不改变 Spec 意图。

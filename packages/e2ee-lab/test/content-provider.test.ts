@@ -387,7 +387,7 @@ describe('public update provider with released CRDT SDK', () => {
     }
   });
 
-  it('recovers a hostile snapshot through real encrypted history, retaining the durable pair on SQL failure and isolating documents', async () => {
+  it('recovers from real encrypted history, retaining the durable pair on SQL failure, isolating documents and failing closed on a hostile offset-0 snapshot', async () => {
     const f = await fixture();
     try {
       await Effect.runPromise(
@@ -430,24 +430,12 @@ describe('public update provider with released CRDT SDK', () => {
             yield* writer.pull();
             const published = yield* writer.cursor();
             expect(published).not.toBeNull();
-            // Real Riverrun snapshot API stores attacker bytes; no invented protected snapshot format.
             const host = new StreamsClient({ url, retry: { maxAttempts: 1 } });
             const beforeSnapshot = yield* Effect.promise(() => host.read({ offset: '-1' }));
             expect(
               beforeSnapshot.ok && beforeSnapshot.result.payload.body.byteLength
             ).toBeGreaterThan(0);
             expect(yield* writer.text()).toBe('remote A');
-            expect(
-              (yield* Effect.promise(() =>
-                host.putSnapshot({
-                  offset: historyStart!.nextOffset,
-                  part: {
-                    contentType: 'application/octet-stream',
-                    body: new Uint8Array([1, 2, 3]),
-                  },
-                })
-              )).ok
-            ).toBe(true);
             const path = join(f.dir, 'reader-A.sqlite');
             const reader = yield* makeLabLoroSession({
               ...common,
@@ -455,7 +443,7 @@ describe('public update provider with released CRDT SDK', () => {
               streamUrl: url,
               path,
             });
-            // Automatic verified-history fallback reaches the real SQL barrier.
+            // Verified history reaches the real SQL barrier.
             // Refusing that write must retain both halves of the prior durable pair.
             const fault = new Database(path);
             try {
@@ -495,10 +483,6 @@ describe('public update provider with released CRDT SDK', () => {
             expect(yield* reader.status()).toBe('active');
             expect((yield* reader.cursor())!.nextOffset).toBe(published!.nextOffset);
             expect(yield* other.status()).toBe('active');
-            const stillHosted = yield* Effect.promise(() => host.bootstrap());
-            expect(stillHosted.ok && stillHosted.result.snapshot?.body).toEqual(
-              new Uint8Array([1, 2, 3])
-            );
             // A failed local publish keeps real durable local CRDT edits. Recovery only reads;
             // the intentionally unavailable signing capability is never needed to replay history.
             const local = yield* makeLabLoroSession({
@@ -519,6 +503,34 @@ describe('public update provider with released CRDT SDK', () => {
             const preserved = yield* local.text();
             expect(preserved).toContain('local A');
             expect(preserved).toContain('remote A');
+            // Real Riverrun snapshot API stores attacker bytes; no invented protected snapshot format.
+            // The snapshot precedes all history, so the SDK must not present history as complete.
+            expect(
+              (yield* Effect.promise(() =>
+                host.putSnapshot({
+                  offset: historyStart!.nextOffset,
+                  part: {
+                    contentType: 'application/octet-stream',
+                    body: new Uint8Array([1, 2, 3]),
+                  },
+                })
+              )).ok
+            ).toBe(true);
+            const fresh = yield* makeLabLoroSession({
+              ...common,
+              resource: 'session-A',
+              streamUrl: url,
+              path: join(f.dir, 'fresh-A.sqlite'),
+            });
+            expect(Exit.isFailure(yield* Effect.exit(fresh.pull()))).toBe(true);
+            expect(yield* fresh.cursor()).toBeNull();
+            expect(yield* fresh.status()).toBe('document-stopped');
+            yield* reader.pull();
+            expect(yield* reader.text()).toBe('remote A');
+            const stillHosted = yield* Effect.promise(() => host.bootstrap());
+            expect(stillHosted.ok && stillHosted.result.snapshot?.body).toEqual(
+              new Uint8Array([1, 2, 3])
+            );
             // Actual Riverrun snapshot publication at tail changes earliest_offset. No client may
             // fabricate success when the public history endpoint no longer supplies that prefix.
             expect(

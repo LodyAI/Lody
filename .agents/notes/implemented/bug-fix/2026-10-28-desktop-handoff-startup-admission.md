@@ -62,6 +62,6 @@ The startup fixture uses resolved promises rather than sleeps. Packaged installa
 real OS dispatch, and cross-version behavior remain release acceptance; the current
 protocol bounds are source-level behavior.
 
-Related: [desktop channel identity](../../proposed/architecture/2026-09-23-desktop-channel-identity.md),
+Related: [desktop channel identity](../architecture/2026-09-23-desktop-channel-identity.md),
 [desktop channel execution](../../../../specs/desktop-channel-execution.md), and
 [deep links](../../../../specs/deep-links.md).

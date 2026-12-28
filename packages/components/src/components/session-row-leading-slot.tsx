@@ -1,5 +1,6 @@
 import { cn } from '@lody/views/lib/cn';
 import type { TFunction } from 'i18next';
+import { useTranslation } from 'react-i18next';
 import { ChevronDown, MoreHorizontal } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
@@ -18,10 +19,9 @@ export type SessionRowOpenedByTreeSlot =
       kind: 'child';
       isLastChild: boolean;
       /**
-       * First nested row under an opener. Optional: a list whose openers are one
-       * Lists whose openers are one title line omit it (mobile). Lists whose openers carry a
-       * second line (desktop GitHub worktree and local-project worktree rows, Updated mode) pass
-       * this with {@link tallOpener} so the upward trunk still meets the chevron.
+       * First nested row under an opener. Its trunk climbs into the opener's row to start near the chevron. Openers that carry a
+       * second line (desktop GitHub worktree and local-project worktree rows, Updated mode) also
+       * pass {@link tallOpener}. The share page omits it.
        */
       isFirstChild?: boolean;
       /**
@@ -112,19 +112,25 @@ const tree = stylex.create({
   expanded: { rotate: '0deg' },
   collapsed: { rotate: '-90deg' },
   connectorBox: { position: 'absolute', inset: 0 },
+  /** Ink for the whole line at once, so trunk and curve do not darken where they overlap. */
+  connectorInk: { position: 'absolute', inset: 0, opacity: 0.24 },
   trunk: {
     position: 'absolute',
     width: '1px',
-    backgroundColor: 'hsl(var(--sidebar-foreground) / 0.2)',
+    backgroundColor: 'hsl(var(--sidebar-foreground))',
     left: '7px',
   },
-  lastTrunk: { bottom: '50%' },
+  /** The last trunk hands over to the curve instead of meeting it at a corner. */
+  lastTrunk: { bottom: 'calc(50% + 8px)' },
   elbow: {
     position: 'absolute',
-    top: '50%',
-    height: '1px',
+    bottom: 'calc(50% - 1px)',
+    height: '9px',
     width: '13px',
-    backgroundColor: 'hsl(var(--sidebar-foreground) / 0.2)',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--sidebar-foreground))',
+    borderWidth: '0 0 1px 1px',
+    borderEndStartRadius: '8px',
     left: '7px',
   },
   menu: {
@@ -157,8 +163,12 @@ const tree = stylex.create({
   fromPreviousRow: {
     top: `calc((var(--sidebar-row-height, calc(8px + ${text.subheadlineLeading})) - 14px) / -2)`,
   },
+  /** Climbs a little into a one-line parent, so the line starts near its disclosure. */
+  fromOpener: {
+    top: `calc((var(--sidebar-row-height, calc(8px + ${text.subheadlineLeading})) - 14px) / -2 - 4px)`,
+  },
   fromTallOpener: {
-    top: `calc((var(--sidebar-row-height, calc(8px + ${text.subheadlineLeading})) - 14px) / -2 - 4px - ${text.footnoteLeading})`,
+    top: `calc((var(--sidebar-row-height, calc(8px + ${text.subheadlineLeading})) - 14px) / -2 - 10px - ${text.footnoteLeading})`,
   },
   intoNextRow: {
     bottom: `calc((var(--sidebar-row-height, calc(8px + ${text.subheadlineLeading})) - 14px) / -2 - 1px)`,
@@ -197,7 +207,7 @@ export function buildSessionRowOpenedByTreeSlot(
 export function SessionRowLeadingSlot({
   openedByTree,
   showMenuButton = false,
-  menuLabel = 'More actions',
+  menuLabel,
   /** Fade the rest state while hovering (e.g. 'group-hover/row:opacity-0' for named groups). */
   fadeClassName = stylex.props(tree.groupFade).className,
   /** Disable an opener disclosure while its ⋯ replacement is active. */
@@ -212,6 +222,7 @@ export function SessionRowLeadingSlot({
   restPointerClassName?: string;
   revealClassName?: string;
 }) {
+  const { t } = useTranslation();
   const childTree = openedByTree?.kind === 'child' ? openedByTree : null;
   const openerTree = openedByTree?.kind === 'opener' ? openedByTree : null;
   const restClassName = showMenuButton ? fadeClassName : undefined;
@@ -255,31 +266,32 @@ export function SessionRowLeadingSlot({
             restClassName
           )}
         >
-          <span
-            aria-hidden="true"
-            data-session-tree-connector="trunk"
-            data-session-tree-connector-variant={
-              childTree.isFirstChild && childTree.tallOpener ? 'tall-opener' : 'row'
-            }
-            {...stylex.props(
-              tree.trunk,
-              childTree.isFirstChild && childTree.tallOpener
-                ? tree.fromTallOpener
-                : tree.fromPreviousRow,
-              childTree.isLastChild ? tree.lastTrunk : tree.intoNextRow
-            )}
-          />
-          <span
-            aria-hidden="true"
-            data-session-tree-connector="elbow"
-            {...stylex.props(tree.elbow)}
-          />
+          <span aria-hidden="true" {...stylex.props(tree.connectorInk)}>
+            <span
+              data-session-tree-connector="trunk"
+              data-session-tree-connector-variant={
+                childTree.isFirstChild && childTree.tallOpener ? 'tall-opener' : 'row'
+              }
+              {...stylex.props(
+                tree.trunk,
+                !childTree.isFirstChild
+                  ? tree.fromPreviousRow
+                  : childTree.tallOpener
+                    ? tree.fromTallOpener
+                    : tree.fromOpener,
+                childTree.isLastChild ? tree.lastTrunk : tree.intoNextRow
+              )}
+            />
+            {childTree.isLastChild ? (
+              <span data-session-tree-connector="elbow" {...stylex.props(tree.elbow)} />
+            ) : null}
+          </span>
         </div>
       ) : null}
       {showMenuButton ? (
         <button
           type="button"
-          aria-label={menuLabel}
+          aria-label={menuLabel ?? t('sessions.moreActions', 'More actions')}
           onClick={(event) => {
             // Open the row's existing right-click menu from a left click on ⋯.
             event.preventDefault();

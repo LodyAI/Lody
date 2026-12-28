@@ -1,4 +1,5 @@
 import { loadSettingsModal } from './settings/settings-code';
+import { preloadTodayPinnedColumn } from './today/today-pinned-column-code';
 
 export function* workspaceSurfaceCode({
   mobile,
@@ -25,7 +26,7 @@ export function* workspaceSurfaceCode({
     yield () => import('./files/mobile-project-file-browser');
   } else {
     yield loadSettingsModal;
-    yield () => import('./today/today-pinned-column');
+    yield preloadTodayPinnedColumn;
   }
   if (electron && !mobile) {
     yield () => import('./terminal/terminal-dock');

@@ -34,13 +34,9 @@ import {
   resolveCloudMachineQuotaCounts,
 } from '@/lib/cloud-machines';
 import { Dialog } from '@/ui/dialog';
-import { themeColors } from '../../style/theme-colors.stylex';
-import {
-  themeFontSize,
-  themeFontWeight,
-  themeLineHeight,
-  themeSpace,
-} from '../../style/theme-scale.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { Field, FormMessage } from './form-primitives';
 
 const DEFAULT_CLOUD_MACHINE_NAME = 'Lody Cloud Machine';
 
@@ -48,36 +44,19 @@ const styles = stylex.create({
   form: {
     display: 'flex',
     flexDirection: 'column',
-    gap: themeSpace[3],
-  },
-  field: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: themeSpace[1.5],
-  },
-  label: {
-    fontSize: themeFontSize.xs,
-    lineHeight: themeLineHeight.xs,
-    fontWeight: themeFontWeight.medium,
-    color: themeColors.foreground,
-  },
-  errorText: {
-    margin: 0,
-    fontSize: themeFontSize.sm,
-    lineHeight: themeLineHeight.sm,
-    color: themeColors.destructive,
+    gap: space[3],
   },
   mutedText: {
     margin: 0,
-    fontSize: themeFontSize.sm,
-    lineHeight: themeLineHeight.sm,
-    color: themeColors.mutedForeground,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
   },
   quotaRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: themeSpace[2],
+    gap: space[2],
     flexWrap: 'wrap',
   },
   actions: {
@@ -87,11 +66,11 @@ const styles = stylex.create({
   connectedTitle: {
     display: 'flex',
     alignItems: 'center',
-    gap: themeSpace[2],
+    gap: space[2],
   },
-  icon14: { width: themeSpace[3.5], height: themeSpace[3.5] },
-  icon20: { width: themeSpace[5], height: themeSpace[5] },
-  iconSuccess: { color: themeColors.statusSuccess },
+  icon14: { width: '14px', height: '14px', flexShrink: 0 },
+  icon20: { width: '20px', height: '20px', flexShrink: 0 },
+  iconSuccess: { color: colors.success },
 });
 
 /**
@@ -247,10 +226,7 @@ export function CloudMachineProvisionForm({
         });
       }}
     >
-      <div {...stylex.props(styles.field)}>
-        <label htmlFor={nameId} {...stylex.props(styles.label)}>
-          {t('cloudMachines.pairing.nameLabel', 'Machine name')}
-        </label>
+      <Field htmlFor={nameId} label={t('cloudMachines.pairing.nameLabel', 'Machine name')}>
         <Input
           id={nameId}
           size="small"
@@ -259,11 +235,8 @@ export function CloudMachineProvisionForm({
           placeholder={DEFAULT_CLOUD_MACHINE_NAME}
           onChange={(event) => setDisplayName(event.target.value)}
         />
-      </div>
-      <div {...stylex.props(styles.field)}>
-        <span id={shapeId} {...stylex.props(styles.label)}>
-          {t('cloudMachines.pairing.shapeLabel', 'Compute size')}
-        </span>
+      </Field>
+      <Field labelId={shapeId} label={t('cloudMachines.pairing.shapeLabel', 'Compute size')}>
         <ToggleGroup<CloudMachineShape>
           aria-labelledby={shapeId}
           size="small"
@@ -285,8 +258,8 @@ export function CloudMachineProvisionForm({
             );
           })}
         </ToggleGroup>
-      </div>
-      {error ? <p {...stylex.props(styles.errorText)}>{error}</p> : null}
+      </Field>
+      {error ? <FormMessage tone="error">{error}</FormMessage> : null}
       <div {...stylex.props(styles.actions)}>
         <Button type="submit" disabled={provisioning}>
           {provisioning ? <Spinner size="small" /> : null}

@@ -187,26 +187,14 @@ export function detectSlashHubTrigger(
   return null;
 }
 
-export function shouldDefaultHighlightSlashMatch({
-  isMidSentence,
-  query,
-  topMatchTier,
-  inSubScope = false,
-}: {
-  isMidSentence: boolean;
-  query: string;
-  topMatchTier: number | null;
-  inSubScope?: boolean;
-}): boolean {
-  if (inSubScope) return true;
-  if (!isMidSentence) return true;
-  if (query.trim().length === 0) return true;
-  if (topMatchTier === null) return false;
+/**
+ * Mid-sentence root queries (e.g. `call /api`, `run /test`) only open the Slash
+ * Hub when the best selectable match is exact, prefix, or word-prefix (`<= 2`).
+ * Weak scattered fuzzy hits stay closed so normal prose/paths send on Enter
+ * without ever breaking the "open means highlighted" invariant.
+ */
+export function shouldOpenMidSentenceRootMatch(topMatchTier: number): boolean {
   return topMatchTier <= 2;
-}
-
-export function shouldAutoDismissZeroMatches(consecutiveZeroMatchChars: number): boolean {
-  return consecutiveZeroMatchChars > 2;
 }
 
 export function stripSlashTriggerSpan(

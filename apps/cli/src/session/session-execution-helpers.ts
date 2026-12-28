@@ -74,7 +74,7 @@ const GITHUB_SYSTEM_COMMANDS = `
 export const CLOUD_MACHINE_SYSTEM_INSTRUCTIONS = `
   - Environment: This session runs on an auto-sleeping Lody Cloud Machine (disk files are preserved across sleep):
     - Foreground commands running within the current turn keep the machine awake automatically.
-    - Detached background processes (e.g. \`nohup ... &\`, background services) pause when the machine sleeps after 5 minutes of inactivity; do not assume they keep running after the turn ends.
+    - Detached background processes (e.g. \`nohup ... &\`, background services) pause when the machine sleeps after 10 minutes of inactivity; do not assume they keep running after the turn ends.
     - Use \`lody_schedule\` for future or recurring tasks instead of background \`sleep\` loops.
     - For a detached short-lived process that must stay awake past the turn (e.g. a brief dev server preview), wrap it with \`lody cloud-keepalive --for <duration> -- <command>\` (max \`2h\`; releases immediately on exit).`;
 

@@ -155,13 +155,8 @@ fn projects_user_attachments_quotes_assistant_streaming_tools_permissions_and_er
     assert_eq!(out.envelope.control_ready, Some(true));
     assert_eq!(out.envelope.billable_turn_count, Some(2));
     assert_eq!(out.envelope.awaiting_user_since, Some(1_765_800_000_000));
-    assert_eq!(
-        out.envelope
-            .live_status
-            .as_ref()
-            .map(|l| l.status_type.as_str()),
-        Some("running")
-    );
+    // Queue/background work and a durable "running" row do not imply a live prompt.
+    assert!(out.envelope.live_status.is_none());
     assert_eq!(out.envelope.entries.len(), 3);
 
     // User entry preserves quoted span, reference, and image item
@@ -528,6 +523,16 @@ fn inspects_live_status_and_emits_swift_matching_runtime_envelopes() {
         now_ms as u64,
     );
     assert_eq!(detail, Some(SessionLiveDetail::Running));
+    for offset in [85_000, -95_000] {
+        assert_eq!(
+            resolve_session_presence_detail(
+                [("session:s-busy", Some(&presence_raw))],
+                "s-busy",
+                (now_ms + offset) as u64,
+            ),
+            None
+        );
+    }
 
     let online_presence = MachinePresence {
         state: MachinePresenceState::Live,

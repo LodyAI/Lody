@@ -4,10 +4,10 @@ import { useId, useMemo, useState, type ComponentType, type ReactNode } from 're
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import type { FileTreeItem } from '@lody/shared';
 import {
-  createFileIconComponent,
+  useFileIconFactory,
   createFolderIconComponent,
   DefaultFileIcon,
   DefaultFolderIcon,
@@ -50,6 +50,7 @@ const accordionUp = stylex.keyframes({
 const accordionTriggerMarker = stylex.defaultMarker();
 
 export type SessionChangesSidebarProps = {
+  mobile?: boolean;
   ready: boolean;
   synced: boolean;
   unavailableMessage?: string;
@@ -66,6 +67,17 @@ export type SessionChangesSidebarProps = {
 
 const styles = stylex.create({
   tree: { padding: 0 },
+  mobileHeader: { height: 'auto', minHeight: '52px', flexWrap: 'wrap', paddingBlock: space[2] },
+  mobileTotals: { gap: space[2], fontSize: '12px' },
+  mobileMuted: { color: 'hsl(var(--muted-foreground))', fontSize: '12px' },
+  mobileSwitch: { height: '36px', padding: '1px' },
+  mobileSegment: { height: 'auto', minHeight: '32px', paddingInline: space[3], fontSize: '13px' },
+  mobileRefresh: { width: '36px', height: '36px' },
+  mobileCategory: { height: 'auto', minHeight: '44px', paddingInline: space[2] },
+  mobileRow: { minHeight: '48px' },
+  mobileEntry: { paddingBlock: space[2] },
+  mobileStats: { minWidth: 0, fontSize: '12px' },
+  mobileGroupStats: { marginInlineStart: 'auto' },
   scope: { display: 'flex', height: '100%', flexDirection: 'column' },
   header: {
     display: 'flex',
@@ -80,16 +92,15 @@ const styles = stylex.create({
   },
   heading: {
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '11px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     fontWeight: 600,
-    textTransform: 'uppercase',
-    letterSpacing: '0.05em',
   },
   totals: {
     display: 'flex',
     alignItems: 'baseline',
     gap: space[1],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
   },
   subdued: { color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)' },
@@ -104,7 +115,7 @@ const styles = stylex.create({
     borderRadius: 'var(--radius-md)',
     backgroundColor: 'color-mix(in oklab, hsl(var(--muted)) 40%, transparent)',
     padding: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
   },
   scrollContent: { minHeight: 0, flex: '1 1 0%' },
   fileTreePadding: { paddingBlock: space[1], paddingInline: space[1] },
@@ -151,14 +162,13 @@ const styles = stylex.create({
   },
   categoryLabel: {
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '11px',
-    fontWeight: 600,
-    textTransform: 'uppercase',
-    letterSpacing: '0.08em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 500,
   },
   categoryCount: {
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 60%, transparent)',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
   },
   categoryContent: {
@@ -223,21 +233,21 @@ const styles = stylex.create({
     flex: '1 1 0%',
     flexDirection: 'column',
     justifyContent: 'center',
-    lineHeight: 1.25,
+    lineHeight: 1.4,
   },
   fileName: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   parentPath: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)',
-    fontSize: '10px',
+    fontSize: text.captionSize,
   },
   treeIcon: { width: '16px', height: '16px', flexShrink: 0, marginInlineEnd: space[1.5] },
   treeName: {
@@ -246,8 +256,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   treeLeafName: { color: 'color-mix(in oklab, hsl(var(--foreground)) 90%, transparent)' },
   treeDirectoryName: { color: 'hsl(var(--foreground))' },
@@ -269,7 +279,7 @@ const styles = stylex.create({
     alignItems: 'baseline',
     gap: space[1],
     marginInlineStart: space[1],
-    fontSize: '11px',
+    fontSize: text.captionSize,
   },
   added: { color: 'hsl(var(--github-addition))' },
   deleted: { color: 'hsl(var(--github-deletion))' },
@@ -277,7 +287,7 @@ const styles = stylex.create({
     height: '20px',
     borderRadius: 'var(--radius-sm)',
     paddingInline: space[2],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     transitionProperty: 'color, background-color',
     transitionDuration: '150ms',
@@ -302,9 +312,10 @@ const styles = stylex.create({
     paddingBlock: space[6],
     paddingInline: space[4],
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     textAlign: 'center',
+    textWrap: 'balance',
   },
   refreshButton: {
     display: 'inline-flex',
@@ -333,9 +344,10 @@ const styles = stylex.create({
   },
   incompleteNote: {
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     textAlign: 'center',
+    textWrap: 'pretty',
   },
 });
 
@@ -346,6 +358,7 @@ function getParentPath(filePath: string): string {
 }
 
 export function SessionChangesSidebar({
+  mobile = false,
   ready,
   synced,
   unavailableMessage,
@@ -382,12 +395,13 @@ export function SessionChangesSidebar({
     () => new Map(displayEntries.map((entry) => [entry.filePath, entry])),
     [displayEntries]
   );
+  const createFileIconComponent = useFileIconFactory();
   const fileTreeData = useMemo(() => {
     const tree = buildFileTreeFromPaths(displayEntries.map((entry) => entry.filePath));
-    return changeFileTreeToTreeData(tree, (filePath) =>
+    return changeFileTreeToTreeData(tree, createFileIconComponent, mobile, (filePath) =>
       onOpenChangesDiff(filePath, changeFilePaths)
     );
-  }, [displayEntries, changeFilePaths, onOpenChangesDiff]);
+  }, [displayEntries, changeFilePaths, createFileIconComponent, mobile, onOpenChangesDiff]);
 
   const totals = useMemo(() => {
     let add = 0;
@@ -432,7 +446,9 @@ export function SessionChangesSidebar({
           {item.name}
         </span>
         {isLeaf && entry ? (
-          <RowTrailing
+          <ChangeStats
+            mobile={mobile}
+            position="file"
             add={entry.add}
             del={entry.del}
             statsUnavailableLabel={entry.statsUnavailable ? diffStatsUnavailableLabel : undefined}
@@ -450,16 +466,22 @@ export function SessionChangesSidebar({
         type="button"
         data-id={`change:${entry.filePath}`}
         data-scope-item="row"
-        {...stylex.props(styles.fileRow)}
+        {...stylex.props(styles.fileRow, mobile && styles.mobileRow, mobile && styles.mobileEntry)}
         title={entry.filePath}
         onClick={() => onOpenChangesDiff(entry.filePath, changeFilePaths)}
       >
         <FileIcon filePath={entry.filePath} className={stylex.props(styles.fileIcon).className} />
         <span {...stylex.props(styles.fileNameStack)} title={entry.filePath}>
           <span {...stylex.props(styles.fileName)}>{getBasename(entry.filePath)}</span>
-          {parentPath ? <span {...stylex.props(styles.parentPath)}>{parentPath}/</span> : null}
+          {parentPath ? (
+            <span {...stylex.props(styles.parentPath, mobile && styles.mobileMuted)}>
+              {parentPath}/
+            </span>
+          ) : null}
         </span>
-        <RowTrailing
+        <ChangeStats
+          mobile={mobile}
+          position="file"
           add={entry.add}
           del={entry.del}
           statsUnavailableLabel={entry.statsUnavailable ? diffStatsUnavailableLabel : undefined}
@@ -509,12 +531,22 @@ export function SessionChangesSidebar({
           <AccordionPrimitive.Item key={group.category} value={group.category}>
             <AccordionPrimitive.Header {...stylex.props(styles.categoryHeader)}>
               <AccordionPrimitive.Trigger
-                {...stylex.props(styles.categoryTrigger, accordionTriggerMarker)}
+                {...stylex.props(
+                  styles.categoryTrigger,
+                  mobile && styles.mobileCategory,
+                  accordionTriggerMarker
+                )}
               >
                 <ChevronRight {...stylex.props(styles.categoryIcon)} />
-                <span {...stylex.props(styles.categoryLabel)}>{categoryLabel[group.category]}</span>
-                <span {...stylex.props(styles.categoryCount)}>{group.entries.length}</span>
-                <AggregateStats
+                <span {...stylex.props(styles.categoryLabel, mobile && styles.mobileMuted)}>
+                  {categoryLabel[group.category]}
+                </span>
+                <span {...stylex.props(styles.categoryCount, mobile && styles.mobileMuted)}>
+                  {group.entries.length}
+                </span>
+                <ChangeStats
+                  mobile={mobile}
+                  position="group"
                   add={group.add}
                   del={group.del}
                   statsUnavailableLabel={
@@ -536,15 +568,22 @@ export function SessionChangesSidebar({
 
   return (
     <FocusScope id={scopeId} {...stylex.props(styles.scope)}>
-      <div {...stylex.props(styles.header)}>
-        <span {...stylex.props(styles.heading)}>{t('sessions.changes.title', 'Changes')}</span>
+      <div {...stylex.props(styles.header, mobile && styles.mobileHeader)}>
+        {!mobile && (
+          <span {...stylex.props(styles.heading)}>{t('sessions.changes.title', 'Changes')}</span>
+        )}
         {statusMessage === null && (
-          <span {...stylex.props(styles.totals)}>
-            <span {...stylex.props(styles.subdued)}>
-              {hasMoreChanges ? `${totals.count}+` : totals.count}
+          <span {...stylex.props(styles.totals, mobile && styles.mobileTotals)}>
+            <span {...stylex.props(styles.subdued, mobile && styles.mobileMuted)}>
+              {hasMoreChanges
+                ? `${totals.count}+`
+                : mobile
+                  ? t('sessions.fileProvider.fileCount', '{{count}} files', { count: totals.count })
+                  : totals.count}
             </span>
             {!incompleteChanges ? (
-              <AggregateStats
+              <ChangeStats
+                mobile={mobile}
                 add={totals.add}
                 del={totals.del}
                 statsUnavailableLabel={
@@ -560,16 +599,24 @@ export function SessionChangesSidebar({
             aria-label={t('common.refresh', 'Refresh')}
             title={t('common.refresh', 'Refresh')}
             onClick={onRefreshChanges}
-            {...stylex.props(styles.refreshButton)}
+            {...stylex.props(styles.refreshButton, mobile && styles.mobileRefresh)}
           >
             <RefreshCw {...stylex.props(styles.refreshIcon)} />
           </button>
         ) : null}
-        <div {...stylex.props(styles.viewSwitch)}>
-          <SegmentButton active={viewMode === 'types'} onClick={() => setViewMode('types')}>
+        <div {...stylex.props(styles.viewSwitch, mobile && styles.mobileSwitch)}>
+          <SegmentButton
+            mobile={mobile}
+            active={viewMode === 'types'}
+            onClick={() => setViewMode('types')}
+          >
             {t('sessions.changes.view.types', 'Types')}
           </SegmentButton>
-          <SegmentButton active={viewMode === 'files'} onClick={() => setViewMode('files')}>
+          <SegmentButton
+            mobile={mobile}
+            active={viewMode === 'files'}
+            onClick={() => setViewMode('files')}
+          >
             {t('sessions.changes.view.files', 'Files')}
           </SegmentButton>
         </div>
@@ -582,7 +629,7 @@ export function SessionChangesSidebar({
               <Button
                 type="button"
                 variant="secondary"
-                size="small"
+                size={mobile ? 'large' : 'small'}
                 disabled={loadingMoreChanges}
                 onClick={onLoadMoreChanges}
               >
@@ -604,10 +651,12 @@ export function SessionChangesSidebar({
 }
 
 function SegmentButton({
+  mobile,
   active,
   onClick,
   children,
 }: {
+  mobile: boolean;
   active: boolean;
   onClick: () => void;
   children: ReactNode;
@@ -615,9 +664,11 @@ function SegmentButton({
   return (
     <button
       type="button"
+      aria-pressed={active}
       onClick={onClick}
       {...stylex.props(
         styles.segmentButton,
+        mobile && styles.mobileSegment,
         active ? styles.segmentActive : styles.segmentInactive
       )}
     >
@@ -626,52 +677,45 @@ function SegmentButton({
   );
 }
 
-function AggregateStats({
+function ChangeStats({
   add,
   del,
+  mobile,
+  position = 'total',
   statsUnavailableLabel,
 }: {
   add: number;
   del: number;
+  mobile: boolean;
+  position?: 'file' | 'group' | 'total';
   statsUnavailableLabel?: string;
 }) {
-  if (statsUnavailableLabel) {
-    return (
-      <span {...stylex.props(styles.aggregateStats)} title={statsUnavailableLabel}>
-        --
-      </span>
-    );
-  }
-
-  return (
+  if (!statsUnavailableLabel && add === 0 && del === 0) return null;
+  const stats = statsUnavailableLabel ? (
+    <span
+      {...stylex.props(styles.aggregateStats, mobile && styles.mobileStats)}
+      title={statsUnavailableLabel}
+    >
+      --
+    </span>
+  ) : (
     <>
-      <span {...stylex.props(styles.stats, styles.added)}>+{add}</span>
-      <span {...stylex.props(styles.stats, styles.deleted)}>−{del}</span>
+      {add > 0 && (
+        <span {...stylex.props(styles.stats, mobile && styles.mobileStats, styles.added)}>
+          +{add}
+        </span>
+      )}
+      {del > 0 && (
+        <span {...stylex.props(styles.stats, mobile && styles.mobileStats, styles.deleted)}>
+          −{del}
+        </span>
+      )}
     </>
   );
-}
-
-function RowTrailing({
-  add,
-  del,
-  statsUnavailableLabel,
-}: {
-  add: number;
-  del: number;
-  statsUnavailableLabel?: string;
-}) {
+  if (position === 'total' || (position === 'group' && !mobile)) return stats;
   return (
-    <span {...stylex.props(styles.rowTrailing)}>
-      {statsUnavailableLabel ? (
-        <span {...stylex.props(styles.aggregateStats)}>
-          <span title={statsUnavailableLabel}>--</span>
-        </span>
-      ) : (
-        <>
-          <span {...stylex.props(styles.stats, styles.added)}>+{add}</span>
-          <span {...stylex.props(styles.stats, styles.deleted)}>−{del}</span>
-        </>
-      )}
+    <span {...stylex.props(styles.rowTrailing, position === 'group' && styles.mobileGroupStats)}>
+      {stats}
     </span>
   );
 }
@@ -682,15 +726,20 @@ function EmptyState({ children }: { children: ReactNode }) {
 
 const changeFileTreeToTreeData = (
   items: FileTreeItem[],
+  createFileIconComponent: ReturnType<typeof useFileIconFactory>,
+  mobile: boolean,
   onFileOpen: (filePath: string) => void
 ): TreeDataItem[] => {
   const walk = (item: FileTreeItem): TreeDataItem => {
-    const name = getBasename(item.path);
+    const row = {
+      id: item.path,
+      name: getBasename(item.path),
+      xstyle: mobile ? styles.mobileRow : undefined,
+    };
     if (item.type === 'directory') {
       const FolderIcon = createFolderIconComponent(item.path);
       return {
-        id: item.path,
-        name,
+        ...row,
         icon: FolderIcon,
         openIcon: FolderIcon,
         children: (item.children ?? []).map(walk),
@@ -699,8 +748,7 @@ const changeFileTreeToTreeData = (
 
     const FileIconComponent = createFileIconComponent(item.path);
     return {
-      id: item.path,
-      name,
+      ...row,
       icon: FileIconComponent,
       onClick: () => onFileOpen(item.path),
     };

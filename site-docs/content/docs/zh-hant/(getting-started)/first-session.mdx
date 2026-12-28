@@ -1,148 +1,148 @@
 ---
-title: "你的第一個工作階段"
-description: "完整執行一次小型 Lody 工作階段——啟動工作階段、引導 Agent、檢視 diff，並決定如何處理結果。"
+title: 第一個工作階段
+description: 從一句「Lody 可以做什麼」開始第一次對話（由內建 MCP 自動載入 Lody Skill），再順勢體驗小改動、審查當輪 Diff、留行評論追問與封存收尾。
 ---
 
-# 你的第一個工作階段
+# 第一個工作階段
 
-[快速入門](/zh-hant/docs/quickstart)會帶你完成 Lody 的安裝與連線。本頁則涵蓋其中未介紹的部分：一次完整的工作階段，從空白的輸入框開始，直到取得並檢視完畢的結果。這裡的所有操作都可以在本機專案上完成，不需要 GitHub，也不需要同時執行多個 Agent。
+[快速開始](/zh-hant/docs/quickstart)幫你完成了安裝與連線。這一頁帶你走通第一次對話——先從零門檻的一句 **`Lody 可以做什麼`** 認識工作區能力，再在一個本機專案裡完整體驗程式碼改動、審查 Diff 與交付收尾。
 
 <Callout type="info" title="開始之前">
-- 你已安裝並登入 Lody。如果尚未完成，請先參閱[快速入門](/zh-hant/docs/quickstart)。
-- 你已新增一個專案——一般的本機目錄即可。請參閱[本機專案](/zh-hant/docs/local-project)。
-- 你已設定好一個在該機器上通過 **Test** 測試的 Agent Config。請參閱 [Agent Config](/zh-hant/docs/quickstart)。
+- 已安裝並登入 Lody（[快速開始](/zh-hant/docs/quickstart)）。
+- 在 **設定 → AI Providers** 中已設定至少一個測試通過的 Provider（[AI Providers](/zh-hant/docs/ai-providers)）。
+- 準備體驗程式碼改動時，新增一個本機專案即可（[本機專案](/zh-hant/docs/local-project)）。
 </Callout>
 
-## 挑選一個夠小、能在單一工作階段完成的任務
+## 從一句「Lody 可以做什麼」開始
 
-工作階段是與單一 Agent 針對單一任務進行的一段對話。當任務規模夠小時，你可以快速檢視結果，而 Agent 也擁有足夠的上下文來完成它。適合當作第一步的任務如下：
+第一次開啟輸入框，不需要先想複雜的開發任務，直接傳送 **`Lody 可以做什麼`** 即可。
 
-- 「新增一個回傳應用程式版本的 `/health` 端點。」
-- 「修復 `src/parser.test.ts` 中失敗的測試並說明原因。」
-- 「在整個套件中將 `fetchUser` 重新命名為 `getUser`，並更新所有呼叫端。」
+Lody 會在內建 MCP 中自動載入 **Lody Skill**，Agent 會讀取這份 Skill，結合你的工作區介紹 Lody 的核心能力（並行 Worktree、瀏覽器/模擬器預覽、Today 每日筆記、排程任務、跨工作階段協作等），並帶你按需上手。
 
-避免在第一個工作階段就要求完成整個功能領域。當任務超出單一工作階段的範圍時，[推薦工作流程](/zh-hant/docs/workflow)會說明如何拆解工作。
+等你準備讓 Agent 真正修改程式碼時，再挑一個幾分鐘就能驗證的小改動：
+
+- 「加一個 `/health` API 端點，回傳應用程式版本號並補上單元測試。」
+- 「修復 `src/parser.test.ts` 裡失敗的測試，並解釋根因。」
+- 「把 `fetchUser` 重新命名為 `getUser` 並更新所有呼叫端。」
 
 <Callout title="一個工作階段，一個任務" type="idea">
-後續所有文件都建立在這個習慣之上。如果某個工作階段開始同時處理兩件不相關的事，請停止它並另外開啟第二個工作階段，而不要把第一個工作階段越拉越長。
+Lody 後續所有的並行開發與協作技巧都建立在這個習慣上。當一個工作階段開始摻雜不相關需求時，新開一個工作階段遠比把上下文越拉越長更有效率。
 </Callout>
 
-## 完整走過一次工作階段
+## 5 步走通一次工作階段
 
 <Steps>
 <Step>
 
-### 1. 從首頁輸入框開始
+### 1. 在首頁輸入框發起第一次對話
 
-開啟 Lody 並使用首頁上的輸入框。在送出之前，請先選擇：
+確認輸入框周圍的 4 項設定（純聊天認識 Lody 時可不選專案；要修改程式碼時再選好專案與分支）：
 
-- **專案**（如果是 Git 專案，也請選擇分支）；
-- **Agent Config** 與**模型**；
-- 你覺得安心的**權限範圍**。
-
-接著寫下任務內容，包含你在意的檔案或行為，以及你將如何判斷任務是否成功。
-
-```text
-新增一個 /health 端點，回傳 { "status": "ok", "version": <package version> }。
-補上一個測試來斷言 status 與 version 欄位。不要修改其他路由。
-```
-
-</Step>
-<Step>
-
-### 2. 觀察這一輪的進度
-
-Lody 會建立工作階段並即時串流呈現 Agent 的工作過程。一個**輪次（round）**就是一次 Agent 回覆加上它產生的檔案變更。在輪次進行期間，你可以：
-
-- 傳送後續指示來[**引導（steer）**](/zh-hant/docs/claude-codex-capabilities#引導執行中的任務steer)進行中的任務，而不必等待它結束；
-- 當 Agent 支援原生 fork 時，在[**側邊對話（Side Chat）**](/zh-hant/docs/session#右側邊欄瀏覽器與側邊對話)中提問，而不會打斷主任務；
-- 如果 Agent 朝錯誤方向前進，隨時停止這一輪。
-
-</Step>
-<Step>
-
-### 3. 檢視 diff
-
-當這一輪結束時，回覆會顯示變更的檔案以及新增和刪除的行數。點擊任一檔案即可在 [diff 分頁](/zh-hant/docs/diff-viewer)中開啟，也可以使用 **Files** 與 **Changes** 側邊欄瀏覽整個對話的變更。
-
-</Step>
-<Step>
-
-### 4. 請求下一輪處理
-
-在同一個工作階段中繼續進行。每次後續指示都只聚焦在一件事上：
+1. **專案與分支**（Git 儲存庫可勾選 **Worktree**，讓本次改動完全隔離）。
+2. **AI Provider** 與 **模型**。
+3. **權限範圍**（例如需要確認、`Plan` 或 `Agent（完全存取）`）。
+4. 直接傳送第一句話：
 
 ```text
-測試通過了，但版本號是在收到請求時才從 package.json 讀取的。
-請改為在模組常數中只讀取一次，並保持回應結構不變。
+Lody 可以做什麼
 ```
 
-你可以依任務需求重複「觀察、檢視、追問」的循環任意多次。如果對話變得太長，或 Agent 開始抓不到脈絡，建議改用簡短摘要另開一個新的工作階段。
+<GithubRepoPickerPreview locale="zh-hant" initialDraft="Lody 可以做什麼" />
 
 </Step>
 <Step>
 
-### 5. 決定如何處理結果
+### 2. 接著派一個小改動，觀察進展並中途引導
 
-當變更看起來符合預期時，你有幾種選擇：
+了解完能力後，直接在專案裡傳送一個可驗證的小任務（例如新增 `/health` 端點與單元測試）。Lody 會即時串流展示 Agent 的思考步驟、指令輸出與檔案改動。一個**輪次（Round）**指一次 Agent 回覆及其產生的檔案變更。執行過程中你可以：
 
-- **保留分支。** 從工作階段複製目前的分支名稱，在自己的編輯器中測試或推送。
-- **在本機開啟。** 在桌面版上，使用 **Open in** 在你的編輯器中開啟該 worktree。
-- **建立 Pull Request。** 針對 GitHub 工作階段，使用對話上方的 **Create PR**。Lody 會將 PR 關聯回該工作階段並同步 CI 狀態。這也是[推薦工作流程](/zh-hant/docs/workflow)的起點。
-- **封存工作階段。** 工作完成後，從側邊欄將其封存。封存會回收 worktree，但保留分支與對話記錄，方便日後隨時還原。請參閱[封存工作階段](/zh-hant/docs/session#封存工作階段)。
+- 直接傳送追問來[**引導（Steer）**](/zh-hant/docs/claude-codex-capabilities#steer-執行中的任務)正在執行的任務，無需等它跑完；
+- 如果方向偏離，點擊輸入框中的停止按鈕立刻中止目前輪次。
+
+</Step>
+<Step>
+
+### 3. 審查當輪 Diff 並留評論
+
+一輪結束後，回覆正下方會列出本輪改動的所有檔案及增刪行數。點擊任意檔案即可展開差異檢視，也可以開啟右側 **檔案 / 變更** 面板瀏覽整個工作階段的改動。
+
+<ConversationDiffPreview locale="zh-hant" />
+
+發現細節需要微調時，把游標移到行號旁點 `+` 新增行評論，再點 **傳送到聊天** 交給 Agent 處理，或在輸入框直接追問：
+
+<DiffViewerPreview locale="zh-hant" />
+
+</Step>
+<Step>
+
+### 4. 聚焦追問下一輪
+
+```text
+測試通過了，但版本號目前是在每次請求時讀取 package.json。
+請改為模組載入時只讀取一次，回應結構保持不變。
+```
+
+按需要重複「看進展 → 審 Diff → 追問」。如果上下文已經很長，用簡短摘要新開一個工作階段效果更好。
+
+</Step>
+<Step>
+
+### 5. 交付或封存收尾
+
+改動確認無誤後，可以按需收尾：
+
+- **在本機編輯器開啟：** 點擊桌面端工作階段頂部的 **在…中開啟**，用 VS Code / Zed / Xcode 等繼續除錯。
+- **建立 PR / MR：** 在 [GitHub](/zh-hant/docs/github) 或 [GitLab](/zh-hant/docs/gitlab) 工作階段頂部點擊 **建立 PR** / **建立 MR**，自動關聯 CI 狀態與程式碼審查。
+- **封存工作階段：** 完成後在側邊欄封存。封存會回收託管[工作樹](/zh-hant/docs/worktrees)佔用的磁碟空間，同時保留對話歷史與 Git 分支，隨時可還原。
 
 </Step>
 </Steps>
 
-## 第一次工作階段的常見錯誤
+## 新手常見的 4 個坑
 
 <Accordions>
-<Accordion title="一次要求太多內容">
-冗長且包含多個部分的提示詞會讓 Agent 與檢視工作都變得更困難。請將工作拆分成多個工作階段，讓每個工作階段只產出一項可檢視的變更。請參閱[平行 Coding Agents](/zh-hant/docs/parallel-agents)。
-</Accordion>
-<Accordion title="未選擇專案或 Agent Config">
-未選擇或選錯專案代表 Agent 會在錯誤的目錄中工作。送出前請先確認輸入框中的專案、分支、Agent Config 與模型。
-</Accordion>
-<Accordion title="直到最後才檢視">
-單輪層級的 diff 閱讀成本低，也容易留下意見。每輪都進行檢視，能避免錯誤方向一路擴散到整個變更中。
-</Accordion>
-<Accordion title="從不封存">
-已完成的工作階段仍會保留其 worktree。當工作合併或放棄後，請將其封存，好讓機器回收磁碟空間。
-</Accordion>
+  <Accordion title="一次塞進太多不相關需求">
+    多需求混在同一工作階段裡會讓 Diff 膨脹難審。把獨立任務拆成多個並行工作階段，見[日常開發工作流程](/zh-hant/docs/workflow)。
+  </Accordion>
+  <Accordion title="傳送前沒核對專案或分支">
+    發出前瞄一眼輸入框上方的專案與分支標籤，避免 Agent 在錯誤目錄裡修改檔案。
+  </Accordion>
+  <Accordion title="累積到最後才看 Diff">
+    每輪結束後花 20 秒掃一遍當輪 Diff，能第一時間糾偏，避免返工。
+  </Accordion>
+  <Accordion title="任務做完從不封存">
+    已結束的 Worktree 工作階段不封存會持續佔用磁碟與側邊欄版面。合併或放棄後順手封存即可。
+  </Accordion>
 </Accordions>
 
 ## 常見問題
 
-### 第一次工作階段需要 GitHub 嗎？
+### 第一個工作階段需要接入 GitHub 或 GitLab 嗎？
 
-不需要。GitHub 會帶來 Pull Request、CI 狀態與審查留言同步等功能，但本機專案工作階段本身就能獨立完成對話、編輯檔案、顯示 diff 與檢視變更。請參閱[本機專案](/zh-hant/docs/local-project)。
+不需要。本機專案工作階段同樣支援完整對話、編輯檔案、逐輪 Diff、行級評論與內嵌終端機。後續接入 GitHub / GitLab 可額外獲得 PR/MR、CI 與審查同步。
 
-### 什麼是「輪次（round）」？
+### 什麼是「輪次（Round）」？
 
-輪次就是一次 Agent 回覆加上該回合中產生的檔案變更。Lody 會為每一輪整理出 diff 摘要，讓你能夠持續檢視，而不必在最後一次閱讀整份龐大的 diff。請參閱 [Diff 檢視器](/zh-hant/docs/diff-viewer)。
+一次 Agent 回覆加上這次回覆產生的精確檔案改動，就是一個輪次。按輪次審查比最後一次性看上千行改動輕鬆得多。
 
-### 如果 Agent 修改了我沒有要求修改的內容，該怎麼辦？
+### 能隨時停止正在執行的工作階段嗎？
 
-開啟該檔案的 diff，留下意見或在同一個工作階段中傳送後續指示，讓 Agent 修正。如果該變更與任務無關，請要求 Agent 將其還原，並讓工作階段保持聚焦。
+可以。點擊輸入框中的停止按鈕即可中止目前輪次；工作階段不會遺失，你可以立刻發新訊息調整方向。
 
-### 我可以停止正在執行的工作階段嗎？
+### 封存後的工作階段去哪裡了？
 
-可以。使用輸入框中的停止控制項來取消目前正在執行的輪次。已停止的工作階段仍會留在清單中，你可以透過發送新訊息繼續進行。
-
-### 封存後的工作階段會去哪裡？
-
-它會移至側邊欄右下角的封存清單。對話與分支都會保留下來，當你還原該工作階段時會重新建立 worktree。請參閱[封存工作階段](/zh-hant/docs/session#封存工作階段)。
+點擊左側邊欄底部的封存清單即可依搜尋或時間找回。對話歷史與 Git 分支均會保留，點擊還原即可恢復並重建工作樹。詳見[工作階段封存與刪除](/zh-hant/docs/session#封存還原與刪除)。
 
 ## 下一步
 
 <Cards>
-  <Card href="/zh-hant/docs/concepts" title="概念與詞彙表">
-    了解工作階段、Agent Config、角色、執行環境與 worktree 背後的物件概念。
+  <Card href="/zh-hant/docs/concepts" title="心智模型與術語">
+    用一張可互動結構圖理清工作區、機器、專案、工作階段與工作樹。
   </Card>
-  <Card href="/zh-hant/docs/workflow" title="推薦工作流程">
-    將單一工作階段轉化為可重複執行的「從構想到 PR」工作流程。
+  <Card href="/zh-hant/docs/workflow" title="日常開發工作流程">
+    把單次工作階段擴展為並行多任務、PR 審查循環與自動交付。
   </Card>
-  <Card href="/zh-hant/docs/diff-viewer" title="Diff 檢視器">
-    詳細檢視單輪層級與整個對話的變更內容。
+  <Card href="/zh-hant/docs/slash-commands" title="Slash Command Hub">
+    用 / 鍵盤指令中心快速切換模型、角色、MCP 與工作階段操作。
   </Card>
 </Cards>

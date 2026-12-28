@@ -44,7 +44,7 @@
   re-key if the length moved. A reported turn always takes the fresh index row;
   `rowChanged` compares only what it can, and a deferred send configuration
   cannot be diffed without forcing it. A turn nothing reported keeps its row
-  object — placeholder and Virtua caches key on that identity — so carry forward
+  object — placeholder caches key on that identity — so carry forward
   the counts a directory refresh does not supply before comparing them.
 - A row's send configuration projects on first read and memoizes. Do not force
   it while collecting sources; the resolver reads the newest turn or two. `TurnIndexInputConfig` retains `agentConfigId`, `isLatestAssistantForkBlockedByAgentSwitch` derives post-switch fork blocking from index rows, and `resolveInFlightTurnAgentConfigId` reads pending/processing switch provenance without hydrating bodies.

@@ -5,6 +5,7 @@ import test from 'node:test'
 import { LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION } from '@lody/shared/local-loro-data-plane'
 import { LoroDataPlaneRelay } from './loro-data-plane-relay.ts'
 import { TerminalRelay } from './terminal-relay.ts'
+import { createBoundedJsonLineSplitter } from './local-socket-channels.ts'
 
 void test('does not probe the local data plane while local agents are disabled', async () => {
   let connectionAttempts = 0
@@ -742,4 +743,29 @@ void test('TerminalRelay isolates disposed senders and logs non-disposal errors 
   assert.equal(disposing.sendCalls, disposingCalls)
   relay.destroy()
   assert.equal(healthy.listenerCount('destroyed'), 0)
+})
+
+void test('createBoundedJsonLineSplitter enforces exact UTF-8 byte limits and decodes split multi-byte characters', () => {
+  const lines = []
+  let overflows = 0
+  const split = createBoundedJsonLineSplitter({
+    maxBufferBytes: 10,
+    onLine: (line) => lines.push(line),
+    onOverflow: () => {
+      overflows += 1
+    }
+  })
+
+  // 6 UTF-16 chars ('é' x 6) = 12 UTF-8 bytes > 10 byte limit -> dropped via onOverflow.
+  split(Buffer.from('éééééé\n', 'utf8'))
+  assert.deepEqual(lines, [])
+  assert.equal(overflows, 1)
+
+  // Multi-byte UTF-8 character split across two chunks decodes cleanly within the byte limit.
+  const ok = Buffer.from('{"a":"é"}\n', 'utf8')
+  const splitAt = ok.indexOf(0xc3) + 1
+  split(ok.subarray(0, splitAt))
+  split(ok.subarray(splitAt))
+  assert.deepEqual(lines, ['{"a":"é"}'])
+  assert.equal(overflows, 1)
 })

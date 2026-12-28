@@ -1,0 +1,83 @@
+---
+title: ACP 能力支持矩阵
+description: 交互式对比 Lody 内置 Provider 支持的标准 ACP 能力与 Lody 扩展能力，并附适配器作者使用的 _meta.lody 协议说明。
+---
+
+# ACP 能力支持矩阵
+
+Lody 是一个 [Agent Client Protocol（ACP）](https://agentclientprotocol.com/)客户端。每次启动会话时，Lody 会拉起对应 Provider 的 ACP 适配器，在 `initialize` 阶段完成能力协商，并据此在界面中呈现相应的功能。
+
+所有内置 Provider 都共享同一套 **ACP 基础能力**：文本对话、流式输出、工具调用、交互式权限审批、中断取消，以及 Lody 提供的文件系统与终端回调。下面列出各 Provider 存在差异的可选 ACP 能力与 Lody 扩展能力。
+
+## 交互式能力对比
+
+勾选任意多个 Provider 并排对比，可按 **ACP 标准能力** 与 **Lody 扩展（`_meta.lody`）** 筛选：
+
+<AcpSupportMatrixPreview locale="zh" />
+
+### 全部 11 个内置 Provider 与适配器仓库
+
+- **矩阵中的 10 个 Provider：**
+  - Lody 维护的适配器与兼容代理：[Claude Code](https://github.com/LodyAI/acp-extension-claude)、[Codex](https://github.com/LodyAI/acp-extension-codex)、[Grok](https://github.com/LodyAI/acp-extension-grok)、[Kimi Code](https://github.com/LodyAI/acp-extension-kimi)、[Devin](https://github.com/LodyAI/acp-extension-devin)、[Pi](https://github.com/LodyAI/acp-extension-pi)、[DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh) 与 [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code)（封装本机 `mcode` CLI）。
+  - Lody 直接拉起的外部 ACP 服务：[Bub](https://github.com/bubbuild/bub) 与 [Dimcode](https://github.com/arcships/dimcode)。
+- **另 1 个内置 Provider：**
+  - **Antigravity**：由 Lody 自动托管更新，具体能力（含图像输入、上下文与订阅额度）以会话 `initialize` 协商结果为准。
+
+如需查看社区各 ACP 实现的独立版本化对比，可参考 [ACP Wall](https://github.com/wibus-wee/acp-wall)。
+
+## 能力细节说明
+
+- **后台任务 vs. 定时任务：** **Claude Code、Codex、Kimi Code 与 DeepSeek Harness** 声明 **后台任务（background tasks）**；**Grok** 声明 **定时任务（scheduled tasks）**。内置 Provider 均只声明其中一种。详见 [高级会话能力](/zh/docs/claude-codex-capabilities#后台任务与后续建议)。
+- **子 Agent 控制（`◐`）：** **Claude Code** 与 **Codex** 仅上报子 Agent 生命周期事件，不提供列表、取消或输出查询；**Kimi Code、Pi、DeepSeek Harness、Dimcode 与 MiniMax Code** 声明了完整的子 Agent 控制能力。
+- **Kimi Code 会话标题：** 仅在已安装的 Kimi 引擎支持标题能力时由其声明生成，否则由 Lody 自行生成标题。
+- **DeepSeek Harness 图像输入（`◐`）：** 取决于所选模型——仅当当前模型声明支持图像输入时启用。
+- **MCP 传输协议：** `stdio` MCP 属于 ACP 通用基线，唯一例外是 **Dimcode**——它声明支持 Streamable HTTP 与 SSE，但声明不支持 `stdio` MCP。在 Lody 中配置自定义 MCP 的传输规则详见 [MCP 服务器](/zh/docs/mcp)。
+- **兼容代理与外部服务：** **Devin、Grok、MiniMax Code** 的标准 ACP 列反映上游官方运行时，Lody 扩展列反映 Lody 兼容代理补齐的能力；**Bub** 与 **Dimcode** 则直接实现其声明的 Lody 扩展。
+
+由于 Lody 每次启动会话都会读取实时协商结果，升级某个 Provider 运行时后，新能力可能先于文档更新立即生效。
+
+## 适配器作者协议参考（`_meta.lody`）
+
+<Accordions>
+  <Accordion title="_meta.lody 扩展协商机制（acp-extension-core）">
+
+Lody 在 ACP v1 之上定义了与具体厂商无关的扩展契约 [`acp-extension-core`](https://github.com/LodyAI/acp-extension-core)。每项扩展独立版本化并挂载在 `_meta.lody` 下：
+
+- **Agent 侧**在 `InitializeResponse.agentCapabilities._meta.lody` 中声明已实现的扩展。
+- **客户端侧**在 `InitializeRequest.clientCapabilities._meta.lody` 中声明支持的客户端能力。
+- 缺失某个键即表示不支持，不同扩展之间互不隐含。
+
+任何自定义 ACP 或 Registry Agent 实现同样的键即可获得一致的 Lody 原生界面体验。完整 JSON-RPC 结构见 [`acp-extension-core` 能力目录](https://github.com/LodyAI/acp-extension-core#capability-catalog)。
+
+  </Accordion>
+  <Accordion title="Lody 扩展方法与通知键对照">
+
+| 扩展能力 | 协议方法 / 元数据键 |
+| --- | --- |
+| **子 Agent 事件** | 通过 `_lody/subagents/event` 流式推送子 Agent 快照、进度与输出 |
+| **会话标题** | 标准 `session_info_update` 附加 `_meta.lody.titleSource` |
+| **Token 用量** | 标准 `usage_update` 携带上下文占比与按模型累计 Token |
+| **订阅额度** | 通过 `_lody/rate_limits/update` 推送快照，可选支持 `_lody/rate_limits/get` 主动查询 |
+| **从历史轮次 Fork** | `session/fork` 指定要分叉的历史已完成轮次 |
+| **运行中引导（Steer）** | 通过 `_lody/session/steer` 或 `_meta.lody.steer` 向进行中的轮次注入引导 |
+| **后台 / 定时任务** | 在标准工具调用生命周期上附加 `_meta.lody.task` |
+| **子 Agent 控制** | 子 Agent 生命周期以及可选的列表、取消与输出查询 RPC |
+| **持久目标（Goal）** | 跨轮次目标状态及设置、暂停、继续、清除动作 |
+| **上下文压缩 UI** | 在工具生命周期上通过 `_meta.lody.activity` 上报压缩与重试进度 |
+
+  </Accordion>
+</Accordions>
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/ai-providers" title="AI Providers">
+    管理 11 个内置 Provider、托管运行时、兼容预设与自定义 ACP。
+  </Card>
+  <Card href="/zh/docs/claude-codex-capabilities" title="高级会话能力">
+    查看 Steer、AskUserQuestion、Fast / Ultrafast、Goal 与任务面板的实际用法。
+  </Card>
+  <Card href="/zh/docs/from-codex-claude-code" title="从 Codex 或 Claude Code 过来">
+    保留已有 Claude Code / Codex 订阅与历史记录，平滑切入 Lody。
+  </Card>
+</Cards>

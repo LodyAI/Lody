@@ -50,7 +50,6 @@ type QuotaProviderCopy = {
 };
 
 type QuotaCopy = {
-  caption: string;
   machines: string;
   myMachines: string;
   otherMachines: string;
@@ -65,208 +64,194 @@ type QuotaCopy = {
 
 const QUOTA_COPY: Record<SiteLocale, QuotaCopy> = {
   en: {
-    caption:
-      'Mock data illustration. Claude Code and Codex subscription quota windows for machines running the Lody CLI.',
     machines: 'Machines',
     myMachines: 'My Machines',
-    otherMachines: 'Other Machines',
-    machineName: 'machine',
-    machineMeta: 'linux | v0.31.13-next.1',
-    otherMachineName: 'jimmy',
-    otherMachineMeta: 'linux | v0.31.6-next.1',
-    owner: 'Owner: Zixuan Chen',
+    otherMachines: 'Team Machines',
+    machineName: 'workstation',
+    machineMeta: 'macOS · v0.123.0',
+    otherMachineName: 'build-box',
+    otherMachineMeta: 'linux · v0.123.0',
+    owner: 'Owner: Alex Rivera',
     claude: {
       name: 'Claude',
       windows: [
-        { label: '5h', percent: 90, reset: 'Resets in 10h' },
-        { label: '7d', percent: 98, reset: 'Resets in 6d' },
+        { label: '5h', percent: 62, reset: 'Resets in 2h 15m' },
+        { label: '7d', percent: 44, reset: 'Resets in 4d' },
       ],
     },
     codex: {
       name: 'Codex',
       windows: [
-        { label: '5h', percent: 100, reset: 'Resets in 5h' },
-        { label: '7d', percent: 100, reset: 'Resets in 5d' },
+        { label: '5h', percent: 85, reset: 'Resets in 1h 10m' },
+        { label: '7d', percent: 71, reset: 'Resets in 5d' },
       ],
     },
   },
   zh: {
-    caption: '模拟数据示意。已运行 Lody CLI 的机器上，Claude Code 与 Codex 的订阅额度窗口。',
     machines: '机器',
     myMachines: '我的机器',
-    otherMachines: '其他机器',
-    machineName: 'machine',
-    machineMeta: 'linux | v0.31.13-next.1',
-    otherMachineName: 'jimmy',
-    otherMachineMeta: 'linux | v0.31.6-next.1',
-    owner: '所有者：Zixuan Chen',
+    otherMachines: '团队机器',
+    machineName: 'workstation',
+    machineMeta: 'macOS · v0.123.0',
+    otherMachineName: 'build-box',
+    otherMachineMeta: 'linux · v0.123.0',
+    owner: '所有者：Alex Rivera',
     claude: {
       name: 'Claude',
       windows: [
-        { label: '5h', percent: 90, reset: '10 小时后重置' },
-        { label: '7d', percent: 98, reset: '6 天后重置' },
+        { label: '5h', percent: 62, reset: '2 小时 15 分后重置' },
+        { label: '7d', percent: 44, reset: '4 天后重置' },
       ],
     },
     codex: {
       name: 'Codex',
       windows: [
-        { label: '5h', percent: 100, reset: '5 小时后重置' },
-        { label: '7d', percent: 100, reset: '5 天后重置' },
+        { label: '5h', percent: 85, reset: '1 小时 10 分后重置' },
+        { label: '7d', percent: 71, reset: '5 天后重置' },
       ],
     },
   },
   'zh-hant': {
-    caption: '模擬資料示意。已執行 Lody CLI 的機器上，Claude Code 與 Codex 的訂閱額度視窗。',
     machines: '機器',
     myMachines: '我的機器',
-    otherMachines: '其他機器',
-    machineName: 'machine',
-    machineMeta: 'linux | v0.31.13-next.1',
-    otherMachineName: 'jimmy',
-    otherMachineMeta: 'linux | v0.31.6-next.1',
-    owner: '擁有者：Zixuan Chen',
+    otherMachines: '團隊機器',
+    machineName: 'workstation',
+    machineMeta: 'macOS · v0.123.0',
+    otherMachineName: 'build-box',
+    otherMachineMeta: 'linux · v0.123.0',
+    owner: '擁有者：Alex Rivera',
     claude: {
       name: 'Claude',
       windows: [
-        { label: '5h', percent: 90, reset: '10 小時後重設' },
-        { label: '7d', percent: 98, reset: '6 天後重設' },
+        { label: '5h', percent: 62, reset: '2 小時 15 分後重設' },
+        { label: '7d', percent: 44, reset: '4 天後重設' },
       ],
     },
     codex: {
       name: 'Codex',
       windows: [
-        { label: '5h', percent: 100, reset: '5 小時後重設' },
-        { label: '7d', percent: 100, reset: '5 天後重設' },
+        { label: '5h', percent: 85, reset: '1 小時 10 分後重設' },
+        { label: '7d', percent: 71, reset: '5 天後重設' },
       ],
     },
   },
   ja: {
-    caption:
-      'モックデータの表示例です。Lody CLI を実行しているマシンでの Claude Code と Codex のサブスクリプションクォータ枠を示しています。',
     machines: 'マシン',
     myMachines: '自分のマシン',
-    otherMachines: '他のマシン',
-    machineName: 'machine',
-    machineMeta: 'linux | v0.31.13-next.1',
-    otherMachineName: 'jimmy',
-    otherMachineMeta: 'linux | v0.31.6-next.1',
-    owner: '所有者：Zixuan Chen',
+    otherMachines: 'チームマシン',
+    machineName: 'workstation',
+    machineMeta: 'macOS · v0.123.0',
+    otherMachineName: 'build-box',
+    otherMachineMeta: 'linux · v0.123.0',
+    owner: '所有者：Alex Rivera',
     claude: {
       name: 'Claude',
       windows: [
-        { label: '5h', percent: 90, reset: '10 時間後にリセット' },
-        { label: '7d', percent: 98, reset: '6 日後にリセット' },
+        { label: '5h', percent: 62, reset: '2 時間 15 分後にリセット' },
+        { label: '7d', percent: 44, reset: '4 日後にリセット' },
       ],
     },
     codex: {
       name: 'Codex',
       windows: [
-        { label: '5h', percent: 100, reset: '5 時間後にリセット' },
-        { label: '7d', percent: 100, reset: '5 日後にリセット' },
+        { label: '5h', percent: 85, reset: '1 時間 10 分後にリセット' },
+        { label: '7d', percent: 71, reset: '5 日後にリセット' },
       ],
     },
   },
   ko: {
-    caption:
-      '모의 데이터 예시입니다. Lody CLI를 실행 중인 머신의 Claude Code 및 Codex 구독 할당량 구간을 보여줍니다.',
     machines: '머신',
     myMachines: '내 머신',
-    otherMachines: '다른 머신',
-    machineName: 'machine',
-    machineMeta: 'linux | v0.31.13-next.1',
-    otherMachineName: 'jimmy',
-    otherMachineMeta: 'linux | v0.31.6-next.1',
-    owner: '소유자: Zixuan Chen',
+    otherMachines: '팀 머신',
+    machineName: 'workstation',
+    machineMeta: 'macOS · v0.123.0',
+    otherMachineName: 'build-box',
+    otherMachineMeta: 'linux · v0.123.0',
+    owner: '소유자: Alex Rivera',
     claude: {
       name: 'Claude',
       windows: [
-        { label: '5h', percent: 90, reset: '10시간 후 초기화' },
-        { label: '7d', percent: 98, reset: '6일 후 초기화' },
+        { label: '5h', percent: 62, reset: '2시간 15분 후 초기화' },
+        { label: '7d', percent: 44, reset: '4일 후 초기화' },
       ],
     },
     codex: {
       name: 'Codex',
       windows: [
-        { label: '5h', percent: 100, reset: '5시간 후 초기화' },
-        { label: '7d', percent: 100, reset: '5일 후 초기화' },
+        { label: '5h', percent: 85, reset: '1시간 10분 후 초기화' },
+        { label: '7d', percent: 71, reset: '5일 후 초기화' },
       ],
     },
   },
   es: {
-    caption:
-      'Ilustración con datos de ejemplo. Ventanas de cuota de suscripción de Claude Code y Codex en máquinas que ejecutan Lody CLI.',
     machines: 'Máquinas',
     myMachines: 'Mis máquinas',
-    otherMachines: 'Otras máquinas',
-    machineName: 'machine',
-    machineMeta: 'linux | v0.31.13-next.1',
-    otherMachineName: 'jimmy',
-    otherMachineMeta: 'linux | v0.31.6-next.1',
-    owner: 'Propietario: Zixuan Chen',
+    otherMachines: 'Máquinas del equipo',
+    machineName: 'workstation',
+    machineMeta: 'macOS · v0.123.0',
+    otherMachineName: 'build-box',
+    otherMachineMeta: 'linux · v0.123.0',
+    owner: 'Propietario: Alex Rivera',
     claude: {
       name: 'Claude',
       windows: [
-        { label: '5h', percent: 90, reset: 'Se restablece en 10 h' },
-        { label: '7d', percent: 98, reset: 'Se restablece en 6 d' },
+        { label: '5h', percent: 62, reset: 'Se restablece en 2 h 15 min' },
+        { label: '7d', percent: 44, reset: 'Se restablece en 4 d' },
       ],
     },
     codex: {
       name: 'Codex',
       windows: [
-        { label: '5h', percent: 100, reset: 'Se restablece en 5 h' },
-        { label: '7d', percent: 100, reset: 'Se restablece en 5 d' },
+        { label: '5h', percent: 85, reset: 'Se restablece en 1 h 10 min' },
+        { label: '7d', percent: 71, reset: 'Se restablece en 5 d' },
       ],
     },
   },
   fr: {
-    caption:
-      'Illustration avec des données factices. Fenêtres de quota d’abonnement Claude Code et Codex sur les machines exécutant Lody CLI.',
     machines: 'Machines',
     myMachines: 'Mes machines',
-    otherMachines: 'Autres machines',
-    machineName: 'machine',
-    machineMeta: 'linux | v0.31.13-next.1',
-    otherMachineName: 'jimmy',
-    otherMachineMeta: 'linux | v0.31.6-next.1',
-    owner: 'Propriétaire : Zixuan Chen',
+    otherMachines: 'Machines de l’équipe',
+    machineName: 'workstation',
+    machineMeta: 'macOS · v0.123.0',
+    otherMachineName: 'build-box',
+    otherMachineMeta: 'linux · v0.123.0',
+    owner: 'Propriétaire : Alex Rivera',
     claude: {
       name: 'Claude',
       windows: [
-        { label: '5h', percent: 90, reset: 'Réinitialisation dans 10 h' },
-        { label: '7d', percent: 98, reset: 'Réinitialisation dans 6 j' },
+        { label: '5h', percent: 62, reset: 'Réinitialisation dans 2 h 15' },
+        { label: '7d', percent: 44, reset: 'Réinitialisation dans 4 j' },
       ],
     },
     codex: {
       name: 'Codex',
       windows: [
-        { label: '5h', percent: 100, reset: 'Réinitialisation dans 5 h' },
-        { label: '7d', percent: 100, reset: 'Réinitialisation dans 5 j' },
+        { label: '5h', percent: 85, reset: 'Réinitialisation dans 1 h 10' },
+        { label: '7d', percent: 71, reset: 'Réinitialisation dans 5 j' },
       ],
     },
   },
   ru: {
-    caption:
-      'Иллюстрация с демонстрационными данными. Окна квот подписок Claude Code и Codex для машин, на которых запущен Lody CLI.',
     machines: 'Машины',
     myMachines: 'Мои машины',
-    otherMachines: 'Другие машины',
-    machineName: 'machine',
-    machineMeta: 'linux | v0.31.13-next.1',
-    otherMachineName: 'jimmy',
-    otherMachineMeta: 'linux | v0.31.6-next.1',
-    owner: 'Владелец: Zixuan Chen',
+    otherMachines: 'Машины команды',
+    machineName: 'workstation',
+    machineMeta: 'macOS · v0.123.0',
+    otherMachineName: 'build-box',
+    otherMachineMeta: 'linux · v0.123.0',
+    owner: 'Владелец: Alex Rivera',
     claude: {
       name: 'Claude',
       windows: [
-        { label: '5h', percent: 90, reset: 'Сброс через 10 ч' },
-        { label: '7d', percent: 98, reset: 'Сброс через 6 дн.' },
+        { label: '5h', percent: 62, reset: 'Сброс через 2 ч 15 мин' },
+        { label: '7d', percent: 44, reset: 'Сброс через 4 дн.' },
       ],
     },
     codex: {
       name: 'Codex',
       windows: [
-        { label: '5h', percent: 100, reset: 'Сброс через 5 ч' },
-        { label: '7d', percent: 100, reset: 'Сброс через 5 дн.' },
+        { label: '5h', percent: 85, reset: 'Сброс через 1 ч 10 мин' },
+        { label: '7d', percent: 71, reset: 'Сброс через 5 дн.' },
       ],
     },
   },
@@ -323,7 +308,6 @@ export function QuotaPreview({ locale = 'en' }: PreviewProps) {
           />
         </div>
       </SiteViewsPreviewScope>
-      <p className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</p>
     </div>
   );
 }
@@ -333,7 +317,6 @@ export function QuotaPreview({ locale = 'en' }: PreviewProps) {
 // ---------------------------------------------------------------------------
 
 type UsageCopy = {
-  caption: string;
   workspace: string;
   rangeLabels: Record<'day' | 'week' | 'month' | 'total', string>;
   tokens: string;
@@ -344,9 +327,7 @@ type UsageCopy = {
 
 const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
   en: {
-    caption:
-      'Mock data illustration. Token and cost totals in Settings → Stats, with a by-model usage chart.',
-    workspace: 'lody',
+    workspace: 'acme',
     rangeLabels: { day: 'Day', week: 'Week', month: 'Month', total: 'Total' },
     tokens: 'Tokens',
     cost: 'Cost (USD)',
@@ -354,8 +335,7 @@ const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
     otherModel: 'Other',
   },
   zh: {
-    caption: '模拟数据示意。设置 → Stats 中的 Token 与费用统计，以及按模型的用量图表。',
-    workspace: 'lody',
+    workspace: 'acme',
     rangeLabels: { day: '日', week: '周', month: '月', total: '全部' },
     tokens: 'Token',
     cost: '费用 (USD)',
@@ -363,8 +343,7 @@ const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
     otherModel: '其他',
   },
   'zh-hant': {
-    caption: '模擬資料示意。設定 → Stats 中的 Token 與費用統計，以及依模型分類的使用量圖表。',
-    workspace: 'lody',
+    workspace: 'acme',
     rangeLabels: { day: '日', week: '週', month: '月', total: '全部' },
     tokens: 'Token',
     cost: '費用 (USD)',
@@ -372,9 +351,7 @@ const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
     otherModel: '其他',
   },
   ja: {
-    caption:
-      'モックデータの表示例です。設定 → Stats のトークン数とコスト合計、およびモデル別使用量グラフを示しています。',
-    workspace: 'lody',
+    workspace: 'acme',
     rangeLabels: { day: '日', week: '週', month: '月', total: '全期間' },
     tokens: 'トークン',
     cost: 'コスト (USD)',
@@ -382,9 +359,7 @@ const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
     otherModel: 'その他',
   },
   ko: {
-    caption:
-      '모의 데이터 예시입니다. 설정 → Stats의 토큰 및 비용 합계와 모델별 사용량 차트를 보여줍니다.',
-    workspace: 'lody',
+    workspace: 'acme',
     rangeLabels: { day: '일', week: '주', month: '월', total: '전체' },
     tokens: '토큰',
     cost: '비용 (USD)',
@@ -392,9 +367,7 @@ const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
     otherModel: '기타',
   },
   es: {
-    caption:
-      'Ilustración con datos de ejemplo. Totales de tokens y coste en Ajustes → Stats, con un gráfico de uso por modelo.',
-    workspace: 'lody',
+    workspace: 'acme',
     rangeLabels: { day: 'Día', week: 'Semana', month: 'Mes', total: 'Total' },
     tokens: 'Tokens',
     cost: 'Coste (USD)',
@@ -402,9 +375,7 @@ const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
     otherModel: 'Otros',
   },
   fr: {
-    caption:
-      'Illustration avec des données factices. Totaux de jetons et de coût dans Paramètres → Stats, avec un graphique d’utilisation par modèle.',
-    workspace: 'lody',
+    workspace: 'acme',
     rangeLabels: { day: 'Jour', week: 'Semaine', month: 'Mois', total: 'Total' },
     tokens: 'Jetons',
     cost: 'Coût (USD)',
@@ -412,9 +383,7 @@ const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
     otherModel: 'Autres',
   },
   ru: {
-    caption:
-      'Иллюстрация с демонстрационными данными. Суммарные токены и расходы в Настройки → Stats с графиком использования по моделям.',
-    workspace: 'lody',
+    workspace: 'acme',
     rangeLabels: { day: 'День', week: 'Неделя', month: 'Месяц', total: 'Всего' },
     tokens: 'Токены',
     cost: 'Расходы (USD)',
@@ -488,7 +457,6 @@ export function UsagePreview({ locale = 'en' }: PreviewProps) {
           }))}
         />
       </SiteViewsPreviewScope>
-      <p className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</p>
     </div>
   );
 }
@@ -502,7 +470,6 @@ type BrowserNotificationCopy = {
   prompt: string;
   block: string;
   allow: string;
-  caption: string;
 };
 
 type MobileNotificationCopy = {
@@ -510,7 +477,6 @@ type MobileNotificationCopy = {
   title: string;
   body: string;
   now: string;
-  caption: string;
 };
 
 type NotificationCopy = {
@@ -525,16 +491,12 @@ const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
       prompt: 'Show notifications',
       block: 'Block',
       allow: 'Allow',
-      caption:
-        'Representative browser permission prompt. Browsers own this dialog; it is not part of the Lody app.',
     },
     mobile: {
       app: 'from Lody',
       title: 'Reduce title font size',
       body: 'Pull Request #215 is ready to review',
       now: 'now',
-      caption:
-        'Representative iOS notification banner. The operating system owns this banner; it is not part of the Lody app.',
     },
   },
   zh: {
@@ -543,14 +505,12 @@ const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
       prompt: '显示通知',
       block: '屏蔽',
       allow: '允许',
-      caption: '模拟浏览器通知授权提示。该弹窗由浏览器提供，并非 Lody 应用界面。',
     },
     mobile: {
       app: '来自 Lody',
       title: '缩小标题字号',
       body: 'Pull Request #215 已可审查',
       now: '现在',
-      caption: '模拟 iOS 通知横幅。该横幅由操作系统提供，并非 Lody 应用界面。',
     },
   },
   'zh-hant': {
@@ -559,14 +519,12 @@ const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
       prompt: '顯示通知',
       block: '封鎖',
       allow: '允許',
-      caption: '模擬瀏覽器通知權限提示。此對話框由瀏覽器提供，並非 Lody 應用程式介面。',
     },
     mobile: {
       app: '來自 Lody',
       title: '縮小標題字型大小',
       body: 'Pull Request #215 已準備好供審查',
       now: '現在',
-      caption: '模擬 iOS 通知橫幅。此橫幅由作業系統提供，並非 Lody 應用程式介面。',
     },
   },
   ja: {
@@ -575,16 +533,12 @@ const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
       prompt: '通知を表示',
       block: 'ブロック',
       allow: '許可',
-      caption:
-        'ブラウザーの通知許可ダイアログの代表例です。このダイアログはブラウザー側が提供しており、Lody アプリの一部ではありません。',
     },
     mobile: {
       app: 'Lody から',
       title: 'タイトルの文字サイズを小さくする',
       body: 'Pull Request #215 のレビュー準備が整いました',
       now: 'たった今',
-      caption:
-        'iOS 通知バナーの代表例です。このバナーは OS が提供しており、Lody アプリの一部ではありません。',
     },
   },
   ko: {
@@ -593,15 +547,12 @@ const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
       prompt: '알림 표시',
       block: '차단',
       allow: '허용',
-      caption:
-        '브라우저 알림 권한 프롬프트 예시입니다. 이 대화상자는 브라우저가 제공하며 Lody 앱의 일부가 아닙니다.',
     },
     mobile: {
       app: 'Lody에서 보냄',
       title: '제목 글꼴 크기 줄이기',
       body: 'Pull Request #215 검토 준비 완료',
       now: '지금',
-      caption: 'iOS 알림 배너 예시입니다. 이 배너는 운영체제가 제공하며 Lody 앱의 일부가 아닙니다.',
     },
   },
   es: {
@@ -610,16 +561,12 @@ const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
       prompt: 'Mostrar notificaciones',
       block: 'Bloquear',
       allow: 'Permitir',
-      caption:
-        'Aviso de permisos del navegador de ejemplo. El navegador controla este diálogo; no forma parte de la aplicación Lody.',
     },
     mobile: {
       app: 'de Lody',
       title: 'Reducir el tamaño de fuente del título',
       body: 'El Pull Request #215 está listo para revisar',
       now: 'ahora',
-      caption:
-        'Banner de notificación de iOS de ejemplo. El sistema operativo controla este banner; no forma parte de la aplicación Lody.',
     },
   },
   fr: {
@@ -628,16 +575,12 @@ const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
       prompt: 'Afficher les notifications',
       block: 'Bloquer',
       allow: 'Autoriser',
-      caption:
-        'Exemple de demande d’autorisation du navigateur. Cette boîte de dialogue appartient au navigateur et ne fait pas partie de l’application Lody.',
     },
     mobile: {
       app: 'de Lody',
       title: 'Réduire la taille de police du titre',
       body: 'La Pull Request #215 est prête à être relue',
       now: 'maintenant',
-      caption:
-        'Exemple de bannière de notification iOS. Cette bannière appartient au système d’exploitation et ne fait pas partie de l’application Lody.',
     },
   },
   ru: {
@@ -646,16 +589,12 @@ const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
       prompt: 'Показ уведомлений',
       block: 'Блокировать',
       allow: 'Разрешить',
-      caption:
-        'Пример системного запроса разрешений браузера. Это окно принадлежит браузеру и не является частью приложения Lody.',
     },
     mobile: {
       app: 'от Lody',
       title: 'Уменьшить размер шрифта заголовка',
       body: 'Pull Request #215 готов к ревью',
       now: 'сейчас',
-      caption:
-        'Пример баннера уведомлений iOS. Этот баннер принадлежит операционной системе и не является частью приложения Lody.',
     },
   },
 };
@@ -721,7 +660,7 @@ export function NotificationPreview({
   const copy = NOTIFICATION_COPY[locale][variant];
   return (
     <div className="my-6">
-      <PreviewFrame label={copy.caption}>
+      <PreviewFrame label={copy.title}>
         <div className="px-4 py-5 sm:px-6">
           {variant === 'browser' ? (
             <BrowserNotificationPreview locale={locale} />
@@ -730,7 +669,6 @@ export function NotificationPreview({
           )}
         </div>
       </PreviewFrame>
-      <p className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</p>
     </div>
   );
 }

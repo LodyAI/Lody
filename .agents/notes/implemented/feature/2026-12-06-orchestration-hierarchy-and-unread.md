@@ -70,7 +70,14 @@ remain deferred.
     human message restores normal unread alerting. Manually clicking **Mark as
     unread** lifts `unreadMessageAt` alongside `lastReadAt` so quiet rows can
     still be flagged.
-- **Bidirectional adjustment and proactive `settle`**:
+  - Unread is per tab. A child Tab's activity still advances its workspace
+    main session's `lastMessageAt` (sorting, settling, worktree cleanup and PR
+    polling treat the workspace as one), but never its `unreadMessageAt` or
+    `lastReadAt`: the first made every child message light the main tab, the
+    second let reading a child clear the main tab's own output. CLI and
+    renderer rollups both write it as a quiet activity patch. Surfaces showing a
+    whole workspace OR the unread state of its Tabs.
+- **Bidirectional adjustment and explicit `settle`**:
   - Agents use `lody_session_create` (`standalone`, `parentConversationId` via
     mutually exclusive `SessionCreatePlacement`), `lody_session_manage`
     (`action: "set_parent"` and `action: "settle"`, single or 1–20 batch, with
@@ -81,18 +88,24 @@ remain deferred.
     (`turnNotificationAudience`) stays strictly author-derived while
     `resolveEffectiveTurnAudience` elevates `_lodyStandaloneCreate` for alerting;
     standalone create Operations persist terminal `items_json` in
-    `OperationStore.finish` and settle `operation_progress` cards at `'created'`.
+    `LodyOperationStore.finish` and settle `operation_progress` cards at `'created'`.
   - Humans adjust parent links from sidebar row `⋯`/context menus,
     `SessionHeaderMenu`, mobile WebView menus, and `SessionRelationsChip` via
     the workspace-singleton `<ParentConversationPickerHost />`
     (`useOpenParentConversationPicker`, zero-hook-when-closed, deriving live
     root parent and eligible candidates from `allActiveSessionsAtom`).
-- **Owner-approved standing guidance (exception to prompt-without-workflow)**:
-  The product owner (`zxch3n`) explicitly approved one concise sentence per MCP
-  help surface (`SESSION_CREATE_EFFECTS_GUIDANCE` and
-  `SESSION_COLLABORATION_GUIDANCE` in `apps/cli/src/mcp/lody-mcp-server.ts`):
-  prefer native subagents for quick read-only research, and proactively mark
-  finished sub-conversations `settled` via `lody_session_manage`.
+- **Standing guidance**: The owner-approved preference for native subagents
+  for quick read-only research remains in `SESSION_CREATE_EFFECTS_GUIDANCE`.
+  Merely removing the earlier proactive-settle sentence proved insufficient
+  because Agents still inferred proactive settling from `lody_session_manage`'s
+  `settle` discovery summary and help framing, moving sub-conversations out of
+  Focus before users saw the results. The product owner (`zxch3n`) approved one
+  concise sentence instructing Agents not to automatically settle completed
+  sub-conversations and to call `lody_session_manage(action="settle")` only when
+  the user explicitly asks, carried in `SESSION_COLLABORATION_GUIDANCE`,
+  `lody_session_manage` discovery/help, and the Rust parity mirrors
+  (`apps/cli-rs/crates/entry/src/{mcp_http.rs,mcp_skills.rs}`, serving both
+  CLI-rs and the Rust engine `lody-app-server`).
 - **Folded opener status aggregation**: Manually collapsed opener rows remain
   expanded by default and manual-only, and now roll hidden children's status
   (`sendFailed > waiting > working > sending > failedTurn > unread`) into the

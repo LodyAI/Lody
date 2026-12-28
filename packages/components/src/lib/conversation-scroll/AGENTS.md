@@ -55,7 +55,7 @@ Design, invariants I1–I8 and the coverage lemma:
 - A viewport without a layout box (`display: none` tab, collapsed panel) pauses the
   engine through the scroller's `hidden` prop, fed from the host's `isVisible`: no
   transaction, measurement or `onScroll` until shown, then the kept intent is written.
-  A host that keeps a stream mounted off screen must pass it. Restored `savedSizes`
+  A host that keeps a stream mounted off screen must pass it. Restored `SavedSizes`
   and pre-hide sizes are warm estimates only: `Geometry` advances its measurement
   epoch on mount, reshow and layout-version changes so mounted rows are synchronously
   re-measured from the live DOM before paint, while `snapshot()` preserves
@@ -71,8 +71,14 @@ Design, invariants I1–I8 and the coverage lemma:
   position. Only mobile expansion with entirely invisible details may reveal up
   to 96px. Temporary reply room is bounded by one viewport, persists with `read`
   state (`replyRoom` / `disclosureSpace`) across unmount/remount so commit 0 does
-  not clamp upward, and shrinks as content grows or the reader scrolls; layout
-  changes must not re-arm follow.
+  not clamp upward, stops growing on reader movement, keeps its disclosure tag
+  while non-zero so the return FAB remains available, and shrinks as content
+  grows or the reader scrolls; layout changes must not re-arm follow.
+- Explicit `scrollToBottom()` clears disclosure reply room and jumps to the real
+  bottom even while `isSuppressed()` is true, then settles in `read` mode at the
+  bottom so subsequent streaming does not pull a suppressed reader. Likewise, a
+  `sent` handoff (`needed <= 0` or overflow) releases to `read` at the current
+  position instead of following while suppressed.
 - Upward conversation touch input releases follow before the first scroll event;
   post-touch momentum is reader input too. Touch listeners run in the capture
   phase, and `touchcancel` after conversation movement ends the drag like
@@ -95,10 +101,15 @@ Design, invariants I1–I8 and the coverage lemma:
 - Opening or reshowing an unread conversation feeds a render-phase `entryAnchor`
   request (never a `useEffect` jump) that supersedes stale `savedState` intent
   while keeping cached row sizes, aligns the last non-queued user row to
-  `contentTop` (`align: 'content-top'`) in `read` mode, settles to concrete
-  `screenY` once the viewport height is known so short streaming replies do not
-  drift upward, and allows one live-sync re-target until any reader input or
-  navigation command cancels it.
+  `contentTop` (`align: 'content-top'`) in `read` mode (or enters `follow` at the
+  bottom when `mode: 'follow'`, preserving an existing `read` intent when
+  `preserveReadIntent` is set for live-working unread sessions), settles to concrete
+  `screenY` once the viewport height is known so short streaming replies do not drift
+  upward, and allows one live-sync re-target until any reader input or navigation
+  command cancels it.
+- Pointer scrollbar drags preserve their recorded gesture if `scrollend` fires before
+  release and rearm follow upon pointer release (with `pointermove` `buttons === 0`
+  and `window.blur` fallbacks for dropped `pointerup` events).
 - Change the transaction logic only with a model test in
   `tests/conversation-scroll-engine.test.ts` (seeded sequences included) and, for
   adapter changes, `tests/engine-conversation-scroller.test.tsx`.

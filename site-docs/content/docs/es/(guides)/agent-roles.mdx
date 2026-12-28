@@ -1,111 +1,111 @@
 ---
 title: "Roles de agente"
-description: "Guarda una configuración de agente, modelo, razonamiento, permisos e instrucción predeterminada como un rol con nombre que puedes elegir con un clic o mencionar con @."
+description: "Guarda configuraciones multimáquina de agente —proveedor, modelo, razonamiento, permisos, @alias, descripción, prompt predeterminado y Memory— como un único Rol de agente reutilizable."
 ---
 
 # Roles de agente
 
-Un **rol de agente** empaqueta *cómo* usas un agente: la máquina y la
-[Configuración de agente](/es/docs/quickstart) en las que se ejecuta, el modelo y el nivel de razonamiento, el modo de permisos y una
-instrucción predeterminada opcional. Asígnale un emoji y un nombre, y todas esas opciones se convierten en un solo clic.
+Un **Rol de agente** empaqueta *cómo* ejecutas un agente de programación en un preajuste con nombre: su identidad compartida (emoji, nombre, descripción de descubrimiento, instrucciones de prompt predeterminadas) más uno o varios **destinos de máquina** (máquina, configuración de agente, modelo, nivel de razonamiento, modo de permisos, `@alias` opcional y vinculación opcional de **Memory**).
 
-Un rol no es un proveedor nuevo ni un agente en ejecución. No almacena claves de API ni selecciones de MCP;
-eso permanece en la Configuración de agente.
+Un rol no es un proveedor de IA independiente y **no almacena claves de API ni listas MCP**: las credenciales permanecen en la configuración de [Proveedores de IA](/es/docs/ai-providers) de cada máquina.
 
-## Crear un rol
+<AgentRolePreview locale="es" />
 
-Dos puntos de entrada, un único editor:
+## Qué contiene un rol multimáquina v2
 
-- **Configuración** → **Roles** → el botón `+`.
-- La fila **Rol** en la configuración de ejecución del redactor → **Nuevo rol con la configuración**. Esta opción se abre
-  precargada con lo que estás a punto de ejecutar, que es la forma más rápida de guardar una configuración que acabas de
-  ajustar.
+Los roles se dividen en dos capas para que puedas mantener un único rol como **Revisor de código** en tu portátil, estación Linux y servidor en la nube sin duplicar prompts:
 
-Elige la máquina y la configuración de agente, luego el modelo, el nivel de razonamiento y el permiso que ese agente publica,
-y opcionalmente una instrucción predeterminada. Un rol nuevo es privado para ti hasta que activas
-**Compartir con el espacio de trabajo**.
+| Capa | Campos | Comportamiento |
+| --- | --- | --- |
+| **Compartida entre máquinas** | Nombre, emoji, `description` (≤140 caracteres), instrucciones de prompt predeterminadas, visibilidad en el espacio de trabajo | Se edita una vez y se aplica a todas las máquinas destino. `description` indica a otros agentes *cuándo* delegar en este rol (son metadatos de descubrimiento, no se anteponen a los prompts del chat). |
+| **Por destino de máquina (`Se ejecuta en`)** | Máquina, configuración de agente, modelo, razonamiento, modo de permisos, `@alias` opcional, **Memory** opcional | Cada destino puede ejecutar el mismo proveedor/modelo u otro distinto en esa máquina. El orden de destinos es el orden de creación: Lody nunca cambia en silencio a otra máquina alternativa. |
 
-## Pedir a un agente que cree o actualice un rol
+<Callout type="info" title="Vinculación de Memory por máquina">
+  Los proveedores de Memory con alcance de rol (como Nowledge Mem configurado en **Configuración → Memory**) se vinculan por destino de máquina dentro de la fila **Se ejecuta en**. Cada máquina almacena sus propios datos de memoria localmente; Lody enlaza la identidad en el entorno del agente sin mezclar memorias entre máquinas.
+</Callout>
 
-En una conversación activa de Lody, pide al agente que cree un rol o actualice el nombre,
-la descripción o la instrucción predeterminada de un rol de tu propiedad. El agente usa
-la acción `create` o `update` de `lody_agent_role` para mostrar una tarjeta de revisión.
-Revisa los campos propuestos y haz clic en **Guardar** para aplicarlos, o descarta la tarjeta.
+## Crea, invoca y comparte un rol
 
-Los roles nuevos creados de este modo son privados, vinculan la máquina y la Configuración de agente especificadas
-y usan la configuración de ejecución predeterminada de ese agente. Las actualizaciones conservan los campos que no
-pediste cambiar. El modelo, los permisos, el uso compartido y otros ajustes siguen siendo editables en Configuración.
-También puedes enviar las mismas propuestas a través de la [CLI](/es/docs/cli#crear-y-actualizar-roles-de-agente),
-usando parámetros directos o un archivo JSON.
+<Steps>
+<Step>
 
-## Usar un rol al iniciar una conversación
+### 1. Crea un rol desde tu configuración actual
 
-La configuración de ejecución del redactor tiene una fila **Rol** encima de **Agente**, porque un rol responde a todas las
-filas que están debajo de una sola vez.
+<SettingsSpotlightPreview locale="es" target="roles" />
 
-- En escritorio, abre el botón de configuración de ejecución en el pie del redactor y pasa el cursor sobre **Rol**: la lista aparece
-  junto a un panel que indica exactamente qué ejecuta el rol resaltado.
-- En móvil, abre la hoja de configuración de ejecución; **Rol** es la primera fila.
+Puedes abrir el editor de roles desde dos lugares:
 
-Elige uno y las filas que están debajo cambian para coincidir. El pie del redactor muestra entonces el emoji y el
-nombre del rol, con sus valores al lado en texto más pequeño. Los roles con los que hayas iniciado un chat también
-aparecen en **Usados recientemente**.
+- **Configuración de ejecución del compositor → Rol → Crear rol a partir de la configuración actual** (rellena automáticamente tu máquina, proveedor, modelo, razonamiento y permisos actuales: la forma más rápida de guardar una configuración recién afinada).
+- **Configuración → Roles → `+`** para crear uno desde cero.
 
-**Ninguno** borra el nombre, no la configuración: los valores que estableció el rol ahora son tuyos, así que al quitar el
-rol se conservan.
+Completa el nombre compartido, el emoji, la `description` y las instrucciones predeterminadas opcionales. En **Se ejecuta en**, haz clic en **Añadir máquina** para adjuntar máquinas adicionales (Lody preselecciona un tipo de configuración de agente coincidente en cada máquina añadida). Cuando un rol tiene varios destinos, asigna a cada fila de máquina un **`@` alias** corto (como `@review-mac` o `@review-linux`) para que las menciones sean breves en lugar de `nombre · máquina`.
 
-El pie de página muestra el nombre de un rol solo mientras la configuración siga siendo la de ese rol. Cambia el modelo manualmente
-y el nombre desaparece: el pie nunca afirma un rol que no corresponde a lo que se va a ejecutar.
+</Step>
+<Step>
 
-Una pestaña secundaria en blanco dentro de otra conversación sigue estas mismas reglas para conversaciones nuevas. Su máquina
-y su directorio de trabajo permanecen vinculados a la sesión principal, pero su lista de Roles incluye todos los roles de
-esa máquina, de todos los tipos de agente. Al elegir uno, el borrador cambia a la configuración de agente del rol y
-congela su configuración de ejecución, instrucción y procedencia cuando envías el primer mensaje.
+### 2. Invoca un rol con el selector, `/role` o `@alias`
 
-## Usar un rol dentro de una conversación
+- **Iniciar una nueva sesión:** elige el rol desde la fila **Rol** encima de **Agente** en la configuración de ejecución del compositor, o escribe `/role` en el [Centro de comandos `/`](/es/docs/slash-commands) y pulsa **`Enter`** para aplicarlo al compositor. Cambiar después cualquier ajuste individual (como cambiar el modelo manualmente) desvincula la etiqueta del rol sin modificar el rol guardado.
+- **Delegar una nueva sesión mediante `@mención`:** escribe `@alias` (o `@nombre`) en cualquier conversación, o selecciona un rol en `/role` y pulsa **`Alt/Option+Enter`** para insertarlo como una `@mención`.
 
-Una vez creada una conversación, ya está ejecutando un agente en una máquina y un rol no puede moverla
-allí. Por eso, la fila **Rol** dentro de una conversación:
-
-- ofrece únicamente roles vinculados a un agente del **mismo tipo**, cuyos valores de modelo, razonamiento y permiso
-  ese agente entiende, y
-- aplica solo esa configuración de ejecución: la instrucción predeterminada del rol no se añade a una
-  conversación que ya está en curso.
-
-Todas las filas siguen siendo editables después.
-
-## Mencionar un rol
-
-Escribe `@` y elige un rol en **Roles de agente** para pedirle al agente actual que inicie una *nueva* conversación
-con él:
+<MentionPreview locale="es" kind="role" />
 
 ```text
-@code-reviewer check the diff on this branch and report anything that breaks
+@reviewer inspect the diff on this branch and flag any concurrency bugs
 ```
 
-La nueva conversación se inicia en la máquina y la configuración de agente del rol con su modelo, razonamiento,
-permiso e instrucción predeterminada ya aplicados. Lo que el rol indicaba en el momento en que enviaste el
-mensaje queda congelado en esa solicitud, por lo que editar o eliminar el rol después no puede cambiar el trabajo
-que ya fue aceptado.
+Cuando envías el mensaje, Lody congela en esa solicitud la configuración resuelta del destino, sus instrucciones de prompt y su vinculación de Memory. Editar o eliminar el rol más adelante nunca altera trabajo ya aceptado.
 
-Qué roles puedes mencionar depende de dónde te encuentres: un proyecto local o un chat normal ofrece roles en
-esa misma máquina, mientras que un proyecto de GitHub también puede acceder a roles en tus otras máquinas autorizadas,
-porque la nueva conversación clona el repositorio por sí misma. Consulta [Menciones](/es/docs/mention) para conocer los
-demás tipos de menciones.
+</Step>
+<Step>
 
-## Uso compartido
+### 3. Comparte con tu espacio de trabajo (opcional)
 
-Un rol es privado hasta que lo compartes. **Compartir con el espacio de trabajo** lo hace visible, mencionable y
-ejecutable para todos los miembros. Sigue ejecutándose en su propia máquina, por lo que los miembros necesitan acceso a esa máquina.
+Los roles nuevos son privados para ti por defecto. Activa **Configuración → Roles → Compartir con el espacio de trabajo** para que tus compañeros puedan descubrir, mencionar y ejecutar el rol. Dado que un rol se sigue ejecutando en sus máquinas vinculadas, tus compañeros necesitan acceso al menos a una máquina destino (consulta [Visibilidad de máquinas del equipo](/es/docs/team#visibilidad-de-máquinas-del-equipo)).
 
-Privado significa que otros miembros no pueden descubrirlo, mencionarlo ni ejecutarlo a través de Lody. No es cifrado,
-razón por la cual un rol no almacena ningún secreto en primer lugar.
+</Step>
+</Steps>
 
-## Cuándo no puede ejecutarse un rol
+## Reglas de alcance: dentro de una conversación vs. entre máquinas
 
-Un rol vincula exactamente una máquina y una configuración de agente, y nunca sustituye otra de forma silenciosa. Si su
-máquina se desconecta o se elimina su configuración de agente, el rol sigue apareciendo en la lista —en Configuración y en el
-selector— marcado con el motivo exacto, y no puede seleccionarse hasta que lo corrijas.
+- **Dentro de una conversación existente:** una sesión en curso ya está vinculada a una máquina y a un tipo de agente, por lo que el selector **Rol** solo ofrece roles cuyo destino en esa máquina coincida con ese mismo tipo de agente, y aplica únicamente ajustes de ejecución (modelo, razonamiento, permisos) sin volver a anteponer la instrucción predeterminada.
+- **Pestañas hijas en blanco:** siguen las reglas de nueva conversación en la máquina de la sesión padre, ofreciendo todos los roles configurados para esa máquina en todos los tipos de agente.
+- **GitHub / GitLab vs. Proyectos locales al usar `@mención`:**
+  - En un [Proyecto local](/es/docs/local-project) o un chat sin proyecto, `@` ofrece destinos de rol en **esa misma máquina**.
+  - En un proyecto de [GitHub](/es/docs/github) o [GitLab](/es/docs/gitlab), `@` también puede apuntar a tus otras máquinas autorizadas, porque la sesión delegada clona el repositorio automáticamente en esa máquina.
 
-Editar un rol solo afecta al uso posterior. Las conversaciones que ya se iniciaron a partir de él siguen ejecutándose como
-estaban.
+## Pide a un agente o a la CLI que proponga un rol
+
+No hace falta configurar todos los roles a mano:
+
+- **En el chat (`lody_agent_role`):** pide a un agente que cree un rol o actualice un rol que te pertenece (nombre, descripción o instrucciones predeterminadas). El agente publica una tarjeta interactiva de revisión: nada surte efecto hasta que hagas clic en **Guardar**.
+- **Desde la terminal (`lody agent-role`):** envía propuestas de creación o actualización mediante flags directos o archivos JSON; consulta [CLI: Agentes, MCP, Today y Automatizaciones](/es/docs/cli-automation).
+
+## Tres recetas iniciales de roles
+
+| Rol | Alias | Configuración sugerida | Idea de `description` e instrucción predeterminada |
+| --- | --- | --- | --- |
+| **Code Reviewer** | `@reviewer` | Modelo de alto razonamiento · Permiso de solo lectura / Ask | *Description:* «Revisor de PRs y diffs en solo lectura enfocado en seguridad, regresiones y casos límite.» *Prompt:* «Inspecciona los cambios sin editar archivos; reporta hallazgos P0/P1 con rutas de archivo y números de línea.» |
+| **Quick Fixer** | `@fixer` | Modelo rápido de programación · Agent (acceso total) en worktree | *Description:* «Corrector enfocado para incidencias acotadas y pruebas fallidas.» *Prompt:* «Reproduce primero el fallo, aplica la corrección mínima y ejecuta la suite de pruebas pertinente.» |
+| **Docs Writer** | `@docs` | Modelo equilibrado de redacción · Preguntar antes de shell | *Description:* «Redactor técnico para guías de usuario, notas de versión y documentación de API.» *Prompt:* «Mantén la terminología y estructura existentes; ofrece ejemplos concisos y verificados contra el código fuente.» |
+
+## Cuando un destino no puede ejecutarse
+
+Lody nunca sustituye en silencio otra máquina ni otro proveedor. Si una máquina vinculada está desconectada o su configuración de agente fue eliminada, el rol sigue apareciendo en Configuración y en los selectores con un indicador de advertencia que explica el motivo exacto al pasar el cursor, y no puede seleccionarse para ese destino hasta solucionarlo.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/agent-collaboration" title="Colaboración multiagente">
+    Usa `@roles` en prompts de coordinación para delegar clasificación, correcciones y ciclos de revisión.
+  </Card>
+  <Card href="/es/docs/slash-commands" title="Centro de comandos /">
+    Aplica o menciona roles con `@` directamente desde el teclado con `/role`.
+  </Card>
+  <Card href="/es/docs/mention" title="Menciones">
+    Conoce todos los tipos de mención `@`: archivos, sesiones, roles, issues, PRs y skills.
+  </Card>
+  <Card href="/es/docs/scheduled-tasks" title="Tareas programadas">
+    Vincula tareas recurrentes a un Rol de agente para que las ejecuciones programadas sean uniformes.
+  </Card>
+</Cards>

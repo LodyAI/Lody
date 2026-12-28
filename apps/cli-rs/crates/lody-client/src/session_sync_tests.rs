@@ -1,6 +1,8 @@
 use super::*;
 use crate::rooms::DEFAULT_REMOTE_ID;
+use crate::session_sync_recovery::{RoostWindowMergeOutcome, merge_latest_roost_turns_into};
 use loro_repo_client::loro_repo_types::{RoomKey, RoomKind};
+use std::collections::BTreeSet;
 
 fn plaintext_stub_for(ws: &WorkspaceId) -> Arc<dyn ClientE2eeEngine> {
     let stub = crate::e2ee::PlaintextStubE2eeEngine::new();
@@ -104,6 +106,7 @@ async fn refresh_session_fails_closed_on_blocked_sync_without_clobbering_cache()
                             pushed_frames: 0,
                             pulled_frames: 0,
                             blocked_rooms: 1,
+                            receiving_held: false,
                         },
                     }
                 }
@@ -125,6 +128,7 @@ async fn refresh_session_fails_closed_on_blocked_sync_without_clobbering_cache()
                         data: RpcResult::Ack {
                             tx_id: TxId(tx_seq),
                             room_tx_id: TxId(tx_seq),
+                            receiving_held: false,
                         },
                     }
                 }
@@ -305,6 +309,7 @@ async fn refresh_session_reads_local_history_on_transport_error_and_restore_cont
                         data: RpcResult::Ack {
                             tx_id: TxId(tx_seq),
                             room_tx_id: TxId(tx_seq),
+                            receiving_held: false,
                         },
                     }
                 }
@@ -437,6 +442,7 @@ async fn ensure_workspace_rebinds_session_coordinator_to_promoted_namespace() {
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 ClientRequest::DocRead { .. } | ClientRequest::RoostRead { .. } => {
@@ -450,6 +456,7 @@ async fn ensure_workspace_rebinds_session_coordinator_to_promoted_namespace() {
                 _ => RpcResult::Ack {
                     tx_id: TxId(0),
                     room_tx_id: TxId(0),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -612,6 +619,7 @@ async fn refresh_session_self_heals_transient_unknown_key_and_enforces_upgrade_r
                         pushed_frames: 0,
                         pulled_frames: 1,
                         blocked_rooms: blocked,
+                        receiving_held: false,
                     }
                 }
                 ClientRequest::GetRemoteStatus { .. } => {
@@ -642,6 +650,7 @@ async fn refresh_session_self_heals_transient_unknown_key_and_enforces_upgrade_r
                             sealed_outbox: 0,
                             blocked_rooms,
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     }
                 }
@@ -662,6 +671,7 @@ async fn refresh_session_self_heals_transient_unknown_key_and_enforces_upgrade_r
                 _ => RpcResult::Ack {
                     tx_id: TxId(1),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -841,6 +851,7 @@ async fn halt_for_e2ee_fences_inflight_refresh_against_stale_cache_writeback() {
                     pushed_frames: 0,
                     pulled_frames: 1,
                     blocked_rooms: 0,
+                    receiving_held: false,
                 },
                 ClientRequest::DocRead { .. } => RpcResult::DocSnapshot {
                     tx_id: TxId(1),
@@ -884,6 +895,7 @@ async fn halt_for_e2ee_fences_inflight_refresh_against_stale_cache_writeback() {
                 _ => RpcResult::Ack {
                     tx_id: TxId(1),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -1022,6 +1034,7 @@ async fn receive_halted_on_roost_read_halts_offline_without_local_fallback() {
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     },
                 },
                 ClientRequest::DocRead { .. } => ServerMessage::Ok {
@@ -1047,6 +1060,7 @@ async fn receive_halted_on_roost_read_halts_offline_without_local_fallback() {
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1202,6 +1216,15 @@ fn merge_latest_roost_turns_distinguishes_subsumed_from_discontinuous_reset() {
 
 #[tokio::test]
 async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
+    exercise_remote_refresh(false).await;
+}
+
+#[tokio::test]
+async fn first_pull_becomes_ready_when_a_loro_observation_precedes_the_first_roost_page() {
+    exercise_remote_refresh(true).await;
+}
+
+async fn exercise_remote_refresh(race: bool) {
     use lody_ports::VirtualClock;
     use loro_repo_client::loro_repo_types::{
         ClientEnvelope, ClientRequest, RemoteHealthState, RemoteStatus, RepoError, RpcResult,
@@ -1213,7 +1236,10 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
 
     let ws = WorkspaceId("ws-recover".to_string());
     let sid = SessionId("s-recover".to_string());
-    let healthy = Arc::new(AtomicBool::new(false));
+    let healthy = Arc::new(AtomicBool::new(race));
+    let observer = Arc::new(Mutex::new(None::<Arc<WorkspaceSessionCoordinator>>));
+    let observer_srv = observer.clone();
+    let sid_srv = sid.clone();
     let healthy_srv = Arc::clone(&healthy);
     let subscribed = Arc::new(Notify::new());
     let subscribed_srv = Arc::clone(&subscribed);
@@ -1234,6 +1260,9 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
             }
         });
 
+        let mut pulled = false;
+        let mut version = TxId(1);
+        let mut doc = serde_json::json!({"history":[]});
         let mut index_tables: std::collections::HashMap<(String, Vec<u8>), Vec<u8>> =
             std::collections::HashMap::new();
         let mut len_buf = [0u8; 4];
@@ -1264,6 +1293,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: Some("offline".to_string()),
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -1285,10 +1315,12 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     },
                 },
                 ClientRequest::SyncRooms { .. } => {
+                    pulled = true;
                     if healthy_srv.load(Ordering::SeqCst) {
                         ServerMessage::Ok {
                             req_id,
@@ -1297,6 +1329,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                 pushed_frames: 0,
                                 pulled_frames: 0,
                                 blocked_rooms: 0,
+                                receiving_held: false,
                             },
                         }
                     } else {
@@ -1309,10 +1342,9 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                 ClientRequest::DocRead { .. } => ServerMessage::Ok {
                     req_id,
                     data: RpcResult::DocSnapshot {
-                        tx_id: TxId(1),
-                        room_tx_id: TxId(1),
-                        value: serde_json::from_value(serde_json::json!({ "history": [] }))
-                            .expect("doc"),
+                        tx_id: version,
+                        room_tx_id: version,
+                        value: serde_json::from_value(doc.clone()).expect("doc"),
                     },
                 },
                 ClientRequest::RoostCompareAndWriteIndex {
@@ -1355,12 +1387,27 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                     use base64::engine::general_purpose::STANDARD;
                     let turn_id = "00000000000000000000000000000001";
                     let val = match query {
-                        RoostQuery::Headers { .. } => serde_json::json!({
-                            "data": {
-                                "headers": [{ "header": { "turn_id": turn_id } }],
-                                "has_more": false
+                        RoostQuery::Headers { .. } => {
+                            // Headers are read after the baseline. Deliver one newer
+                            // local observation before allowing the page to commit.
+                            if pulled && let Some(coord) = observer_srv.lock().take() {
+                                version = TxId(2);
+                                doc = serde_json::json!({"history":[{"role":"user","id":"loro","items":[{"type":"text","text":"new"}]}]});
+                                coord
+                                    .store
+                                    .lock()
+                                    .sessions
+                                    .get_mut(&sid_srv)
+                                    .unwrap()
+                                    .install_display(doc.clone(), Some(version));
                             }
-                        }),
+                            serde_json::json!({
+                                "data": {
+                                    "headers": [{ "header": { "turn_id": turn_id } }],
+                                    "has_more": false
+                                }
+                            })
+                        }
                         RoostQuery::Events { after, .. } => {
                             let after_u = after.parse::<u64>().unwrap_or(0);
                             let events = if after_u == 0 {
@@ -1476,6 +1523,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1504,6 +1552,35 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
     let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
     let coord = hub.ensure_workspace(&ws, ns, None, true);
     subscribed.notified().await;
+
+    if race {
+        coord
+            .store
+            .lock()
+            .sessions
+            .insert(sid.clone(), TrackedSession::new(1, None, None, false));
+        *observer.lock() = Some(coord.clone());
+        coord.refresh_session(&sid, true, true).await.unwrap();
+        assert!(observer.lock().is_none());
+        {
+            let store = coord.store.lock();
+            let st = &store.sessions[&sid];
+            assert!(
+                st.synced,
+                "a newer local observation must not discard remote readiness"
+            );
+            assert_eq!(st.status, "live");
+            assert_eq!(st.roost_sync_state.phase, "ready");
+            assert_eq!(st.doc_value.as_ref().unwrap()["history"][0]["id"], "loro");
+            assert!(
+                st.roost_has_more.is_some(),
+                "the first Roost page must be applied"
+            );
+        }
+        hub.stop_all();
+        srv_task.abort();
+        return;
+    }
 
     // 1. Initial open fails remote sync -> serves local cached Roost turn in `retrying` with `sendReady=false`.
     coord
@@ -1553,6 +1630,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                 sealed_outbox: 0,
                 blocked_rooms: Vec::new(),
                 last_error: None,
+                upload_failures: Vec::new(),
             }],
         })
         .expect("push remote status recovery patch");
@@ -1649,6 +1727,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -1671,6 +1750,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         }));
                     }
@@ -1712,6 +1792,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1772,6 +1853,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                     sealed_outbox: 0,
                     blocked_rooms: Vec::new(),
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             })
             .expect("send CatchingUp/Current patch");
@@ -1856,7 +1938,7 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
     struct SlowSeedE2eeEngine {
         entered: Arc<Notify>,
         release: Arc<Notify>,
-        seed_b64: String,
+        owner_b64: String,
     }
 
     #[async_trait]
@@ -1909,10 +1991,10 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
             method: &str,
             _: serde_json::Value,
         ) -> lody_ports::PortResult<serde_json::Value> {
-            if method == crate::e2ee_runtime::ROOST_WRITER_SEED {
+            if method == crate::e2ee_runtime::ROOST_WRITER_OWNER {
                 self.entered.notify_one();
                 self.release.notified().await;
-                return Ok(serde_json::json!({ "seedB64": self.seed_b64 }));
+                return Ok(serde_json::json!({ "ownerB64": self.owner_b64 }));
             }
             Ok(serde_json::json!({}))
         }
@@ -1920,11 +2002,11 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let seed_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+    let owner_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
     let e2ee = Arc::new(SlowSeedE2eeEngine {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
-        seed_b64,
+        owner_b64,
     });
 
     let ws = WorkspaceId("ws-c35-fence".to_string());
@@ -1941,8 +2023,8 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
     let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
     let coord = hub.ensure_workspace(&ws, ns, None, true);
 
-    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_SEED,
-    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_SEED.
+    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_OWNER,
+    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_OWNER.
     let coord_c = Arc::clone(&coord);
     let task = tokio::spawn(async move {
         coord_c.ensure_local_owner_hex().await;
@@ -2014,6 +2096,7 @@ async fn req_sync_01_foreground_open_session_completes_under_200ms_while_backgro
                             pushed_frames: 0,
                             pulled_frames: 0,
                             blocked_rooms: 0,
+                            receiving_held: false,
                         }
                     }
                     ClientRequest::DocRead { .. } => RpcResult::DocSnapshot {
@@ -2033,6 +2116,7 @@ async fn req_sync_01_foreground_open_session_completes_under_200ms_while_backgro
                     _ => RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 };
                 drop(tx_c.send(ServerMessage::Ok { req_id, data }));
@@ -2181,6 +2265,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                                     sealed_outbox: 0,
                                     blocked_rooms: Vec::new(),
                                     last_error: Some("degraded".to_string()),
+                                    upload_failures: Vec::new(),
                                 }],
                             },
                         }
@@ -2203,6 +2288,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                                     pushed_frames: 0,
                                     pulled_frames: 0,
                                     blocked_rooms: 0,
+                                    receiving_held: false,
                                 },
                             }
                         }
@@ -2234,6 +2320,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                         data: RpcResult::Ack {
                             tx_id: TxId(1),
                             room_tx_id: TxId(1),
+                            receiving_held: false,
                         },
                     },
                 };
@@ -2294,6 +2381,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                 sealed_outbox: 0,
                 blocked_rooms: Vec::new(),
                 last_error: None,
+                upload_failures: Vec::new(),
             }],
         })
         .expect("send recovery patch during in-flight failing sync");
@@ -2337,6 +2425,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                         open_failures: 0,
                     }],
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             })
             .expect("send sibling ProtectionBlocked");
@@ -2585,6 +2674,7 @@ async fn req_cons_09_load_older_session_guards_cold_roost_against_loro_step_and_
                 _ => RpcResult::Ack {
                     tx_id: TxId(1),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             if let Ok(frame) = encode_length_prefixed(&ServerMessage::Ok {
@@ -2673,4 +2763,130 @@ async fn req_cons_09_load_older_session_guards_cold_roost_against_loro_step_and_
     hub.stop_all();
     cat_hub.stop_all();
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn last_heartbeat_expires_without_another_room_event() {
+    use lody_ports::VirtualClock;
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+
+    // Keep the transport open and silent. Advance the injected clock before the
+    // current-thread executor first polls the observer, as after device sleep.
+    let (io, _silent_peer) = tokio::io::duplex(256 * 1024);
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(io)),
+        ClientOptions::default(),
+    );
+    let now = 1_760_000_000_000u64;
+    let clock = Arc::new(VirtualClock::new(now));
+    let bus = Arc::new(ClientEventBus::new(clock.clone(), 32));
+    let ws = WorkspaceId("expiry".into());
+    let (roles, default_role) = default_role_policies();
+    let coord = WorkspaceSessionCoordinator::new(
+        ws.clone(),
+        repo.namespace("expiry", NamespaceConfig::default()),
+        clock.clone(),
+        bus.clone(),
+        plaintext_stub_for(&ws),
+        roles,
+        default_role,
+        Arc::new(Mutex::new(1)),
+        None,
+        false,
+    );
+    let sid = SessionId("silent".into());
+    let mut tracked = TrackedSession::new(1, None, None, false);
+    tracked.presence_entries.push((
+        "agent".into(),
+        serde_json::json!({
+            "kind": "session", "sessionId": "silent", "updatedAt": now,
+            "status": {"type": "running"}
+        }),
+    ));
+    {
+        let mut store = coord.store.lock();
+        store.current = Some(sid.clone());
+        store.sessions.insert(sid.clone(), tracked);
+    }
+    let (_, _, edge) = coord.project_and_build_event(&sid).expect("live snapshot");
+    assert!(edge.expect("initial state").live_status.is_some());
+    let mut events = bus.subscribe();
+    coord.spawn_session_observers(&sid);
+    clock.advance_ms(90_000);
+    let session = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ClientEventKind::Runtime { event_json } =
+                events.recv().await.expect("event").kind
+            {
+                let event: Value = serde_json::from_str(&event_json).expect("runtime envelope");
+                if event["method"] == "session" {
+                    break serde_json::from_str::<Value>(
+                        event["payload"]["session"].as_str().expect("session"),
+                    )
+                    .expect("snapshot");
+                }
+            }
+        }
+    })
+    .await
+    .expect("the heartbeat timer must publish even when the agent disappears");
+    assert!(session["liveStatus"].is_null());
+    coord.halt_for_logout();
+}
+
+/// Regression: `InFlightUploadGuard` marks MUST be refcounted across overlapping guards on the
+/// same `physical_turn_id` AND MUST NOT be wiped by `prune_session_refresh_gates` when a session
+/// is closed/evicted while an upload is still active.
+#[tokio::test]
+async fn pr3b1_p1_2_in_flight_upload_guards_are_refcounted_and_survive_session_eviction() {
+    use crate::rpc::roost_upload_confirm::InFlightUploadGuard;
+    use lody_ports::VirtualClock;
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+
+    let (io, _silent_peer) = tokio::io::duplex(64 * 1024);
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(io)),
+        ClientOptions::default(),
+    );
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(clock.clone(), 16));
+    let ws = WorkspaceId("ws-inflight-refcount".into());
+    let (roles, default_role) = default_role_policies();
+    let coord = WorkspaceSessionCoordinator::new(
+        ws.clone(),
+        repo.namespace("ws-inflight-refcount", NamespaceConfig::default()),
+        clock,
+        bus,
+        plaintext_stub_for(&ws),
+        roles,
+        default_role,
+        Arc::new(Mutex::new(1)),
+        None,
+        false,
+    );
+    let sid = SessionId("s-inflight".into());
+    let tid = "aa".repeat(16);
+
+    let g1 = InFlightUploadGuard::new(&coord, &sid, Some(&tid));
+    let g2 = InFlightUploadGuard::new(&coord, &sid, Some(&tid.to_ascii_uppercase()));
+    assert!(coord.in_flight_uploads_for(&sid).contains(&tid));
+
+    coord.prune_session_refresh_gates(std::slice::from_ref(&sid));
+    assert!(
+        coord.in_flight_uploads_for(&sid).contains(&tid),
+        "session eviction must not clear active InFlightUploadGuard"
+    );
+
+    drop(g1);
+    assert!(
+        coord.in_flight_uploads_for(&sid).contains(&tid),
+        "dropping 1 of 2 overlapping guards must keep turn protected"
+    );
+
+    g2.finish();
+    assert!(
+        coord.in_flight_uploads_for(&sid).is_empty(),
+        "dropping last guard must release in-flight mark"
+    );
+    coord.halt_for_logout();
 }
