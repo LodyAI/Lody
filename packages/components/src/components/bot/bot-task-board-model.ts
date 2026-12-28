@@ -101,7 +101,9 @@ export function countBotNeedsYouTasks(options: {
       options.liveSessionStatuses
     );
     const workItemId = resolveEffectiveWorkItemId(session);
-    if (isSessionBackedWorkItemIgnored(normalizedWorkItems?.[workItemId], activity.latestMessageAt)) {
+    if (
+      isSessionBackedWorkItemIgnored(normalizedWorkItems?.[workItemId], activity.latestMessageAt)
+    ) {
       continue;
     }
     const sendState = options.sendStates[session.id] ?? null;

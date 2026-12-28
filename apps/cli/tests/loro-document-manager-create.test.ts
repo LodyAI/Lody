@@ -2519,7 +2519,9 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
       const remoteSync = manager.getRoostRemoteReadSync();
       expect(remoteSync).toBeDefined();
       const purgeSpy = vi.spyOn(remoteSync!, 'purgeSession');
+      const closeRemoteSync = remoteSync!.close.bind(remoteSync!);
       const closeSpy = vi.spyOn(remoteSync!, 'close').mockImplementation(async () => {
+        await closeRemoteSync();
         events.push('remote-read-closed');
       });
 

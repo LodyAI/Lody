@@ -85,7 +85,7 @@ const styles = stylex.create({
     paddingBlock: space[2],
     borderRadius: radius.medium,
     cornerShape: corner.shape,
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     lineHeight: 1.375,
   },
   messageError: {
@@ -127,7 +127,7 @@ const styles = stylex.create({
     borderStyle: 'none',
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    fontSize: '13px',
+    fontSize: uiText.subheadlineSize,
     fontWeight: 500,
     lineHeight: type.leading,
     textAlign: 'start',
@@ -143,7 +143,7 @@ const styles = stylex.create({
   },
   collapsibleCount: {
     marginInlineStart: 'auto',
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     fontWeight: 400,
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
@@ -168,7 +168,7 @@ const styles = stylex.create({
   collapsibleHint: {
     margin: 0,
     paddingBlock: space[1],
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
 });

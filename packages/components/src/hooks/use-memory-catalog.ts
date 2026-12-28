@@ -91,9 +91,10 @@ function isDirectCloudAction(
 /**
  * Evaluates whether hosted plaintext Cloud Memory operations are admitted for `workspaceId`.
  *
- * Delegates directly to the authoritative `resolveLegacyWorkspaceQueryStatus` verdict and
- * requires a confirmed `plaintext` v1 descriptor, so local builds (`blocked_local`), E2EE
- * workspaces (`blocked_e2ee`), and unverified/unclassified modes (`pending`) all fail closed.
+ * Delegates directly to the authoritative `resolveLegacyWorkspaceQueryStatus` verdict so
+ * confirmed ordinary workspaces (`plaintext` v1 and server-verified `legacy-unclassified`
+ * with zero E2EE evidence) are admitted, while local builds (`blocked_local`), E2EE
+ * workspaces (`blocked_e2ee`), and unverified/corrupted modes (`pending`) all fail closed.
  */
 export function resolveCloudMemoryAdmissionStatus(input: {
   readonly workspaceId: string | null | undefined;
@@ -117,14 +118,7 @@ export function resolveCloudMemoryAdmissionStatus(input: {
     workspacesState: platform?.workspaces.state.get() ?? { status: 'loading' },
   });
   if (legacyStatus === 'blocked') return 'blocked_e2ee';
-  if (legacyStatus === 'pending') return 'pending';
-  const descriptor = mode?.descriptor;
-  return descriptor &&
-    'contentMode' in descriptor &&
-    descriptor.contentMode === 'plaintext' &&
-    descriptor.contentModeVersion === 1
-    ? 'allowed'
-    : 'pending';
+  return legacyStatus === 'allowed' ? 'allowed' : 'pending';
 }
 
 /** Reactive Cloud Memory admission verdict for the active workspace. */
@@ -178,7 +172,11 @@ export function resolveMemoryRepoTargetMachineId(
 
 /** Reactive Lody Memory catalog and reverse Bot bindings for the active workspace. */
 export function useMemoryRepos(): MemoryReposSnapshot {
-  const { memoryRepos: allRepos, loaded, synced } = useWorkspaceCatalogSelector(
+  const {
+    memoryRepos: allRepos,
+    loaded,
+    synced,
+  } = useWorkspaceCatalogSelector(
     (snapshot) => ({
       memoryRepos: snapshot.memoryRepos,
       loaded: snapshot.loaded,

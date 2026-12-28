@@ -60,7 +60,7 @@ import {
   useKnownIssuePrItems,
 } from '@/components/mentions/issue-pr-hash-mention';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
-import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import { resolveSessionRateLimits } from '@/lib/session-usage';
 import { useResolvedTheme } from '../../theme-provider';
 import {
   SessionChatInputArea,
@@ -294,7 +294,7 @@ export const DraftSessionChatInterface = memo(
       );
       const preferredSessionConfig = useMemo(() => {
         if (agentRolePreference) {
-          return agentRolePreference.runConfig;
+          return { ...agentRolePreference.runConfig, preserveUnlistedModel: true };
         }
         return overlayFlatAcpSessionConfigPreferences(
           preferAgentDefaults ? draftAgentDefaults : parentConversationConfig,
@@ -334,35 +334,33 @@ export const DraftSessionChatInterface = memo(
         preferenceRevision: sessionConfigPreferenceRevision,
         preferences: preferredSessionConfig,
       });
-      const {
-        availableCommands,
-        configOptionSelectors,
-        machineFlockRows,
-        modeOptions,
-        modelOptions,
-        selectorOptions,
-        sessionMachine,
-      } = useSessionAcpSelectorContext({
-        machineId: parentSession.machineId,
-        configId: draft.agentConfigId,
-        cliType: draft.cliType,
-        agentType: draft.agentType,
-        selectedModeId: sessionConfigCandidates.modeId,
-        selectedModelId: sessionConfigCandidates.modelId,
-        configOptionValues: sessionConfigCandidates.configOptionValues,
-      });
+      const { availableCommands, machineFlockRows, modeOptions, selectorOptions, sessionMachine } =
+        useSessionAcpSelectorContext({
+          machineId: parentSession.machineId,
+          configId: draft.agentConfigId,
+          cliType: draft.cliType,
+          agentType: draft.agentType,
+          selectedModeId: sessionConfigCandidates.modeId,
+          selectedModelId: sessionConfigCandidates.modelId,
+          configOptionValues: sessionConfigCandidates.configOptionValues,
+        });
       const {
         selectedModeId,
         selectedModelId,
+        modelOptions,
         configOptionValues,
-        configOptionSelectors: resolvedConfigOptionSelectors,
+        configOptionSelectors,
       } = useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
         cliType: draft.cliType,
         agentType: draft.agentType,
       });
       const dispatchConfigOptionValues = useMemo(
-        () => filterAcpSessionConfigOptionValues(configOptionValues, resolvedConfigOptionSelectors),
-        [configOptionValues, resolvedConfigOptionSelectors]
+        () =>
+          filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors, {
+            preserveUnlistedModel: selectorOptions.capabilityAuthority === 'authoritative',
+            preserveUnlistedPerModelValues: selectorOptions.capabilityAuthority === 'authoritative',
+          }),
+        [configOptionValues, configOptionSelectors, selectorOptions.capabilityAuthority]
       );
       const thinkEffortSelector = useMemo(
         () =>
@@ -801,19 +799,13 @@ export const DraftSessionChatInterface = memo(
             modeOptions={modeOptions}
             modelOptions={modelOptions}
             quotaConfig={sessionAgentConfig}
-            rateLimits={
-              (!draft.agentConfigId || sessionAgentConfig) &&
-              canShowSubscriptionRateLimits({
-                cliType: draft.cliType,
-                agentType: draft.agentType,
-                config: sessionAgentConfig,
-                capability: draft.agentConfigId
-                  ? sessionMachine?.acpCapabilities?.[draft.agentConfigId]?.rateLimits
-                  : undefined,
-              })
-                ? sessionMachine?.raceLimits
-                : undefined
-            }
+            rateLimits={resolveSessionRateLimits({
+              cliType: draft.cliType,
+              agentType: draft.agentType,
+              agentConfigId: draft.agentConfigId,
+              agentConfig: sessionAgentConfig,
+              machine: sessionMachine,
+            })}
             configOptionSelectors={configOptionSelectors}
             configOptionValues={configOptionValues}
             isRepoPublic={isRepoPublic}

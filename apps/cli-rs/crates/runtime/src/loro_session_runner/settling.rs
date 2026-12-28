@@ -73,6 +73,19 @@ impl LoroSessionRunner {
         };
 
         let turn_cancel = { slot.lock().turn_cancel.clone() };
+        // Drain any in-flight mid-turn `Apply` steer config RPC before releasing the warm ACP
+        // session for reuse. Because the slot has already left `SessionPhase::Running`, the
+        // worker's per-setter fence stops remaining options immediately; if an already-issued
+        // RPC stays wedged past `cancel_drain_timeout`, mark the warm agent exited so it is
+        // never reused by a subsequent turn.
+        let steer_config_mutex = { slot.lock().steer_config_mutex.clone() };
+        if tokio::time::timeout(self.cancel_drain_timeout, steer_config_mutex.lock())
+            .await
+            .is_err()
+            && let Some(warm) = slot.lock().warm.as_ref()
+        {
+            warm.exited.store(true, Ordering::SeqCst);
+        }
         let slot_for_release = Arc::clone(slot);
         let sid_owned = session_id.to_string();
         let deps_owned = Arc::clone(&self.deps);
@@ -122,8 +135,37 @@ impl LoroSessionRunner {
         let workdir_for_diff = workdir.clone();
         let scope_for_diff = fallback_diff_scope.clone();
         let mut baseline_rx_slot = Some(baseline_rx_for_diff);
+        let retire_agent_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_ref: &dyn SessionHistorySink = sink;
         let hooks = FinalizationHooks {
+            // On rollback Node may see the pending row before its completion
+            // syncs. Commit the same per-input receipt Node checks before idle.
+            record_completed_input: Some(Box::new(move || {
+                Box::pin(async move {
+                    let requester = {
+                        let guard = slot.lock();
+                        if guard.ownership_lost
+                            || guard.in_flight_turn_id.as_deref() != Some(turn_id)
+                        {
+                            return;
+                        }
+                        guard.in_flight_human_requester.clone()
+                    };
+                    let Some(requester) = requester else { return };
+                    let inbox = Arc::clone(&self.deps.inbox);
+                    let ws = workspace_id.clone();
+                    let sid = SessionId(session_id.to_owned());
+                    let tid = lody_ports::TurnId(turn_id.to_owned());
+                    if let Some(result) = tokio::task::spawn_blocking(move || {
+                        inbox.record_completed_human_input(&ws, &sid, &tid, &requester)
+                    })
+                    .await
+                    .warn_on_err("loro_runner.record_completed_input_join")
+                    {
+                        result.log_warn_if_err("loro_runner.record_completed_input");
+                    }
+                })
+            })),
             cancel_pending_permissions: if pending_perms.is_empty() {
                 None
             } else {
@@ -222,34 +264,42 @@ impl LoroSessionRunner {
                     .await;
                 })
             })),
-            release_turn_slot: Some(Box::new(move || {
-                let started_mono = deps_owned.clock.now_monotonic_ms().as_u64();
-                let mut guard = slot_for_release.lock();
-                guard.turn_generation_active = None;
-                let phase_before = guard.state.phase.name();
-                let generation = settle_gen_or(generation, &guard.state.phase);
-                let (_, _actions) = step(
-                    &mut guard.state,
-                    KernelEvent::SettlingCompleted { generation },
-                );
-                guard.sync_work_hold(&sid_owned);
-                let phase_after = guard.state.phase.name();
-                guard.resolve_cancel_waiters();
-                let duration_ms = deps_owned
-                    .clock
-                    .now_monotonic_ms()
-                    .as_u64()
-                    .saturating_sub(started_mono);
-                trace_kernel_step(
-                    &sid_owned,
-                    None,
-                    phase_before,
-                    phase_after,
-                    "release_turn_slot",
-                    "step",
-                    duration_ms,
-                );
-            })),
+            release_turn_slot: {
+                let retire_ids = Arc::clone(&retire_agent_ids);
+                Some(Box::new(move || {
+                    let started_mono = deps_owned.clock.now_monotonic_ms().as_u64();
+                    let mut guard = slot_for_release.lock();
+                    guard.turn_generation_active = None;
+                    let phase_before = guard.state.phase.name();
+                    let generation = settle_gen_or(generation, &guard.state.phase);
+                    let (_, actions) = step(
+                        &mut guard.state,
+                        KernelEvent::SettlingCompleted { generation },
+                    );
+                    for action in actions {
+                        if let KernelAction::RetireAgent { agent_instance_id } = action {
+                            retire_ids.lock().push(agent_instance_id);
+                        }
+                    }
+                    guard.sync_work_hold(&sid_owned);
+                    let phase_after = guard.state.phase.name();
+                    guard.resolve_cancel_waiters();
+                    let duration_ms = deps_owned
+                        .clock
+                        .now_monotonic_ms()
+                        .as_u64()
+                        .saturating_sub(started_mono);
+                    trace_kernel_step(
+                        &sid_owned,
+                        None,
+                        phase_before,
+                        phase_after,
+                        "release_turn_slot",
+                        "step",
+                        duration_ms,
+                    );
+                }))
+            },
             await_native_work: None,
             notify_completion: {
                 let defer_for_native_work = outcome == TurnOutcome::Completed
@@ -354,6 +404,11 @@ impl LoroSessionRunner {
                 slot,
             );
         }
+        let ids_to_retire = std::mem::take(&mut *retire_agent_ids.lock());
+        for instance_id in ids_to_retire {
+            self.retire_warm_agent_bounded(slot, Some(&instance_id), self.cancel_drain_timeout)
+                .await;
+        }
     }
 
     pub(super) async fn flush_text_thought(
@@ -377,6 +432,15 @@ impl LoroSessionRunner {
         expected_instance_id: Option<&str>,
     ) {
         SessionSlot::retire_warm_from_slot(slot, expected_instance_id).await;
+    }
+
+    pub(super) async fn retire_warm_agent_bounded(
+        &self,
+        slot: &Arc<Mutex<SessionSlot>>,
+        expected_instance_id: Option<&str>,
+        timeout: Duration,
+    ) {
+        SessionSlot::retire_warm_from_slot_bounded(slot, expected_instance_id, timeout).await;
     }
 
     pub(super) fn detach_warm_agent_background(

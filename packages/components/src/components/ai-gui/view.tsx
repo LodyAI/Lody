@@ -416,6 +416,7 @@ import {
   formatSilenceCompact,
   formatTurnClockTime,
   formatWorkedDuration,
+  resolveAssistantTurnOutputDurationMs,
   resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
@@ -678,6 +679,7 @@ const viewStyles = stylex.create({
     flexGrow: 0,
     flexShrink: 1,
     flexBasis: 'auto',
+    fontVariantNumeric: 'tabular-nums',
   },
   activityGroupLabelDesktop: {
     minWidth: 0,
@@ -685,6 +687,7 @@ const viewStyles = stylex.create({
     flexShrink: 1,
     flexBasis: 'auto',
     fontWeight: themeFontWeight.normal,
+    fontVariantNumeric: 'tabular-nums',
   },
 
   emptyState: {
@@ -3442,19 +3445,21 @@ const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
  * content beyond the threshold (excluding any synthetic reply-room spacer) AND
  * either the reader has scrolled meaningfully away from the bottom or temporary
  * disclosure-collapse reply room is holding follow open near the end of a long
- * conversation.
+ * conversation. Residual sent-message reply room never counts as content below.
  */
 export function shouldShowScrollToLatestFab({
   scrollHeight,
   clientHeight,
   scrollTop,
   replyRoomHeight = 0,
+  disclosureSpace = false,
   isSticky,
 }: {
   scrollHeight: number;
   clientHeight: number;
   scrollTop: number;
   replyRoomHeight?: number;
+  disclosureSpace?: boolean;
   isSticky: boolean;
 }): boolean {
   if (isSticky) return false;
@@ -3472,7 +3477,7 @@ export function shouldShowScrollToLatestFab({
   if (effectiveScrollHeight <= clientHeight + SCROLL_TO_LATEST_THRESHOLD_PX) {
     return false;
   }
-  if (safeReplyRoom > 0) {
+  if (disclosureSpace && safeReplyRoom > 0) {
     return true;
   }
   const distanceFromBottom = effectiveScrollHeight - Math.max(0, scrollTop) - clientHeight;
@@ -4056,11 +4061,6 @@ export const SessionChatStreamView = forwardRef<
       },
       [resolvePendingAnchor]
     );
-    const scrollToBottom = useCallback(() => {
-      pendingAnchorMessageIdRef.current = null;
-      anchoredMessageIdRef.current = null;
-      scrollStreamToBottom();
-    }, [scrollStreamToBottom]);
     const nativeTextSelection = useConversationTextSelection({
       sessionId,
       view: conversationView,
@@ -4098,6 +4098,13 @@ export const SessionChatStreamView = forwardRef<
           )
         ),
     });
+    const { clearSelection: clearNativeTextSelection } = nativeTextSelection;
+    const scrollToBottom = useCallback(() => {
+      pendingAnchorMessageIdRef.current = null;
+      anchoredMessageIdRef.current = null;
+      clearNativeTextSelection();
+      scrollStreamToBottom();
+    }, [clearNativeTextSelection, scrollStreamToBottom]);
     // Every row reads this context. `holds` is a fresh Map per render, so key the
     // held set by its ids: a new set per render re-rendered every row, ~10 times
     // per session switch.
@@ -4267,6 +4274,8 @@ export const SessionChatStreamView = forwardRef<
       const clientHeight = viewport.clientHeight;
       const scrollTop = viewport.scrollTop;
       const replyRoomHeight = replyRoom?.offsetHeight ?? 0;
+      const disclosureSpace =
+        replyRoom?.hasAttribute('data-conversation-disclosure-space') ?? false;
       const below = scrollHeight - scrollTop - clientHeight - replyRoomHeight;
       setHasContentBelow(below > 1);
       setCanShowScrollToLatest(
@@ -4275,6 +4284,7 @@ export const SessionChatStreamView = forwardRef<
           clientHeight,
           scrollTop,
           replyRoomHeight,
+          disclosureSpace,
           isSticky: isStickyRef.current,
         })
       );
@@ -4512,8 +4522,17 @@ export const SessionChatStreamView = forwardRef<
       const content = scrollViewportElement.firstElementChild;
       if (content) observer.observe(content);
       if (replyRoom) observer.observe(replyRoom);
+      let attrObserver: MutationObserver | null = null;
+      if (replyRoom && typeof MutationObserver !== 'undefined') {
+        attrObserver = new MutationObserver(() => syncHasContentBelow());
+        attrObserver.observe(replyRoom, {
+          attributes: true,
+          attributeFilter: ['data-conversation-disclosure-space'],
+        });
+      }
       return () => {
         observer.disconnect();
+        attrObserver?.disconnect();
         replyRoomRef.current = null;
       };
     }, [scrollViewportElement, syncHasContentBelow, syncStickyWorkGroupRef]);
@@ -7673,16 +7692,21 @@ type AssistantTurnUsageRow = {
 /** Tokens, average output rate, and estimated cost this turn consumed. */
 const AssistantTurnUsageRows = ({
   usage,
-  durationMs,
+  finishedTurn,
 }: {
   usage: SessionTurnTokenUsage;
-  durationMs?: number | null;
+  finishedTurn: SessionHistoryParsed | null;
 }) => {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const exact = new Intl.NumberFormat(locale);
   const costUSD = usage.costUSD;
-  const outputTps = resolveAssistantTurnOutputTps(usage, durationMs);
+  const outputTokens = usage.outputTokens + usage.reasoningOutputTokens;
+  const outputMs = useMemo(
+    () => (finishedTurn ? resolveAssistantTurnOutputDurationMs(finishedTurn) : null),
+    [finishedTurn]
+  );
+  const outputTps = resolveAssistantTurnOutputTps(usage, outputMs);
   const outputTpsRate =
     outputTps === null ? '' : formatAssistantTurnOutputTpsNumber(outputTps, locale);
   /* Per-turn costs are small enough that cents hide the number; keep two
@@ -7705,7 +7729,7 @@ const AssistantTurnUsageRows = ({
       key: 'output',
       label: t('sessions.turnConfig.outputTokens', 'Output'),
       // Stored output excludes reasoning; the turn's output is both.
-      value: usage.outputTokens + usage.reasoningOutputTokens,
+      value: outputTokens,
       detail:
         usage.reasoningOutputTokens > 0
           ? t('sessions.turnConfig.outputDetail', 'Reasoning {{reasoning}}', {
@@ -7722,7 +7746,7 @@ const AssistantTurnUsageRows = ({
         write: exact.format(usage.cacheCreationInputTokens),
       }),
     },
-    ...(outputTps !== null && outputTpsRate
+    ...(outputMs !== null && outputTps !== null && outputTpsRate
       ? [
           {
             key: 'speed',
@@ -7733,7 +7757,8 @@ const AssistantTurnUsageRows = ({
             }),
             title: t(
               'sessions.turnConfig.outputSpeedHint',
-              "Average output tokens per second over the turn's effective duration, including reasoning and tool calls."
+              '{{tokens}} output tokens (including reasoning) ÷ {{seconds}} s. The estimate excludes known tool, retry and approval waits. It includes time to first token at each step.',
+              { tokens: exact.format(outputTokens), seconds: exact.format(outputMs / 1_000) }
             ),
           },
         ]
@@ -8213,10 +8238,7 @@ const AssistantTurnConfigInfoButton = ({
         </dl>
         <AssistantTurnTimingRows message={message} isLive={isLive} />
         {tokenUsage ? (
-          <AssistantTurnUsageRows
-            usage={tokenUsage}
-            durationMs={isLive ? null : resolveSessionHistoryDurationMs(message)}
-          />
+          <AssistantTurnUsageRows usage={tokenUsage} finishedTurn={isLive ? null : message} />
         ) : null}
       </Popover.Content>
     </Popover.Root>

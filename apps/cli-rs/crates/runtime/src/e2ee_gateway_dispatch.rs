@@ -301,6 +301,9 @@ fn dispatch(
             session_dispatch_turn(context.service.as_ref(), principal, workspace_id, params)
         }
         "session/steer" => session_steer(context.service.as_ref(), principal, workspace_id, params),
+        "session/withdraw-input" if params.get("queueItemId").is_some() => context
+            .service
+            .verified_session_control(principal, workspace_id, method, params.clone()),
         "session/withdraw-input" => {
             session_withdraw_input(context.service.as_ref(), principal, workspace_id, params)
         }
@@ -422,6 +425,15 @@ fn dispatch(
             &context.service,
             context.agent_config_exchanges.as_ref(),
             principal,
+            context
+                .requester_transport_key_hex
+                .as_deref()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_agent_config_invalid_context",
+                    )
+                })?,
             workspace_id,
             &context.machine_id,
             params,

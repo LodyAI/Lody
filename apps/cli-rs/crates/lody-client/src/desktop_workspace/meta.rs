@@ -1,7 +1,7 @@
 //! Workspace Meta: availability, the catalog observation and metadata commands.
 
 use super::docs::is_native_session_doc_id;
-use super::{DesktopChannel, DesktopWindow, params, unsupported, validate_id, validate_uuid};
+use super::{DesktopChannel, DesktopWindow, ObservationId, params, unsupported, validate_id};
 use crate::e2ee::VerifiedNamespaceEncryption;
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, wire_value_from_json};
@@ -352,8 +352,7 @@ async fn owns_today_pages(window: &Arc<DesktopWindow>, payload: Value) -> PortRe
     window.require_attached(&ws)?;
     let info = window
         .runtime()
-        .repo_client()
-        .engine_info()
+        .cached_engine_info()
         .await
         .map_err(map_client_err)?;
     Ok(json!(info.capabilities.iter().any(|c| c == "route_tail")))
@@ -364,7 +363,7 @@ async fn roost_supported(window: &Arc<DesktopWindow>, payload: Value) -> PortRes
     validate_id(&input.workspace_id, "workspaceId")?;
     let ws = WorkspaceId(input.workspace_id);
     window.require_attached(&ws)?;
-    match window.runtime().repo_client().engine_info().await {
+    match window.runtime().cached_engine_info().await {
         Ok(info) => {
             let has_v04 = info.capabilities.iter().any(|c| c == "roost_v04");
             let has_sync = info.capabilities.iter().any(|c| c == "roost_sync");
@@ -378,26 +377,31 @@ async fn roost_supported(window: &Arc<DesktopWindow>, payload: Value) -> PortRes
 async fn open(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
     let input: OpenParams = params(payload)?;
     validate_id(&input.workspace_id, "workspaceId")?;
-    validate_uuid(&input.observation_id)?;
+    let obs_id = ObservationId::parse_uuid(&input.observation_id)?;
     let ws = WorkspaceId(input.workspace_id);
     window.require_attached(&ws)?;
-    open_inner(window, ws, input.observation_id).await
+    open_inner(window, ws, obs_id).await
 }
 
 async fn open_inner(
     window: &Arc<DesktopWindow>,
     ws: WorkspaceId,
-    observation_id: String,
+    obs_id: ObservationId,
 ) -> PortResult<Value> {
-    if window.is_closed() {
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "desktop window closed",
-        ));
-    }
+    let guard = window.register_observation(obs_id.clone())?;
+    let cancel = guard.token().clone();
     let shared = acquire_shared_meta(window.runtime(), &ws).await?;
-    shared.wait_ready().await?;
-    if window.is_closed() {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "desktop window closed",
+            ));
+        }
+        res = shared.wait_ready() => res?,
+    }
+    if cancel.is_cancelled() {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             "desktop window closed",
@@ -406,20 +410,19 @@ async fn open_inner(
 
     let (sub_id, snapshot, mut rx) = shared.subscribe();
     let window_for_task = Arc::clone(window);
-    let obs_id = observation_id.clone();
     let shared_for_task = Arc::clone(&shared);
 
-    window.observe(&observation_id, async move {
+    window.spawn_observation(guard, async move {
         let _guard = SubscriberGuard {
             shared: shared_for_task,
             sub_id,
         };
         while let Some(update) = rx.recv().await {
             let mut event = Map::new();
-            event.insert("update".to_owned(), update);
-            window_for_task.push(DesktopChannel::Update, &obs_id, event);
+            event.insert("update".to_owned(), Arc::unwrap_or_clone(update));
+            window_for_task.push(DesktopChannel::Update, obs_id.as_str(), event);
         }
-    })?;
+    });
 
     Ok(snapshot)
 }
@@ -724,7 +727,7 @@ struct SharedMetaState {
     initialized: bool,
     failed: Option<String>,
     next_sub_id: u64,
-    subscribers: HashMap<u64, mpsc::UnboundedSender<Value>>,
+    subscribers: HashMap<u64, mpsc::UnboundedSender<Arc<Value>>>,
 }
 
 struct SubscriberGuard {
@@ -838,7 +841,7 @@ impl SharedWorkspaceMeta {
 
     /// Atomically registers a subscriber and captures the matching snapshot so no
     /// change between snapshot and subsequent deltas can be lost.
-    fn subscribe(&self) -> (u64, Value, mpsc::UnboundedReceiver<Value>) {
+    fn subscribe(&self) -> (u64, Value, mpsc::UnboundedReceiver<Arc<Value>>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut st = self.state.lock();
         st.next_sub_id = st.next_sub_id.wrapping_add(1);
@@ -872,14 +875,14 @@ async fn run_meta_observation(weak: Weak<SharedWorkspaceMeta>, ns: Namespace) {
                 let was_initialized = st.initialized;
                 st.initialized = true;
                 st.failed = None;
-                let update = json!({
-                    "kind": "snapshot",
-                    "snapshot": st.projection.snapshot(st.revision),
-                    "by": "live",
-                });
-                if was_initialized {
+                if was_initialized && !st.subscribers.is_empty() {
+                    let update = Arc::new(json!({
+                        "kind": "snapshot",
+                        "snapshot": st.projection.snapshot(st.revision),
+                        "by": "live",
+                    }));
                     st.subscribers
-                        .retain(|_, tx| tx.send(update.clone()).is_ok());
+                        .retain(|_, tx| tx.send(Arc::clone(&update)).is_ok());
                 }
                 drop(st);
                 shared.notify_progress();
@@ -894,53 +897,65 @@ async fn run_meta_observation(weak: Weak<SharedWorkspaceMeta>, ns: Namespace) {
                     let (doc_ids, flock_ids) = st.projection.apply_delta(&delta.entries);
                     if !doc_ids.is_empty() || !flock_ids.is_empty() {
                         st.revision = st.revision.saturating_add(1);
-                        let mut docs = Vec::new();
-                        let mut removed_doc_ids = Vec::new();
-                        for id in doc_ids {
-                            match st.projection.doc_row(&id) {
-                                Some(row) => {
-                                    let is_deleted = row
-                                        .get("deleted")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                    if is_deleted && is_native_session_doc_id(&id) {
-                                        deleted_sessions.push(id);
-                                    }
-                                    docs.push(row);
-                                }
-                                None => {
-                                    if is_native_session_doc_id(&id) {
-                                        deleted_sessions.push(id.clone());
-                                    }
-                                    removed_doc_ids.push(id);
+                        let has_subscribers = !st.subscribers.is_empty();
+                        if !has_subscribers {
+                            for id in doc_ids {
+                                if is_native_session_doc_id(&id)
+                                    && st.projection.docs.get(&id).and_then(|d| d.exists)
+                                        != Some(true)
+                                {
+                                    deleted_sessions.push(id);
                                 }
                             }
-                        }
-                        let mut flock_docs = Vec::new();
-                        let mut removed_flock_doc_ids = Vec::new();
-                        for id in flock_ids {
-                            match st.projection.flock_row(&id) {
-                                Some(row) => flock_docs.push(row),
-                                None => removed_flock_doc_ids.push(id),
+                        } else {
+                            let mut docs = Vec::new();
+                            let mut removed_doc_ids = Vec::new();
+                            for id in doc_ids {
+                                match st.projection.doc_row(&id) {
+                                    Some(row) => {
+                                        let is_deleted = row
+                                            .get("deleted")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        if is_deleted && is_native_session_doc_id(&id) {
+                                            deleted_sessions.push(id);
+                                        }
+                                        docs.push(row);
+                                    }
+                                    None => {
+                                        if is_native_session_doc_id(&id) {
+                                            deleted_sessions.push(id.clone());
+                                        }
+                                        removed_doc_ids.push(id);
+                                    }
+                                }
                             }
+                            let mut flock_docs = Vec::new();
+                            let mut removed_flock_doc_ids = Vec::new();
+                            for id in flock_ids {
+                                match st.projection.flock_row(&id) {
+                                    Some(row) => flock_docs.push(row),
+                                    None => removed_flock_doc_ids.push(id),
+                                }
+                            }
+                            let by = match delta.origin {
+                                Some(UpdateOrigin::Local) => "local",
+                                _ => "sync",
+                            };
+                            let update = Arc::new(json!({
+                                "kind": "changes",
+                                "changes": {
+                                    "revision": st.revision,
+                                    "docs": docs,
+                                    "flockDocs": flock_docs,
+                                    "removedDocIds": removed_doc_ids,
+                                    "removedFlockDocIds": removed_flock_doc_ids,
+                                },
+                                "by": by,
+                            }));
+                            st.subscribers
+                                .retain(|_, tx| tx.send(Arc::clone(&update)).is_ok());
                         }
-                        let by = match delta.origin {
-                            Some(UpdateOrigin::Local) => "local",
-                            _ => "sync",
-                        };
-                        let update = json!({
-                            "kind": "changes",
-                            "changes": {
-                                "revision": st.revision,
-                                "docs": docs,
-                                "flockDocs": flock_docs,
-                                "removedDocIds": removed_doc_ids,
-                                "removedFlockDocIds": removed_flock_doc_ids,
-                            },
-                            "by": by,
-                        });
-                        st.subscribers
-                            .retain(|_, tx| tx.send(update.clone()).is_ok());
                     }
                 }
                 shared.notify_progress();
@@ -1150,4 +1165,33 @@ pub(super) async fn commit_for_test(
     let cmd: MetaCommand = params(command)?;
     cmd.validate()?;
     commit_inner(runtime, ws, cmd).await
+}
+
+#[cfg(test)]
+pub(super) struct SharedMetaTestHandle(Arc<SharedWorkspaceMeta>);
+
+#[cfg(test)]
+pub(super) fn existing_shared_meta_for_test(
+    runtime: &Arc<LodyClientRuntime>,
+    ws: &WorkspaceId,
+) -> Option<SharedMetaTestHandle> {
+    existing_shared_meta(runtime, ws).map(SharedMetaTestHandle)
+}
+
+#[cfg(test)]
+pub(super) fn subscriber_count_for_test(handle: &SharedMetaTestHandle) -> usize {
+    handle.0.state.lock().subscribers.len()
+}
+
+#[cfg(test)]
+pub(super) fn revision_for_test(handle: &SharedMetaTestHandle) -> u64 {
+    handle.0.current_revision()
+}
+
+#[cfg(test)]
+pub(super) async fn wait_revision_gt_for_test(handle: &SharedMetaTestHandle, min_exclusive: u64) {
+    let mut rx = handle.0.progress_tx.subscribe();
+    while handle.0.current_revision() <= min_exclusive {
+        rx.changed().await.expect("meta progress channel open");
+    }
 }

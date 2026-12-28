@@ -207,13 +207,16 @@ function diffIdentityList(
   return ops;
 }
 
-/** Live JSON of the small control roots; writes apply optimistically, then commit. */
+/** Live JSON of the small control roots; writes are optimistic by default. */
 export interface RemoteControlState<S> {
   readonly ready: Promise<void>;
   getState(): S;
   subscribe(listener: (state: S) => void): () => void;
-  /** Resolves with the frontiers after the commit. */
-  update(updater: (draft: S) => void): Promise<{ frontiers: unknown }>;
+  /** Non-optimistic writes require the current head. An unchanged root has no new frontiers. */
+  update(
+    updater: (draft: S) => void,
+    options?: { optimistic?: boolean }
+  ): Promise<{ frontiers: unknown }>;
   /** Resolves when every pending write has settled. */
   settled(): Promise<void>;
   close(): void;
@@ -227,7 +230,7 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
   /** The engine's state as last read, and the head each root was read at. */
   let confirmed = initial;
   const readAt = new Map<string, number>();
-  /** Writes not yet settled, replayed over `confirmed` for the optimistic state. */
+  /** Optimistic writes not yet settled, replayed over `confirmed` for the optimistic state. */
   const pending: ((draft: S) => void)[] = [];
   let state = initial;
   const listeners = new Set<(state: S) => void>();
@@ -251,6 +254,33 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
     confirmed = next as S;
     project();
   };
+  const applyRoot = async (
+    root: string,
+    ops: RemotePatchOp[],
+    write: (draft: S) => void,
+    optimistic: boolean
+  ) => {
+    for (let attempt = 1; ops.length; attempt++) {
+      try {
+        const base = readAt.get(root) ?? 0;
+        // Rebasing a deletion onto an already promoted row can succeed without
+        // removing anything. Confirmed writes must win at the head they read.
+        return await port.applyPatch(
+          ops,
+          optimistic
+            ? { mode: 'rebase', base_room_tx_id: base }
+            : { mode: 'cas', expected_room_tx_id: base }
+        );
+      } catch (error) {
+        if (!(error instanceof RemoteWriteConflictError) || attempt >= MAX_ATTEMPTS) throw error;
+        // A receipt can advance the room past the queue's last read and compaction
+        // can retire that base. Recompute positions by identity on the fresh root.
+        await reload([root]);
+        ops = diffJson(confirmed[root], produce(confirmed, write)[root], [root]);
+      }
+    }
+    return undefined;
+  };
   const observation = port.observePaths((event) => {
     const touched =
       event.kind === 'reset'
@@ -267,27 +297,26 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
       return () => listeners.delete(listener);
     },
     /**
-     * Applies optimistically now; commits in order, each write diffed from the
-     * state the previous one's reload confirmed and based at the head it was read at.
+     * Even writes omitted from the optimistic view commit in order. Diff each
+     * against the previous reload and use the head that reload observed.
      */
-    update(updater) {
+    update(updater, { optimistic = true } = {}) {
       const write = updater as (draft: S) => void;
-      pending.push(write);
-      project();
+      if (optimistic) {
+        pending.push(write);
+        project();
+      }
       return serial(async () => {
         try {
           const before = confirmed;
-          const bases = new Map(readAt);
           const after = produce(before, write);
           let frontiers: unknown;
           for (const root of roots) {
             const ops = diffJson(before[root], after[root], [root]);
             if (!ops.length) continue;
             try {
-              ({ frontiers } = await port.applyPatch(ops, {
-                mode: 'rebase',
-                base_room_tx_id: bases.get(root) ?? 0,
-              }));
+              const result = await applyRoot(root, ops, write, optimistic);
+              if (result) frontiers = result.frontiers;
             } catch (error) {
               if (error instanceof RemoteWriteIndeterminateError) throw error;
               throw new RemoteWriteRejectedError(error);
@@ -297,8 +326,10 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
           }
           return { frontiers };
         } finally {
-          pending.splice(pending.indexOf(write), 1);
-          project();
+          if (optimistic) {
+            pending.splice(pending.indexOf(write), 1);
+            project();
+          }
         }
       });
     },

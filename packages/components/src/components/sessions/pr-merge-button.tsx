@@ -102,6 +102,24 @@ export function PrMergeMethodRadioGroup({
   );
 }
 
+function resolvePrMergeButtonVariant({
+  tone,
+  compact,
+  disabled,
+  isMerging,
+  hasOnMerge,
+}: {
+  tone: 'ready' | 'conflict' | 'neutral';
+  compact: boolean;
+  disabled: boolean;
+  isMerging: boolean;
+  hasOnMerge: boolean;
+}): 'primary' | 'secondary' {
+  return tone === 'ready' && !compact && !disabled && (isMerging || hasOnMerge)
+    ? 'primary'
+    : 'secondary';
+}
+
 /** Primary half of the merge split button; exported so `ContextChipActions` can attach its own overflow menu. */
 export function PrMergeMainButton({
   method,
@@ -123,7 +141,13 @@ export function PrMergeMainButton({
   onMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
 }) {
   const { t } = useTranslation();
-  const buttonVariant = tone === 'ready' && !compact ? 'primary' : 'secondary';
+  const buttonVariant = resolvePrMergeButtonVariant({
+    tone,
+    compact,
+    disabled,
+    isMerging,
+    hasOnMerge: Boolean(onMerge),
+  });
   return (
     <Button
       data-pr-merge-control={standalone ? '' : undefined}
@@ -169,7 +193,13 @@ export function PrMergeButton({
   onSelectMethod?: (method: GitHubMergeMethod) => void;
 }) {
   const { t } = useTranslation();
-  const buttonVariant = tone === 'ready' && !compact ? 'primary' : 'secondary';
+  const buttonVariant = resolvePrMergeButtonVariant({
+    tone,
+    compact,
+    disabled,
+    isMerging,
+    hasOnMerge: Boolean(onMerge),
+  });
   const mainButton = (
     <PrMergeMainButton
       method={method}

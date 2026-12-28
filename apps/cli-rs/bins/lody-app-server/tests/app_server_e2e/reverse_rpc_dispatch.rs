@@ -5,10 +5,9 @@ use lody_app_protocol::{
     DaemonStopResult, HostAuthTokenParams, HostAuthTokenResult, HybridFrameHeader,
     InitializeParams, InitializedNotification, JsonRpcNotification, JsonRpcRequest,
     JsonRpcResponse, METHOD_DAEMON_STATUS, METHOD_HOST_AUTH_TOKEN, METHOD_HOST_PREEMPTED,
-    METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_PROFILE_SWITCH, METHOD_SERVER_SHUTDOWN,
-    ProfileSwitchParams, ProfileSwitchResult, RequestId, ServerShutdownDisposition,
-    ServerShutdownParams, ServerShutdownReason, ServerShutdownResult, WireFrame, WireFrameKind,
-    error_codes, split_into_wire_chunks,
+    METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_SERVER_SHUTDOWN, RequestId,
+    ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason, ServerShutdownResult,
+    WireFrame, WireFrameKind, error_codes, split_into_wire_chunks,
 };
 use lody_app_server::auth::DesktopHostCoordinator;
 use lody_app_server::ports::{
@@ -80,22 +79,6 @@ impl ReverseRpcHostControlPort {
 
 #[async_trait]
 impl HostControlPort for ReverseRpcHostControlPort {
-    async fn switch_profile(&self, params: ProfileSwitchParams) -> PortResult<ProfileSwitchResult> {
-        let bridge = self.bridge()?;
-        let token_res = bridge
-            .auth_token(HostAuthTokenParams {
-                server_id: params.server_id.clone(),
-                force_refresh: false,
-                ..Default::default()
-            })
-            .await?;
-        Ok(ProfileSwitchResult {
-            server_id: params.server_id,
-            scoped_data_dir: format!("token:{}", token_res.token.as_deref().unwrap_or("")),
-            active_workspace_id: params.initial_workspace_id,
-        })
-    }
-
     async fn start_daemon(
         &self,
         params: DaemonStartParams,
@@ -275,21 +258,12 @@ async fn same_connection_reverse_rpc_resolves_without_deadlock_over_socket() {
     assert!(init_resp.error.is_none());
     client.send_json(&desktop_host_initialized_note()).await;
 
-    // Trigger profile/switch which synchronously invokes a 10s-timeout reverse RPC back to THIS connection.
+    // Trigger daemon/status which synchronously invokes a 10s-timeout reverse RPC back to THIS connection.
     client
         .send_json(&JsonRpcRequest::new(
             RequestId::Number(10),
-            METHOD_PROFILE_SWITCH,
-            Some(
-                serde_json::to_value(ProfileSwitchParams {
-                    server_id: "official-cloud".to_string(),
-                    server_origin: None,
-                    discovery_json: None,
-                    initial_workspace_id: None,
-                    read_only_offline: false,
-                })
-                .expect("ser profile/switch"),
-            ),
+            METHOD_DAEMON_STATUS,
+            Some(json!({})),
         ))
         .await;
 
@@ -311,20 +285,20 @@ async fn same_connection_reverse_rpc_resolves_without_deadlock_over_socket() {
         ))
         .await;
 
-    let switch_val = tokio::time::timeout(Duration::from_secs(2), client.recv_text_json())
+    let status_val = tokio::time::timeout(Duration::from_secs(2), client.recv_text_json())
         .await
-        .expect("profile/switch must complete well below 10s reverse-RPC timeout");
-    let switch_resp: JsonRpcResponse =
-        serde_json::from_value(switch_val).expect("parse switch response");
-    assert_eq!(switch_resp.id, RequestId::Number(10));
+        .expect("daemon/status must complete well below 10s reverse-RPC timeout");
+    let status_resp: JsonRpcResponse =
+        serde_json::from_value(status_val).expect("parse status response");
+    assert_eq!(status_resp.id, RequestId::Number(10));
     assert!(
-        switch_resp.error.is_none(),
+        status_resp.error.is_none(),
         "error: {:?}",
-        switch_resp.error
+        status_resp.error
     );
-    let result: ProfileSwitchResult =
-        serde_json::from_value(switch_resp.result.expect("result")).expect("parse result");
-    assert_eq!(result.scoped_data_dir, "token:uds-same-conn-tok");
+    let result: DaemonStatusResult =
+        serde_json::from_value(status_resp.result.expect("result")).expect("parse result");
+    assert_eq!(result.state, "ok:uds-same-conn-tok");
 
     drop(client);
     server.shutdown().await;
@@ -362,25 +336,16 @@ async fn same_connection_reverse_rpc_resolves_without_deadlock_over_stdio() {
     assert!(init_reply.error.is_none());
 
     let done_line = serde_json::to_string(&desktop_host_initialized_note()).expect("ser");
-    let switch_line = serde_json::to_string(&JsonRpcRequest::new(
+    let status_line = serde_json::to_string(&JsonRpcRequest::new(
         RequestId::Number(10),
-        METHOD_PROFILE_SWITCH,
-        Some(
-            serde_json::to_value(ProfileSwitchParams {
-                server_id: "official-cloud".to_string(),
-                server_origin: None,
-                discovery_json: None,
-                initial_workspace_id: None,
-                read_only_offline: false,
-            })
-            .expect("ser"),
-        ),
+        METHOD_DAEMON_STATUS,
+        Some(json!({})),
     ))
     .expect("ser");
     cli_write
-        .write_all(format!("{done_line}\n{switch_line}\n").as_bytes())
+        .write_all(format!("{done_line}\n{status_line}\n").as_bytes())
         .await
-        .expect("write initialized + switch");
+        .expect("write initialized + daemon/status");
     cli_write.flush().await.expect("flush");
 
     let reverse_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
@@ -407,18 +372,18 @@ async fn same_connection_reverse_rpc_resolves_without_deadlock_over_stdio() {
         .expect("write reverse resp");
     cli_write.flush().await.expect("flush");
 
-    let switch_reply_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+    let status_reply_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
         .await
-        .expect("stdio profile/switch must finish well below 10s timeout")
+        .expect("stdio daemon/status must finish well below 10s timeout")
         .expect("read")
         .expect("line");
-    let switch_resp: JsonRpcResponse =
-        serde_json::from_str(&switch_reply_line).expect("parse switch resp");
-    assert_eq!(switch_resp.id, RequestId::Number(10));
-    assert!(switch_resp.error.is_none());
-    let result: ProfileSwitchResult =
-        serde_json::from_value(switch_resp.result.expect("result")).expect("parse result");
-    assert_eq!(result.scoped_data_dir, "token:stdio-same-conn-tok");
+    let status_resp: JsonRpcResponse =
+        serde_json::from_str(&status_reply_line).expect("parse status resp");
+    assert_eq!(status_resp.id, RequestId::Number(10));
+    assert!(status_resp.error.is_none());
+    let result: DaemonStatusResult =
+        serde_json::from_value(status_resp.result.expect("result")).expect("parse result");
+    assert_eq!(result.state, "ok:stdio-same-conn-tok");
 
     drop(cli_write);
     drop(lines);
@@ -450,7 +415,7 @@ async fn pre_handshake_out_of_order_business_frames_rejected_over_socket() {
         1,
     ));
     let bin_frame = WireFrame::new(
-        WireFrameKind::DocLocalUpdate,
+        WireFrameKind::EncryptedAttachmentChunk,
         0,
         2,
         0,

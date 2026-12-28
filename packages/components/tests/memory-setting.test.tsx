@@ -1233,6 +1233,43 @@ it('adds search to the Memory page only above seven imported memories on the mac
   expect(container.textContent).not.toContain('Role 3');
   await fill('Search memories', 'nothing like this');
   expect(container.textContent).toContain('No memories match');
+  await click('Clear');
+  expect(container.textContent).toContain('Role 0');
+  expect(container.textContent).toContain('Role 7');
+});
+
+it('shows a calm loading card instead of the empty state while probing an online machine with no memories yet', async () => {
+  mocks.byProvider.everme = { ...mocks.provider, result: undefined };
+  await renderSetting();
+
+  const status = container.querySelector('[role="status"]');
+  expect(status?.textContent).toContain('Checking');
+  expect(container.textContent).not.toContain('No memories added yet');
+  expect(container.textContent).not.toContain('Add memory');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+});
+
+it('shows a quiet empty list without disabled provider chips or CTA when the machine is offline or unsupported', async () => {
+  mocks.online = 'offline';
+  await renderSetting();
+
+  expect(container.textContent).toContain('Connect this machine to manage its memories.');
+  expect(container.textContent).toContain('No memories added yet');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+  const buttons = [...container.querySelectorAll('button')].map((node) => node.textContent?.trim());
+  expect(buttons).not.toContain('Add memory');
+  expect(buttons).not.toContain('EverMe');
+
+  mocks.online = 'online';
+  mocks.machines.set(localId, machine(localId, 'This Mac', false));
+  await renderSetting();
+
+  expect(container.textContent).toContain('Update this machine’s Lody agent');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+  const unsupportedButtons = [...container.querySelectorAll('button')].map((node) =>
+    node.textContent?.trim()
+  );
+  expect(unsupportedButtons).not.toContain('Add memory');
 });
 
 function makeMemoryRepo(
@@ -1832,13 +1869,28 @@ it('classifies Cloud Memory admission across local, E2EE, pending/unclassified, 
     })
   ).toBe('pending');
 
-  // Unclassified workspaces must NOT be admitted for CloudFS (backend rejects non-plaintext).
+  // Server-verified legacy-unclassified ordinary workspaces (zero E2EE evidence) are admitted,
+  // matching Streams and attachments; unsupported or corrupted descriptors remain pending.
   expect(
     resolveCloudMemoryAdmissionStatus({
       ...baseArgs,
       mode: {
         ...baseMode,
         descriptor: { workspaceId: 'ws-1', admission: 'legacy-unclassified' } as never,
+      },
+    })
+  ).toBe('allowed');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 2,
+        } as never,
       },
     })
   ).toBe('pending');

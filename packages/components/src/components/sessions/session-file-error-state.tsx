@@ -5,6 +5,7 @@ import {
 import type { CodeCollabContentUnavailableReason } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { button } from '@lody/ui/button/button.tokens.stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Copy, ExternalLink, FolderOpen, Loader2, Share2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 // The action model is shared with the file tree context menu and the side
@@ -48,7 +49,7 @@ const styles = stylex.create({
   description: {
     marginTop: '4px',
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: '1.25rem',
   },
   actions: { display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '12px' },

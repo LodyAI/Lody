@@ -12,6 +12,7 @@ import {
   SESSION_GOAL_COMMANDS,
   type LodyPresenceInstanceId,
   type MachineId,
+  type MessageQueueItem,
   type RoostHistorySyncState,
   type SessionGoalMessage,
   type SessionId,
@@ -20,6 +21,7 @@ import {
 import { toastManager } from '../src/lib/toast';
 import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { DraftSessionChatInterface } from '../src/components/sessions/draft-session-chat-interface';
+import { MessageQueueDisplay } from '../src/components/sessions/message-queue';
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import type { SessionMachineInfo } from '../src/components/sessions/session-machine-info';
 import { SessionStatusStrip } from '../src/components/sessions/session-status-strip';
@@ -954,5 +956,56 @@ describe('SessionInfoBar ambient information', () => {
       allChangesButton!.click();
     });
     expect(onOpenAllChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('unifies queue and info bar into one docked tray when both exist, and sits flush when queue renders alone', () => {
+    // Synthetic Loro mirror fixture omits runtime-managed schema internals.
+    const queueItem = {
+      $cid: 'cid-dock',
+      task: 'Run follow-up checks',
+      userId: 'user-1',
+      userTurnId: 'turn-dock',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      acpSessionConfig: { prompt: 'Run follow-up checks', cliType: 'codex', agentType: 'codex' },
+    } as unknown as MessageQueueItem;
+
+    const queueNode = (
+      <MessageQueueDisplay
+        sessionId={'session-dock' as SessionId}
+        items={[queueItem]}
+        onRemove={() => undefined}
+        onReorder={() => undefined}
+        onEditStart={() => undefined}
+        onSteer={() => undefined}
+      />
+    );
+
+    // Queue alone (no info bar surface or machine): standalone sheet sitting flush (no unified dock).
+    act(() =>
+      root.render(
+        withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} queue={queueNode} />, testI18n)
+      )
+    );
+    expect(container.querySelector('[data-info-bar-dock="unified"]')).toBeNull();
+    expect(container.querySelector('[data-info-bar-surface]')).toBeNull();
+    expect(container.querySelector('[data-info-bar-flush]')).not.toBeNull();
+    expect(container.querySelector('[data-queue-dock="standalone"]')).not.toBeNull();
+
+    // Queue + info bar surface: single unified tray with queue docked inside.
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar {...CONTEXT_LESS_PROPS} projectName="LodyAI/Lody" queue={queueNode} />,
+          testI18n
+        )
+      )
+    );
+    const unifiedDock = container.querySelector('[data-info-bar-dock="unified"]');
+    expect(unifiedDock).not.toBeNull();
+    expect(container.querySelector('[data-info-bar-flush]')).toBeNull();
+    expect(unifiedDock?.querySelector('[data-queue-dock="infobar"]')).not.toBeNull();
+    expect(unifiedDock?.querySelector('[data-info-bar-surface]')).not.toBeNull();
+    expect(unifiedDock?.textContent).toContain('Run follow-up checks');
+    expect(unifiedDock?.textContent).toContain('LodyAI/Lody');
   });
 });

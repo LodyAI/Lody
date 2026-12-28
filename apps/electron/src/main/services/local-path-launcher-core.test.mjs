@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   launchCommandPathWithFallback,
+  normalizeLocalAbsoluteActionPath,
   selectSafePathLauncherInput,
   probePathLauncher
 } from './local-path-launcher-core.ts'
@@ -380,6 +381,7 @@ void test('default-open IPC opens the checked real document when the original sy
       }
     },
     '../../services/local-file-action-error': { localFileActionError },
+    '../../services/local-path-launcher-core': { normalizeLocalAbsoluteActionPath },
     '../../services/local-file-open-policy': {
       resolveOpenableLocalPath: async (path) => {
         const checked = await resolveOpenableLocalPath(path, process.platform, files)
@@ -569,6 +571,13 @@ void test('launcher commands come from main configuration and custom changes req
   assert.equal(started[0].command.endsWith('Code.exe'), true)
   assert.equal(started[0].options.shell, false)
   assert.deepEqual(started[0].args, ['-n', windowsRequest.targetPath])
+  const leadingSlashWindowsInput = exports.resolvePathLauncher({
+    ...request,
+    targetPath: '/D:/work/models/scene.blend',
+    targetKind: 'file'
+  })
+  assert.notEqual(leadingSlashWindowsInput, null)
+  assert.equal(leadingSlashWindowsInput.targetPath, 'D:\\work\\models\\scene.blend')
   const refused = await exports.launchLocalPath({
     kind: 'command',
     command: { command: 'only.cmd' },
@@ -634,4 +643,24 @@ void test('Windows metacharacter paths preserve native executables and URLs whil
       null
     )
   }
+})
+
+void test('normalizeLocalAbsoluteActionPath normalizes Windows drive paths without altering UNC or POSIX paths', () => {
+  assert.equal(
+    normalizeLocalAbsoluteActionPath('/D:/work/models/scene.blend', 'win32'),
+    'D:\\work\\models\\scene.blend'
+  )
+  assert.equal(
+    normalizeLocalAbsoluteActionPath('D:/work/models/scene.blend', 'win32'),
+    'D:\\work\\models\\scene.blend'
+  )
+  assert.equal(
+    normalizeLocalAbsoluteActionPath('//D:/work/models/scene.blend', 'win32'),
+    '\\\\D:\\work\\models\\scene.blend'
+  )
+  assert.equal(normalizeLocalAbsoluteActionPath('relative\\scene.blend', 'win32'), null)
+  assert.equal(
+    normalizeLocalAbsoluteActionPath('/D:/work/models/scene.blend', 'linux'),
+    '/D:/work/models/scene.blend'
+  )
 })

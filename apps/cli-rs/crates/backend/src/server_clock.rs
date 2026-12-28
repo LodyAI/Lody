@@ -1,5 +1,8 @@
-use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, ServerClockCalibration};
+use lody_ports::{
+    BackendNetworkPolicy, ClockPort, PortError, PortErrorKind, PortResult, ServerClockCalibration,
+};
 use serde::Deserialize;
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -16,7 +19,41 @@ struct ServerTimeResponse {
 
 /// Builds the `/api/time` URL from a base server URL.
 pub fn server_time_url(base_url: &str) -> String {
-    format!("{}/api/time", base_url.trim_end_matches('/'))
+    crate::convex_client::build_convex_rpc_url(base_url, "time")
+}
+
+/// A clock sample must come from the configured Worker, never a redirect target.
+pub(crate) fn clock_http_client(network: &BackendNetworkPolicy) -> PortResult<reqwest::Client> {
+    crate::convex_client::build_async_http_client_with_redirect(
+        network,
+        Some(TIME_SYNC_TIMEOUT),
+        false,
+    )
+}
+
+// Only the ordinary and paired probes support legacy self-hosted responses.
+// A present but invalid canonical field must not fall through to another timestamp.
+fn probe_timestamp(body: &Value) -> Option<u64> {
+    body.get("serverTime")
+        .or_else(|| body.get("serverTimeMs"))
+        .or_else(|| body.get("now"))
+        .or_else(|| body.get("timestamp"))
+        .and_then(Value::as_u64)
+        .filter(|ms| *ms > 0)
+}
+
+pub(crate) async fn probe_server_time_ms(http: &reqwest::Client, base_url: &str) -> Option<u64> {
+    // Bound the entire probe without extending a shorter machine client timeout.
+    tokio::time::timeout(TIME_SYNC_TIMEOUT, async {
+        let resp = http.get(server_time_url(base_url)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        probe_timestamp(&resp.json().await.ok()?)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Fetches the server timestamp from `GET {base_url}/api/time`.
@@ -105,6 +142,7 @@ pub fn spawn_server_clock_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn midpoint_calibration_adjusts_positive_negative_and_rejects_discontinuity() {
@@ -136,22 +174,48 @@ mod tests {
     }
 
     #[test]
-    fn server_time_url_strips_trailing_slash() {
+    fn worker_time_preserves_port_and_path_prefix_without_doubling_api() {
+        for base in [
+            "https://self.example:8443/sub/",
+            "https://self.example:8443/sub/api/",
+        ] {
+            assert_eq!(
+                server_time_url(base),
+                "https://self.example:8443/sub/api/time"
+            );
+        }
         assert_eq!(
-            server_time_url("https://app.lody.ai/"),
-            "https://app.lody.ai/api/time"
+            server_time_url("https://[::1]:37183/"),
+            "https://[::1]:37183/api/time"
+        );
+    }
+
+    #[test]
+    fn clock_probes_prefer_worker_time_and_preserve_legacy_integer_fields() {
+        for key in ["serverTime", "serverTimeMs", "now", "timestamp"] {
+            assert_eq!(probe_timestamp(&json!({ (key): 123 })), Some(123));
+        }
+        assert_eq!(
+            probe_timestamp(&json!({"now": 123, "timestamp": 123, "serverTimeMs": 123})),
+            Some(123)
         );
         assert_eq!(
-            server_time_url("https://app.lody.ai"),
-            "https://app.lody.ai/api/time"
+            probe_timestamp(&json!({"serverTime": 123, "serverTimeMs": 999})),
+            Some(123)
         );
+        assert_eq!(probe_timestamp(&json!({"time": 123})), None);
+        for bad in [json!(null), json!("123"), json!(0), json!(-1), json!(1.5)] {
+            assert_eq!(
+                probe_timestamp(&json!({"serverTime": bad, "now": 123})),
+                None
+            );
+        }
     }
 
     #[tokio::test]
     async fn spawn_server_clock_sync_calibrates_from_fake_api_time_endpoint() {
         use axum::{Json, Router, routing::get};
         use lody_ports::VirtualClock;
-        use serde_json::json;
         use tokio::net::TcpListener;
 
         let local_now = 1_760_000_000_000_u64;
@@ -177,7 +241,7 @@ mod tests {
         let cal = Arc::new(ServerClockCalibration::new());
         let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(local_now));
         let cancel = CancellationToken::new();
-        let client = reqwest::Client::new();
+        let client = clock_http_client(&BackendNetworkPolicy::default()).unwrap();
         let base_url = format!("http://{addr}");
 
         let offset = sync_server_clock_once(&client, &base_url, clock.as_ref(), &cal)

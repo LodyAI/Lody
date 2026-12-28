@@ -26,6 +26,7 @@ import {
   PluginsPanel,
   ProvidersPanel,
 } from '../src/components/harness/panels';
+import { ProviderMark } from '../src/components/harness/primitives';
 import { Settings } from '../src/components/harness/settings';
 import {
   harness,
@@ -1622,7 +1623,7 @@ describe('harness permissions and plugins pages', () => {
     expect(opened).toBe(false);
   });
 
-  it('defaults PermissionsPanel sandbox to workspace-write + open and edits allowedDomains and approvalReviewer', async () => {
+  it('hides File access, keeps Network on ask/smart, hides Network on Full access, and edits allowedDomains and approvalReviewer', async () => {
     await initI18n('en');
     machine.hostPatches.length = 0;
     capabilities.current = {
@@ -1649,7 +1650,8 @@ describe('harness permissions and plugins pages', () => {
     });
 
     const text = container.textContent ?? '';
-    expect(text).toContain('Read & write');
+    expect(text).not.toContain('File access');
+    expect(text).not.toContain('Read & write');
     expect(text).toContain('Open');
     expect(text).toContain('Reviewer model');
     expect(text).toContain('Claude Haiku 4.5');
@@ -1678,6 +1680,22 @@ describe('harness permissions and plugins pages', () => {
         true
       );
     });
+    expect(container.textContent).toContain('Allowed domains');
+    expect(container.textContent).toContain('api.github.com');
+
+    // Full access disables sandboxing, so Network and Allowed domains are hidden
+    // without clearing the machine's saved network settings.
+    await act(async () => {
+      card('Full access').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).toBeNull();
+    expect(container.textContent).not.toContain('Allowed domains');
+    expect(container.textContent).not.toContain('api.github.com');
+
+    await act(async () => {
+      card('Automatic review').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).not.toBeNull();
     expect(container.textContent).toContain('Allowed domains');
     expect(container.textContent).toContain('api.github.com');
 
@@ -1713,6 +1731,28 @@ describe('harness permissions and plugins pages', () => {
         allowedDomains: ['api.github.com', 'registry.npmjs.org'],
       },
     });
+  });
+
+  it('does not render an empty settings card in Full access when no reviewer model is saved', async () => {
+    await initI18n('en');
+    capabilities.current = { status: 'ready', models: [] };
+    harness.select('machine-a');
+    mockSorbet.applyHostSettings({ network: { mode: 'open' } }, true);
+
+    await act(async () => {
+      root.render(<PermissionsPanel />);
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).not.toBeNull();
+
+    await act(async () => {
+      card('Full access').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).toBeNull();
+    expect(container.querySelector('[role="radiogroup"][aria-label="File access"]')).toBeNull();
+    // Only the autonomy radiogroup remains — no empty rows card underneath.
+    expect(container.querySelectorAll('[role="radiogroup"]')).toHaveLength(1);
+    const panelChildren = container.firstElementChild?.children ?? [];
+    expect(panelChildren).toHaveLength(2);
   });
 
   it('renders local runtimes & gateways separately from custom endpoints and connects detected loopback gateways', async () => {
@@ -1811,8 +1851,8 @@ describe('harness permissions and plugins pages', () => {
       presetId: 'litellm',
     });
 
-    // After connecting Magpie under openai-responses, Magpie stays detected for its
-    // remaining anthropic-messages protocol option so the user can add a second row.
+    // Once any protocol option is saved, the detected service is owned by its
+    // custom row: no second "Connect" row appears for the same Magpie.
     mockSorbet.applyRemote({
       customs: [
         ...mockSorbet.getState().customs,
@@ -1831,7 +1871,28 @@ describe('harness permissions and plugins pages', () => {
     await act(async () => {
       root.render(<ProvidersPanel />);
     });
-    expect(container.textContent).toContain('http://127.0.0.1:3425');
+    expect(container.textContent).toContain('http://127.0.0.1:3425/v1');
+    expect(container.textContent).not.toContain('Running · 3 models');
+    expect(container.textContent).toContain('Running · API key required');
+  });
+
+  it('uses brand glyphs for local runtime presets and keeps the letter fallback for unknown ones', async () => {
+    await act(async () => {
+      root.render(
+        <>
+          <ProviderMark
+            provider={{ id: 'lm-studio', name: 'LM Studio', mark: 'L', tint: '#64748b' }}
+          />
+          <ProviderMark provider={{ id: 'magpie', name: 'Magpie', mark: 'M', tint: '#64748b' }} />
+          <ProviderMark
+            provider={{ id: 'custom-gateway', name: 'Gateway', mark: 'G', tint: '#64748b' }}
+          />
+        </>
+      );
+    });
+    const marks = [...container.children].map((mark) => mark.textContent);
+    expect(marks).toEqual(['', '', 'G']);
+    expect(container.querySelectorAll('svg')).toHaveLength(2);
   });
 
   it('keeps overridden OAuth-only official providers visible and allows restoring even when overridden flag is omitted', async () => {
@@ -1937,17 +1998,19 @@ describe('harness permissions and plugins pages', () => {
     expect(autonomyRadios[1]!.getAttribute('aria-checked')).toBe('true');
     expect(document.activeElement).toBe(autonomyRadios[1]);
 
-    const fileGroup = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
-    const fileRadios = [...fileGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
-    // 'workspace-write' (index 1) is active, so it owns tabIndex=0
-    expect(fileRadios.map((r) => r.tabIndex)).toEqual([-1, 0, -1]);
+    const networkGroup = container.querySelector('[role="radiogroup"][aria-label="Network"]')!;
+    const networkRadios = [...networkGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    // 'open' (index 1) is active, so it owns tabIndex=0
+    expect(networkRadios.map((r) => r.tabIndex)).toEqual([-1, 0]);
     await act(async () => {
-      fileRadios[1]!.dispatchEvent(
+      networkRadios[1]!.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true })
       );
     });
-    expect(machine.hostPatches.at(-1)).toEqual({ sandboxMode: 'workspace-read' });
-    expect(document.activeElement).toBe(fileRadios[0]);
+    expect(machine.hostPatches.at(-1)).toEqual({
+      network: { mode: 'allowlist', allowLocalBinding: true },
+    });
+    expect(document.activeElement).toBe(networkRadios[0]);
   });
 
   it('exposes WCAG 2.2 Pause/Play control, tablist semantics, device aria-pressed, and keyboard OpenAI toggle in Spotlight', async () => {

@@ -264,9 +264,9 @@ export function CloudPlatformProvider({
     });
   }, [createE2eeRuntime, electron, hasAuthenticatedConvex, sessionStore]);
 
+  const bridge = electron ? getElectronIpcBridgeOverride() : null;
   const baseE2eeWorkspaces = useMemo(() => {
     const native = electron ? getIpcServices()?.e2ee : undefined;
-    const bridge = electron ? getElectronIpcBridgeOverride() : null;
     const command = <T,>(ws: string, op: string, fields = {}): Promise<T> =>
       bridge?.privateSessions
         ? (bridge.invoke('e2ee.privateSession', ws, { op, ...fields }) as Promise<T>)
@@ -412,6 +412,7 @@ export function CloudPlatformProvider({
                 withAccountPairingCode(
                   native.declineAccountPairing(input, accountPairingHints(workspacesStore.get()))
                 ),
+              ownerRemovalRotatesKey: bridge?.ownerRemovalRotatesKey === true,
               removeMember: (workspaceId, membershipId) =>
                 native.removeMember(workspaceId, membershipId),
               setMemberRole: (workspaceId, membershipId, role) =>
@@ -535,6 +536,7 @@ export function CloudPlatformProvider({
       },
     });
   }, [
+    bridge,
     cloudClient,
     electron,
     portableRuntime,
@@ -903,9 +905,11 @@ function AuthenticatedCloudWorkspaceBridge({
         )
       ),
       activeWorkspaceId: organization.activeOrganization?.id ?? null,
+      ...(organization.encryptedDirectoryPending ? { incomplete: true as const } : {}),
     });
   }, [
     organization.activeOrganization?.id,
+    organization.encryptedDirectoryPending,
     organization.organizations,
     organization.organizationsError,
     organization.role,

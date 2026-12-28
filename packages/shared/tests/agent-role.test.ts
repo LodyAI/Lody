@@ -284,6 +284,74 @@ describe('agent role run config', () => {
     });
   });
 
+  it('preserves custom-agent configOptionValues model and unknown effort while dropping provably unsupported effort', () => {
+    const effortOnlyCapability: AcpCapabilityCacheEntry = {
+      cliType: 'custom',
+      agentType: 'antigravity',
+      provenance: 'runtime',
+      modes: [],
+      models: [],
+      configOptions: [
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [{ value: 'medium', name: 'Medium' }],
+        },
+      ],
+      fetchedAt: 1,
+    };
+    const customRunConfig = {
+      configOptionValues: {
+        model: 'B',
+        thought_level: 'xhigh',
+      },
+    };
+    expect(reconcileAgentRoleRunConfig(customRunConfig, effortOnlyCapability)).toBe(
+      customRunConfig
+    );
+
+    const listedOnlyCapability: AcpCapabilityCacheEntry = {
+      ...effortOnlyCapability,
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'A',
+          options: [{ value: 'A', name: 'A' }],
+        },
+        ...effortOnlyCapability.configOptions!,
+      ],
+    };
+    expect(reconcileAgentRoleRunConfig(customRunConfig, listedOnlyCapability)).toBe(
+      customRunConfig
+    );
+
+    expect(
+      reconcileAgentRoleRunConfig(customRunConfig, {
+        ...listedOnlyCapability,
+        declaredModelControls: { B: { effortValues: [] } },
+      })
+    ).toEqual({
+      configOptionValues: { model: 'B' },
+    });
+
+    expect(
+      reconcileAgentRoleRunConfig(customRunConfig, {
+        ...listedOnlyCapability,
+        sourceVersion: 'v1',
+        observedModelConfigOptions: { B: [] },
+        observedModelConfigOptionSourceVersions: { B: 'v1' },
+      })
+    ).toEqual({
+      configOptionValues: { model: 'B' },
+    });
+  });
+
   describe('a model the runtime once reported without effort', () => {
     const answerWithoutEffort = [
       {
@@ -467,11 +535,8 @@ describe('agent role run config availability', () => {
       context({ runConfigCapability: () => selectAgentRoleCapability(entry, config) })
     );
 
-  it('disables a Role whose pinned model the agent stopped offering', () => {
-    expect(judged(capability(), { modelId: 'model-old' })).toEqual({
-      kind: 'unavailable',
-      reason: 'model_unavailable',
-    });
+  it('keeps a Role available when its pinned model is absent from the capability probe', () => {
+    expect(judged(capability(), { modelId: 'model-old' })).toEqual({ kind: 'available' });
     expect(judged(capability(), { modelId: 'model-new' })).toEqual({ kind: 'available' });
   });
 
@@ -498,17 +563,18 @@ describe('agent role run config availability', () => {
   });
 
   it('never judges a pin against capabilities that do not prove it is gone', () => {
-    const pin = { modelId: 'model-old' };
+    const pin = { modeId: 'mode-old' };
     expect(judged(undefined, pin)).toEqual({ kind: 'available' });
     expect(judged(capability({ provenance: undefined }), pin)).toEqual({ kind: 'available' });
     expect(judged(capability({ models: [], modes: [] }), pin)).toEqual({ kind: 'available' });
+    expect(judged(capability({ modes: [] }), pin)).toEqual({ kind: 'available' });
     expect(judged(capability({ agentType: 'claude' }), pin)).toEqual({ kind: 'available' });
   });
 
   it('keeps the binding reason ahead of the run config one', () => {
     expect(
       resolveAgentRoleAvailability(
-        role({ runConfig: { modelId: 'model-old' } }),
+        role({ runConfig: { modeId: 'mode-old' } }),
         context({ onlineMachineIds: new Set(), runConfigCapability: () => capability() })
       )
     ).toEqual({ kind: 'unavailable', reason: 'machine_offline' });

@@ -1767,6 +1767,10 @@ async fn serve_local_daemon_inner(
         ),
         now_ms,
     );
+    let folder_workspaces = service
+        .local_workspaces()
+        .map(|workspaces| workspaces.list())
+        .unwrap_or_default();
     let default_user_id = if let Some(ref boot) = remote_bootstrap {
         // A device grant says nothing about account membership. Never rewrite the account cache.
         if !bootstrap_failed_offline && paired_workspace.is_none() {
@@ -1781,20 +1785,20 @@ async fn serve_local_daemon_inner(
         boot.user_id.clone()
     } else {
         let derived_ws = crate::workspace_move::default_workspace_id(data_dir, &machine_id);
-        crate::data_plane::ensure_local_catalog(
+        crate::local_workspaces_ipc::ensure_local_catalog(
             data_dir,
-            &catalog_path,
             &machine_id,
             &default_machine_name,
             &local_identity,
             &derived_ws,
             now_ms,
+            !folder_workspaces.is_empty(),
         );
         local_identity.clone()
     };
 
-    if let Some(workspaces) = service.local_workspaces() {
-        crate::local_workspaces_ipc::sync_catalog(&catalog_path, &workspaces.list(), now_ms);
+    if !folder_workspaces.is_empty() {
+        crate::local_workspaces_ipc::sync_catalog(&catalog_path, &folder_workspaces, now_ms);
     }
     let mut local_machine_cfg = read_local_machine_data_plane_config(
         &catalog_path,

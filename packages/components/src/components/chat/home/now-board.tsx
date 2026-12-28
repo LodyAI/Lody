@@ -37,10 +37,11 @@ import {
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { WorkingGrid } from '@/ui/working-grid';
 import { AttentionHand } from './attention-hand';
-import { FocusMotion, canAnimateFocus } from './focus-motion';
+import { FocusMotion } from './focus-motion';
 import {
   Tile,
   UsageTiles,
+  canAnimateElement,
   tileStyles,
   toIntlLocale,
   type AgentIconRenderer,
@@ -101,6 +102,7 @@ const styles = stylex.create({
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
     lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
     textAlign: 'start',
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     cursor: 'pointer',
@@ -579,6 +581,7 @@ export function NowBoard({
   maxRows,
   column = HOME_NOW_COLUMN,
   onOpenSession,
+  animate = true,
   ...usage
 }: UsageProps & {
   model: HomeNowModel;
@@ -590,6 +593,8 @@ export function NowBoard({
   /** Which arrangement to speak with (`solveHomeNowColumn`); the level one when absent. */
   column?: HomeNowColumn;
   onOpenSession?: (sessionId: string) => void;
+  /** Animate meters on first show; off on repeat unfolds, tests, and still frames. */
+  animate?: boolean;
 }) {
   const { t } = useTranslation();
   const stageRef = useRef<HTMLDivElement>(null);
@@ -650,7 +655,7 @@ export function NowBoard({
     const board = boardRef.current;
     const rows = rowsRef.current;
     const tile = stage?.querySelector<HTMLElement>(`[data-testid="home-now-${focus.key}"]`);
-    if (!stage || !board || !frame || !rows || !tile || !canAnimateFocus(frame)) return;
+    if (!stage || !board || !frame || !rows || !tile || !canAnimateElement(frame)) return;
     tile.style.visibility = 'hidden';
     motion.current = {
       key: focus.key,
@@ -685,7 +690,15 @@ export function NowBoard({
   const block = (item: HomeNowBlock) => {
     switch (item.kind) {
       case 'usage':
-        return <UsageTiles key="usage" {...usage} agentIcon={agentIcon} nowMs={nowMs} />;
+        return (
+          <UsageTiles
+            key="usage"
+            {...usage}
+            agentIcon={agentIcon}
+            nowMs={nowMs}
+            animate={animate}
+          />
+        );
       case 'quiet':
         return (
           <Tile key="quiet" testId="home-now-quiet">

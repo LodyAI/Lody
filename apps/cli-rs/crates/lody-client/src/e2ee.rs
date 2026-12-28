@@ -1,9 +1,8 @@
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
-use crate::e2ee_runtime::BlindE2eeBackendFactory;
 use crate::port::{ClientReply, E2eeState};
 use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use async_trait::async_trait;
-use lody_core::{GenesisHash, LodyControlBackend};
+use lody_core::GenesisHash;
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{
     PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
@@ -30,6 +29,9 @@ pub const E2EE_REASON_PAIRING: &str = "pairing:";
 pub const E2EE_REASON_AWAITING_APPROVAL: &str = "awaiting_approval:";
 /// Canonical `E2eeState::PinRejected.reason` prefix for missing epoch keys (`awaiting_keys`).
 pub const E2EE_REASON_AWAITING_KEYS: &str = "awaiting_keys:";
+
+/// A scanned code identifies a verified incoming request. Review still requires explicit approval.
+pub const E2EE_PAIRING_SHOWN_BY_NEW_DEVICE: &str = "e2ee_pairing_shown_by_new_device";
 
 /// Typed V2 E2EE state projection carrying `epoch`, `wiped_reason`, and `upgrade_required`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,15 +304,6 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// at-rest keys when a client runtime stops. Continues across all workspaces.
     async fn clear_runtime_secrets(&self) {}
 
-    /// Replaces profile-scoped control/E2EE transports when switching server profiles.
-    fn replace_profile_backends(
-        &self,
-        _control_backend: Arc<dyn LodyControlBackend>,
-        _cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
-        _blind_backend_factory: Option<BlindE2eeBackendFactory>,
-    ) {
-    }
-
     /// Mint a scoped grant without exposing the device credential to RepoClient.
     async fn content_grant(
         &self,
@@ -409,6 +402,29 @@ pub trait ClientE2eeEngine: Send + Sync {
         _payload: Value,
     ) -> PortResult<ClientReply> {
         Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Releases a single desktop reader lease acquired via `desktop_open`.
+    ///
+    /// Other reader leases on the same workspace stay active; background
+    /// `open_key_round` work is cancelled only when no readers remain.
+    fn release_desktop_reader(&self, _workspace_id: &WorkspaceId, _reader_owner: &str) {}
+
+    /// Returns whether `workspace_id` currently holds at least one open desktop reader lease.
+    fn has_open_desktop_reader(&self, _workspace_id: &WorkspaceId) -> bool {
+        true
+    }
+
+    /// Subscribes to notifications emitted when the last desktop reader for a workspace closes.
+    fn subscribe_desktop_readers_closed(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<WorkspaceId>> {
+        None
+    }
+
+    /// Returns whether `workspace_id` is currently unlocked in this engine.
+    fn is_workspace_unlocked(&self, _workspace_id: &WorkspaceId) -> bool {
+        true
     }
 
     /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,

@@ -40,7 +40,8 @@ export function composerContributions(workspace: string, pluginId: string, signa
   }
   const removeInlineAttachments = () => {
     const next = inlineAttachmentsEntries.filter(
-      (entry) => !(entry.workspace === workspace && entry.pluginId === pluginId && entry.signal === signal)
+      (entry) =>
+        !(entry.workspace === workspace && entry.pluginId === pluginId && entry.signal === signal)
     );
     if (next.length !== inlineAttachmentsEntries.length) {
       inlineAttachmentsEntries = next;
@@ -75,7 +76,11 @@ export function composerContributions(workspace: string, pluginId: string, signa
         if (pluginSafeMode()) return;
         const filtered = inlineAttachmentsEntries.filter(
           (entry) =>
-            !(entry.workspace === workspace && entry.pluginId === pluginId && entry.signal === signal)
+            !(
+              entry.workspace === workspace &&
+              entry.pluginId === pluginId &&
+              entry.signal === signal
+            )
         );
         inlineAttachmentsEntries = policy
           ? [...filtered, { workspace, pluginId, signal, policy }]

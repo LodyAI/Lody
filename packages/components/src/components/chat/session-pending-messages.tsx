@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
 import type { SessionId, WorkspaceId } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
@@ -302,7 +302,7 @@ const styles = stylex.create({
     flexDirection: 'row-reverse',
     alignItems: 'center',
     gap: themeSpace[1.5],
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: themeColors.mutedForeground,
   },
   timestampLabel: { fontVariantNumeric: 'tabular-nums' },

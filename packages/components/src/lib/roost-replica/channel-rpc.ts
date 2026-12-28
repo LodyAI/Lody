@@ -64,11 +64,7 @@ export type ReplicaChannelClient = {
   readonly tabId: string;
   hasChannel(): boolean;
   post(message: SyncChannelMessage): void;
-  broadcastSyncStatus(
-    status: RoostCloudSyncState,
-    initialized: boolean,
-    requestId?: string
-  ): void;
+  broadcastSyncStatus(status: RoostCloudSyncState, initialized: boolean, requestId?: string): void;
   notifyLeaderPromoted(): void;
   resendPending(): void;
   resolvePendingKind(kind: SyncChannelMessage['kind'], msg: SyncChannelMessage): void;
@@ -171,7 +167,9 @@ export function createReplicaChannelClient(
         const onPromoted = () => finish('promoted');
         const onAbort = () => fail(new DOMException('Aborted', 'AbortError'));
         const timer = setTimeout(() => {
-          fail(Object.assign(new Error('Roost leader request timed out'), { name: 'TimeoutError' }));
+          fail(
+            Object.assign(new Error('Roost leader request timed out'), { name: 'TimeoutError' })
+          );
         }, timeoutMs);
         const request = buildRequest(requestId);
         pendingRequests.set(requestId, {

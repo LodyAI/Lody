@@ -150,10 +150,7 @@ export function useMobileStatusList({
   useEffect(() => {
     const now = getServerNow();
     const untilChange = liveLayout.nextChangeAt === null ? Infinity : liveLayout.nextChangeAt - now;
-    const wait = Math.min(
-      untilChange,
-      statusMode && liveLayout.later.length > 0 ? 60_000 : Infinity
-    );
+    const wait = Math.min(untilChange, liveLayout.later.length > 0 ? 60_000 : Infinity);
     if (!Number.isFinite(wait)) return undefined;
     const timer = window.setTimeout(
       () => setClock(getServerNow()),
@@ -454,12 +451,14 @@ export function useMobileStatusList({
     return actions;
   };
 
+  const pinSectionMenuActions = (sectionId: string | null): MobileSessionMenuAction[] =>
+    commands && layout.canManageSections ? sectionMenuActions(sectionId) : [];
+
   /**
-   * The ⋯ control on a Pinned-area heading, in the Status grouping only: that is
-   * where pins can be dragged and placed. Absent for read-only members.
+   * The ⋯ control on a Pinned-area heading. Absent for read-only members.
    */
   const sectionHeaderMenu = (sectionId: string | null): ReactNode =>
-    commands && statusMode && layout.canManageSections ? (
+    commands && layout.canManageSections ? (
       <Button
         variant="ghost"
         size="small"
@@ -595,6 +594,7 @@ export function useMobileStatusList({
 
   return {
     layout,
+    nowMs: clock,
     drag,
     canManage,
     canPrefer,
@@ -603,6 +603,7 @@ export function useMobileStatusList({
     dropTarget,
     openLater: setLaterFor,
     sectionHeaderMenu,
+    pinSectionMenuActions,
     overlays,
   };
 }

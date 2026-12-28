@@ -182,9 +182,7 @@ export function computeMedian(values: readonly number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[mid]!
-    : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
 }
 
 export type TraceStepKind =
@@ -445,11 +443,7 @@ export function buildSessionTrace(input: {
         command: call.command,
         mcpServer: call.mcpServer,
         status:
-          call.status === 'failed'
-            ? 'failed'
-            : call.status === 'running'
-              ? 'running'
-              : 'completed',
+          call.status === 'failed' ? 'failed' : call.status === 'running' ? 'running' : 'completed',
         startedAt: stepStart,
         endedAt: stepEnd,
         durationMs,
@@ -481,11 +475,7 @@ export function buildSessionTrace(input: {
         detail: sub.latestStepPreview,
         modelLabel: sub.modelId,
         status:
-          sub.status === 'failed'
-            ? 'failed'
-            : sub.status === 'running'
-              ? 'running'
-              : 'completed',
+          sub.status === 'failed' ? 'failed' : sub.status === 'running' ? 'running' : 'completed',
         startedAt: subStart,
         endedAt: Math.max(subStart, subEnd),
         durationMs: Math.max(0, subEnd - subStart),
@@ -832,7 +822,8 @@ export function buildWorkspacePulse(input: {
   for (const s of inRange) {
     if (s.createdAt < earliestInRange) earliestInRange = s.createdAt;
   }
-  const windowStartMs = range === 'all' ? (inRange.length > 0 ? earliestInRange : nowMs - 7 * DAY_MS) : rawStart;
+  const windowStartMs =
+    range === 'all' ? (inRange.length > 0 ? earliestInRange : nowMs - 7 * DAY_MS) : rawStart;
   const windowEndMs = nowMs;
 
   let fromYou = 0;
@@ -873,11 +864,7 @@ export function buildWorkspacePulse(input: {
     if (!s.archived && s.isWorktree && s.settledAt !== undefined && s.status === 'idle') {
       settledUnarchivedWorktrees.push(s);
     }
-    if (
-      !s.archived &&
-      s.contextWindowUsage?.maxTokens &&
-      s.contextWindowUsage.maxTokens > 0
-    ) {
+    if (!s.archived && s.contextWindowUsage?.maxTokens && s.contextWindowUsage.maxTokens > 0) {
       const pct = Math.round(
         (s.contextWindowUsage.usedTokens / s.contextWindowUsage.maxTokens) * 100
       );
@@ -1045,11 +1032,7 @@ export function buildWorkspacePulse(input: {
 
       // Split the span at midnight boundaries so each day gets only the
       // wall-clock segment that ran inside it.
-      for (
-        let segStart = localDayStartMs(turnStart);
-        segStart < turnEnd;
-        segStart += DAY_MS
-      ) {
+      for (let segStart = localDayStartMs(turnStart); segStart < turnEnd; segStart += DAY_MS) {
         if (turnTotalMs > 0) {
           let spans = daySpans.get(segStart);
           if (!spans) {
@@ -1163,7 +1146,10 @@ export function buildWorkspacePulse(input: {
         ? 7
         : range === '30d'
           ? 28
-          : Math.min(28, Math.max(7, Math.ceil((todayStart - localDayStartMs(windowStartMs)) / DAY_MS) + 1));
+          : Math.min(
+              28,
+              Math.max(7, Math.ceil((todayStart - localDayStartMs(windowStartMs)) / DAY_MS) + 1)
+            );
   const rawBuckets: Array<{ dayStartMs: number; agentMs: number; sessionCount: number }> = [];
   for (let i = bucketDaysCount - 1; i >= 0; i -= 1) {
     const dayStartMs = todayStart - i * DAY_MS;

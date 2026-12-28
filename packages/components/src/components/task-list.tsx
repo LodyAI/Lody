@@ -283,7 +283,7 @@ const taskStyles = stylex.create({
   timeInk: { color: 'hsl(var(--muted-foreground) / 1)' },
   repoRest: {
     userSelect: 'none',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--sidebar-foreground-muted) / 1) 80%, transparent)',
   },

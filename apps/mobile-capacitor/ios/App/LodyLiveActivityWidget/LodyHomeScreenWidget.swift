@@ -219,6 +219,7 @@ struct LodyHomeWidgetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Text(updatedAtLabel(item))
                         .font(.system(size: 9, weight: .medium))
+                        .monospacedDigit()
                         .foregroundStyle(ink.opacity(0.46))
                         .lineLimit(1)
                 }
@@ -252,7 +253,7 @@ struct LodyHomeWidgetView: View {
             ))
                 .font(.system(size: isSmall ? 10 : 11))
                 .foregroundStyle(ink.opacity(0.56))
-                .lineLimit(isSmall ? 2 : 1)
+                .lineLimit(2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
@@ -260,6 +261,7 @@ struct LodyHomeWidgetView: View {
     private func footer(time: String?) -> some View {
         HStack(spacing: 4) {
             Text(time ?? homeWidgetLocalized("homeWidget.open"))
+                .monospacedDigit()
             Spacer(minLength: 0)
             Image(systemName: "arrow.up.right")
                 .font(.system(size: 9, weight: .semibold))

@@ -21,6 +21,7 @@ use lody_ports::{
     ErrorCode, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::cbor::{CborLimits, CborValue, decode_bounded};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::LedgerView;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
     KeyBundle, LedgerTip, MembershipId, UserId,
@@ -28,8 +29,8 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
     BackendError, E2eeRuntime, E2eeRuntimeConfig, KekError, KeyringError, LedgerCheckpointPayload,
-    LedgerVerifier, PendingPairingSession, RotationKind, RuntimeError, RuntimeStatusSnapshot,
-    StoreError, WipeReason,
+    PendingPairingSession, RotationKind, RuntimeError, RuntimeStatusSnapshot, StoreError,
+    WipeReason,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -352,8 +353,11 @@ impl LoroE2eeRuntimeEngine {
                 slot.unlocked = unlocked;
             }
         }
-        if !unlocked && let Some(ring) = self.at_rest_keys.as_ref() {
-            ring.forget(&workspace_id.0);
+        if !unlocked {
+            self.unsealed_deks.write().evict_workspace(workspace_id);
+            if let Some(ring) = self.at_rest_keys.as_ref() {
+                ring.forget(&workspace_id.0);
+            }
         }
     }
 
@@ -425,6 +429,7 @@ impl LoroE2eeRuntimeEngine {
             slot.revoked_reason.get_or_insert(reason);
         }
         drop(guard);
+        self.unsealed_deks.write().evict_workspace(workspace_id);
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget(&workspace_id.0);
         }
@@ -547,6 +552,7 @@ impl LoroE2eeRuntimeEngine {
         &self,
         workspace_id: &WorkspaceId,
         payload: &Value,
+        receive_missing_key: bool,
     ) -> PortResult<Value> {
         let maybe_gid = self.group_id_from_pin_or_payload(workspace_id, payload)?;
         let rt = self
@@ -589,6 +595,11 @@ impl LoroE2eeRuntimeEngine {
                 } else {
                     drop(at_rest_guard);
                 }
+                // Mobile activation syncs only the ledger before opening content.
+                // Explicit refresh runs the full envelope round separately.
+                if receive_missing_key {
+                    drop(self.receive_missing_epoch(workspace_id, &rt, &snap).await?);
+                }
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,
@@ -612,7 +623,15 @@ impl LoroE2eeRuntimeEngine {
         if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
             return Ok(state);
         }
-        match rt.sync_envelopes().await {
+        let received = match rt.inspect_verified_ledger().await {
+            Ok(snap) => self.receive_missing_epoch(workspace_id, &rt, &snap).await?,
+            Err(_) => None,
+        };
+        let result = match received {
+            Some(report) => Ok(report),
+            None => rt.sync_envelopes().await,
+        };
+        match result {
             Ok(report) => {
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
@@ -626,6 +645,39 @@ impl LoroE2eeRuntimeEngine {
             }
             Err(err) => Err(self.finish_runtime_err(workspace_id, err)),
         }
+    }
+
+    fn workspace_id_for_runtime(
+        &self,
+        rt: &E2eeRuntime,
+        scope: &loro_e2ee::CustodyScope,
+    ) -> Option<WorkspaceId> {
+        let rt_ptr: *const E2eeRuntime = rt;
+        if let Some(ws) = self
+            .workspaces
+            .read()
+            .iter()
+            .find_map(|(ws, slot)| match slot {
+                WorkspaceE2eeSlot::Encrypted(s)
+                    if std::ptr::eq(Arc::as_ptr(&s.runtime), rt_ptr) =>
+                {
+                    Some(ws.clone())
+                }
+                _ => None,
+            })
+        {
+            return Some(ws);
+        }
+        let target_hex = hex::encode(scope.group_id);
+        self.pins
+            .snapshot()
+            .into_iter()
+            .find_map(|(ws, mode)| match mode {
+                WorkspaceSecurityMode::Encrypted { genesis_hash } if genesis_hash == target_hex => {
+                    Some(ws)
+                }
+                _ => None,
+            })
     }
 
     async fn discard_rejected_unstaged_candidates(&self, rt: &E2eeRuntime) {
@@ -686,11 +738,31 @@ impl LoroE2eeRuntimeEngine {
                 }
             }
         }
-        if removed && let Err(err) = Box::pin(rt.unlock()).await {
-            lody_telemetry::tracing::warn!(
-                error = %err,
-                "failed to reload e2ee runtime after discarding rejected unstaged rotation candidate"
-            );
+        if removed {
+            let unlock_res = if let Some(ws) = self.workspace_id_for_runtime(rt, &scope) {
+                match Box::pin(self.unlock_runtime_with_at_rest_key(&ws, rt)).await {
+                    Ok(guard) => {
+                        if let Err(err) = self.finish_workspace_unlock_with_guard(&ws, guard).await
+                        {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws.0,
+                                error = %err,
+                                "failed to finish workspace unlock after discarding rejected unstaged rotation candidate"
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                Box::pin(rt.unlock()).await
+            };
+            if let Err(err) = unlock_res {
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    "failed to reload e2ee runtime after discarding rejected unstaged rotation candidate"
+                );
+            }
         }
     }
 
@@ -925,9 +997,23 @@ impl LoroE2eeRuntimeEngine {
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
             self.open_key_rounds.cancel_all();
-            self.desktop_readers.write().clear();
+            let closed_workspaces: Vec<WorkspaceId> = {
+                let mut readers = self.desktop_readers.write();
+                let wss = readers
+                    .iter()
+                    .filter(|(_, m)| !m.is_empty())
+                    .map(|(ws, _)| ws.clone())
+                    .collect();
+                readers.clear();
+                wss
+            };
+            for ws in &closed_workspaces {
+                self.notify_desktop_readers_closed(ws);
+            }
             self.desktop_rpc_originals.write().clear();
             self.desktop_local_pairings.write().clear();
+            self.desktop_account_pairing.write().clear();
+            self.pairing_sessions.clear();
             *self.cached_recovery_vault.lock().await = None;
             let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
                 .workspaces
@@ -1169,6 +1255,78 @@ impl LoroE2eeRuntimeEngine {
         }))
     }
 
+    /// Begin a fresh pairing only after a completed wipe. The durable revision
+    /// fences a delayed confirmation from changing a replacement identity.
+    pub(super) async fn handle_reset_revoked_identity(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        self.pins.check_isolation(workspace_id, true)?;
+        let refused = || PortError::new(PortErrorKind::Conflict, "revoked identity changed");
+        let Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) =
+            self.pinned_mode(workspace_id)
+        else {
+            return Err(refused());
+        };
+        if payload["confirm"] != true || payload["genesisHash"] != genesis_hash {
+            return Err(refused());
+        }
+        let rev = payload["expectedRevision"].as_u64().ok_or_else(refused)?;
+        let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+        let scope = self.custody_scope(gid);
+        let store_error = |err| map_runtime_err(&RuntimeError::Store(err));
+        let mut row = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(refused)?;
+        // The SDK scrubs all custody, membership and transient flags before
+        // recording wiped_reason. Never clear a pending wipe or live custody.
+        if row.safety_flags.wiped_reason.take().is_none()
+            || row
+                != (loro_e2ee::GroupLocalState {
+                    rev,
+                    ..Default::default()
+                })
+        {
+            return Err(refused());
+        }
+        let rt = self
+            .resolve_runtime_for_command(workspace_id, Some(gid))
+            .await?;
+        if rt.scope().await.as_ref() != Some(&scope) {
+            return Err(refused());
+        }
+        let locked = rt.lock().await;
+        self.mark_workspace_unlocked(workspace_id, false);
+        locked.map_err(|err| self.handle_runtime_err(workspace_id, err))?;
+        let next = self
+            .store
+            .save_atomic(&scope, Some(rev), &row)
+            .await
+            .map_err(store_error)?;
+        // A wiped runtime can still hold the former member id and safety
+        // flags. Rebuild only this slot, just as on a cold start.
+        {
+            let mut slots = self.workspaces.write();
+            if !matches!(slots.get(workspace_id), Some(WorkspaceE2eeSlot::Encrypted(slot)) if Arc::ptr_eq(&rt, &slot.runtime))
+            {
+                return Err(refused());
+            }
+            slots.remove(workspace_id);
+        }
+        let state = self.refresh_and_emit_status(workspace_id).await?;
+        if state["phase"] != "locked"
+            || state["persistedRevision"] != next
+            || state["genesisHash"] != genesis_hash
+        {
+            return Err(refused());
+        }
+        Ok(json!({ "workspaceId": workspace_id.0, "identityReset": true, "state": state }))
+    }
+
     pub(super) async fn handle_security_code(
         &self,
         workspace_id: &WorkspaceId,
@@ -1207,7 +1365,7 @@ impl LoroE2eeRuntimeEngine {
             .collect();
 
         let comparison = if let Some(scanned) = optional_str(payload, "scannedCode") {
-            Some(compare_security_code(&ckpt, scanned, &self.verifier)?)
+            Some(self.compare_security_code(&ckpt, scanned)?)
         } else {
             None
         };
@@ -1231,6 +1389,7 @@ impl LoroE2eeRuntimeEngine {
             slot.revoked_reason = Some(reason);
             slot.pending_pairing = None;
         }
+        self.unsealed_deks.write().evict_workspace(workspace_id);
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget(&workspace_id.0);
         }
@@ -1356,87 +1515,98 @@ pub(super) fn parse_key_bundle(payload: &Value) -> PortResult<KeyBundle> {
         .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))
 }
 
-fn compare_security_code(
-    ckpt: &LedgerCheckpointPayload,
-    scanned: &str,
-    verifier: &Arc<dyn LedgerVerifier>,
-) -> PortResult<Value> {
-    let trimmed = scanned.trim().to_ascii_lowercase();
-    let mine_head = hex::encode(ckpt.head);
-    let mine_digest = hex::encode(ckpt.state_digest);
-
-    let (their_version, their_head, their_digest) =
-        if let Some(rest) = trimmed.strip_prefix("lody-ledger:1:") {
-            let parts: Vec<&str> = rest.split(':').collect();
-            if parts.len() != 3 {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "invalid lody-ledger QR payload format",
-                ));
-            }
-            let ver = parts[0].parse::<u64>().map_err(|_| {
-                PortError::new(PortErrorKind::InvalidInput, "invalid version in QR payload")
-            })?;
-            (Some(ver), Some(parts[1].to_string()), parts[2].to_string())
-        } else {
-            let hex_only: String = trimmed.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            if hex_only.len() != 64 {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "scannedCode must be a lody-ledger QR payload or 64-hex digest",
-                ));
-            }
-            (None, None, hex_only)
+impl LoroE2eeRuntimeEngine {
+    pub(super) fn restore_retained_runtime(
+        &self,
+        ckpt: &LedgerCheckpointPayload,
+    ) -> PortResult<LedgerView> {
+        let expected = RetainedStateExpectation {
+            genesis: ckpt.genesis,
+            position: ckpt.length.saturating_sub(1),
+            head: ckpt.head,
+            state_digest: Some(ckpt.state_digest),
+            supported_capabilities: None,
         };
+        self.verifier
+            .restore_retained_state(
+                &ckpt.retained_state_v7,
+                &expected,
+                &ProtocolProfile::LODY_V1,
+            )
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+    }
 
-    let result = match their_version {
-        None => {
-            if their_digest == mine_digest {
-                json!({ "kind": "match", "version": ckpt.length })
+    fn compare_security_code(
+        &self,
+        ckpt: &LedgerCheckpointPayload,
+        scanned: &str,
+    ) -> PortResult<Value> {
+        let trimmed = scanned.trim().to_ascii_lowercase();
+        let mine_head = hex::encode(ckpt.head);
+        let mine_digest = hex::encode(ckpt.state_digest);
+
+        let (their_version, their_head, their_digest) =
+            if let Some(rest) = trimmed.strip_prefix("lody-ledger:1:") {
+                let parts: Vec<&str> = rest.split(':').collect();
+                if parts.len() != 3 {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid lody-ledger QR payload format",
+                    ));
+                }
+                let ver = parts[0].parse::<u64>().map_err(|_| {
+                    PortError::new(PortErrorKind::InvalidInput, "invalid version in QR payload")
+                })?;
+                (Some(ver), Some(parts[1].to_string()), parts[2].to_string())
             } else {
-                json!({ "kind": "unknown" })
-            }
-        }
-        Some(v) if v > ckpt.length => json!({ "kind": "theirs-newer", "version": v }),
-        Some(v) if v == ckpt.length => {
-            if their_digest == mine_digest && their_head.as_deref().is_none_or(|h| h == mine_head) {
-                json!({ "kind": "match", "version": v })
-            } else {
-                json!({ "kind": "mismatch" })
-            }
-        }
-        Some(v) => {
-            let Some(head_str) = their_head else {
-                return Ok(
-                    json!({ "kind": "theirs-older", "version": v, "prefixConfirmed": false }),
-                );
+                let hex_only: String = trimmed.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                if hex_only.len() != 64 {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "scannedCode must be a lody-ledger QR payload or 64-hex digest",
+                    ));
+                }
+                (None, None, hex_only)
             };
-            let head_bytes = decode_hex_32(&head_str, "scannedCode.headHash")?;
-            let expected = RetainedStateExpectation {
-                genesis: ckpt.genesis,
-                position: ckpt.length.saturating_sub(1),
-                head: ckpt.head,
-                state_digest: Some(ckpt.state_digest),
-                supported_capabilities: None,
-            };
-            let view = verifier
-                .restore_retained_state(
-                    &ckpt.retained_state_v7,
-                    &expected,
-                    &ProtocolProfile::LODY_V1,
-                )
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            if view.has_verified_tip(LedgerTip {
-                head: head_bytes,
-                length: v,
-            }) {
-                json!({ "kind": "theirs-older", "version": v, "prefixConfirmed": true })
-            } else {
-                json!({ "kind": "mismatch" })
+
+        let result = match their_version {
+            None => {
+                if their_digest == mine_digest {
+                    json!({ "kind": "match", "version": ckpt.length })
+                } else {
+                    json!({ "kind": "unknown" })
+                }
             }
-        }
-    };
-    Ok(result)
+            Some(v) if v > ckpt.length => json!({ "kind": "theirs-newer", "version": v }),
+            Some(v) if v == ckpt.length => {
+                if their_digest == mine_digest
+                    && their_head.as_deref().is_none_or(|h| h == mine_head)
+                {
+                    json!({ "kind": "match", "version": v })
+                } else {
+                    json!({ "kind": "mismatch" })
+                }
+            }
+            Some(v) => {
+                let Some(head_str) = their_head else {
+                    return Ok(
+                        json!({ "kind": "theirs-older", "version": v, "prefixConfirmed": false }),
+                    );
+                };
+                let head_bytes = decode_hex_32(&head_str, "scannedCode.headHash")?;
+                let view = self.restore_retained_runtime(ckpt)?;
+                if view.has_verified_tip(LedgerTip {
+                    head: head_bytes,
+                    length: v,
+                }) {
+                    json!({ "kind": "theirs-older", "version": v, "prefixConfirmed": true })
+                } else {
+                    json!({ "kind": "mismatch" })
+                }
+            }
+        };
+        Ok(result)
+    }
 }
 
 async fn has_empty_custody_blob(rt: &E2eeRuntime, store: &Arc<dyn loro_e2ee::E2eeStore>) -> bool {

@@ -1,3 +1,4 @@
+import { stripLeadingSlashWindowsDrivePath } from '@lody/shared';
 import { isNetworkOrDevicePath } from '@lody/shared/path-launchers';
 
 const WINDOWS_ABSOLUTE_PATH = /^[A-Za-z]:[\\/]/u;
@@ -48,7 +49,9 @@ export function resolveLocalWorkspaceFilePath(
   const root = workspacePath?.trim();
   const relative = relativePath?.trim();
   if (!relative) return null;
-  if (isAbsoluteFilePath(relative)) return allowExternalPaths ? relative : null;
+  if (isAbsoluteFilePath(relative)) {
+    return allowExternalPaths ? stripLeadingSlashWindowsDrivePath(relative) : null;
+  }
   if (HOME_ROOTED_PATH.test(relative)) {
     const home = homeDir?.trim();
     if (!allowExternalPaths || !home) return null;

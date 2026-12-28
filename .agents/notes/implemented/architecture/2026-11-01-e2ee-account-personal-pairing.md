@@ -209,6 +209,19 @@ connects it to the per-workspace hosts, and `E2eeIpc` exposes it to the #2196 po
 - **New device.** It proves possession for the membership that verified history assigns
   to the account's crypto user. On accept it finds the admission record by its
   tag-authenticated ledger hash and installs through the per-workspace join journal.
+- **Pairing after device revocation.** A new code authenticates the request, but
+  reusing the revoked device would make admission impossible. The desktop checks
+  the signed history or joined view against its local genesis and ledger pin,
+  the old device ID and the account's current membership. It stages a separate
+  OS-protected identity keyed by the predecessor. Cancellation, decline and
+  lost replies leave the old approval in place. Only pairing history may use
+  the pending credential. After the shared requester verifies the new approval
+  and exact admission, the host drains the old workspace outside the account lock.
+  Under the bootstrap mutex, one SQLite transaction archives the personal join
+  and commits the new origin and custody selection. A failed transaction keeps
+  the same candidate for retry. Device-bound journals and keys use a separate
+  directory because the new device cannot reuse the old device's bindings.
+  The workspace ledger pin stays shared.
 - **No snapshot invitation (approval v2).** Every approval row is
   `[genesis, admissionRecordHash]` and no snapshot invitation is signed or relayed, whatever
   the approver's role. The new device finds its admission by the authenticated record hash,
@@ -311,6 +324,7 @@ A `lody://pair` link opened by the system camera no longer joins from the new-de
 The owner approved §11 of the [post-quantum decision](2026-12-03-e2ee-pq-signatures-and-checkpoints.md#11-pairing) (LodyAI/Lody#3782). The committed P-256 comparison exchange is removed: its comparison code and pairing secret came from the ephemeral exchange alone, so a relay able to break P-256 within ten minutes could substitute keys without changing the code, and a post-quantum variant would need a new protocol and review. Every approval now transfers the existing 128-bit secret out of band.
 
 - **Requester.** Automatic requests remain. The new device asks its host for a `requester-shows` request with the announced deadline and no pairing string, so the host draws the secret and journals the request first; the page shows that code as text and, on a computer, as the ordinary `lody://pair/…` QR code. The announcement to the account's other devices carries only the public context; the code never reaches that relay. A retry after a lost reply finds the same retained request by its deadline; another window's open request has a different deadline and is refused as `pairing-elsewhere`, never adopted or replaced.
+- **Inbox completion.** Manual approval has no announcement ID. Only the requester holds that ID together with the original host `lookupId`. Device labels and deadlines can coincide across requests. Once that exact request joins the opened workspace, the requester sends one bounded, idempotent approval notice in the background. Disposal stops the wait. A lost notice leaves discovery to expire without delaying key reception or changing other approvals.
 - **Approver.** An announcement only opens the approval window. The person types, pastes or scans the new device's code; `verifyAutomaticPairingCode` has the host fetch and authenticate the request under that code and accepts it only if it names the announced workspace with the announced deadline (`pairing-code-mismatch` otherwise). Only then are the requested workspaces listed, all ticked except that the announced one is fixed, and `approveAutomaticPairing(id, workspaceIds?)` signs exactly that set through the manual protocol. A 128-bit code cannot be guessed, so a wrong entry ends nothing and there is no attempt counter.
 - **Links.** No surface acts on an OS-opened `lody://` pairing link any more; the `auto-pair` link queue, its shared parser and the mobile shell's forwarding are deleted, so the OS URL handler never carries a pairing secret. Both manual directions and the Add device card's manual entry are unchanged; Instant QR stays retired.
 - **Approval binding.** The approval MAC already covers each row's `admissionRecordHash`. `pairingApprovalOf` and `admissionRecordHash` in `packages/e2ee-client/src/account-pairing.ts` are the single place both sides choose the bound values (formats-v1 §17.2: v2 record hash, approver `deviceId`, no invitation digest).

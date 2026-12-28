@@ -387,6 +387,7 @@ const styles = stylex.create({
   closedTime: {
     flexShrink: 0,
     color: 'hsl(var(--popover-foreground) / 0.65)',
+    fontVariantNumeric: 'tabular-nums',
   },
   closedActionIcon: {
     width: '14px',

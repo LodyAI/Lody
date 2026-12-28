@@ -4,7 +4,7 @@
   "cases": [
     {
       "name": "focus-order-expired-snooze-floats-to-top",
-      "description": "Expired snoozes lead Focus, latest wake-up first, and read as unread; keyed rows follow by key, then rows without orderKey by id.",
+      "description": "Expired snoozes return quietly in manual order without floating or marking unread; keyed rows sort by key, then rows without orderKey by id, and nextChangeAt schedules the 24h woken fade.",
       "input": {
         "sessions": [
           {
@@ -126,13 +126,13 @@
         ],
         "focus": [
           {
-            "id": "woke-later",
+            "id": "keyed-early",
             "tier": "focus",
             "children": [],
             "activityAt": 1795215600000,
-            "unread": true,
+            "unread": false,
             "snoozedUntil": null,
-            "woken": true,
+            "woken": false,
             "idle": false,
             "canManage": true,
             "canPrefer": true,
@@ -143,24 +143,10 @@
             "id": "woke-earlier",
             "tier": "focus",
             "children": [],
-            "activityAt": 1795212000000,
-            "unread": true,
-            "snoozedUntil": null,
-            "woken": true,
-            "idle": false,
-            "canManage": true,
-            "canPrefer": true,
-            "followsParent": false,
-            "placeholderParentId": null
-          },
-          {
-            "id": "keyed-early",
-            "tier": "focus",
-            "children": [],
-            "activityAt": 1795215600000,
+            "activityAt": 1794355200000,
             "unread": false,
             "snoozedUntil": null,
-            "woken": false,
+            "woken": true,
             "idle": false,
             "canManage": true,
             "canPrefer": true,
@@ -208,12 +194,26 @@
             "canPrefer": true,
             "followsParent": false,
             "placeholderParentId": null
+          },
+          {
+            "id": "woke-later",
+            "tier": "focus",
+            "children": [],
+            "activityAt": 1794960000000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": true,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true,
+            "followsParent": false,
+            "placeholderParentId": null
           }
         ],
         "later": [],
         "settled": [],
         "canManageSections": true,
-        "nextChangeAt": 1795816800000
+        "nextChangeAt": 1795298400000
       }
     },
     {
@@ -2461,7 +2461,7 @@
     },
     {
       "name": "placed-woken-row-keeps-unread-at-its-place",
-      "description": "A woken row placed by a Focus reorder (focusRestoredAt at its wake-up, expired snoozedUntil kept) orders by its key and stays unread; an unplaced woken row still floats.",
+      "description": "An expired snooze with focusRestoredAt at its wake-up clears its woken mark and orders by key; an unplaced woken row also orders by key (never floats) and carries woken: true without unread.",
       "input": {
         "sessions": [
           {
@@ -2549,20 +2549,6 @@
         ],
         "focus": [
           {
-            "id": "fresh-woken",
-            "tier": "focus",
-            "children": [],
-            "activityAt": 1795215600000,
-            "unread": true,
-            "snoozedUntil": null,
-            "woken": true,
-            "idle": false,
-            "canManage": true,
-            "canPrefer": true,
-            "followsParent": false,
-            "placeholderParentId": null
-          },
-          {
             "id": "f1",
             "tier": "focus",
             "children": [],
@@ -2580,8 +2566,8 @@
             "id": "placed-woken",
             "tier": "focus",
             "children": [],
-            "activityAt": 1795212000000,
-            "unread": true,
+            "activityAt": 1794960000000,
+            "unread": false,
             "snoozedUntil": null,
             "woken": false,
             "idle": false,
@@ -2603,17 +2589,31 @@
             "canPrefer": true,
             "followsParent": false,
             "placeholderParentId": null
+          },
+          {
+            "id": "fresh-woken",
+            "tier": "focus",
+            "children": [],
+            "activityAt": 1794960000000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": true,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true,
+            "followsParent": false,
+            "placeholderParentId": null
           }
         ],
         "later": [],
         "settled": [],
         "canManageSections": true,
-        "nextChangeAt": 1795816800000
+        "nextChangeAt": 1795302000000
       }
     },
     {
       "name": "placed-woken-row-read-clears-unread",
-      "description": "Opening the placed row moves the read receipt past its wake-up and clears unread.",
+      "description": "Opening a woken row moves the read receipt past its wake-up, clearing the woken mark without marking unread.",
       "input": {
         "sessions": [
           {
@@ -2653,7 +2653,7 @@
             "id": "placed-woken",
             "tier": "focus",
             "children": [],
-            "activityAt": 1795212000000,
+            "activityAt": 1794960000000,
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
@@ -2672,7 +2672,7 @@
     },
     {
       "name": "placed-row-re-snoozed-floats-again",
-      "description": "A placed row snoozed again wakes past its earlier placement, so it floats to the top again.",
+      "description": "A placed row snoozed again wakes past its earlier placement and shows woken: true at its own orderKey without floating or marking unread.",
       "input": {
         "sessions": [
           {
@@ -2726,11 +2726,118 @@
         ],
         "focus": [
           {
+            "id": "f1",
+            "tier": "focus",
+            "children": [],
+            "activityAt": 1795215600000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": false,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true,
+            "followsParent": false,
+            "placeholderParentId": null
+          },
+          {
             "id": "re-woken",
             "tier": "focus",
             "children": [],
-            "activityAt": 1795218600000,
-            "unread": true,
+            "activityAt": 1794960000000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": true,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true,
+            "followsParent": false,
+            "placeholderParentId": null
+          }
+        ],
+        "later": [],
+        "settled": [],
+        "canManageSections": true,
+        "nextChangeAt": 1795305000000
+      }
+    },
+    {
+      "name": "woken-mark-fades-after-24h-and-clears-on-read",
+      "description": "The quiet woken mark fades automatically after 24 hours and clears immediately when lastReadAt reaches snoozedUntil; 7-day idle grace still counts from the expired snooze.",
+      "input": {
+        "sessions": [
+          {
+            "id": "woken-fresh",
+            "title": "woken-fresh",
+            "lastMessageAt": 1794355200000,
+            "lastReadAt": 1794355200000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": "7F80",
+            "snoozedUntil": 1795136400000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": null,
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "woken-expired",
+            "title": "woken-expired",
+            "lastMessageAt": 1794355200000,
+            "lastReadAt": 1794355200000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": "80",
+            "snoozedUntil": 1795132800000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": null,
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "woken-read",
+            "title": "woken-read",
+            "lastMessageAt": 1794355200000,
+            "lastReadAt": 1795217400000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": "8180",
+            "snoozedUntil": 1795215600000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": null,
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          }
+        ],
+        "sections": [],
+        "sectionsLoaded": true,
+        "canManageSections": true,
+        "nowMs": 1795219200000
+      },
+      "expected": {
+        "pinned": [
+          {
+            "sectionId": null,
+            "name": null,
+            "rows": [],
+            "hiddenCount": 0
+          }
+        ],
+        "focus": [
+          {
+            "id": "woken-fresh",
+            "tier": "focus",
+            "children": [],
+            "activityAt": 1794355200000,
+            "unread": false,
             "snoozedUntil": null,
             "woken": true,
             "idle": false,
@@ -2740,10 +2847,24 @@
             "placeholderParentId": null
           },
           {
-            "id": "f1",
+            "id": "woken-expired",
             "tier": "focus",
             "children": [],
-            "activityAt": 1795215600000,
+            "activityAt": 1794355200000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": false,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true,
+            "followsParent": false,
+            "placeholderParentId": null
+          },
+          {
+            "id": "woken-read",
+            "tier": "focus",
+            "children": [],
+            "activityAt": 1794355200000,
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
@@ -2757,7 +2878,7 @@
         "later": [],
         "settled": [],
         "canManageSections": true,
-        "nextChangeAt": 1795820400000
+        "nextChangeAt": 1795222800000
       }
     }
   ]

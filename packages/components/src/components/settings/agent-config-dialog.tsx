@@ -157,6 +157,7 @@ import { Field } from './form-primitives';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 import { BubInstallGuide } from './bub-install-guide';
 import { PiExtensionsField } from './pi-extensions-field';
+import { customProbeLimitation } from './use-provider-refresh';
 import { ProviderSetupRow } from './provider-setup-row';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
@@ -376,7 +377,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
+    fontSize: text.bodySize,
     lineHeight: type.leading,
     color: colors.label,
   },
@@ -408,13 +409,13 @@ const styles = stylex.create({
     paddingInline: space[2],
     paddingTop: space[3],
     paddingBottom: space[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: type.leading,
     color: colors.tertiaryLabel,
   },
   railGroupItems: { display: 'flex', flexDirection: 'column', gap: '2px' },
-  railItem: { gap: '10px', fontSize: '13px' },
-  railItemNarrow: { paddingBlock: '10px', fontSize: '15px' },
+  railItem: { gap: '10px', fontSize: text.subheadlineSize },
+  railItemNarrow: { paddingBlock: '10px', fontSize: text.calloutSize },
   railItemDisabled: {
     opacity: control.disabledOpacity,
     cursor: 'not-allowed',
@@ -439,7 +440,7 @@ const styles = stylex.create({
     paddingInline: space[2],
     paddingBlock: space[6],
     textAlign: 'center',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
 
@@ -491,7 +492,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
+    fontSize: text.bodySize,
     fontWeight: 400,
     lineHeight: type.leading,
     color: colors.label,
@@ -501,7 +502,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
   },
@@ -527,7 +528,12 @@ const styles = stylex.create({
   },
   switchText: { display: 'flex', flexDirection: 'column', gap: space[1], minWidth: 0 },
   switchControl: { flexShrink: 0 },
-  switchWarning: { margin: 0, fontSize: '11px', lineHeight: 1.375, color: colors.warning },
+  switchWarning: {
+    margin: 0,
+    fontSize: text.captionSize,
+    lineHeight: 1.375,
+    color: colors.warning,
+  },
   /** A field and the one button that checks it, on one row. */
   inputWithTest: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
   /** Two glyphs in one box, cross-faded: the button changes what it says, not where. */
@@ -550,21 +556,21 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1.5],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.success,
   },
   configPath: { overflowWrap: 'anywhere' },
-  hint: { margin: 0, fontSize: '11px', lineHeight: 1.375, color: colors.secondaryLabel },
-  note: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
+  hint: { margin: 0, fontSize: text.captionSize, lineHeight: 1.375, color: colors.secondaryLabel },
+  note: { margin: 0, fontSize: text.footnoteSize, lineHeight: 1.375, color: colors.secondaryLabel },
   /** A status inside the form: the region rung's fill, copy at the caption step. */
-  status: { display: 'flex', flexDirection: 'column', gap: space[2], fontSize: '12px' },
+  status: { display: 'flex', flexDirection: 'column', gap: space[2], fontSize: text.footnoteSize },
   runtimeRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     flexWrap: 'wrap',
     gap: space[2],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     overflowWrap: 'anywhere',
   },
   statusText: { margin: 0, lineHeight: 1.375, color: colors.secondaryLabel },
@@ -587,7 +593,7 @@ const styles = stylex.create({
     borderRadius: radius.medium,
     cornerShape: corner.shape,
     backgroundColor: `color-mix(in oklab, transparent, ${colors.warning} 10%)`,
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.375,
     color: colors.label,
   },
@@ -618,7 +624,7 @@ const styles = stylex.create({
     borderRadius: radius.mini,
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 400,
     lineHeight: 1.375,
     color: { default: colors.secondaryLabel, ':hover': colors.label },
@@ -643,7 +649,7 @@ const styles = stylex.create({
     gap: space[1],
     minWidth: 0,
     marginInlineEnd: 'auto',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
 
@@ -654,7 +660,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     whiteSpace: 'nowrap',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
   probeReady: { display: 'inline-flex', flexShrink: 0, alignItems: 'center', gap: space[2] },
@@ -665,8 +671,8 @@ const styles = stylex.create({
   radioRow: { display: 'flex', alignItems: 'flex-start', gap: space[2], cursor: 'pointer' },
   radioBox: { display: 'flex', flexShrink: 0, paddingTop: '1px' },
   radioText: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
-  radioLabel: { fontSize: '13px', lineHeight: 1.375, color: colors.label },
-  radioHint: { fontSize: '11px', lineHeight: 1.375, color: colors.secondaryLabel },
+  radioLabel: { fontSize: text.subheadlineSize, lineHeight: 1.375, color: colors.label },
+  radioHint: { fontSize: text.captionSize, lineHeight: 1.375, color: colors.secondaryLabel },
   link: {
     color: colors.accent,
     textDecoration: { default: 'none', ':hover': 'underline' },
@@ -690,7 +696,7 @@ const styles = stylex.create({
     backgroundColor: REGION,
     borderRadius: radius.medium,
     cornerShape: corner.shape,
-    fontSize: '11px',
+    fontSize: text.captionSize,
   },
   envRow: {
     display: 'flex',
@@ -756,7 +762,7 @@ const styles = stylex.create({
     borderStyle: 'none',
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
     lineHeight: type.leading,
     textAlign: 'start',
@@ -772,7 +778,7 @@ const styles = stylex.create({
   },
   sectionCount: {
     marginInlineStart: 'auto',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontWeight: 400,
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
@@ -794,7 +800,7 @@ const styles = stylex.create({
   sectionHint: {
     margin: 0,
     paddingBlock: space[1],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
 
@@ -2286,6 +2292,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // a manual probe, unless a live runtime check just proved the managed binary
   // is missing or incompatible. An available update does not invalidate a usable runtime.
   const customReady = !!parsedCustomAcp && testedCustomKey === customAcpKey;
+  const probeLimitation = customProbeLimitation(formData.cliType, probeError, t);
   const rawCapabilitiesReady = isCustom
     ? customReady
     : manuallyTested ||
@@ -3164,7 +3171,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         </div>
         {(!waitingForBuiltinSetup || !isNarrowLayout) && (
           <div {...stylex.props(styles.headerActions)}>
-            {!waitingForBuiltinSetup && (
+            {!waitingForBuiltinSetup && !probeLimitation && (
               <ProbeStatus
                 isPreset={isPreset}
                 probing={probing}
@@ -3691,7 +3698,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           {probeError && !isPreset && (
             <div {...stylex.props(styles.warning)}>
               <AlertTriangle aria-hidden="true" {...stylex.props(styles.warningMark)} />
-              <div {...stylex.props(styles.warningBody)}>{probeError}</div>
+              <div {...stylex.props(styles.warningBody)}>{probeLimitation ?? probeError}</div>
             </div>
           )}
           {probeError && isBubBuiltin && <BubInstallGuide />}
@@ -3825,6 +3832,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
               lower half of the form as one object rather than three captions. */}
           <div {...stylex.props(styles.sectionGroup)}>
             {!isPreset &&
+              !probeLimitation &&
               !acpProvidesSessionTitle &&
               (capabilitiesReady ? titleSelectors.length > 0 : true) && (
                 <Section

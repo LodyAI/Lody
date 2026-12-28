@@ -63,6 +63,7 @@ import {
   getContextWindowUsageData,
   resolveAgentQuotaSummary,
 } from '@/lib/session-usage';
+import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import {
   canOpenDesktopSlashHubForElement,
   openDesktopSlashHubForElement,
@@ -393,8 +394,8 @@ const styles = stylex.create({
     borderBottomWidth: '0.5px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 10%, transparent)',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: textScale.footnoteSize,
+    lineHeight: textScale.footnoteLeading,
     color: colors.secondaryLabel,
   },
   queueEditGlyph: { flexShrink: 0, color: colors.accent },
@@ -887,8 +888,12 @@ export interface SessionChatInputAreaProps {
   hideTopSpacer?: boolean;
   firstTurnPromptPrefix?: string;
   onModeChange?: (value: string) => void;
-  onModelChange: (value: string) => void;
-  onConfigOptionChange?: (configId: string, value: AcpConfigOptionValue) => void;
+  onModelChange: (value: string, options?: { preserveUnlisted?: boolean }) => void;
+  onConfigOptionChange?: (
+    configId: string,
+    value: AcpConfigOptionValue,
+    options?: { preserveUnlisted?: boolean }
+  ) => void;
   onSendMessage: (
     inputBlocks: SessionInputBlock[],
     agentRole: SessionTurnAgentRoleSelection,
@@ -1185,6 +1190,15 @@ export const SessionChatInputArea = memo(
     const activeCliType = resolvedComposerAgent.target.cliType;
     const activeAgentType = resolvedComposerAgent.target.agentType;
     const effectiveQuotaConfig = resolvedComposerAgent.target.agentConfig ?? quotaConfig;
+    const targetAgentConfigId = composerAgent
+      ? composerAgent.target.agentConfigId
+      : session.agentConfigId;
+    const showCodexResetForecast = canShowCodexResetForecast({
+      cliType: activeCliType,
+      agentType: activeAgentType,
+      agentConfigId: targetAgentConfigId,
+      config: effectiveQuotaConfig,
+    });
     const resolvedAgentLockMode: AgentLockMode = resolvedComposerAgent.mode.kind;
     const resolvedOnAgentConfigChange =
       resolvedComposerAgent.mode.kind !== 'locked'
@@ -3251,7 +3265,6 @@ export const SessionChatInputArea = memo(
       durableRoleReady: durableAgentRoleReady,
       machineId: session.machineId,
       agentConfigId: activeAgentConfigId,
-      modelOptions,
       selectedModelId,
       onModelChange,
       modeOptions,
@@ -3472,6 +3485,7 @@ export const SessionChatInputArea = memo(
           modelLabel={selectedModelLabel}
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
+          showCodexResetForecast={showCodexResetForecast}
           displayMode={isMobile ? 'compact' : 'desktop-strip'}
           stripLayoutBudget={isMobile ? undefined : desktopFooterBudget.budget}
           xstyle={isMobile && styles.mobileUsage}

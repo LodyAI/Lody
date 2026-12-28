@@ -26,7 +26,8 @@ import {
   type UiValue,
 } from '@lody/genui';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { CircleAlert } from 'lucide-react';
 import {
   Fragment,
   isValidElement,
@@ -39,6 +40,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import { connectorCardCopy } from './connector-card-copy';
 import { GenuiCapabilitiesContext } from './genui-capabilities-context';
 import { GENUI_CATALOG } from './genui-catalog.js';
 import { GenuiDiagnosticsContext } from './genui-diagnostics-context';
@@ -139,14 +141,46 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[2],
     marginBlock: space[2],
+    minWidth: 0,
+    maxWidth: '100%',
   },
   error: {
-    color: colors.destructive,
-    backgroundColor: colors.wellBackground,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+    minWidth: 0,
+    backgroundColor: `color-mix(in oklab, ${colors.destructive} 6%, ${colors.wellBackground})`,
     borderRadius: radius.medium,
-    padding: space[2],
-    fontSize: '0.85em',
+    cornerShape: corner.shape,
+    padding: space[3],
+    fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+  },
+  errorHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    color: colors.destructive,
+    fontWeight: 500,
+    minWidth: 0,
+  },
+  errorIcon: {
+    width: '14px',
+    height: '14px',
+    flexShrink: 0,
+  },
+  errorLines: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    minWidth: 0,
+  },
+  errorLine: {
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
   },
   unknownTag: {
     color: colors.tertiaryLabel,
@@ -158,12 +192,19 @@ function GenuiErrorView({ diagnostics }: { diagnostics: GenuiDiagnostic[] }) {
   const { t } = useTranslation();
   return (
     <div {...stylex.props(styles.error)} role="alert" data-genui-error="">
-      {t('sessions.genui.error', 'This block could not be rendered.')}
-      {diagnostics.map((diagnostic, index) => (
-        <div key={index}>
-          {diagnostic.phase}: {diagnostic.message}
+      <div {...stylex.props(styles.errorHeader)}>
+        <CircleAlert {...stylex.props(styles.errorIcon)} aria-hidden="true" />
+        <span>{t('sessions.genui.error', 'This block could not be rendered.')}</span>
+      </div>
+      {diagnostics.length > 0 ? (
+        <div {...stylex.props(styles.errorLines)}>
+          {diagnostics.map((diagnostic, index) => (
+            <div key={index} {...stylex.props(styles.errorLine)}>
+              {diagnostic.phase}: {diagnostic.message}
+            </div>
+          ))}
         </div>
-      ))}
+      ) : null}
     </div>
   );
 }
@@ -424,14 +465,19 @@ export function GenuiSurface({
       ),
     [hostCapabilities, capabilities]
   );
+  const { t } = useTranslation();
+  // Keep translations out of persisted surface state and skip unrelated GenUI blocks.
+  const lody = useMemo(() => {
+    let labels: ReturnType<typeof connectorCardCopy> | undefined;
+    return {
+      ...guardedCapabilities,
+      get connectorCopy() {
+        return (labels ??= connectorCardCopy(t));
+      },
+    };
+  }, [guardedCapabilities, t]);
   const derivedDiagnostics: GenuiDiagnostic[] = [];
-  const scope = surfaceScope(
-    surface,
-    {
-      lody: guardedCapabilities,
-    },
-    derivedDiagnostics
-  );
+  const scope = surfaceScope(surface, { lody }, derivedDiagnostics);
   const ctx: RenderContext = {
     scope,
     diagnostics: [],

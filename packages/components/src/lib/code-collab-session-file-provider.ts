@@ -106,14 +106,15 @@ import {
   validateV3PatchSegment,
   type V3LocateLineResult,
 } from './code-collab-v3-content';
-import type {
-  CodeCollabV3DiffFileDetail,
-  CodeCollabV3DiffPatchSegmentDescriptor,
-  CodeCollabV3ErrorCode,
-  CodeCollabV3SaveConflictDiskRef,
-  CodeCollabV3SaveConflictDiskState,
-  CodeCollabV3SaveConflictReason,
-  CodeCollabV3Sha256Digest,
+import {
+  CodeCollabV3RelativePathSchema,
+  type CodeCollabV3DiffFileDetail,
+  type CodeCollabV3DiffPatchSegmentDescriptor,
+  type CodeCollabV3ErrorCode,
+  type CodeCollabV3SaveConflictDiskRef,
+  type CodeCollabV3SaveConflictDiskState,
+  type CodeCollabV3SaveConflictReason,
+  type CodeCollabV3Sha256Digest,
 } from '@lody/shared/code-collab-v3';
 
 const CODE_COLLAB_V2_UNAVAILABLE_MESSAGE = 'Code Collab v2 file browsing is unavailable.';
@@ -1026,7 +1027,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     }
 
     const cached = this.openCache.get(path);
-    if (this.supportsV3Files && this.v3Runtime) {
+    if (this.canUseV3FileRead(path)) {
       return await this.openV3SessionFile(
         path,
         indexed,
@@ -1530,7 +1531,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       };
     }
 
-    if (this.supportsV3Files && this.v3Runtime) {
+    if (this.canUseV3FileRead(path)) {
       return await this.checkV3TextChanged(path, cached);
     }
 
@@ -2191,18 +2192,30 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     };
   }
 
+  private canUseV3FileRead(path: string): boolean {
+    if (!this.supportsV3Files || !this.v3Runtime) return false;
+    const trimmed = path.trim();
+    // `CodeCollabV3RelativePathSchema` rejects absolute/drive/UNC/backslash paths;
+    // keep the explicit `~` guard because `~` is a valid POSIX segment name.
+    if (!trimmed || /^~(?:[\\/]|$)/u.test(trimmed)) return false;
+    const target = resolveV3FileTarget(trimmed, this.v3Runtime.mounts);
+    return CodeCollabV3RelativePathSchema.safeParse(target.path).success;
+  }
+
   async locateFileLine(
     pathOrFileId: string,
     line: number,
     signal?: AbortSignal
   ): Promise<V3LocateLineResult> {
-    if (!this.supportsV3Files || !this.v3Runtime || !this.runtime) return null;
+    const v3 = this.v3Runtime;
+    if (!this.runtime || !v3) return null;
     const path = this.resolvePath(pathOrFileId);
+    if (!this.canUseV3FileRead(path)) return null;
     return await locateV3FileLine({
-      client: this.v3Runtime.client,
+      client: v3.client,
       sessionId: this.runtime.sessionId,
       filePath: path,
-      mounts: this.v3Runtime.mounts,
+      mounts: v3.mounts,
       line,
       signal,
     });

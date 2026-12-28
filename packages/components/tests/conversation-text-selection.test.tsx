@@ -183,6 +183,33 @@ it('releases a cancelled touch candidate when scrolling produces no native selec
   expect(viewport.textContent).toContain('live update');
 });
 
+it('clearSelection collapses an active viewport selection synchronously and ignores outside selections', async () => {
+  const rows = [row('a', 0), row('b', 1)];
+  await act(async () => root.render(<Probe rows={rows} />));
+  await act(async () => select(0, 1));
+  expect(state.activeRef.current).toBe(true);
+  expect(state.keepMounted).toEqual([1, 2]);
+
+  await act(async () => state.clearSelection());
+  expect(state.activeRef.current).toBe(false);
+  expect(state.keepMounted).toEqual([]);
+  expect(document.getSelection()!.isCollapsed).toBe(true);
+
+  const outside = document.createElement('div');
+  outside.textContent = 'composer selection';
+  document.body.appendChild(outside);
+  try {
+    document
+      .getSelection()!
+      .setBaseAndExtent(outside.firstChild!, 0, outside.firstChild!, outside.textContent.length);
+    await act(async () => state.clearSelection());
+    expect(document.getSelection()!.toString()).toBe('composer selection');
+  } finally {
+    document.getSelection()!.removeAllRanges();
+    outside.remove();
+  }
+});
+
 it('keeps a selected turn pinned and its node in place when a later turn lands', async () => {
   const doc = reimport(buildSessionDoc(buildFixtureHistory(20)));
   const view = await openReaderView(doc, {

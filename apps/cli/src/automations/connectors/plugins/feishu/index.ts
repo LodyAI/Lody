@@ -15,6 +15,7 @@ import {
   type FeishuDomain,
 } from './format';
 import { FeishuWsClient, type FeishuWsFactory } from './ws';
+import { feishuSetupKit } from './setup';
 import type {
   ChannelConnectorPlugin,
   ConnectorConnectionHandle,
@@ -326,6 +327,7 @@ export function createFeishuConnectorPlugin(options?: {
     pluginId: 'feishu',
     manifest: FEISHU_CONNECTOR_MANIFEST,
     displayName: 'Feishu',
+    setupKit: feishuSetupKit,
     deliveryMode: 'push',
     capabilities: ['channel'],
     requiredSecretKeys: ['appSecret'],

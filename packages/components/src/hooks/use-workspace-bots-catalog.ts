@@ -102,7 +102,11 @@ type WorkspaceBotsCatalogSnapshot = {
 
 /** Reactive first-class Bot catalog backed by Workspace Flock (`['bot', BotId]`). */
 export function useWorkspaceBotsCatalog(): WorkspaceBotsCatalogSnapshot {
-  const { bots: allBots, loaded, synced } = useWorkspaceCatalogSelector(
+  const {
+    bots: allBots,
+    loaded,
+    synced,
+  } = useWorkspaceCatalogSelector(
     (snapshot) => ({
       bots: snapshot.bots,
       loaded: snapshot.loaded,

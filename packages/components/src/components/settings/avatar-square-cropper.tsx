@@ -6,8 +6,12 @@ import {
   type PointerEvent,
   type KeyboardEvent,
 } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Minus, Plus, RotateCcw } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { media } from '@lody/ui/tokens/colors.stylex';
+import { Button } from '@lody/ui/button';
+import { colors, media } from '@lody/ui/tokens/colors.stylex';
+import { focus, space } from '@lody/ui/tokens/scales.stylex';
 import type { AvatarCropArea } from '@/lib/avatar-crop';
 
 const MIN_SIZE_PX = 64;
@@ -18,8 +22,10 @@ type Corner = 'nw' | 'ne' | 'sw' | 'se';
 const styles = stylex.create({
   stage: {
     display: 'flex',
+    flexDirection: 'column',
     justifyContent: 'center',
     alignItems: 'center',
+    gap: space[3],
     width: '100%',
     minWidth: 0,
   },
@@ -52,6 +58,10 @@ const styles = stylex.create({
     // A faint dark halo keeps the dashed line readable over light images.
     boxShadow: `0 0 0 1px color-mix(in oklab, ${media.scrim} 50%, transparent)`,
     cursor: 'move',
+    outline: {
+      default: 'none',
+      ':focus-visible': `${focus.ringWidth} solid ${colors.accent}`,
+    },
     outlineOffset: 3,
   },
   roundGuide: {
@@ -63,8 +73,15 @@ const styles = stylex.create({
     borderColor: `color-mix(in oklab, ${media.label} 60%, transparent)`,
     pointerEvents: 'none',
   },
-  handle: {
+  handleHit: {
     position: 'absolute',
+    width: 24,
+    height: 24,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  handle: {
     width: 10,
     height: 10,
     boxSizing: 'border-box',
@@ -73,16 +90,28 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: `color-mix(in oklab, ${media.scrim} 83%, transparent)`,
     borderRadius: 2,
+    pointerEvents: 'none',
   },
-  nw: { top: -6, left: -6, cursor: 'nwse-resize' },
-  ne: { top: -6, right: -6, cursor: 'nesw-resize' },
-  sw: { bottom: -6, left: -6, cursor: 'nesw-resize' },
-  se: { bottom: -6, right: -6, cursor: 'nwse-resize' },
+  nw: { top: -12, left: -12, cursor: 'nwse-resize' },
+  ne: { top: -12, right: -12, cursor: 'nesw-resize' },
+  sw: { bottom: -12, left: -12, cursor: 'nesw-resize' },
+  se: { bottom: -12, right: -12, cursor: 'nwse-resize' },
   clip: {
     position: 'absolute',
     inset: 0,
     overflow: 'hidden',
     pointerEvents: 'none',
+  },
+  controls: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space[1.5],
+  },
+  controlIcon: {
+    width: '14px',
+    height: '14px',
+    flexShrink: 0,
   },
 });
 
@@ -104,6 +133,7 @@ const clamp = (value: number, min: number, max: number) => Math.min(Math.max(val
  * layout changes never alter what will be exported.
  */
 export function SquareCropper({ imageUrl, shape, label, onAreaChange }: SquareCropperProps) {
+  const { t } = useTranslation();
   const imageRef = useRef<HTMLImageElement>(null);
   const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
   const [scale, setScale] = useState(1);
@@ -114,7 +144,8 @@ export function SquareCropper({ imageUrl, shape, label, onAreaChange }: SquareCr
     | null
   >(null);
 
-  const minSize = natural ? Math.min(MIN_SIZE_PX / scale, natural.width, natural.height) : 0;
+  const maxSize = natural ? Math.min(natural.width, natural.height) : 0;
+  const minSize = natural && scale > 0 ? Math.min(MIN_SIZE_PX / scale, maxSize) : 0;
 
   const measure = useCallback(() => {
     const image = imageRef.current;
@@ -219,11 +250,35 @@ export function SquareCropper({ imageUrl, shape, label, onAreaChange }: SquareCr
     drag.current = null;
   };
 
-  // Keyboard: arrows move, +/- resize around the centre.
+  const resizeCentered = (delta: number) => {
+    if (!selection || !natural) return;
+    const next = clamp(selection.size + delta, minSize, maxSize);
+    const x = clamp(selection.x - (next - selection.size) / 2, 0, natural.width - next);
+    const y = clamp(selection.y - (next - selection.size) / 2, 0, natural.height - next);
+    setSelection({ x, y, size: next });
+  };
+
+  const zoomBy = (direction: 'in' | 'out') => {
+    if (!selection || !natural) return;
+    const stepPx = scale > 0 ? (KEY_STEP_PX * 4) / scale : maxSize * 0.1;
+    const zoomStep = Math.max(stepPx, maxSize * 0.1);
+    resizeCentered(direction === 'in' ? -zoomStep : zoomStep);
+  };
+
+  const resetSelection = () => {
+    if (!natural) return;
+    setSelection({
+      x: (natural.width - maxSize) / 2,
+      y: (natural.height - maxSize) / 2,
+      size: maxSize,
+    });
+  };
+
+  // Keyboard: arrows move, +/- zoom around the centre.
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (!selection || !natural) return;
-    const step = KEY_STEP_PX / scale;
-    let { x, y, size } = selection;
+    const step = scale > 0 ? KEY_STEP_PX / scale : KEY_STEP_PX;
+    let { x, y } = selection;
     switch (event.key) {
       case 'ArrowLeft':
         x -= step;
@@ -239,27 +294,30 @@ export function SquareCropper({ imageUrl, shape, label, onAreaChange }: SquareCr
         break;
       case '+':
       case '=':
-      case '-': {
-        const next = clamp(
-          size + (event.key === '-' ? -step * 2 : step * 2),
-          minSize,
-          Math.min(natural.width, natural.height)
-        );
-        x -= (next - size) / 2;
-        y -= (next - size) / 2;
-        size = next;
-        break;
-      }
+      case '-':
+        event.preventDefault();
+        resizeCentered(event.key === '-' ? step * 2 : -step * 2);
+        return;
       default:
         return;
     }
     event.preventDefault();
     setSelection({
-      size,
-      x: clamp(x, 0, natural.width - size),
-      y: clamp(y, 0, natural.height - size),
+      size: selection.size,
+      x: clamp(x, 0, natural.width - selection.size),
+      y: clamp(y, 0, natural.height - selection.size),
     });
   };
+
+  const canZoomIn = Boolean(selection && selection.size > minSize + 0.5);
+  const canZoomOut = Boolean(selection && selection.size < maxSize - 0.5);
+  const isModified = Boolean(
+    selection &&
+    natural &&
+    (Math.round(selection.x) !== Math.round((natural.width - maxSize) / 2) ||
+      Math.round(selection.y) !== Math.round((natural.height - maxSize) / 2) ||
+      Math.round(selection.size) !== Math.round(maxSize))
+  );
 
   const boxStyle = selection
     ? {
@@ -302,17 +360,58 @@ export function SquareCropper({ imageUrl, shape, label, onAreaChange }: SquareCr
               {(['nw', 'ne', 'sw', 'se'] as const).map((corner) => (
                 <div
                   key={corner}
+                  data-crop-handle={corner}
                   onPointerDown={beginResize(corner)}
                   onPointerMove={handlePointerMove}
                   onPointerUp={endDrag}
                   onPointerCancel={endDrag}
-                  {...stylex.props(styles.handle, styles[corner])}
-                />
+                  {...stylex.props(styles.handleHit, styles[corner])}
+                >
+                  <span aria-hidden="true" {...stylex.props(styles.handle)} />
+                </div>
               ))}
             </div>
           </>
         ) : null}
       </div>
+      {selection && natural ? (
+        <div {...stylex.props(styles.controls)}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="small"
+            icon
+            aria-label={t('settings.avatar.crop.zoomOut')}
+            title={t('settings.avatar.crop.zoomOut')}
+            disabled={!canZoomOut}
+            onClick={() => zoomBy('out')}
+          >
+            <Minus aria-hidden="true" {...stylex.props(styles.controlIcon)} />
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="small"
+            icon
+            aria-label={t('settings.avatar.crop.zoomIn')}
+            title={t('settings.avatar.crop.zoomIn')}
+            disabled={!canZoomIn}
+            onClick={() => zoomBy('in')}
+          >
+            <Plus aria-hidden="true" {...stylex.props(styles.controlIcon)} />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="small"
+            disabled={!isModified}
+            onClick={resetSelection}
+          >
+            <RotateCcw aria-hidden="true" {...stylex.props(styles.controlIcon)} />
+            {t('settings.avatar.crop.reset')}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

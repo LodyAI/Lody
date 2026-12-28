@@ -2228,20 +2228,23 @@ export class MessageHandler {
   }
 
   /**
-   * Settings > Lody Agent stores per-machine session defaults on the Provider.
-   * A request that names a value keeps it; the defaults only fill what it left
-   * out, e.g. a session created from the CLI or MCP without a run config.
+   * Provider `sessionDefaults` (and Bot-level `runConfig` for Bot sessions)
+   * supply defaults for whatever a turn leaves unset — covering CLI, MCP, and
+   * Agent Role turns without overriding any value the turn explicitly names.
    */
   private async withProviderSessionDefaults(
     config: AcpSessionRunConfig,
     sessionDoc: SessionDocument,
     agentConfigIdOverride?: AgentConfigId | null
   ): Promise<AcpSessionRunConfig> {
-    if (config.cliType !== 'builtin' || config.agentType !== 'sorbet') return config;
     let resolved = config;
     try {
       const sessionMeta = await sessionDoc.getMetaState();
-      if (isBotSession(sessionMeta)) {
+      if (
+        config.cliType === 'builtin' &&
+        config.agentType === 'sorbet' &&
+        isBotSession(sessionMeta)
+      ) {
         const bot = await readWorkspaceBotForSession(
           this.workspaceDocument.repo,
           this.workspaceId,
@@ -2326,20 +2329,23 @@ export class MessageHandler {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
       agentConfigId?: AgentConfigId | null;
+      skipProviderSessionDefaults?: boolean;
       signal?: AbortSignal;
+      deferPublish?: boolean;
     }
-  ): Promise<void> {
+  ): Promise<(() => void) | void> {
     const targetAgentConfigId =
       context.agentConfigId !== undefined
         ? context.agentConfigId
         : typeof session.getAgentIdentity === 'function'
           ? (session.getAgentIdentity().agentConfigId ?? null)
           : undefined;
-    const resolvedConfig = await this.withProviderSessionDefaults(
-      config,
-      context.sessionDoc,
-      targetAgentConfigId
-    );
+    // Goal-control turns deliberately carry no run configuration so resuming
+    // preserves the session's active model/mode/permission instead of resetting
+    // them to Provider defaults.
+    const resolvedConfig = context.skipProviderSessionDefaults
+      ? config
+      : await this.withProviderSessionDefaults(config, context.sessionDoc, targetAgentConfigId);
     const state = this.store.get(session.sessionId);
     state.applyingConfigDepth += 1;
     let result: AcpSessionRunConfigApplyResult;
@@ -2361,42 +2367,52 @@ export class MessageHandler {
       targetAgentConfigId
     );
 
-    if (runtimeConfigPatch && context.basedOnUserTurnId) {
-      const basedOnUserTurnId = context.basedOnUserTurnId;
-      state.configGeneration += 1;
-      const persistRuntimeConfig = async (): Promise<void> => {
-        await this.awaitTurnHistoryGate(session.sessionId);
-        if (context.signal?.aborted) return;
-        const backend = await this.getSessionBackend(context.sessionDoc);
-        // Read commands at write time: one advertised after the run config was applied found
-        // no snapshot for this ACP session yet, so this write is the one that must carry it.
-        const availableCommands = session.agentClient?.getAvailableCommandsForSession(
-          runtimeConfigPatch.acpSessionId
-        );
-        await backend.applyAcpRuntimeConfigPatch(
-          basedOnUserTurnId,
-          availableCommands === undefined
-            ? runtimeConfigPatch
-            : { ...runtimeConfigPatch, availableCommands }
-        );
-      };
-      void persistRuntimeConfig().catch((error) => {
-        this.logger.warn(
-          `[${session.sessionId}] Failed to persist ACP runtime config: ${formatErrorMessage(error)}`
-        );
-      });
-    }
+    let published = false;
+    const publish = (): void => {
+      if (published) return;
+      published = true;
+      if (runtimeConfigPatch && context.basedOnUserTurnId) {
+        const basedOnUserTurnId = context.basedOnUserTurnId;
+        state.configGeneration += 1;
+        const persistRuntimeConfig = async (): Promise<void> => {
+          await this.awaitTurnHistoryGate(session.sessionId);
+          if (context.signal?.aborted) return;
+          const backend = await this.getSessionBackend(context.sessionDoc);
+          // Read commands at write time: one advertised after the run config was applied found
+          // no snapshot for this ACP session yet, so this write is the one that must carry it.
+          const availableCommands = session.agentClient?.getAvailableCommandsForSession(
+            runtimeConfigPatch.acpSessionId
+          );
+          await backend.applyAcpRuntimeConfigPatch(
+            basedOnUserTurnId,
+            availableCommands === undefined
+              ? runtimeConfigPatch
+              : { ...runtimeConfigPatch, availableCommands }
+          );
+        };
+        void persistRuntimeConfig().catch((error) => {
+          this.logger.warn(
+            `[${session.sessionId}] Failed to persist ACP runtime config: ${formatErrorMessage(error)}`
+          );
+        });
+      }
 
-    if (warningSelections.length > 0) {
-      // Not awaited: this is reporting, and the prompt hot path must not block
-      // on a history write.
-      void this.recordAgentWarning(session.sessionId, {
-        message: `The agent rejected part of the requested run configuration (${warningSelections.join(
-          ', '
-        )}) and is using its own values instead. Reasoning effort and fast mode depend on the selected model.`,
-        source: 'configWarning',
-      });
+      if (warningSelections.length > 0) {
+        // Not awaited: this is reporting, and the prompt hot path must not block
+        // on a history write.
+        void this.recordAgentWarning(session.sessionId, {
+          message: `The agent rejected part of the requested run configuration (${warningSelections.join(
+            ', '
+          )}) and is using its own values instead. Reasoning effort and fast mode depend on the selected model.`,
+          source: 'configWarning',
+        });
+      }
+    };
+
+    if (context.deferPublish) {
+      return publish;
     }
+    publish();
   }
 
   private resolveServerBaseUrl(): string {
@@ -5627,6 +5643,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
+                sessionInputWithdraw: 2,
                 e2eePrivateSessions: 1,
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
@@ -8520,6 +8537,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
+                sessionInputWithdraw: 2,
                 e2eePrivateSessions: 1,
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
@@ -10235,13 +10253,21 @@ export class MessageHandler {
     const inputConfig = normalizeSessionTurnInputConfig(input.inputConfig);
     if (!this.executionService || !inputConfig) throw new Error('e2ee_rpc_input');
     const sessionId = input.sessionId as SessionId;
-    const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
-      sessionId,
-      userTurnId: input.userTurnId,
-      userId: input.userId,
-      timestamp: input.timestamp,
-      inputConfig,
-    });
+    // A retried encrypted delivery can outlive the watcher's in-memory retirement.
+    const completed =
+      this.encryptedExecution &&
+      (await Effect.runPromise(
+        this.encryptedExecution.readState({ sessionId, userTurnId: input.userTurnId })
+      )) === 'completed';
+    const disposition = completed
+      ? 'already-terminal'
+      : await this.sessionDispatchWatcher.offerRpcTurn({
+          sessionId,
+          userTurnId: input.userTurnId,
+          userId: input.userId,
+          timestamp: input.timestamp,
+          inputConfig,
+        });
     return {
       type: 'session/dispatch-turn_response',
       sessionId,
@@ -11221,12 +11247,11 @@ export class MessageHandler {
     return await this.executionService.encryptedSessionExecutionScope(sessionId);
   }
 
-  /**
-   * Verified encrypted fork. `executionRequesterUserId` is the signer's execution identity
-   * (owner account or `e2ee-member:`); `spec.requestedByUserId` stays the display account.
-   */
   private async withdrawSessionInputWithAccessCheck(
-    args: { sessionId: SessionId; userTurnId: string; requesterSessionId: SessionId },
+    args: { sessionId: SessionId; userTurnId: string } & (
+      | { requesterSessionId: SessionId }
+      | { queueItemId: string; userId: string }
+    ),
     requesterUserId: string
   ): Promise<SessionWithdrawInputResponse> {
     const access = await this.verifySessionMachineAccess(args.sessionId, requesterUserId);
@@ -11238,7 +11263,69 @@ export class MessageHandler {
         outcome: 'error',
         error: `Withdraw access verification ${access.outcome}`,
       };
-    return await this.withdrawQueuedInput(args);
+    if ('requesterSessionId' in args) return await this.withdrawQueuedInput(args);
+
+    const { sessionId, userTurnId } = args;
+    const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const attempt = async (): Promise<SessionWithdrawInputResponse['outcome']> => {
+      const meta = await doc.getMetaState();
+      if (
+        !meta ||
+        doc.sessionId !== sessionId ||
+        meta.id !== sessionId ||
+        meta.machineId !== this.machineId ||
+        meta.isArchived
+      )
+        return 'error';
+      const backend = await createSessionBackend(doc, meta);
+      // Promotion and its crash recovery hold this same lease from selection
+      // through history acceptance and removal. Never cancel an admitted turn.
+      const release = this.executionService.tryAcquireSessionRewriteConflictLease(sessionId);
+      if (!release) return 'error';
+      try {
+        const history = await backend.readTurn(userTurnId);
+        if (
+          history.state === 'ready' ||
+          meta.processingUserMsgId === userTurnId ||
+          meta.lastHandledUserMsgId === userTurnId ||
+          meta.settledActivationUserMsgId === userTurnId ||
+          meta.steerTurnStatuses?.[userTurnId] !== undefined ||
+          this.executionService.getActiveUserTurnId(sessionId) === userTurnId ||
+          this.executionService.getTerminalUserTurnStatusWithoutEntry(sessionId, userTurnId) ||
+          Object.values(meta.queuePromotionLedger ?? {}).some(
+            (entry) => entry.userTurnId === userTurnId && entry.state !== 'prepared'
+          )
+        )
+          return 'already_started';
+        if (history.state !== 'missing') return 'error';
+        const outcome = doc.withdrawUserDraft(args);
+        if (outcome === 'withdrawn')
+          await this.sessionDispatchWatcher.retireWithdrawnInput(sessionId, userTurnId);
+        return outcome;
+      } finally {
+        release();
+        // A turn may have finished while promotion was excluded.
+        void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
+      }
+    };
+    let outcome = await attempt();
+    if (outcome === 'not_found') {
+      // The encrypted request can overtake the queue insert on the subscription.
+      // Never hold the promotion lease for a network wait.
+      try {
+        await this.workspaceDocument.syncDocOrThrow(doc.roomId, {
+          reason: 'session-withdraw-input',
+          timeoutMs: 2_000,
+        });
+      } catch (error) {
+        this.logger.debug(`[${sessionId}] Queue catch-up failed: ${formatErrorMessage(error)}`);
+      }
+      outcome = await attempt();
+    }
+    if (outcome === 'withdrawn') {
+      await doc.persistScopedWrites('doc');
+    }
+    return { type: 'session/withdraw-input_response', sessionId, userTurnId, outcome };
   }
 
   /** Session and project work the encrypted receiver admitted for a verified signer. It
@@ -11274,6 +11361,23 @@ export class MessageHandler {
             case 'session/generate-title':
               return await this.generateSessionTitleWithAccessCheck(request.params, as);
             case 'session/withdraw-input':
+              if ('queueItemId' in request.params) {
+                if (
+                  !this.encryptedAttachments ||
+                  request.workspaceId !== this.workspaceId ||
+                  request.machineId !== this.machineId
+                )
+                  throw new Error('e2ee_feature_unavailable');
+                return await this.withdrawSessionInputWithAccessCheck(
+                  {
+                    sessionId: request.params.sessionId as SessionId,
+                    userTurnId: request.params.userTurnId,
+                    queueItemId: request.params.queueItemId,
+                    userId: requester.accountId,
+                  },
+                  as
+                );
+              }
               return await this.withdrawSessionInputWithAccessCheck(
                 {
                   sessionId: request.params.sessionId as SessionId,
@@ -11352,6 +11456,10 @@ export class MessageHandler {
     );
   }
 
+  /**
+   * Verified encrypted fork. `executionRequesterUserId` is the signer's execution identity
+   * (owner account or `e2ee-member:`); `spec.requestedByUserId` stays the display account.
+   */
   async handleEncryptedSessionFork(
     spec: SessionForkSpec,
     executionRequesterUserId: string

@@ -41,10 +41,9 @@ export function reportTodayCopy(
       toast.info(t('today.copy.skipped', 'Copied (images as links)'), { id: TOAST_ID });
       return;
     case 'aborted':
-      toast.warning(
-        t('today.copy.aborted', 'Images were not added. Copy again to include them'),
-        { id: TOAST_ID }
-      );
+      toast.warning(t('today.copy.aborted', 'Images were not added. Copy again to include them'), {
+        id: TOAST_ID,
+      });
       return;
     case 'superseded':
       toast.dismiss(TOAST_ID);

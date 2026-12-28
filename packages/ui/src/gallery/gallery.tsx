@@ -765,16 +765,47 @@ const TYPE_SCALE = [
     name: 'subheadline',
     size: text.subheadlineSize,
     leading: text.subheadlineLeading,
+    tracking: text.controlTracking,
     note: 'controls, weight 500',
   },
   { name: 'body', size: text.bodySize, leading: text.bodyLeading, note: 'prose' },
   {
+    name: 'callout',
+    size: text.calloutSize,
+    leading: text.calloutLeading,
+    note: 'prominent row, compact heading',
+  },
+  {
     name: 'headline',
     size: text.headlineSize,
     leading: text.headlineLeading,
-    note: 'dialog title',
+    tracking: text.headingTracking,
+    note: 'dialog & card title',
   },
-  { name: 'title', size: text.titleSize, leading: text.titleLeading, note: 'a full page' },
+  {
+    name: 'title',
+    size: text.titleSize,
+    leading: text.titleLeading,
+    tracking: text.headingTracking,
+    note: 'a full page',
+  },
+];
+
+const TYPE_TRACKING = [
+  {
+    name: 'text.controlTracking',
+    value: text.controlTracking,
+    size: text.subheadlineSize,
+    leading: text.subheadlineLeading,
+    note: 'controls and compact labels',
+  },
+  {
+    name: 'text.headingTracking',
+    value: text.headingTracking,
+    size: text.headlineSize,
+    leading: text.headlineLeading,
+    note: 'dialog, card and page headings',
+  },
 ];
 
 const SPACES = [
@@ -1297,21 +1328,65 @@ function TypeRow({
   name,
   size,
   leading,
+  tracking,
   note,
 }: {
   name: string;
   size: string;
   leading: string;
+  tracking?: string;
   note: string;
 }) {
-  const { ref, value } = useMeasured<HTMLParagraphElement>('font-size');
+  const fontSize = useMeasured<HTMLParagraphElement>('font-size');
+  const lineHeight = useMeasured<HTMLParagraphElement>('line-height');
+  const measured =
+    fontSize.value && lineHeight.value ? `${fontSize.value} / ${lineHeight.value}` : fontSize.value;
   return (
     <Row>
       <LegendKey>
         {name} · {note}
       </LegendKey>
-      <p ref={ref} {...stylex.props(styles.typeSample, dyn.type(size, leading))}>
-        Ship the visual system {value ? `· ${value}` : ''}
+      <p
+        ref={(node) => {
+          fontSize.ref.current = node;
+          lineHeight.ref.current = node;
+        }}
+        {...stylex.props(
+          styles.typeSample,
+          dyn.type(size, leading),
+          tracking != null && dyn.tracking(tracking)
+        )}
+      >
+        Ship the visual system {measured ? `· ${measured}` : ''}
+      </p>
+    </Row>
+  );
+}
+
+function TrackingRow({
+  name,
+  value,
+  size,
+  leading,
+  note,
+}: {
+  name: string;
+  value: string;
+  size: string;
+  leading: string;
+  note: string;
+}) {
+  const { ref, value: measured } = useMeasured<HTMLParagraphElement>('letter-spacing');
+  return (
+    <Row>
+      <LegendKey>
+        {name} · {note}
+      </LegendKey>
+      <p
+        ref={ref}
+        {...stylex.props(styles.typeSample, dyn.type(size, leading), dyn.tracking(value))}
+      >
+        Ship the visual system {measured ? `· ${measured}` : ''}
       </p>
     </Row>
   );
@@ -4461,12 +4536,15 @@ export function UiGallery({ palettes = 'both' }: UiGalleryProps) {
 
       <Section
         title="Type"
-        rule="Controls at 13 with weight 500 and controlTracking. Prose at 14. Field labels and help at 12."
+        rule="1px steps across the dense 11–16px band (11 / 12 / 13 / 14 / 15 / 16) plus 18 for page titles. Leading tightens monotonically from body (1.43×) through callout (1.40×), headline (1.38×) and title (1.33×). Controls take controlTracking (-0.01em); headings take headingTracking (-0.015em)."
       >
         <PaletteSplit palettes={palettes}>
           <Rows>
             {TYPE_SCALE.map((token) => (
               <TypeRow key={token.name} {...token} />
+            ))}
+            {TYPE_TRACKING.map((token) => (
+              <TrackingRow key={token.name} {...token} />
             ))}
           </Rows>
         </PaletteSplit>

@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useState } from 'react';
 import { CircleAlert, File as FileIcon, Pencil, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -63,7 +64,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: themeSpace[1],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: themeColors.mutedForeground,
     fontVariantNumeric: 'tabular-nums',
   },

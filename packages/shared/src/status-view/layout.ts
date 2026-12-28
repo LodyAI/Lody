@@ -76,12 +76,12 @@ export type StatusViewRow = {
   tier: StatusViewRowTier;
   /** Logical child rows rendered under this row. */
   children: StatusViewRow[];
-  /** `max(activityAt, expired snoozedUntil)`. */
+  /** Real latest activity timestamp (`activityAt ?? lastMessageAt`). */
   activityAt: number;
   unread: boolean;
   /** Set while the row is in Later. */
   snoozedUntil: number | null;
-  /** An expired snooze floating at the top of Focus. */
+  /** An expired snooze showing its quiet woken alarm mark (up to 24h, until opened or moved). */
   woken: boolean;
   /** Quiet for seven days in Focus or the Pinned area; a display mark only. */
   idle: boolean;
@@ -126,6 +126,7 @@ const rowActivity = (session: StatusViewSession, nowMs: number): number =>
 
 const tierInput = (session: StatusViewSession, nowMs: number) => ({
   activityAt: rowActivity(session, nowMs),
+  lastReadAt: session.lastReadAt,
   isWorking: session.isWorking,
   isWaitingPermission: session.isWaitingPermission,
   snoozedUntil: session.snoozedUntil,
@@ -276,29 +277,22 @@ export function statusViewPinnedIds(
   return pinnedIds(sessions, catalog, resolvePlacements(sessions, catalog.nowMs));
 }
 
-/** An expired snooze still floating; only a row that places itself has one. */
+/** An expired snooze still showing its quiet woken alarm mark; only a row that places itself has one. */
 const isWoken = (session: StatusViewSession, placements: Placements, nowMs: number): boolean =>
   !placements.get(session.id)!.followsParent &&
-  statusViewWokenAt(session.snoozedUntil, session.focusRestoredAt, nowMs) !== null;
+  statusViewWokenAt(session.snoozedUntil, session.focusRestoredAt, nowMs, session.lastReadAt) !==
+    null;
 
-/** Focus: expired snoozes first (latest wake-up first), then manual order. */
+/** Focus: pure manual order (expired snoozes return quietly without floating to the top). */
 function orderFocus(
   members: StatusViewSession[],
   placements: Placements,
-  nowMs: number
+  _nowMs: number
 ): StatusViewSession[] {
-  const woken: StatusViewSession[] = [];
-  const regular: StatusViewSession[] = [];
-  for (const session of members) {
-    if (isWoken(session, placements, nowMs)) woken.push(session);
-    else regular.push(session);
-  }
-  woken.sort((a, b) => (b.snoozedUntil ?? 0) - (a.snoozedUntil ?? 0) || a.id.localeCompare(b.id));
-  const ordered = sortByManualOrder(regular, (session) => ({
+  return sortByManualOrder(members, (session) => ({
     id: session.id,
     orderKey: placements.get(session.id)!.orderKey,
   }));
-  return [...woken, ...ordered];
 }
 
 function orderLater(members: StatusViewSession[], placements: Placements): StatusViewSession[] {
@@ -483,7 +477,6 @@ export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewL
     }
   };
   for (const session of input.sessions) {
-    // An elapsed snooze marks its own row unread wherever the row stands.
     consider(session.snoozedUntil);
     if (!pinnedRows.has(session.id)) {
       consider(statusViewTierChangeAt(placedTierInput(session, placements, nowMs), nowMs));

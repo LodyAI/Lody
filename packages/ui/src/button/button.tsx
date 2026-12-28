@@ -306,16 +306,46 @@ const styles = stylex.create({
     },
   },
   /**
-   * The segments sit a hairline apart rather than touching: each keeps its own
-   * edge, so the seam is drawn by the two edges meeting, the way a split
-   * action's divider reads in every desktop toolkit — and no border token is
-   * needed for it.
+   * The segments touch with zero gap so filled buttons never show a canvas-colored
+   * slit between halves. Non-first filled segments draw an inset-feeling 1px
+   * translucent hairline in `currentColor` (painted over the button's own fill);
+   * secondary segments fuse their hairline edges and keep a unified outer border
+   * even when one segment is disabled while its dropdown trigger stays enabled.
    */
   group: {
     display: 'inline-flex',
     flexShrink: 0,
     alignItems: 'stretch',
-    gap: '1px',
+    gap: 0,
+  },
+  segmentBase: {
+    position: 'relative',
+    zIndex: { default: 0, ':hover': 1, ':focus-visible': 2 },
+  },
+  segmentInkSeam: {
+    // Drop per-segment outer blur shadow (`shadow.inkEdge`) so a dark drop shadow
+    // never bleeds horizontally across the seam onto a bright sibling segment
+    // (especially white primary buttons in dark mode).
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': RING,
+      ':active': 'none',
+      ':disabled': 'none',
+    },
+    borderInlineStartWidth: {
+      default: '1px',
+      ':nth-child(1 of [data-ui-button-group-item])': 0,
+    },
+    borderInlineStartStyle: 'solid',
+    borderInlineStartColor: 'color-mix(in oklab, currentColor 14%, transparent)',
+  },
+  segmentSecondary: {
+    opacity: { default: 1, ':disabled': 1 },
+    color: { default: button.secondaryLabel, ':disabled': colors.tertiaryLabel },
+    marginInlineStart: {
+      default: '-0.5px',
+      ':nth-child(1 of [data-ui-button-group-item])': 0,
+    },
   },
   destructiveTone: {
     color: { default: colors.destructive, ':hover': colors.destructive },
@@ -439,9 +469,14 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
     sizeStyles[size],
     icon && iconStyles[size],
     shape === 'pill' && styles.pill,
+    segment && styles.segmentBase,
     segment && (shape === 'pill' ? styles.segmentPill : segmentStyles[size]),
     styles[variant],
     isPopupTrigger && popupTriggerStyles[variant],
+    segment &&
+      (variant === 'primary' || variant === 'solid' || variant === 'destructive') &&
+      styles.segmentInkSeam,
+    segment && variant === 'secondary' && styles.segmentSecondary,
     tone === 'destructive' &&
       variant !== 'primary' &&
       variant !== 'solid' &&

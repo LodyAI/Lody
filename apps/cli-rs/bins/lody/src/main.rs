@@ -693,6 +693,7 @@ fn compose_runtime_connected(
     lease_mode: StorageLeaseMode,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
+    pair_profile: Option<lody_backend::ServerProfile>,
 ) -> PortResult<(
     Arc<DaemonRuntime>,
     Arc<lody_engine::LoroEngineHub>,
@@ -705,7 +706,16 @@ fn compose_runtime_connected(
         Arc::clone(&clock),
     )
     .get_or_create_machine_id()?;
-    let bundle = if device_only {
+    let bundle = if let Some(profile) = pair_profile {
+        e2ee_wiring::WiredE2eeBundle::prepare_with_profile_and_token(
+            host_env,
+            &effective_data_dir,
+            machine_id.0,
+            profile,
+            None,
+            Arc::clone(&clock),
+        )
+    } else if device_only {
         e2ee_wiring::WiredE2eeBundle::prepare_paired(
             host_env,
             &effective_data_dir,
@@ -907,7 +917,8 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let plan = if doctor_action.is_some() {
+    #[cfg_attr(not(feature = "connected"), allow(unused_mut))]
+    let mut plan = if doctor_action.is_some() {
         None
     } else {
         let p = match parse_cli_args(&cli_args) {
@@ -1064,6 +1075,10 @@ fn main() -> ExitCode {
     #[cfg(feature = "connected")]
     let device_only = is_device_only_plan(plan.as_ref());
     #[cfg(feature = "connected")]
+    let mut pair_runtime_profile: Option<lody_backend::ServerProfile> = None;
+    #[cfg(feature = "connected")]
+    let mut pair_profile_to_persist: Option<lody_backend::ServerProfile> = None;
+    #[cfg(feature = "connected")]
     let (
         ResolvedBackendComposition {
             effective_data_dir,
@@ -1079,6 +1094,35 @@ fn main() -> ExitCode {
             ResolvedBackendComposition {
                 effective_data_dir: host_env.data_dir.clone(),
                 has_isolated_backend_profile: false,
+                backend: None,
+            },
+            None,
+        )
+    } else if let Some(DispatchPlan::OneShot(OneShotAction::Pair(pair_args))) = plan.as_mut() {
+        let offer_token = match pair_args.resolve_offer_token() {
+            Ok(token) => token,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let resolved_pair =
+            match lody::pair_profile::resolve_pair_profile_for_offer(&host_env, offer_token) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    let formatted = pair_args.format_pairing_error(&err);
+                    eprintln!("{formatted}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        let effective_data_dir = resolved_pair.effective_data_dir(&host_env.data_dir);
+        let has_isolated_backend_profile = resolved_pair.has_isolated_backend_profile();
+        pair_runtime_profile = Some(resolved_pair.runtime_profile);
+        pair_profile_to_persist = resolved_pair.profile_to_persist;
+        (
+            ResolvedBackendComposition {
+                effective_data_dir,
+                has_isolated_backend_profile,
                 backend: None,
             },
             None,
@@ -1459,6 +1503,7 @@ fn main() -> ExitCode {
                     StorageLeaseMode::OnlineHost,
                     Arc::clone(&clock),
                     Arc::clone(&ids),
+                    None,
                 ) {
                     Ok((rt, hub, bundle)) => (rt, hub, bundle),
                     Err(err) => return Err(err.to_string()),
@@ -1509,7 +1554,7 @@ fn main() -> ExitCode {
                         )
                         .map_err(|err| {
                             pairing_unavailable = err.disposition().is_auth_revoked();
-                            format!("failed to start paired machine sync: {err}. Check the pairing or pair again.")
+                            format!("failed to start paired machine sync: {err}. If this profile was paired with the TypeScript CLI, restart it with that CLI and the same --paired-workspace reference. Only pair again with Rust after confirming the workspace uses lody-ec. Approval replaces the old device.")
                         })?;
                     cloud_bridge = Some(bridge);
                 }
@@ -1872,6 +1917,7 @@ fn main() -> ExitCode {
                 StorageLeaseMode::StorageOnly,
                 Arc::clone(&clock),
                 Arc::clone(&ids),
+                pair_runtime_profile.take(),
             )
             .and_then(|(rt, hub, bundle)| {
                 bundle.bind_and_restore_sync(&rt, hub, None)?;
@@ -1914,18 +1960,34 @@ fn main() -> ExitCode {
                 }
             };
             match action {
-                OneShotAction::Pair(args) if args.start_requested() => {
+                OneShotAction::Pair(args) => {
+                    let start_requested = args.start_requested();
                     let outcome = args.execute_outcome(runtime.as_ref());
                     // The one-shot runtime holds the storage lease the daemon must take over.
                     drop(runtime);
                     match outcome {
                         Ok(outcome) => {
-                            let daemon = start_paired_daemon(
-                                &host_env,
-                                &effective_data_dir,
-                                clock.as_ref(),
-                                outcome.reference(),
-                            );
+                            #[cfg(feature = "connected")]
+                            if let Some(profile) = pair_profile_to_persist.as_ref()
+                                && let Err(err) =
+                                    lody::pair_profile::persist_discovered_pair_profile(
+                                        &host_env.data_dir,
+                                        profile,
+                                    )
+                            {
+                                eprintln!("{err}");
+                                return ExitCode::FAILURE;
+                            }
+                            let daemon = if start_requested {
+                                start_paired_daemon(
+                                    &host_env,
+                                    &effective_data_dir,
+                                    clock.as_ref(),
+                                    outcome.reference(),
+                                )
+                            } else {
+                                DaemonStart::NotRequested
+                            };
                             println!("{}", outcome.render(&daemon));
                             match daemon {
                                 DaemonStart::Failed(message) => {
@@ -2642,6 +2704,7 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
             StorageLeaseMode::StorageOnly,
             Arc::clone(&clock),
             ids,
+            None,
         )
         .expect("compose_runtime_connected");
         bundle
@@ -2771,6 +2834,7 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
             StorageLeaseMode::StorageOnly,
             Arc::clone(&clock),
             ids,
+            None,
         )
         .expect("compose_runtime_connected with prepare_paired");
         drop(bundle);

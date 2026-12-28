@@ -3,6 +3,7 @@ import { act, createElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type DocumentSelection } from '../src/lib/document-selection';
+import { DocumentSelectionEditor } from '../src/components/sessions/document-selection-editor';
 import {
   DocumentCaptureButton,
   DocumentSelectionSurface,
@@ -114,5 +115,133 @@ describe('document selection ownership', () => {
     );
     expect(container.querySelector('[data-document-selection-overlay]')).toBeNull();
     expect(container.querySelector('[aria-label="Selection annotation"]')).toBeNull();
+  });
+});
+
+describe('image markup editor header and swatch selection', () => {
+  let root: Root, container: HTMLDivElement;
+  let getContextSpy: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    getContextSpy.mockRestore();
+  });
+
+  const button = (label: string) =>
+    Array.from(container.querySelectorAll('button')).find(
+      (element) => element.textContent === label || element.getAttribute('aria-label') === label
+    );
+
+  const createCanvas = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 400;
+    canvas.height = 200;
+    return canvas;
+  };
+
+  it('renders top header actions separate from bottom markup tools and invokes cancel from Cancel and Close', async () => {
+    const onCancel = vi.fn();
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <DocumentSelectionEditor
+            allowMarkup
+            selection={{ path: 'captures/screenshot.png', location: 'Image' }}
+            image={createCanvas()}
+            onCancel={onCancel}
+            onAdd={() => true}
+          />,
+          testI18n
+        )
+      )
+    );
+
+    expect(container.textContent).toContain('screenshot.png');
+    const cancelButton = button('Cancel');
+    const doneButton = button('Done');
+    const closeButton = button('Close');
+    const toolsGroup = container.querySelector('[aria-label="Markup tools"]');
+    expect(cancelButton).toBeTruthy();
+    expect(doneButton).toBeTruthy();
+    expect(closeButton).toBeTruthy();
+    expect(toolsGroup).toBeTruthy();
+    expect(toolsGroup?.contains(cancelButton!)).toBe(false);
+    expect(toolsGroup?.contains(doneButton!)).toBe(false);
+
+    await act(async () => cancelButton!.click());
+    await act(async () => closeButton!.click());
+    expect(onCancel).toHaveBeenCalledTimes(2);
+  });
+
+  it('updates aria-pressed and selected swatch ring styling when switching colors', async () => {
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <DocumentSelectionEditor
+            allowMarkup
+            selection={{ path: 'screenshot.png', location: 'Image' }}
+            image={createCanvas()}
+            onCancel={() => {}}
+            onAdd={() => true}
+          />,
+          testI18n
+        )
+      )
+    );
+
+    const coral = button('Coral')!;
+    const red = button('Red')!;
+    const coralSwatch = coral.querySelector<HTMLSpanElement>('span[style]')!;
+    const redSwatch = red.querySelector<HTMLSpanElement>('span[style]')!;
+
+    expect(coral.getAttribute('aria-pressed')).toBe('true');
+    expect(red.getAttribute('aria-pressed')).toBe('false');
+    expect(coralSwatch.className).not.toBe(redSwatch.className);
+    const unselectedClass = redSwatch.className;
+    const selectedClass = coralSwatch.className;
+
+    await act(async () => red.click());
+
+    expect(coral.getAttribute('aria-pressed')).toBe('false');
+    expect(red.getAttribute('aria-pressed')).toBe('true');
+    expect(coralSwatch.className).toBe(unselectedClass);
+    expect(redSwatch.className).toBe(selectedClass);
+  });
+
+  it('surfaces submission errors in markup mode even when no canvas image is present and allows retry', async () => {
+    let accepted = false;
+    const received: DocumentSelection[] = [];
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <DocumentSelectionEditor
+            allowMarkup
+            selection={{ path: 'folder/', location: 'Image' }}
+            onCancel={() => {}}
+            onAdd={(selection) => {
+              if (!accepted) return false;
+              received.push(selection);
+              return true;
+            }}
+          />,
+          testI18n
+        )
+      )
+    );
+
+    expect(container.textContent).toContain('folder/');
+    await act(async () => button('Done')!.click());
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+
+    accepted = true;
+    await act(async () => button('Done')!.click());
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(received).toEqual([{ path: 'folder/', location: 'Image', comment: '' }]);
   });
 });

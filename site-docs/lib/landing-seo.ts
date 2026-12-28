@@ -38,7 +38,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
   en: {
     primary: 'AI Coding Agents',
     secondary: [
-      'Team Workspace',
+      'Multi-Device Workspace',
       'Parallel AI Coding Agents',
       'Git Worktrees',
       ...AGENT_KEYWORDS,
@@ -53,7 +53,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
       ...AGENT_KEYWORDS,
       'Git Worktree 隔离',
       '实时 Diff 审查',
-      '团队会话交接',
+      '会话交接',
       '手机远程控制',
     ],
   },
@@ -64,7 +64,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
       ...AGENT_KEYWORDS,
       'Git Worktree 隔離',
       '即時 Diff 審查',
-      '團隊工作階段交接',
+      '工作階段交接',
       '手機遠端操作',
     ],
   },
@@ -72,7 +72,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     primary: 'AI コーディングエージェント',
     secondary: [
       '並列実行',
-      'チームワークスペース',
+      'マルチデバイス対応',
       ...AGENT_KEYWORDS,
       'Git worktree',
       'リアルタイム差分レビュー',
@@ -83,7 +83,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     primary: 'AI 코딩 에이전트',
     secondary: [
       '병렬 실행',
-      '팀 워크스페이스',
+      '멀티 디바이스 워크스페이스',
       ...AGENT_KEYWORDS,
       'Git 워크트리',
       '실시간 Diff 리뷰',
@@ -93,7 +93,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
   es: {
     primary: 'Agentes de código con IA',
     secondary: [
-      'Espacio de trabajo en equipo',
+      'Espacio multidispositivo',
       'En paralelo',
       ...AGENT_KEYWORDS,
       'Git worktrees aislados',
@@ -104,7 +104,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
   fr: {
     primary: 'Agents de code IA',
     secondary: [
-      'Espace d’équipe',
+      'Espace multi-appareils',
       'En parallèle',
       ...AGENT_KEYWORDS,
       'Worktrees Git isolés',
@@ -115,7 +115,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
   ru: {
     primary: 'ИИ-агенты для разработки',
     secondary: [
-      'Командное пространство',
+      'Мультиустройство',
       'Параллельный запуск',
       ...AGENT_KEYWORDS,
       'Изолированные Git worktree',
@@ -155,7 +155,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: 'Team shared sessions and handoff',
-      description: 'Hand off and continue live agent sessions in a shared team workspace.',
+      description: 'Hand off and continue live agent sessions across your devices.',
     },
     {
       name: 'PR, CI, and merge',
@@ -206,7 +206,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: '团队共享会话与无缝交接',
-      description: '把同事直接拉进正在运行的会话上下文中接力协作，而非发截图或静态链接。',
+      description: '需要时把人拉进正在运行的会话上下文中接力协作，而非发截图或静态链接。',
     },
     {
       name: 'PR、CI 与合入管理',
@@ -257,7 +257,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: '團隊共享工作階段與交接',
-      description: '在共享團隊工作區中直接交接即時工作階段，接續同一脈絡開發。',
+      description: '需要時直接交接進行中的工作階段，接續同一脈絡開發。',
     },
     {
       name: 'PR、CI 與合併管理',
@@ -308,7 +308,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: 'チーム共有セッション・引き継ぎ',
-      description: '共有チームワークスペースで会話・差分ごと作業を引き継ぎ、そのまま継続。',
+      description: '必要に応じてセッションを共有し、会話・差分ごと作業を引き継いで継続。',
     },
     {
       name: 'PR・CI・マージ管理',
@@ -361,7 +361,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: '팀 공유 세션 및 인수인계',
-      description: '공유 팀 워크스페이스에서 대화와 diff 맥락 그대로 작업을 인계하고 이어갑니다.',
+      description: '필요할 때 대화와 diff 맥락 그대로 작업을 인계하고 이어갈 수 있습니다.',
     },
     {
       name: 'PR, CI 및 병합',
@@ -416,7 +416,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: 'Sesiones compartidas y traspaso en equipo',
-      description: 'Transfiere y continúa sesiones en vivo en un espacio de trabajo compartido.',
+      description: 'Transfiere y continúa sesiones en vivo en cualquier dispositivo.',
     },
     {
       name: 'PR, CI y fusión',
@@ -475,7 +475,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: 'Sessions partagées et passage de relais',
-      description: 'Passez le relais et poursuivez une session en direct dans un espace d’équipe.',
+      description: 'Passez le relais et poursuivez une session en direct sur n’importe quel appareil.',
     },
     {
       name: 'PR, CI et fusion',
@@ -533,7 +533,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: 'Общие сессии команды и передача контекста',
-      description: 'Передавайте живую сессию коллеге и продолжайте работу в общем пространстве.',
+      description: 'Передавайте живую сессию и продолжайте работу на любом устройстве.',
     },
     {
       name: 'PR, CI и слияние',
@@ -561,15 +561,15 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
 };
 
 const META_DESCRIPTION_BY_LOCALE: Record<LandingSeoLocale, string> = {
-  en: 'Run Codex, Claude Code, or Antigravity on your own machines with your existing subscriptions. Share live sessions and hand off work to your team.',
-  zh: '用已有的订阅，在自己的机器上运行 Codex、Claude Code 或 Antigravity。与队友共享会话，换台设备也能接着开发。',
+  en: 'Run Codex, Claude Code, or Antigravity on your own machines with your existing subscriptions. Share sessions or hand off work when you need to.',
+  zh: '用已有的订阅，在自己的机器上运行 Codex、Claude Code 或 Antigravity。换台设备也能接着开发，需要时随时共享会话。',
   'zh-hant':
-    '沿用現有訂閱，在自己的電腦或伺服器上執行 Codex、Claude Code 或 Antigravity。與團隊分享進行中的工作階段，換台裝置也能接手開發。',
-  ja: '今の契約のまま、自分のマシンで Codex、Claude Code、Antigravity を実行。進行中のセッションをチームで共有し、別の端末からでも作業を引き継げます。',
-  ko: '기존 구독으로 내 컴퓨터에서 Codex, Claude Code, Antigravity를 실행하세요. 진행 중인 세션을 공유하면 팀원이 다른 기기에서도 작업을 이어갈 수 있습니다.',
-  es: 'Usa Codex, Claude Code o Antigravity en tus equipos con tus suscripciones actuales. Comparte la sesión para que tu equipo continúe donde lo dejaste.',
-  fr: 'Utilisez Codex, Claude Code ou Antigravity sur vos machines avec vos abonnements actuels. Partagez la session pour que votre équipe prenne le relais.',
-  ru: 'Запускайте Codex, Claude Code или Antigravity на своих компьютерах с текущими подписками. Делитесь активной сессией и передавайте работу коллегам.',
+    '沿用現有訂閱，在自己的電腦或伺服器上執行 Codex、Claude Code 或 Antigravity。換台裝置也能接手開發，需要時隨時共享工作階段。',
+  ja: '今の契約のまま、自分のマシンで Codex、Claude Code、Antigravity を実行。別の端末でも作業を引き継げて、必要に応じてセッションを共有できます。',
+  ko: '기존 구독으로 내 컴퓨터에서 Codex, Claude Code, Antigravity를 실행하세요. 다른 기기에서도 작업을 이어갈 수 있고, 필요할 때 세션을 공유할 수 있습니다.',
+  es: 'Usa Codex, Claude Code o Antigravity en tus equipos con tus suscripciones actuales. Comparte sesiones cuando lo necesites.',
+  fr: 'Utilisez Codex, Claude Code ou Antigravity sur vos machines avec vos abonnements actuels. Partagez vos sessions quand vous le souhaitez.',
+  ru: 'Запускайте Codex, Claude Code или Antigravity на своих компьютерах с текущими подписками. Делитесь сеансами, когда это нужно.',
 };
 
 const PAGE_TITLE_BY_LOCALE: Record<LandingSeoLocale, string> = {

@@ -25,10 +25,20 @@ const canMove = supportsStatePreservingMove;
 
 export function parseExteriorObjectUrl(geom: unknown, png: unknown): DevicePreviewExterior | null {
   const p = shared.IosSimulatorExteriorSchema.safeParse(geom);
-  const b = png instanceof Uint8Array ? png : png instanceof ArrayBuffer ? new Uint8Array(png) : null;
-  if (!p.success || !b || b.byteLength < 8 || b.byteLength > shared.IOS_SIMULATOR_BEZEL_MAX_BYTES || !shared.isIosSimulatorBezelPng(b, p.data))
+  const b =
+    png instanceof Uint8Array ? png : png instanceof ArrayBuffer ? new Uint8Array(png) : null;
+  if (
+    !p.success ||
+    !b ||
+    b.byteLength < 8 ||
+    b.byteLength > shared.IOS_SIMULATOR_BEZEL_MAX_BYTES ||
+    !shared.isIosSimulatorBezelPng(b, p.data)
+  )
     return null;
-  return { geometry: p.data, imageUrl: URL.createObjectURL(new Blob([b as Uint8Array<ArrayBuffer>], { type: 'image/png' })) };
+  return {
+    geometry: p.data,
+    imageUrl: URL.createObjectURL(new Blob([b as Uint8Array<ArrayBuffer>], { type: 'image/png' })),
+  };
 }
 
 export type DevicePreviewCacheScope = {
@@ -217,7 +227,7 @@ export function acquireDevicePreviewFrame(o: {
 }
 
 export function releaseDevicePreviewFrame(key: string | undefined, entry: DevicePreviewFrameEntry) {
-  if (!key || !canMove() || frames.get(key)?.value !== entry) return destroy(entry), false;
+  if (!key || !canMove() || frames.get(key)?.value !== entry) return (destroy(entry), false);
   if (entry.parentPort) entry.parentPort.onmessage = null;
   if (!parking?.isConnected) {
     parking = Object.assign(document.createElement('div'), { inert: true });

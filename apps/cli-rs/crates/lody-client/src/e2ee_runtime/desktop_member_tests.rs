@@ -12,6 +12,7 @@ pub(super) struct MemberRelay {
     /// token -> (workspace, offer, revoked)
     invitations: BTreeMap<String, (String, Value, bool)>,
     requests: Vec<Value>,
+    after_submit: Option<Box<dyn FnOnce() + Send>>,
     failing_mailbox_puts: u32,
     cancel_pending_retires: u32,
     /// Holds the next admission append until released: `(entered, release)`.
@@ -115,6 +116,9 @@ impl MemberRelay {
                     request["requestMac"] = json!(mac);
                 }
                 self.requests.push(request.clone());
+                if let Some(after_submit) = self.after_submit.take() {
+                    after_submit();
+                }
                 Ok(request)
             }
             E2eeConvexEndpoint::E2eeMembersRetire {
@@ -389,6 +393,10 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
         )
         .await;
     let id = request["requestId"].as_str().unwrap().to_string();
+    assert_eq!(request["accountId"], BOB);
+    assert_eq!(request["workspaceId"], team.ws.0);
+    assert_eq!(request["state"], "pending");
+    assert_eq!(request.as_object().unwrap().len(), 4);
     let pending = team
         .ok(&bob, "desktop_pending_member_join", json!({}))
         .await;
@@ -398,6 +406,7 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
         .ok(&team.owner, "desktop_member_join_requests", json!({}))
         .await;
     assert_eq!(listed["items"][0]["requestId"], id.as_str());
+    assert_eq!(listed["items"][0]["accountId"], BOB);
     assert_eq!(listed["items"][0]["requestMac"].as_str().unwrap().len(), 64);
 
     let waiting = team
@@ -434,6 +443,70 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
     );
     let reply = team.seal(&bob, "reply").await;
     assert_eq!(team.read(&team.owner, &reply).await.unwrap(), "reply");
+}
+
+#[tokio::test]
+async fn desktop_member_prepare_keeps_the_signing_account_across_submit_and_retry() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let payload = json!({ "offer": team.invite().await, "accountId": CAROL });
+    let backend = Arc::clone(&bob.backend);
+    team.cloud.members.lock().after_submit = Some(Box::new(move || {
+        *backend.account_id.lock() = Some(CAROL.to_string());
+    }));
+    let prepare = || team.run(&bob, "desktop_prepare_member_join", payload.clone());
+    let Err(error) = prepare().await else {
+        panic!("a switch during submission must refuse the receipt");
+    };
+    assert_eq!(error.message, "e2ee_account_mismatch");
+    assert!(
+        team.ok(&bob, "desktop_pending_member_join", json!({}))
+            .await
+            .is_null()
+    );
+
+    *bob.backend.account_id.lock() = Some(BOB.to_string());
+    let original = team.cloud.members.lock().requests[0]["requestId"].clone();
+    team.cloud.members.lock().requests[0]["accountId"] = json!(CAROL);
+    assert!(prepare().await.is_err());
+    team.cloud.members.lock().requests[0]["accountId"] = json!(BOB);
+    let retry = prepare().await.unwrap();
+    assert_eq!(retry["accountId"], BOB);
+    assert_eq!(retry["requestId"], original);
+    assert_eq!(retry["state"], "pending");
+    team.approve(original.as_str().unwrap()).await;
+    let committed = prepare().await.unwrap();
+    assert_eq!(committed["accountId"], BOB);
+    assert_eq!(committed["requestId"], original);
+    assert_eq!(committed["state"], "committed");
+}
+
+#[tokio::test]
+async fn desktop_member_prepare_refuses_another_applicants_email_receipt() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let carol = team.person(CAROL);
+    let offer = team
+        .ok(
+            &team.owner,
+            "desktop_create_member_invitation",
+            json!({ "mode": "email", "email": "bob@example.test" }),
+        )
+        .await;
+    let prepare = "desktop_prepare_member_join";
+    let payload = json!({ "offer": offer });
+    let receipt = team.ok(&bob, prepare, payload.clone()).await;
+    assert_eq!(receipt["accountId"], BOB);
+    // The relay replays Bob's request for this email token, even to a different device.
+    let Err(error) = team.run(&carol, prepare, payload).await else {
+        panic!("the same request id cannot bind a different applicant");
+    };
+    assert_eq!(error.message, "e2ee_conflict");
+    let pending = team
+        .ok(&carol, "desktop_pending_member_join", json!({}))
+        .await;
+    assert_eq!(pending["requestId"], receipt["requestId"]);
+    assert_eq!(pending["submitted"], false);
 }
 
 #[tokio::test]
@@ -545,6 +618,183 @@ async fn desktop_member_removal_rotates_keys_for_the_remaining_members() {
     // A later invitation lets the same person back in on the same desktop.
     team.join(&bob).await;
     assert_eq!(team.read(&bob, &sealed).await.unwrap(), "after removal");
+}
+
+#[tokio::test]
+async fn mobile_owner_recovers_committed_epochs_without_mailbox_across_restarts() {
+    let team = Team::new().await;
+    let publisher = team.person(OWNER);
+    let gid = team.cloud.gid_for(&team.ws.0).unwrap();
+    let hints =
+        json!([{"workspaceId": team.ws.0, "name": "Vault", "genesisHash": hex::encode(gid)}]);
+    let account = WorkspaceId("__account__".into());
+    let request = exec_json(
+        &publisher.engine,
+        &account,
+        "desktop_request_account_pairing",
+        json!({"hints": hints}),
+    )
+    .await
+    .unwrap();
+    let code = &request["pairingString"];
+    let preview = exec_json(
+        &team.owner.engine,
+        &account,
+        "desktop_inspect_account_pairing",
+        json!({"pairingString": code, "hints": hints}),
+    )
+    .await
+    .unwrap();
+    exec_json(&team.owner.engine, &account, "desktop_approve_account_pairing", json!({
+        "pairingString": code, "requestId": preview["requestId"], "workspaceIds": [team.ws.0], "hints": hints,
+    })).await.unwrap();
+    let joined = exec_json(
+        &publisher.engine,
+        &account,
+        "desktop_account_pairing_request",
+        json!({"hints": hints}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(joined["status"], "joined");
+    team.open(&publisher).await;
+
+    let bob = team.person(BOB);
+    let carol = team.person(CAROL);
+    let first = team.join(&bob).await;
+    let second = team.join(&carol).await;
+    team.ok(&publisher, "desktop_refresh", json!({})).await;
+    let old = team.seal(&publisher, "original").await;
+    let device = team
+        .owner
+        .engine
+        .resolve_runtime_for_command(&team.ws, None)
+        .await
+        .unwrap()
+        .device_id()
+        .await
+        .unwrap();
+    let restart = || {
+        build_device_engine_at(
+            &team.owner.dir,
+            Arc::clone(&team.owner.kek),
+            OWNER,
+            Arc::clone(&team.cloud),
+            Arc::clone(&team.clock),
+        )
+    };
+    team.ok(&team.owner, "lock", json!({})).await;
+    for (epoch, member) in [(1, first), (2, second)] {
+        team.ok(
+            &publisher,
+            "desktop_remove_member",
+            json!({"membershipId":member}),
+        )
+        .await;
+        team.cloud
+            .sim
+            .drop_envelopes_for_epoch(&gid, &device, epoch);
+        let tip = team.cloud.sim.ledger_len(&gid);
+        let (phone, _, task) = restart();
+        exec_json(&phone, &team.ws, "unlock", json!({}))
+            .await
+            .unwrap();
+        if epoch == 1 {
+            let reply = exec_json(&phone, &team.ws, "sync_ledger", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(reply["state"]["phase"], "unlocked");
+        } else {
+            let group = team.cloud.staged.lock().take().unwrap();
+            let waiting = exec_json(&phone, &team.ws, "sync_ledger", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(waiting["state"]["phase"], "awaiting_keys");
+            let params = json!({"workspaceId":team.ws.0});
+            let mut others_only = group.clone();
+            others_only
+                .envelopes
+                .retain(|row| row.recipient != hex::encode(device));
+            *team.cloud.staged.lock() = Some(others_only);
+            let no_delivery = exec_json(&phone, &team.ws, "sync_envelopes", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(no_delivery["state"]["phase"], "awaiting_keys");
+            assert_eq!(no_delivery["failedIds"], json!([]));
+
+            // Even damage to a sibling's signature invalidates this whole staged group.
+            let mut damaged = group.clone();
+            let other = damaged
+                .envelopes
+                .iter_mut()
+                .find(|row| row.recipient != hex::encode(device))
+                .unwrap();
+            let mut frame = hex::decode(&other.frame_hex).unwrap();
+            *frame.last_mut().unwrap() ^= 1;
+            other.frame_hex = hex::encode(frame);
+            *team.cloud.staged.lock() = Some(damaged);
+            let still_waiting = phone
+                .execute_s5_rpc("e2eeRefresh", params.clone())
+                .await
+                .unwrap();
+            assert_eq!(still_waiting["state"], "awaiting_keys");
+            *team.cloud.staged.lock() = Some(group);
+            let refreshed = phone.execute_s5_rpc("e2eeRefresh", params).await.unwrap();
+            assert_eq!(refreshed["state"], "unlocked");
+            assert_eq!(refreshed["epoch"], 2);
+        }
+        assert_eq!(team.cloud.sim.ledger_len(&gid), tip);
+        exec_json(&phone, &team.ws, "lock", json!({}))
+            .await
+            .unwrap();
+        task.abort();
+    }
+    let latest = team.seal(&publisher, "after two removals").await;
+    let reopened = team.ok(&team.owner, "unlock", json!({})).await;
+    assert_eq!(reopened["state"]["installedEpochs"], json!([0, 1, 2]));
+    assert_eq!(reopened["state"]["deviceId"], hex::encode(device));
+    assert_eq!(team.read(&team.owner, &old).await.unwrap(), "original");
+    assert_eq!(
+        team.read(&team.owner, &latest).await.unwrap(),
+        "after two removals"
+    );
+}
+
+#[tokio::test]
+async fn mobile_activation_and_refresh_use_mailbox_when_staging_is_unsupported() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let phone = team.person(CAROL);
+    let returning = team.person("3123456789abcdefghjkmnpqrstvwxyz");
+    let removed = team.join(&bob).await;
+    team.join(&phone).await;
+    team.join(&returning).await;
+    team.ok(&returning, "lock", json!({})).await;
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({"membershipId": removed}),
+    )
+    .await;
+    let latest = team.seal(&team.owner, "mailbox only").await;
+    *team.cloud.staged.lock() = None;
+    let refreshed = phone
+        .engine
+        .execute_s5_rpc("e2eeRefresh", json!({"workspaceId": team.ws.0}))
+        .await
+        .unwrap();
+    assert_eq!(refreshed["state"], "unlocked");
+    assert_eq!(refreshed["epoch"], 1);
+    assert_eq!(team.read(&phone, &latest).await.unwrap(), "mailbox only");
+
+    // iOS activates with unlock + syncLedger, without an explicit refresh.
+    team.ok(&returning, "unlock", json!({})).await;
+    let ready = team.ok(&returning, "sync_ledger", json!({})).await;
+    assert_eq!(ready["state"]["phase"], "unlocked");
+    assert_eq!(
+        team.read(&returning, &latest).await.unwrap(),
+        "mailbox only"
+    );
 }
 
 #[tokio::test]
@@ -1045,6 +1295,26 @@ async fn pair_mobile_and_assert_unlocked(
         let ps = st["pairingCode"].as_str().unwrap().to_string();
         (st, ps)
     };
+    if previous_device_id.is_some() {
+        // A fresh membership allows requesting a replacement. The old device
+        // must stay revoked until the replacement has been approved.
+        let pending = bob_mobile
+            .engine
+            .handle_s5_rpc(
+                "e2eePairPoll",
+                json!({"workspaceId": team.ws.0, "pairingSessionId": start["pairingSessionId"]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending["status"], "pending");
+        assert!(team.run(bob_mobile, "unlock", json!({})).await.is_err());
+        let row = bob_mobile.engine.store.load(scope).await.unwrap().unwrap();
+        assert_eq!(
+            row.safety_flags.wiped_reason,
+            Some(WipeReason::MemberRemoved)
+        );
+        assert!(row.custody_blob.is_empty());
+    }
     let preview = team
         .ok(
             bob_desktop,
@@ -1488,3 +1758,251 @@ async fn desktop_account_pairing_rejects_membership_mismatch_and_tampered_eviden
 #[cfg(test)]
 #[path = "desktop_machine_tests.rs"]
 mod machine_tests;
+
+#[tokio::test]
+async fn mobile_revoked_reset_requires_new_membership_and_approved_device_across_restarts() {
+    let team = Team::new().await;
+    let mut phone = team.person(BOB);
+    let old_member = team.join(&phone).await;
+    let other = WorkspaceId("unaffected".into());
+    let other_genesis = create_encrypted_workspace_on_device(
+        &phone.engine,
+        &team.cloud,
+        BOB,
+        &other,
+        "req_mobile_other_000001",
+    )
+    .await;
+    let plain = WorkspaceId("plain".into());
+    phone
+        .engine
+        .verify_and_pin_mode(&plain, &WorkspaceSecurityMode::Plaintext)
+        .unwrap();
+    let original = team.ok(&phone, "get_state", json!({})).await;
+    let genesis = &original["genesisHash"];
+    let confirm = |state: &Value| {
+        json!({
+            "confirm": true, "genesisHash": genesis, "expectedRevision": state["persistedRevision"]
+        })
+    };
+    assert!(
+        team.run(&phone, "reset_revoked_identity", confirm(&original))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        team.ok(&phone, "get_state", json!({})).await["phase"],
+        "unlocked"
+    );
+
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({"membershipId":old_member}),
+    )
+    .await;
+    let removed = team
+        .run(&phone, "desktop_refresh", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(removed.message, "e2ee_member_removed");
+    let revoked = team.ok(&phone, "lock", json!({})).await["state"].clone();
+    assert_eq!(revoked["wipeReason"], "member_removed");
+    let start = json!({"workspaceId": team.ws.0, "mode":"requester","deviceLabel":"Android"});
+    let refused = phone
+        .engine
+        .s5_e2ee_pair_start(start.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, PortErrorKind::InvalidInput);
+    assert_eq!(
+        team.ok(&phone, "get_state", json!({})).await["wipeReason"],
+        "member_removed"
+    );
+    let browser = team.person(BOB);
+    let new_member = team.join(&browser).await;
+    assert_ne!(new_member, old_member);
+    assert!(
+        team.run(&phone, "reset_revoked_identity", json!({}))
+            .await
+            .is_err()
+    );
+    assert!(
+        team.run(&phone, "reset_revoked_identity", confirm(&original))
+            .await
+            .is_err()
+    );
+    let result = team
+        .ok(&phone, "reset_revoked_identity", confirm(&revoked))
+        .await;
+    assert_eq!(result["state"]["phase"], "locked");
+    assert_eq!(result["state"]["genesisHash"], *genesis);
+    assert!(result["state"]["deviceId"].is_null());
+    assert!(result["state"]["memberId"].is_null());
+    assert!(!phone.engine.is_workspace_unlocked(&team.ws));
+    let immediate = phone
+        .engine
+        .s5_e2ee_pair_start(start.clone())
+        .await
+        .unwrap();
+    assert_eq!(immediate["status"], "pending");
+    assert!(phone.engine.is_workspace_unlocked(&other));
+    let restart = |phone: &mut Person| {
+        phone.task.abort();
+        (phone.engine, phone.backend, phone.task) = build_device_engine_at(
+            &phone.dir,
+            Arc::clone(&phone.kek),
+            BOB,
+            Arc::clone(&team.cloud),
+            Arc::clone(&team.clock),
+        );
+    };
+    restart(&mut phone);
+    assert_eq!(
+        team.ok(&phone, "get_state", json!({})).await["phase"],
+        "locked"
+    );
+    assert!(team.run(&phone, "unlock", json!({})).await.is_err());
+    team.cloud
+        .fail_history
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        phone
+            .engine
+            .s5_e2ee_pair_start(start.clone())
+            .await
+            .is_err()
+    );
+    team.cloud
+        .fail_history
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let request = phone.engine.s5_e2ee_pair_start(start).await.unwrap();
+    assert_eq!(request["status"], "pending");
+    assert_ne!(request["pairingCode"], immediate["pairingCode"]);
+    let poll = json!({"workspaceId": team.ws.0,"pairingSessionId": request["pairingSessionId"]});
+    assert_eq!(
+        phone.engine.s5_e2ee_pair_poll(poll.clone()).await.unwrap()["status"],
+        "pending"
+    );
+    assert!(team.run(&phone, "unlock", json!({})).await.is_err());
+    let hints = json!([{"workspaceId":team.ws.0,"name":"Team","genesisHash":genesis}]);
+    let account = WorkspaceId("__account__".into());
+    let preview = exec_json(
+        &browser.engine,
+        &account,
+        "desktop_inspect_account_pairing",
+        json!({"pairingString": request["pairingCode"],"hints":hints}),
+    )
+    .await
+    .unwrap();
+    let approved = exec_json(
+        &browser.engine,
+        &account,
+        "desktop_approve_account_pairing",
+        json!({"pairingString": request["pairingCode"], "requestId":preview["requestId"],
+        "workspaceIds":[team.ws.0],"hints":hints}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved["workspaces"][0]["outcome"], "admitted");
+    assert_eq!(
+        phone.engine.s5_e2ee_pair_poll(poll).await.unwrap()["status"],
+        "completed"
+    );
+    restart(&mut phone);
+    let opened = team.ok(&phone, "unlock", json!({})).await["state"].clone();
+    assert_eq!(opened["memberId"], new_member);
+    team.open(&phone).await;
+    let received = team.seal(&team.owner, "after reset").await;
+    assert_eq!(team.read(&phone, &received).await.unwrap(), "after reset");
+    let sent = team.seal(&phone, "after restart").await;
+    team.ok(&team.owner, "desktop_refresh", json!({})).await;
+    assert_eq!(
+        team.read(&team.owner, &sent).await.unwrap(),
+        "after restart"
+    );
+    assert_ne!(opened["deviceId"], original["deviceId"]);
+    assert_eq!(opened["canSealWrites"], true);
+    assert!(
+        team.run(&phone, "reset_revoked_identity", confirm(&revoked))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        phone.engine.pinned_mode(&plain),
+        Some(WorkspaceSecurityMode::Plaintext)
+    );
+    let sibling = exec_json(&phone.engine, &other, "unlock", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(sibling["state"]["genesisHash"], other_genesis);
+    assert_eq!(sibling["state"]["canSealWrites"], true);
+}
+
+#[tokio::test]
+async fn mobile_revoked_reset_preserves_pending_wipe_and_propagates_keyring_failure() {
+    let team = Team::new().await;
+    let mut phone = team.person(BOB);
+    let (repo, task) = crate::e2ee_runtime::tests::spawn_test_repo_client(Some(team.ws.0.clone()));
+    Arc::get_mut(&mut phone.engine).unwrap().keyring_sync =
+        Arc::new(loro_e2ee::RepoClientKeyringSync::new(repo));
+    let gid = team.cloud.gid_for(&team.ws.0).unwrap();
+    let scope = phone.engine.custody_scope(gid);
+    let genesis = hex::encode(gid);
+    phone
+        .engine
+        .verify_and_pin_mode(
+            &team.ws,
+            &WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis.clone(),
+            },
+        )
+        .unwrap();
+    let mut row = GroupLocalState::default();
+    row.safety_flags.pending_wipe = Some(loro_e2ee::PendingWipe {
+        reason: WipeReason::DeviceRevoked,
+        detected_at_ms: 1,
+        ledger_position: 1,
+        ledger_head: gid,
+    });
+    let rev = phone
+        .engine
+        .store
+        .save_atomic(&scope, None, &row)
+        .await
+        .unwrap();
+    let payload =
+        |expected| json!({"confirm":true, "expectedRevision":expected, "genesisHash":genesis});
+    let pending = team
+        .run(&phone, "reset_revoked_identity", payload(rev))
+        .await
+        .unwrap_err();
+    assert_eq!(pending.kind, PortErrorKind::Conflict);
+    assert_eq!(
+        team.ok(&phone, "get_state", json!({})).await["phase"],
+        "pending_wipe"
+    );
+
+    row.scrub_for_wipe(WipeReason::DeviceRevoked);
+    let next = phone
+        .engine
+        .store
+        .save_atomic(&scope, Some(rev), &row)
+        .await
+        .unwrap();
+    let err = team
+        .run(&phone, "reset_revoked_identity", payload(next))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("injected keyring clear failure"),
+        "{err}"
+    );
+    let after = phone.engine.store.load(&scope).await.unwrap().unwrap();
+    assert_eq!(after.rev, next);
+    assert_eq!(
+        after.safety_flags.wiped_reason,
+        Some(WipeReason::DeviceRevoked)
+    );
+    task.abort();
+}

@@ -135,6 +135,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   const platform = Object.freeze({
     ...sourcePlatform,
     scope: Object.freeze({ ...sourcePlatform.scope }),
+    confirmsMemberRemoval: sourcePlatform.confirmsMemberRemoval?.bind(sourcePlatform),
     custody: sourcePlatform.custody.bind(sourcePlatform),
     control: sourcePlatform.control.bind(sourcePlatform),
     keys: sourcePlatform.keys.bind(sourcePlatform),
@@ -1268,11 +1269,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   /** Earlier member joins of this identity that the relay confirms ended (rejected,
    * cancelled, expired or revoked) get the exact terminal receipt the installation
    * accepts as settled, so the never-admitted device can request another membership.
-   * An admitted join or a still-live request keeps refusing the new invitation. */
-  const settleOtherMembers = (keep: string) =>
+   * An approved join is immutable. Only confirmed member removal permits a new
+   * installation, whose own admission must be verified before activation. */
+  const settleOtherMembers = (next: PersonalPairingOffer) =>
     Effect.gen(function* () {
       const current = yield* installations.read();
-      if (!current) return undefined;
+      if (!current) return false;
+      let replace = false;
       let cursor: string | null = null;
       while (true) {
         const listed: Effect.Success<ReturnType<ClientPairingOriginalStore['Service']['list']>> =
@@ -1280,7 +1283,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         for (const entry of listed.entries) {
           if (
             entry.key.purpose !== 'claim' ||
-            entry.key.pairingSessionId === keep ||
+            entry.key.pairingSessionId === next.pairingSessionId ||
             (entry.value.receipt && !(yield* isLegacyUpgradeReceipt(entry.value)))
           )
             continue;
@@ -1288,8 +1291,15 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             entry.value.original
           );
           if (saved.kind !== 'member') continue;
-          if (yield* pairings.load({ ...entry.key, purpose: 'approval' }))
-            return yield* fail('conflict');
+          if (yield* pairings.load({ ...entry.key, purpose: 'approval' })) {
+            if (
+              !platform.confirmsMemberRemoval ||
+              !(yield* platform.confirmsMemberRemoval(current.binding, next))
+            )
+              return yield* fail('conflict');
+            replace = true;
+            continue;
+          }
           const request = yield* pairings.load({ ...entry.key, purpose: 'request' });
           if (!request) return yield* fail('corrupt');
           const { requestHex } = yield* parse<{ requestHex: string }>(request.original);
@@ -1323,7 +1333,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         if (listed.next === cursor) return yield* fail('corrupt');
         cursor = listed.next;
       }
-      return undefined;
+      return replace;
     });
   const relay = () => {
     const port = platform.members;
@@ -1352,14 +1362,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             try: () => memberPairingOffer(platform.scope.accountId, offer),
             catch: (cause) => fail('invalid-input', cause),
           });
-          yield* settleOtherMembers(pairingOffer.pairingSessionId);
-          const { prepared: p, opened } = yield* preparePersonalIdentityWithOpened(
-            pairingOffer
-          ).pipe(
-            Effect.provide(base),
+          const replace = yield* settleOtherMembers(pairingOffer);
+          const { prepared: p, opened } = yield* prepareScoped(pairingOffer, replace).pipe(
             Effect.catchIf(
-              (error) => (error as { code?: string }).code === 'conflict',
-              () => preparePersonalIdentityWithOpened(pairingOffer, true).pipe(Effect.provide(base))
+              (error) => !replace && (error as { code?: string }).code === 'conflict',
+              () => prepareScoped(pairingOffer, true)
             )
           );
           let saved = yield* memberOriginal(p);
@@ -1461,7 +1468,20 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
    * the retained invitation qualifies, so a personal pairing identity never reads as one. */
   const retainedMember = (pairingOffer: PersonalPairingOffer) =>
     Effect.gen(function* () {
-      if (!(yield* installations.read())) return null;
+      const current = yield* installations.read();
+      if (!current) return null;
+      // Older clients pinned the new invitation before conflicting on the old approval.
+      // Only a missing request index is an orphan. Never discard a failed reopen.
+      if (
+        platform.confirmsMemberRemoval &&
+        !(yield* pairings.load({
+          ...current.binding,
+          pairingSessionId: pairingOffer.pairingSessionId,
+          purpose: 'request',
+        })) &&
+        (yield* platform.confirmsMemberRemoval(current.binding, pairingOffer))
+      )
+        return null;
       const p = yield* prepareRetained(pairingOffer);
       const saved = yield* memberOriginal(p);
       if (!saved) return null;

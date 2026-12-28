@@ -21,7 +21,6 @@ import {
   loadWorkspaceDataSetting,
   preloadSettingsPanel,
 } from './settings-code';
-import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import {
   lazy,
   Suspense,
@@ -30,6 +29,7 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type CSSProperties,
@@ -37,7 +37,7 @@ import {
 import { ChevronRight, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -90,9 +90,8 @@ import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import { useResolvedTheme } from '@/theme-provider';
 import { settingsFlat } from './material.stylex';
-import { SettingsPaneHeaderProvider } from './settings-page-header';
+import { settingsBreadcrumbStyles, SettingsPaneHeaderProvider } from './settings-page-header';
 import { settingsSurface as surface } from './surface';
-import { settingsType as type } from './type.stylex';
 
 /**
  * The overlay's own size. The dialog panel sets its width, padding and gap
@@ -127,38 +126,6 @@ const styles = stylex.create({
     clipPath: 'inset(50%)',
     whiteSpace: 'nowrap',
     borderWidth: 0,
-  },
-  breadcrumbRow: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: space[1.5],
-    minWidth: 0,
-    maxWidth: '100%',
-  },
-  breadcrumbParent: {
-    margin: 0,
-    padding: 0,
-    borderWidth: 0,
-    backgroundColor: 'transparent',
-    fontFamily: 'inherit',
-    color: {
-      default: colors.secondaryLabel,
-      ':hover': colors.label,
-    },
-    cursor: 'pointer',
-    flexShrink: 0,
-  },
-  breadcrumbSep: {
-    flexShrink: 0,
-    width: '15px',
-    height: '15px',
-    color: colors.tertiaryLabel,
-  },
-  breadcrumbCurrent: {
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
   },
   body: {
     display: 'flex',
@@ -196,7 +163,7 @@ const styles = stylex.create({
     paddingBottom: space[1],
     fontSize: uiText.footnoteSize,
     fontWeight: 400,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     color: colors.tertiaryLabel,
   },
   navGroupRows: { display: 'flex', flexDirection: 'column', gap: '2px' },
@@ -225,9 +192,8 @@ const styles = stylex.create({
     flexGrow: 1,
     minHeight: 0,
     minWidth: 0,
-    paddingTop: '20px',
   },
-  header: { flexShrink: 0 },
+  header: { flexShrink: 0, paddingBottom: space[2] },
   /** Page actions wrap below the title when the pane cannot fit both. */
   headerRow: {
     display: 'flex',
@@ -249,7 +215,7 @@ const styles = stylex.create({
   headerLead: {
     margin: 0,
     fontSize: uiText.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     ':empty': { display: 'none' },
   },
@@ -257,7 +223,6 @@ const styles = stylex.create({
    * The title sits in the same centred column as the page under it, at the
    * edge its section trays start from, at any pane width.
    */
-  headerFlush: { paddingBottom: 0 },
   headerColumn: {
     boxSizing: 'border-box',
     width: '100%',
@@ -270,9 +235,11 @@ const styles = stylex.create({
   /**
    * `padding-inline-end` keeps every right-pane control off the close button's
    * column (inset + button). It sits inside the scroll area so the scrollbar
-   * stays flush with the pane edge.
+   * stays flush with the pane edge, and `padding-top` scrolls out with the
+   * header instead of leaving a dead clipping band above scrolled content.
    */
   paneInset: {
+    paddingTop: '20px',
     paddingInlineStart: { default: space[6], [NARROW]: space[4] },
     paddingInlineEnd: '40px',
     paddingBottom: space[6],
@@ -363,13 +330,20 @@ function SettingsModalBody() {
     onItemFocus: handleNavigationItemFocus,
     scopeId: navigationScopeId,
   });
-  const usesInternalScrolling = resolvedActiveTab === 'projects';
   // Every page's actions and lead are drawn in this one header.
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null);
   const [leadSlot, setLeadSlot] = useState<HTMLElement | null>(null);
   const [pane, setPane] = useState<HTMLElement | null>(null);
   const [breadcrumbSlot, setBreadcrumbSlot] = useState<HTMLElement | null>(null);
   const [breadcrumbActive, setBreadcrumbActive] = useState(false);
+  const paneViewportRef = useRef<HTMLDivElement | null>(null);
+  // Reset pane scroll before paint when switching tabs or entering/leaving a
+  // sub-page so the scrollable header is never stranded above the viewport.
+  useLayoutEffect(() => {
+    if (paneViewportRef.current) {
+      paneViewportRef.current.scrollTop = 0;
+    }
+  }, [resolvedActiveTab, breadcrumbActive]);
   const activeTabLabel = t(activeTabConfig.labelKey);
   const headerSlots = useMemo(
     () => ({
@@ -442,49 +416,39 @@ function SettingsModalBody() {
                 )}
                 data-settings-surface=""
               >
-                <header {...stylex.props(styles.header, styles.paneInset, styles.headerFlush)}>
-                  <div {...stylex.props(styles.headerColumn)}>
-                    <div {...stylex.props(styles.headerRow)}>
-                      {/* The inner box keeps page-title sizing from competing with dialog styles. */}
-                      <Dialog.Title {...stylex.props(styles.headerTitle)}>
-                        <span
-                          ref={setBreadcrumbSlot}
-                          style={breadcrumbActive ? undefined : { display: 'none' }}
-                        />
-                        {!breadcrumbActive ? (
-                          <SettingsPaneTitle
-                            tab={activeTabConfig}
-                            tabs={visibleTabs}
-                            onSelect={selectTab}
-                          />
-                        ) : null}
-                      </Dialog.Title>
-                      <div ref={setActionsSlot} {...stylex.props(styles.headerActions)} />
-                    </div>
-                    <p ref={setLeadSlot} {...stylex.props(styles.headerLead)} />
-                  </div>
-                </header>
                 <SettingsPaneHeaderProvider value={headerSlots}>
                   <div {...stylex.props(styles.paneBody)}>
-                    {usesInternalScrolling ? (
-                      <div {...stylex.props(styles.fill, styles.paneInset)}>
-                        <div {...stylex.props(styles.fill, styles.paneColumn)}>
+                    <ScrollArea viewportRef={paneViewportRef} {...stylex.props(styles.fill)}>
+                      <div {...stylex.props(styles.paneInset)}>
+                        <div {...stylex.props(styles.paneColumn)}>
+                          <header {...stylex.props(styles.header)}>
+                            <div {...stylex.props(styles.headerColumn)}>
+                              <div {...stylex.props(styles.headerRow)}>
+                                {/* The inner box keeps page-title sizing from competing with dialog styles. */}
+                                <Dialog.Title {...stylex.props(styles.headerTitle)}>
+                                  <span
+                                    ref={setBreadcrumbSlot}
+                                    style={breadcrumbActive ? undefined : { display: 'none' }}
+                                  />
+                                  {!breadcrumbActive ? (
+                                    <SettingsPaneTitle
+                                      tab={activeTabConfig}
+                                      tabs={visibleTabs}
+                                      onSelect={selectTab}
+                                    />
+                                  ) : null}
+                                </Dialog.Title>
+                                <div ref={setActionsSlot} {...stylex.props(styles.headerActions)} />
+                              </div>
+                              <p ref={setLeadSlot} {...stylex.props(styles.headerLead)} />
+                            </div>
+                          </header>
                           <Suspense fallback={null}>
                             <SettingsTabContent tabId={resolvedActiveTab} />
                           </Suspense>
                         </div>
                       </div>
-                    ) : (
-                      <ScrollArea {...stylex.props(styles.fill)}>
-                        <div {...stylex.props(styles.paneInset)}>
-                          <div {...stylex.props(styles.paneColumn)}>
-                            <Suspense fallback={null}>
-                              <SettingsTabContent tabId={resolvedActiveTab} />
-                            </Suspense>
-                          </div>
-                        </div>
-                      </ScrollArea>
-                    )}
+                    </ScrollArea>
                   </div>
                 </SettingsPaneHeaderProvider>
               </div>
@@ -513,16 +477,18 @@ export function SettingsPaneTitle({
   const parent = tab.parent ? tabs.find((candidate) => candidate.id === tab.parent) : undefined;
   if (!parent) return <span {...stylex.props(surface.pageTitle)}>{t(tab.labelKey)}</span>;
   return (
-    <span {...stylex.props(styles.breadcrumbRow)}>
+    <span {...stylex.props(settingsBreadcrumbStyles.row)}>
       <button
         type="button"
         onClick={() => onSelect(parent.id)}
-        {...stylex.props(surface.pageTitle, styles.breadcrumbParent)}
+        {...stylex.props(surface.pageTitle, settingsBreadcrumbStyles.parent)}
       >
         {t(parent.labelKey)}
       </button>
-      <ChevronRight aria-hidden="true" {...stylex.props(styles.breadcrumbSep)} />
-      <span {...stylex.props(surface.pageTitle, styles.breadcrumbCurrent)}>{t(tab.labelKey)}</span>
+      <ChevronRight aria-hidden="true" {...stylex.props(settingsBreadcrumbStyles.sep)} />
+      <span {...stylex.props(surface.pageTitle, settingsBreadcrumbStyles.current)}>
+        {t(tab.labelKey)}
+      </span>
     </span>
   );
 }

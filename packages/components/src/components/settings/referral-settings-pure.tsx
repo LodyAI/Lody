@@ -17,7 +17,7 @@ import { Input } from '@lody/ui/input';
 import { Skeleton } from '@lody/ui/skeleton';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { Dialog } from '@/ui/dialog';
 import { CompactSection } from './compact-layout';
@@ -30,7 +30,6 @@ import { discountBadgeValues, resolvePromoCampaignName } from './discount-badge-
 export { resolvePromoCampaignName };
 import { formatUsd } from './billing-setting-pure';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
-import { settingsType as type } from './type.stylex';
 
 /**
  * Referrals on the billing page are one card under the plan: the link to share and
@@ -56,8 +55,9 @@ const styles = stylex.create({
   text: { minWidth: 0 },
   credit: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0 },
   creditValue: {
-    fontSize: '1.25em',
-    lineHeight: type.leading,
+    fontSize: text.titleSize,
+    lineHeight: text.titleLeading,
+    letterSpacing: text.headingTracking,
     color: colors.label,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -66,7 +66,8 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1],
     fontSize: text.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   detailsLink: {
@@ -76,11 +77,18 @@ const styles = stylex.create({
     margin: 0,
     padding: 0,
     borderWidth: 0,
+    borderRadius: radius.small,
     backgroundColor: 'transparent',
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
+    letterSpacing: text.controlTracking,
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
     cursor: 'pointer',
   },
   detailsMark: { width: '12px', height: '12px', flexShrink: 0 },
@@ -90,16 +98,22 @@ const styles = stylex.create({
   note: {
     margin: 0,
     fontSize: text.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
 
   dialogBody: { display: 'flex', flexDirection: 'column', gap: space[4], minWidth: 0 },
   group: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
+  groupDivided: {
+    paddingTop: space[3],
+    borderTopWidth: '0.5px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
   groupTitle: {
     margin: 0,
     fontSize: text.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
   figures: { display: 'flex', flexDirection: 'column', gap: space[2], margin: 0 },
@@ -112,22 +126,27 @@ const styles = stylex.create({
   figureLabel: {
     margin: 0,
     fontSize: text.bodySize,
-    lineHeight: type.leading,
+    lineHeight: text.bodyLeading,
     color: colors.label,
+  },
+  figurePrimary: {
+    fontWeight: 500,
   },
   figureHelp: {
     margin: 0,
     fontSize: text.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
   amount: {
     flexShrink: 0,
     margin: 0,
     fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     color: colors.label,
     fontVariantNumeric: 'tabular-nums',
   },
+  amountGain: { color: colors.success },
   amountMuted: { color: colors.secondaryLabel },
   perks: {
     display: 'flex',
@@ -137,7 +156,7 @@ const styles = stylex.create({
     padding: 0,
     listStyleType: 'none',
     fontSize: text.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
     color: colors.label,
   },
   perk: { display: 'flex', alignItems: 'flex-start', gap: space[1.5], minWidth: 0 },
@@ -207,7 +226,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: text.footnoteSize,
     fontWeight: 500,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
     color: colors.label,
   },
   offerBadge: { maxWidth: '100%' },
@@ -217,18 +236,25 @@ const styles = stylex.create({
     marginInlineStart: 'auto',
     padding: 0,
     borderWidth: 0,
+    borderRadius: radius.small,
     backgroundColor: 'transparent',
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
+    letterSpacing: text.controlTracking,
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
     cursor: { default: 'pointer', ':disabled': 'default' },
     opacity: { default: 1, ':disabled': 0.5 },
   },
   offerMeta: {
     margin: 0,
     fontSize: text.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
     minWidth: 0,
   },
@@ -411,19 +437,29 @@ function Figure({
   help,
   value,
   muted = false,
+  emphasize = false,
 }: {
   label: string;
   help?: string;
   value: string;
   muted?: boolean;
+  emphasize?: boolean;
 }) {
   return (
     <div {...stylex.props(styles.figure)}>
       <div {...stylex.props(styles.text)}>
-        <dt {...stylex.props(styles.figureLabel)}>{label}</dt>
+        <dt {...stylex.props(styles.figureLabel, emphasize && styles.figurePrimary)}>{label}</dt>
         {help ? <p {...stylex.props(styles.figureHelp)}>{help}</p> : null}
       </div>
-      <dd {...stylex.props(styles.amount, muted && styles.amountMuted)}>{value}</dd>
+      <dd
+        {...stylex.props(
+          styles.amount,
+          emphasize && styles.figurePrimary,
+          muted && styles.amountMuted
+        )}
+      >
+        {value}
+      </dd>
     </div>
   );
 }
@@ -446,7 +482,7 @@ export function ReferralDetailsDialog({
   onClose,
 }: ReferralDetailsDialogProps) {
   const { t, i18n } = useTranslation();
-  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
+  const locale = toIntlLocaleOrEn(i18n?.resolvedLanguage ?? i18n?.language);
   const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: 'medium' });
   const perks = [
     t('referral.perkDiscount', policyValues(overview.policy)),
@@ -467,7 +503,11 @@ export function ReferralDetailsDialog({
         </Dialog.Header>
         <div {...stylex.props(styles.dialogBody)}>
           <dl {...stylex.props(styles.figures)}>
-            <Figure label={t('referral.available')} value={formatUsd(overview.available)} />
+            <Figure
+              label={t('referral.available')}
+              value={formatUsd(overview.available)}
+              emphasize
+            />
             <Figure label={t('referral.earned')} value={formatUsd(overview.issued)} muted />
             <Figure
               label={t('referral.used')}
@@ -492,7 +532,7 @@ export function ReferralDetailsDialog({
             ) : null}
           </dl>
 
-          <section {...stylex.props(styles.group)}>
+          <section {...stylex.props(styles.group, styles.groupDivided)}>
             <p {...stylex.props(styles.groupTitle)}>{t('referral.history')}</p>
             {entries === undefined ? (
               <div {...stylex.props(styles.figures)} aria-busy="true">
@@ -516,7 +556,13 @@ export function ReferralDetailsDialog({
                           {dateFormat.format(new Date(entry.createdAt))}
                         </p>
                       </div>
-                      <span {...stylex.props(styles.amount, tone === 'hold' && styles.amountMuted)}>
+                      <span
+                        {...stylex.props(
+                          styles.amount,
+                          tone === 'gain' && styles.amountGain,
+                          tone === 'hold' && styles.amountMuted
+                        )}
+                      >
                         {signedUsd(amount, tone)}
                       </span>
                     </li>
@@ -536,7 +582,7 @@ export function ReferralDetailsDialog({
             ) : null}
           </section>
 
-          <section {...stylex.props(styles.group)}>
+          <section {...stylex.props(styles.group, styles.groupDivided)}>
             <p {...stylex.props(styles.groupTitle)}>{t('referral.rulesTitle')}</p>
             <ul {...stylex.props(styles.perks)}>
               {perks.map((perk) => (
@@ -931,15 +977,12 @@ export function PromoOfferNotice({
         discountPercent > 0 &&
         activeRetained.discountPercent !== discountPercent ? (
           <p {...stylex.props(surface.rowHelper)}>
-            {t(
-              interval === 'year' ? 'billing.promoRetainedYearly' : 'referral.retainedCheckout',
-              {
-                ...discountBadgeValues(activeRetained.discountPercent),
-                first: formatUsd(
-                  Math.round((regularCents * (100 - activeRetained.discountPercent)) / 100)
-                ),
-              }
-            )}
+            {t(interval === 'year' ? 'billing.promoRetainedYearly' : 'referral.retainedCheckout', {
+              ...discountBadgeValues(activeRetained.discountPercent),
+              first: formatUsd(
+                Math.round((regularCents * (100 - activeRetained.discountPercent)) / 100)
+              ),
+            })}
           </p>
         ) : null}
         <ReferralCampaignDates policy={dateRange} />

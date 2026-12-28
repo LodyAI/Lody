@@ -44,7 +44,7 @@ Lody renders rich file types inline inside the session tab:
 
 ## Realtime editing
 
-When you open a text file inside an active session and your workspace role has write access while the owning machine is online, the viewer switches to a live editor:
+When you open an editable text file in an active session, the owning machine must be online. In an ordinary workspace, remote saves to a compatible Rust host are enabled by default for the machine owner with write access. If the host disables remote saves or the server cannot grant write access, you can still view files you have permission to read.
 
 - Press `Cmd/Ctrl+S` to save changes straight back to the session worktree.
 - Edits sync in real time to collaborators viewing the same session file.

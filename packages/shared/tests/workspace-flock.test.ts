@@ -98,6 +98,8 @@ import {
   createSpecialistBotId,
   derivePrimaryBotId,
   findBotMemberChatSession,
+  findManagedActiveWorkspaceBot,
+  resolveBotMemberChatSessions,
   findPrimaryWorkspaceBot,
   listColleaguePrimaryWorkspaceBots,
   listMentionableWorkspaceBots,
@@ -110,7 +112,8 @@ import {
   toBotProfile,
   type WorkspaceBot,
 } from '../src/workspace-bot';
-import type { SessionMeta } from '../src/schema';
+import { selectBotAgentConfig } from '../src/bot-session';
+import type { AgentConfigMeta, SessionMeta } from '../src/schema';
 import {
   buildGitHubNoreplyEmail,
   resolveConfiguredLodyGitIdentity,
@@ -830,6 +833,57 @@ describe('WorkspaceBot first-class catalog rows', () => {
       'sess-bob-member-new'
     );
     expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'carol')).toBeNull();
+    expect(resolveBotMemberChatSessions(sessions, aliceSharedRelease, 'bob').stale).toEqual([]);
+
+    // After switching the shared Bot to a new machine, old-machine teammate chats
+    // become stale while the owner still follows `activeSessionId` with `stale: []`.
+    const movedRelease: WorkspaceBot = {
+      ...aliceSharedRelease,
+      machineId: 'machine-alice-2' as MachineId,
+    };
+    const sessionsWithArchivedOld: SessionMeta[] = [
+      ...sessions,
+      {
+        id: 'sess-bob-archived-old' as SessionId,
+        machineId: 'machine-alice' as MachineId,
+        userId: 'bob',
+        createdAt: '2026-12-10T01:30:00.000Z',
+        isArchived: true,
+        bot: { version: 1, botId: aliceSharedRelease.id, contextKey: 'member:bob' },
+      } as SessionMeta,
+    ];
+    expect(resolveBotMemberChatSessions(sessionsWithArchivedOld, movedRelease, 'alice')).toEqual({
+      active: sessions[0],
+      stale: [],
+    });
+    const bobBeforeHeal = resolveBotMemberChatSessions(
+      sessionsWithArchivedOld,
+      movedRelease,
+      'bob'
+    );
+    expect(bobBeforeHeal.active).toBeNull();
+    expect(bobBeforeHeal.stale.map((s) => s.id)).toEqual([
+      'sess-bob-member-old',
+      'sess-bob-member-new',
+    ]);
+    const withNewMachineChat: SessionMeta[] = [
+      ...sessionsWithArchivedOld,
+      {
+        id: 'sess-bob-member-m2' as SessionId,
+        machineId: 'machine-alice-2' as MachineId,
+        userId: 'bob',
+        createdAt: '2026-12-10T03:00:00.000Z',
+        lastMessageAt: 3000,
+        isArchived: false,
+        bot: { version: 1, botId: aliceSharedRelease.id, contextKey: 'member:bob' },
+      } as SessionMeta,
+    ];
+    const bobAfterHeal = resolveBotMemberChatSessions(withNewMachineChat, movedRelease, 'bob');
+    expect(bobAfterHeal.active?.id).toBe('sess-bob-member-m2');
+    expect(bobAfterHeal.stale.map((s) => s.id)).toEqual([
+      'sess-bob-member-old',
+      'sess-bob-member-new',
+    ]);
 
     expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'alice')).toEqual({
       allowed: true,
@@ -1161,5 +1215,72 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(deleteMemoryRepoFromFlock(flock, 'ops-runbook')).toBe(false);
     expect(deleteMemoryRepoFromFlock(flock, '../bad')).toBe(false);
     expect(readMemoryReposFromFlock(flock)).toEqual([repoB]);
+  });
+
+  it('fails closed in findManagedActiveWorkspaceBot and drops retired agents in selectBotAgentConfig', () => {
+    const wsId = 'ws-verify-1' as WorkspaceId;
+    const ownedSpecId = createSpecialistBotId('user-1', 'discord');
+    const archivedSpecId = createSpecialistBotId('user-1', 'old');
+    const forgedSpecId = 'bot:spec:user-2:forged' as BotId;
+    const bots = [
+      makeBot({ id: ownedSpecId, ownerUserId: 'user-1', name: 'Discord Ops' }),
+      makeBot({ id: archivedSpecId, ownerUserId: 'user-1', name: 'Old Ops', isArchived: true }),
+      makeBot({ id: forgedSpecId, ownerUserId: 'user-1', name: 'Forged' }),
+    ];
+
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, wsId, 'user-1')?.id).toBe(ownedSpecId);
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, undefined, 'user-1')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, wsId, 'user-2')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, archivedSpecId, wsId, 'user-1')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, forgedSpecId, wsId, 'user-1')).toBeNull();
+
+    const m1 = 'machine-1' as MachineId;
+    const sorbet: AgentConfigMeta = {
+      id: 'cfg-sorbet' as AgentConfigId,
+      machineId: m1,
+      name: 'Lody Agent',
+      description: '',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+    };
+    const retiredPi: AgentConfigMeta = {
+      id: 'cfg-pi' as AgentConfigId,
+      machineId: m1,
+      name: 'Pi',
+      description: '',
+      cliType: 'builtin',
+      agentType: 'pi',
+      env: {},
+    };
+    const e2eAgent: AgentConfigMeta = {
+      id: 'cfg-e2e' as AgentConfigId,
+      machineId: m1,
+      name: 'E2E',
+      description: '',
+      cliType: 'custom',
+      agentType: 'custom-e2e-bot',
+      env: {},
+    };
+
+    expect(selectBotAgentConfig([retiredPi, sorbet], { machineId: m1, agentConfigId: retiredPi.id })).toEqual({
+      agentConfig: sorbet,
+      fallbackAgentConfigId: sorbet.id,
+    });
+    // When only a retired config is present, its ID is explicitly dropped instead of carried forward.
+    expect(selectBotAgentConfig([retiredPi], { machineId: m1, agentConfigId: retiredPi.id })).toEqual({
+      agentConfig: undefined,
+      fallbackAgentConfigId: undefined,
+    });
+    expect(selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id })).toEqual({
+      agentConfig: undefined,
+      fallbackAgentConfigId: undefined,
+    });
+    expect(
+      selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id }, { allowE2eScripted: true })
+    ).toEqual({
+      agentConfig: e2eAgent,
+      fallbackAgentConfigId: e2eAgent.id,
+    });
   });
 });

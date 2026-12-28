@@ -4,7 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { Toggle } from '@lody/ui/toggle';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   formatCloudMachineDisplayStateShortLabel,
   type CloudMachineDisplayInfo,
@@ -179,6 +179,6 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  meta: { fontSize: '10px', fontWeight: 400, color: colors.secondaryLabel },
+  meta: { fontSize: text.captionSize, fontWeight: 400, color: colors.secondaryLabel },
   trailing: { flexShrink: 0 },
 });

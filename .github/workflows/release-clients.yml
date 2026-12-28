@@ -1600,7 +1600,7 @@ jobs:
           IOS_PROFILE_MAP="${profiles}" BUILD_NUMBER="${MOBILE_BUILD_NUMBER}" python3 apps/ios/scripts/prebuild-native.py
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MOBILE_VERSION_NAME}" apps/ios/.generated/Lody/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${MOBILE_BUILD_NUMBER}" apps/ios/.generated/Lody/Info.plist
-          /bin/bash .github/scripts/verify-ios-build-mode.sh apps/ios
+          LODY_REQUIRE_RUST_UNIFFI=1 /bin/bash .github/scripts/verify-ios-build-mode.sh apps/ios
       - name: Archive iOS app
         working-directory: apps/mobile/ios/apps/ios
         shell: bash
@@ -1612,6 +1612,8 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "${RUNNER_TEMP}/Lody.xcarchive" \
+            LD_GENERATE_MAP_FILE=YES \
+            "LD_MAP_FILE_PATH=$RUNNER_TEMP/\$(TARGET_NAME)-\$(CURRENT_ARCH).map" \
             MARKETING_VERSION="${MOBILE_VERSION_NAME}" \
             CURRENT_PROJECT_VERSION="${MOBILE_BUILD_NUMBER}" \
             DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \

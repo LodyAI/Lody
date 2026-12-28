@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod acp_capabilities;
 pub mod acp_failure;
 pub mod agent_history;
 pub mod attachments;
@@ -9,6 +10,7 @@ pub mod code_collab_v3;
 pub mod code_collab_v3_diff;
 pub mod code_collab_v3_files;
 pub mod data_plane;
+pub mod e2ee_action;
 pub mod effects;
 pub mod error;
 pub mod error_map;
@@ -23,6 +25,7 @@ pub mod operations;
 pub mod private_rooms;
 pub mod project_group;
 pub mod project_history;
+pub mod rpc_streams_http;
 pub mod session_fork;
 pub mod session_history;
 pub mod session_title_goal;
@@ -30,6 +33,11 @@ pub mod storage;
 pub mod workspace_bundle;
 pub mod workspace_catalog;
 
+pub use acp_capabilities::{
+    AcpCapabilityRegressionKind, AcpCatalogSummary, AcpModelSelectState, DegradedAcpStartupReason,
+    classify_degraded_acp_startup, has_usable_acp_model_catalog,
+    is_degraded_acp_capability_regression, is_empty_acp_capability_catalog,
+};
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
 pub use agent_history::{AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession};
 pub use attachments::{
@@ -68,7 +76,8 @@ pub use code_collab::{
     CodeCollabSaveConflictReason, CodeCollabSaveTextRequest, CodeCollabSaveTextResponse,
     CodeCollabSearchFilesOk, CodeCollabTextFormat, CodeCollabV3GitBase,
     CodeCollabV3GitChangeCandidate, CodeCollabV3GitChangeList, CodeCollabV3GitDiffError,
-    is_valid_v3_root_id, parse_v3_diff_request, validate_v3_diff_request,
+    is_valid_v3_root_id, is_windows_drive_root, parse_v3_diff_request,
+    strip_leading_slash_windows_drive, validate_v3_diff_request,
 };
 pub use code_collab_v3::{
     CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_DEFAULT_LIMIT,
@@ -146,12 +155,12 @@ pub use data_plane::{
     ScheduleSummary, SessionDocAutomationTurnProbe, SessionDocReadSnapshot, SessionMetaSnapshot,
     SessionPullRequestLink, SessionRunStatus, StorageWriteFailureSnapshot, TsExecutableSchedule,
     TsManualRunRequest, TsScheduleAuthSnapshot, TurnTerminalOutcome, UnavailableScheduleRepo,
-    WorkspaceCatalogBaselineStatus, classify_provider_setup_outcome,
-    is_empty_acp_capability_catalog, is_meta_map_excluding_turn, is_sensitive_acp_config_id,
-    is_user_turn_repair_candidate_entry, read_turn_agent_config_id, read_turn_mcp_server_ids,
-    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
-    validate_schedule_title,
+    WorkspaceCatalogBaselineStatus, classify_provider_setup_outcome, is_meta_map_excluding_turn,
+    is_sensitive_acp_config_id, is_user_turn_repair_candidate_entry, read_turn_agent_config_id,
+    read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
+    validate_schedule_rule, validate_schedule_title,
 };
+pub use e2ee_action::E2eeAction;
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SERVER_CLOCK_DISCONTINUITY_MS,
     SequentialIdGenerator, ServerClockCalibration, VirtualClock, encode_uri_component,
@@ -164,25 +173,26 @@ pub use execution::{
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
     AcpConfigOptionChoice, AcpConfigOptionSummary, AcpEventSink, AcpForkRequest, AcpInboundEvent,
-    AcpInlineImage, AcpLauncherPort, AcpModeSummary, AcpModelSummary, AcpNativeActivity,
-    AcpObservedSessionCapabilities, AcpPromptBlock, AcpProtocolVersion, AcpRuntimeUpdate,
-    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort, AcpSessionStartupConfig,
-    AcpSpawnSpec, ActiveInvocationContext, AgentConfigRecord, ArchiveBackupOutcome,
-    ArtifactRegistryPort, AutomationHostOps, AutomationProgramContext, AutomationProgramEvaluation,
-    AutomationSandboxPort, BranchListPage, BranchListQuery, BrowseDirectoryEntry,
-    BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo,
-    CHILD_CREDENTIAL_ENV_BLOCKLIST, CODEX_PROFILE_LEGACY_LAUNCH_GUARD, CheckoutBranchOutcome,
-    CustomCommandSpec, DirectoryChildEntry, DirectoryListPage, FileSearchResult,
-    GitHostInstanceDescriptor, GithubMergeQueueFailure, GithubPollError, GithubPollerClientPort,
-    GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot,
-    InstalledArtifact, LocalProjectGitSummary, LocalProjectRemovalPreflight,
-    LocalProjectWorktreeCleanupItem, ManagedArtifactSource, McpEnvVar, McpHttpHeader,
-    McpServerMount, McpServerTransport, PermissionDecision, PiExtensionDiscovery, PiExtensionEntry,
-    PreparedProjectAdd, PreviewCandidateRecord, ProjectFileReadResult, ProjectLocalMemberProbe,
-    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
-    PtyPort, RemoteRepoRef, ScannedFileEntry, ScannedFileIndex, SteerVerdict,
-    TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
-    TerminalOpenSpec, TerminalOutboundEvent, TerminalSnapshot, UnavailableAutomationSandbox,
+    AcpInlineImage, AcpLauncherPort, AcpLiveConfigOption, AcpModeSummary, AcpModelSummary,
+    AcpNativeActivity, AcpObservedSessionCapabilities, AcpPromptBlock, AcpProtocolVersion,
+    AcpRuntimeUpdate, AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort,
+    AcpSessionStartupConfig, AcpSpawnSpec, ActiveInvocationContext, AgentConfigRecord,
+    ArchiveBackupOutcome, ArtifactRegistryPort, AutomationHostOps, AutomationProgramContext,
+    AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage, BranchListQuery,
+    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
+    BrowseRootsInfo, CHILD_CREDENTIAL_ENV_BLOCKLIST, CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
+    CheckoutBranchOutcome, CustomCommandSpec, DirectoryChildEntry, DirectoryListPage,
+    FileSearchResult, GitHostInstanceDescriptor, GithubMergeQueueFailure, GithubPollError,
+    GithubPollerClientPort, GithubPullRequestSnapshot, GithubWorkflowRunItem,
+    GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
+    LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, ManagedArtifactSource,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision,
+    PiExtensionDiscovery, PiExtensionEntry, PreparedProjectAdd, PreviewCandidateRecord,
+    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
+    ProjectSkillsListing, ProjectSubmoduleProbe, PtyPort, RemoteRepoRef, ScannedFileEntry,
+    ScannedFileIndex, SteerConfigPolicy, SteerVerdict, TERMINAL_MAX_PER_SESSION,
+    TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec,
+    TerminalOutboundEvent, TerminalSnapshot, UnavailableAutomationSandbox,
     UnavailableGithubPollerClient, UnavailablePtyPort, WorkspaceDiffGitResult,
     WorkspaceDiffLineCounts, WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorktreeLease,
     WorktreePort, encode_managed_profile_legacy_guards, strip_managed_profile_legacy_guards,
@@ -229,6 +239,7 @@ pub use project_group::{
 pub use project_history::{
     ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,
 };
+pub use rpc_streams_http::{RpcStreamHttpError, RpcStreamsHttp, RpcStreamsHttpFuture};
 pub use session_fork::{
     SessionForkDisposition, SessionForkError, SessionForkErrorCode, SessionForkPort,
     SessionForkResponse, SessionForkSpec, SessionForkTargetContext, SessionForkWarning,

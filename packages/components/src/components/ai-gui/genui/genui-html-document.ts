@@ -73,7 +73,9 @@ function readStylexVar(
   return value || fallback;
 }
 
-export function detectHostColorScheme(doc: Document | undefined = typeof document !== 'undefined' ? document : undefined): 'light' | 'dark' {
+export function detectHostColorScheme(
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined
+): 'light' | 'dark' {
   if (!doc) return 'light';
   const root = doc.documentElement;
   if (root.classList.contains('dark') || root.getAttribute('data-theme') === 'dark') return 'dark';
@@ -87,10 +89,9 @@ export function detectHostColorScheme(doc: Document | undefined = typeof documen
   return 'light';
 }
 
-export function readHostThemeSnapshot(
-  hostElement?: HTMLElement | null
-): GenuiHtmlThemeSnapshot {
-  const doc = hostElement?.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
+export function readHostThemeSnapshot(hostElement?: HTMLElement | null): GenuiHtmlThemeSnapshot {
+  const doc =
+    hostElement?.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
   const colorScheme = detectHostColorScheme(doc);
   const base = colorScheme === 'dark' ? DARK_FALLBACK : LIGHT_FALLBACK;
   const target = hostElement ?? doc?.documentElement ?? null;
@@ -111,7 +112,11 @@ export function readHostThemeSnapshot(
         base['--lody-surface-secondary']
       ),
       '--lody-text': readStylexVar(computed, colors.label, base['--lody-text']),
-      '--lody-text-muted': readStylexVar(computed, colors.secondaryLabel, base['--lody-text-muted']),
+      '--lody-text-muted': readStylexVar(
+        computed,
+        colors.secondaryLabel,
+        base['--lody-text-muted']
+      ),
       '--lody-border': readStylexVar(computed, colors.separator, base['--lody-border']),
       '--lody-accent': readStylexVar(computed, colors.accent, base['--lody-accent']),
       '--lody-on-accent': readStylexVar(computed, colors.onAccent, base['--lody-on-accent']),

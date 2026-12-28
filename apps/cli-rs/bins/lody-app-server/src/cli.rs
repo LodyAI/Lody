@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[command(
     name = "lody-app-server",
     version = crate::APP_SERVER_VERSION,
-    about = "Lody desktop app-server transport, role-isolation, and protocol schema generator"
+    about = "Lody desktop app-server transport and role-isolation"
 )]
 pub struct AppServerCli {
     /// Log verbosity filter (overrides LODY_LOG / RUST_LOG / LODY_LOG_LEVEL, e.g. info, debug, trace).
@@ -36,19 +36,5 @@ pub enum AppServerCommand {
         /// Optional initial `runner_token` for headless AgentRunner connections.
         #[arg(long)]
         runner_token: Option<String>,
-    },
-    /// Generate TypeScript protocol definitions (`--out <dir>` writes modular `.ts` files).
-    #[command(name = "generate-ts")]
-    GenerateTs {
-        /// Output directory; if omitted, writes single-file TypeScript definitions to stdout.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Generate JSON Schema Draft 2020-12 definitions (`--out <dir>` writes modular `.schema.json` files).
-    #[command(name = "generate-json-schema")]
-    GenerateJsonSchema {
-        /// Output directory; if omitted, writes `protocol.schema.json` to stdout.
-        #[arg(long)]
-        out: Option<PathBuf>,
     },
 }

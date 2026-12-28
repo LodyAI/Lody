@@ -163,6 +163,26 @@ describe('queued message editing commits', () => {
     expect(steered).toEqual(['cid-0']);
   });
 
+  it('shows a disabled Sending state without firing onSteer while pendingSendCid matches the row', async () => {
+    const steered: string[] = [];
+    const view = await renderQueue({
+      showSteerAction: false,
+      nativeSteerAvailable: false,
+      sendWhileIdle: false,
+      pendingSendCid: 'cid-0',
+      onSteer: (item) => {
+        steered.push(item.$cid);
+      },
+    });
+    const sendingButton = view.querySelector<HTMLButtonElement>('[data-message-queue-sending]');
+    expect(sendingButton).not.toBeNull();
+    expect(sendingButton?.disabled).toBe(true);
+    expect(sendingButton?.textContent).toContain('Sending…');
+    expect(view.querySelector('[aria-label="Send"]')).toBeNull();
+    await act(async () => sendingButton!.click());
+    expect(steered).toEqual([]);
+  });
+
   it('hides later-row steering and labels fallback when !isSessionActive gates native steering off', async () => {
     const isSessionActive = false;
     const nativeSteerAvailable = true;
@@ -335,6 +355,27 @@ describe('queued message editing commits', () => {
     });
     return container as HTMLDivElement;
   };
+
+  it('keeps a removal busy through native id assignment and allows retry if the row remains', async () => {
+    const drop = { ...makeItem(), $cid: 'pending:turn-0' };
+    const keep = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Keep' };
+    const removal = Promise.withResolvers<void>();
+    const onRemove = () => removal.promise;
+    const view = await renderQueue({ items: [drop, keep], onRemove });
+    const buttons = () =>
+      view.querySelectorAll<HTMLButtonElement>('[aria-label="Remove from queue"]');
+    await act(async () => buttons()[0]!.click());
+    expect(buttons()[0]!.disabled).toBe(true);
+    await renderQueue({ items: [makeItem(), keep], onRemove });
+    expect(buttons()[0]!.getAttribute('aria-busy')).toBe('true');
+    expect(buttons()[0]!.disabled).toBe(true);
+    expect(buttons()[1]!.disabled).toBe(false);
+    expect(view.textContent).toContain(ORIGINAL_TASK);
+    expect(view.textContent).toContain('Keep');
+    // The session error handler reports failure and returns with the row intact.
+    await act(async () => removal.resolve());
+    expect(buttons()[0]!.disabled).toBe(false);
+  });
 
   it('starts a composer edit from the row without opening an inline editor', async () => {
     const view = await renderQueue();

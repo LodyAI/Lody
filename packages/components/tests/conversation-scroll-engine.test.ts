@@ -682,14 +682,56 @@ describe('manual disclosures', () => {
     expect(screenY(sim)).toBe(20);
     expect(sim.replyRoom).toBeGreaterThan(0);
     expect(sim.replyRoom).toBeLessThanOrEqual(V);
+    expect(sim.disclosureSpace).toBe(true);
+    // A small upward scroll shrinks disclosure reply room without stripping its
+    // disclosure tag while non-zero space still remains (keeping the escape FAB visible).
     sim.controller.onReaderInput(true);
     sim.nativeScroll(sim.readScrollTop() - 100);
     sim.settle();
+    expect(sim.replyRoom).toBeGreaterThan(0);
     expect(sim.replyRoom).toBeLessThan(224);
+    expect(sim.disclosureSpace).toBe(true);
     sim.task(() => sim.controller.scrollToBottom());
     sim.settle();
     expect(sim.replyRoom).toBe(0);
+    expect(sim.disclosureSpace).toBe(false);
     expect(sim.controller.mode).toBe('follow');
+    expectHealthy(sim);
+  });
+
+  it('scrollToBottom while suppressed reaches the real bottom, clears disclosure reply room, and settles in read mode', () => {
+    const sim = setup();
+    sim.task(() => sim.controller.preserveDisclosure(header.key, 0));
+    sim.render(rows(true));
+    sim.settle();
+    sim.controller.onReaderInput(false);
+    sim.nativeScroll(sim.readScrollTop() + screenY(sim) - 20);
+    sim.settle();
+    sim.task(() => sim.controller.preserveDisclosure(header.key, 0));
+    sim.render(rows(false));
+    sim.settle();
+    expect(sim.replyRoom).toBeGreaterThan(0);
+    expect(sim.disclosureSpace).toBe(true);
+
+    // Explicit scrollToBottom while suppressed (e.g. multi-select mode) must still
+    // scroll to the real bottom and drop disclosure reply room instead of no-oping.
+    sim.suppressed = true;
+    sim.task(() => sim.controller.scrollToBottom());
+    sim.settle();
+    expect(sim.replyRoom).toBe(0);
+    expect(sim.disclosureSpace).toBe(false);
+    expect(sim.readScrollTop()).toBe(sim.maxTop());
+    expect(sim.controller.mode).toBe('read');
+    const settledTop = sim.readScrollTop();
+
+    // Subsequent streaming growth must not pull the suppressed reader downward.
+    sim.render([
+      ...rows(false),
+      { key: 'late', turnId: 'late', turnIndex: 31, height: 240, estimate: 240 },
+    ]);
+    sim.settle();
+    expect(sim.readScrollTop()).toBe(settledTop);
+    expect(sim.controller.mode).toBe('read');
     expectHealthy(sim);
   });
 
@@ -1048,6 +1090,7 @@ describe('commands', () => {
     expect(sim.controller.mode).toBe('sent');
     expect(sim.screenTop('sent0')).toBe(sim.contentTop + 100);
     expect(sim.replyRoom).toBe(V - sim.contentTop - sim.paddingBottom - 100 - 80);
+    expect(sim.disclosureSpace).toBe(false);
     expect(sim.screenTop('t29') + 100).toBe(sim.contentTop + 100);
 
     const reply: SimRow = {
@@ -1068,6 +1111,50 @@ describe('commands', () => {
     }
     expect(sim.controller.mode).toBe('follow');
     expect(sim.replyRoom).toBe(0);
+    expectHealthy(sim);
+  });
+
+  it('releases a sent message to read instead of pulling downward when suppressed as the reply fills reply room', () => {
+    let rows = turnRows(30, () => 100);
+    const sim = new ScrollSim(rows, V);
+    sim.render();
+    sim.settle();
+    rows = [
+      ...rows,
+      ...turnRows(
+        1,
+        () => 80,
+        () => 80,
+        'sent'
+      ),
+    ];
+    sim.render(rows);
+    sim.settle();
+    sim.task(() => sim.controller.anchorToRow(rows.length - 1));
+    sim.settle();
+    expect(sim.controller.mode).toBe('sent');
+    const anchoredTop = sim.readScrollTop();
+
+    sim.suppressed = true;
+    const reply: SimRow = {
+      key: 'reply',
+      turnId: 'reply',
+      turnIndex: 31,
+      height: 120,
+      estimate: 120,
+    };
+    rows = [...rows, reply];
+    sim.render(rows);
+    sim.settle();
+    expect(sim.readScrollTop()).toBe(anchoredTop);
+
+    // Growing the reply past the reserved room must not pull the suppressed reader down.
+    rows = rows.map((row) => (row.key === 'reply' ? { ...row, height: 700 } : row));
+    sim.render(rows);
+    sim.settle();
+    expect(sim.controller.mode).toBe('read');
+    expect(sim.replyRoom).toBe(0);
+    expect(sim.readScrollTop()).toBe(anchoredTop);
     expectHealthy(sim);
   });
 

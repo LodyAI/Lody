@@ -6,6 +6,7 @@ export { MessageQueueRow } from './message-queue-row';
 export type { MessageQueueRowProps } from './message-queue-row';
 export {
   resolveNativeSteerSupport,
+  resolvePendingSendQueueCid,
   shouldRequestNativeQueueSteer,
   shouldShowQueuedItemSteer,
   type NativeSteerSupport,

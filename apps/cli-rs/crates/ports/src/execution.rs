@@ -234,7 +234,7 @@ pub struct AcpCapabilityRefreshOutcome {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpObservedSessionCapabilities {
     pub modes: Vec<AcpModeSummary>,
@@ -254,6 +254,14 @@ pub struct AcpObservedSessionCapabilities {
 }
 
 impl AcpObservedSessionCapabilities {
+    pub fn catalog_summary(&self) -> crate::data_plane::AcpCatalogSummary {
+        crate::data_plane::AcpCatalogSummary::from_parts(
+            !self.modes.is_empty(),
+            !self.models.is_empty(),
+            &self.config_options,
+        )
+    }
+
     pub fn into_refresh_outcome(self, cfg: &AgentConfigRecord) -> AcpCapabilityRefreshOutcome {
         AcpCapabilityRefreshOutcome {
             config_id: cfg.id.clone(),
@@ -553,6 +561,22 @@ pub struct AcpSessionStartupConfig {
     pub resolve_additional_directories: Option<AcpAdditionalDirectoriesResolver>,
 }
 
+impl AcpSessionStartupConfig {
+    pub fn requested_model_id(&self) -> Option<&str> {
+        self.model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config_option_values
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpSpawnSpec {
     pub adapter_id: String,
@@ -631,6 +655,43 @@ pub enum SteerVerdict {
     Applied,
     NotApplied,
     Unknown,
+}
+
+/// Policy governing how mid-turn steer requests interact with session configuration
+/// (model, mode, and ACP config options).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerConfigPolicy {
+    /// Active turn runs on its locked config; steer must fail closed (promote to a new turn)
+    /// whenever the requested config differs from the active turn's live config.
+    Active,
+    /// Adapter supports mutating config before steering into the active turn, provided the
+    /// live config matches the requested values after applying.
+    Apply,
+}
+
+impl SteerConfigPolicy {
+    /// Parses a wire `configPolicy` value (`"active"` or `"apply"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "active" => Some(Self::Active),
+            "apply" => Some(Self::Apply),
+            _ => None,
+        }
+    }
+}
+
+/// Normalized snapshot of a live ACP configuration option tracked by an active session.
+///
+/// Wire differences (V1 `id` vs V2 `configId`) are resolved inside `lody-agent` before crossing
+/// the port boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpLiveConfigOption {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    pub current_value: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -858,6 +919,20 @@ pub trait AcpSessionPort: Send + Sync {
         self.send_prompt_blocks(blocks)
     }
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
+    /// Steering configuration policy for this session, or `None` when acknowledged steer is
+    /// unsupported.
+    ///
+    /// Production `StdioAcpSession` fails closed to `Some(SteerConfigPolicy::Active)` on ACP v2
+    /// when `ai.lody/steering` is not advertised and returns `None` on unadvertised ACP v1.
+    /// The trait default returns `Some(SteerConfigPolicy::Apply)` for lightweight test stubs
+    /// that implement `steer` without handshaking.
+    fn steer_config_policy(&self) -> Option<SteerConfigPolicy> {
+        Some(SteerConfigPolicy::Apply)
+    }
+    /// Live ACP configuration options currently tracked by this session.
+    fn current_config_options(&self) -> Vec<AcpLiveConfigOption> {
+        Vec::new()
+    }
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()>;
     fn cancel_turn(&self) -> PortResult<()>;
     fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {

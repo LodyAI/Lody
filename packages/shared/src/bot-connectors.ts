@@ -39,23 +39,75 @@ const BOT_CHANNEL_GROUP_SESSION_SCOPES = ['per_chat', 'per_thread', 'per_user'] 
 const BotChannelGroupSessionScopeSchema = z.enum(BOT_CHANNEL_GROUP_SESSION_SCOPES);
 export type BotChannelGroupSessionScope = z.infer<typeof BotChannelGroupSessionScopeSchema>;
 
+const AllowedGroupIdsSchema = z
+  .array(z.string().trim().min(1).max(160))
+  .max(200)
+  .transform((ids) => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  });
+
+const BotChannelSettingsBaseSchema = z
+  .object({
+    enableDm: z.boolean(),
+    enableGroupAt: z.boolean(),
+    replyToMessage: z.boolean(),
+    accessPolicy: BotChannelAccessPolicySchema,
+    /** Conversation isolation granularity for group/channel chats. */
+    groupSessionScope: BotChannelGroupSessionScopeSchema,
+    /** External group/channel IDs explicitly authorized by the Bot owner for all members to @mention the Bot. */
+    allowedGroupIds: AllowedGroupIdsSchema,
+  })
+  .strict();
+
 /**
  * Shared bidirectional IM channel routing and access-control settings common to
  * all channel-capable connector plugins.
  */
 const BotChannelSettingsSchema = z
   .object({
-    enableDm: z.boolean().default(true),
-    enableGroupAt: z.boolean().default(false),
-    replyToMessage: z.boolean().default(true),
-    accessPolicy: BotChannelAccessPolicySchema.default('owner_only'),
-    /** Conversation isolation granularity for group/channel chats. */
-    groupSessionScope: BotChannelGroupSessionScopeSchema.default('per_chat'),
-    /** External group/channel IDs explicitly authorized by the Bot owner for all members to @mention the Bot. */
-    allowedGroupIds: z.array(z.string().trim().min(1).max(160)).max(200).default([]),
+    enableDm: BotChannelSettingsBaseSchema.shape.enableDm.default(true),
+    enableGroupAt: BotChannelSettingsBaseSchema.shape.enableGroupAt.default(false),
+    replyToMessage: BotChannelSettingsBaseSchema.shape.replyToMessage.default(true),
+    accessPolicy: BotChannelSettingsBaseSchema.shape.accessPolicy.default('owner_only'),
+    groupSessionScope: BotChannelSettingsBaseSchema.shape.groupSessionScope.default('per_chat'),
+    allowedGroupIds: BotChannelSettingsBaseSchema.shape.allowedGroupIds.default([]),
   })
   .strict();
 export type BotChannelSettings = z.infer<typeof BotChannelSettingsSchema>;
+
+/** Partial non-secret channel routing patch accepted by `lody_bot_connector` policy updates. */
+export const BotChannelSettingsPatchSchema = BotChannelSettingsBaseSchema.partial()
+  .strict()
+  .refine((patch) => Object.keys(patch).length > 0, {
+    message: 'Provide at least one channel setting to update',
+  });
+export type BotChannelSettingsPatch = z.infer<typeof BotChannelSettingsPatchSchema>;
+
+const CONNECTOR_SETUP_MODES = ['credentials', 'pairing', 'manage'] as const;
+export const ConnectorSetupModeSchema = z.enum(CONNECTOR_SETUP_MODES);
+export type ConnectorSetupMode = z.infer<typeof ConnectorSetupModeSchema>;
+
+/**
+ * Validated request payload accepted by the `lody.openConnectorSetup` GenUI host capability
+ * (Desktop, Web, iOS, and Android). Strictly carries non-secret routing identifiers only;
+ * credentials and pairing confirmation happen exclusively inside the trusted native sheet.
+ */
+export const GenuiConnectorSetupRequestSchema = z
+  .object({
+    pluginId: ConnectorPluginIdSchema,
+    mode: ConnectorSetupModeSchema.default('credentials'),
+    connectionId: z.string().trim().min(1).max(128).optional(),
+    botId: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+export type GenuiConnectorSetupRequest = z.infer<typeof GenuiConnectorSetupRequestSchema>;
 
 export const DEFAULT_BOT_CHANNEL_SETTINGS: Readonly<BotChannelSettings> = Object.freeze({
   enableDm: true,

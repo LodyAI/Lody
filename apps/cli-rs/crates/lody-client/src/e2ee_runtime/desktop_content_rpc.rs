@@ -14,13 +14,17 @@ use super::desktop_private::pending;
 use super::{LoroE2eeRuntimeEngine, REPLY_SCHEMA_VERSION};
 use crate::e2ee::ClientE2eeEngine;
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
+use crate::streams_remote_rpc::e2ee_wire::{
+    FeatureResponseReassembler, MAX_RPC_FRAME_BYTES, OpenedResponseFrame, ResponseOpenFailure,
+    RpcAuthRejection, RpcSealError, authorize_rpc_ledger_peers, open_and_verify_response_frame,
+    rpc_resource_id, seal_dispatch_request_frame, seal_feature_request_frames,
+};
 use crate::util::{decode_hex_32, optional_str, random_bytes, require_str};
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use lody_core::e2ee::private_session::{FrameScope, Keyring, PrivateError, private_resource};
 use lody_core::e2ee::rpc_secret::{
-    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES,
-    E2eeRpcLane, e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_rpc_policy,
+    E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES, E2eeRpcLane, e2ee_rpc_policy,
     is_code_collab_v3_e2ee_method,
 };
 use lody_core::{
@@ -36,7 +40,6 @@ use loro_e2ee::loro_e2ee_core::content::{
     parse_p384_signing_key, seal_content_v1_with_nonce, validate_snapshot_offset,
 };
 use loro_e2ee::loro_e2ee_core::pq_sig::{derive_device_p384_key, device_sign};
-use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, Role};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{ActiveDevice, LedgerStateSnapshot, LedgerView};
 use serde_json::{Value, json};
@@ -48,10 +51,11 @@ const CONTENT_HEADER_UPDATE_BATCH: u8 = 3;
 const CONTENT_HEADER_SNAPSHOT: u8 = 4;
 const FORK_RESOLUTION_DOMAIN: &[u8] = b"lody-e2ee/fork-resolution/v1\0";
 const FEATURE_PAGE_BYTES: usize = 196_608;
-const FEATURE_MAX_PAGES: usize = 128;
-const MAX_RPC_FRAME_BYTES: usize = 1024 * 1024;
-const MAX_FEATURE_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const CLOCK_SKEW_TOLERANCE_MS: u64 = 10 * 60_000;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const DISPATCH_UNACKED_TTL_MS: u64 = 30 * 60_000;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const MAX_RETAINED_ACKED_DISPATCH_ORIGINALS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(super) struct RetainedDispatchOriginal {
@@ -66,6 +70,9 @@ pub(super) struct RetainedDispatchOriginal {
     pub(super) e2ee_intent: String,
     pub(super) args_canonical: String,
     pub(super) frame: Vec<u8>,
+    pub(super) acknowledged: bool,
+    pub(super) created_at_ms: u64,
+    pub(super) last_touched_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -81,13 +88,121 @@ pub(super) struct RetainedFeatureOriginal {
     pub(super) requester_device_id: String,
     pub(super) input_canonical: String,
     pub(super) frames: Vec<Vec<u8>>,
-    pub(super) response_pages: BTreeMap<u32, (u32, u32, Vec<u8>)>,
+    pub(super) response_pages: FeatureResponseReassembler,
+    pub(super) created_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct DesktopRpcOriginals {
+    next_seq: u64,
     pub(super) dispatches: BTreeMap<(String, String), RetainedDispatchOriginal>,
     pub(super) features: BTreeMap<String, RetainedFeatureOriginal>,
+}
+
+impl DesktopRpcOriginals {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    pub(super) fn prune_dispatches(&mut self, now_ms: u64) {
+        // Prune abandoned unacknowledged dispatches past TTL, never fresh in-flight ones.
+        self.dispatches.retain(|_, entry| {
+            entry.acknowledged
+                || now_ms <= entry.created_at_ms.saturating_add(DISPATCH_UNACKED_TTL_MS)
+        });
+        let mut acked_count = self.dispatches.values().filter(|e| e.acknowledged).count();
+        while acked_count > MAX_RETAINED_ACKED_DISPATCH_ORIGINALS {
+            let Some(oldest_acked_key) = self
+                .dispatches
+                .iter()
+                .filter(|(_, v)| v.acknowledged)
+                .min_by_key(|(_, v)| v.last_touched_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.dispatches.remove(&oldest_acked_key);
+            acked_count -= 1;
+        }
+    }
+
+    pub(super) fn touch_dispatch(&mut self, key: &(String, String)) {
+        let seq = self.alloc_seq();
+        if let Some(entry) = self.dispatches.get_mut(key) {
+            entry.last_touched_seq = seq;
+        }
+    }
+
+    pub(super) fn mark_dispatch_acknowledged(
+        &mut self,
+        key: &(String, String),
+        request_id: &str,
+        now_ms: u64,
+    ) {
+        let seq = self.alloc_seq();
+        if let Some(entry) = self.dispatches.get_mut(key)
+            && entry.request_id == request_id
+        {
+            entry.acknowledged = true;
+            entry.last_touched_seq = seq;
+        }
+        self.prune_dispatches(now_ms);
+    }
+
+    pub(super) fn insert_dispatch(
+        &mut self,
+        key: (String, String),
+        mut retained: RetainedDispatchOriginal,
+        epoch: u32,
+        now_ms: u64,
+    ) -> RetainedDispatchOriginal {
+        self.prune_dispatches(now_ms);
+        if let Some(existing) = self.dispatches.get_mut(&key)
+            && existing.epoch == epoch
+        {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            existing.last_touched_seq = self.next_seq;
+            return existing.clone();
+        }
+        retained.acknowledged = false;
+        retained.created_at_ms = now_ms;
+        retained.last_touched_seq = self.alloc_seq();
+        let out = retained.clone();
+        self.dispatches.insert(key, retained);
+        self.prune_dispatches(now_ms);
+        out
+    }
+
+    pub(super) fn prune_expired_features(&mut self, now_ms: u64) {
+        self.features.retain(|_, entry| {
+            let deadline = if entry.expires_at > 0 {
+                entry.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+            } else {
+                entry.created_at_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+            };
+            now_ms <= deadline
+        });
+    }
+
+    pub(super) fn insert_feature(
+        &mut self,
+        request_id: String,
+        mut retained: RetainedFeatureOriginal,
+        epoch: u32,
+        now_ms: u64,
+    ) -> RetainedFeatureOriginal {
+        self.prune_expired_features(now_ms);
+        if let Some(existing) = self.features.get(&request_id)
+            && existing.epoch == epoch
+        {
+            return existing.clone();
+        }
+        retained.created_at_ms = now_ms;
+        let out = retained.clone();
+        self.features.insert(request_id, retained);
+        out
+    }
 }
 
 fn invalid_input(msg: &str) -> PortError {
@@ -252,6 +367,29 @@ fn parse_content_room_and_purpose(
     }
 }
 
+fn map_rpc_auth_rejection(err: RpcAuthRejection) -> PortError {
+    match err {
+        RpcAuthRejection::DeviceRevoked => {
+            PortError::new(PortErrorKind::Forbidden, "e2ee_device_revoked")
+        }
+        RpcAuthRejection::MemberRemoved => {
+            PortError::new(PortErrorKind::Forbidden, "e2ee_member_removed")
+        }
+        RpcAuthRejection::GuestDenied => {
+            PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_denied")
+        }
+        RpcAuthRejection::RotationRequired => {
+            PortError::new(PortErrorKind::Conflict, "e2ee_key-update-required")
+        }
+        RpcAuthRejection::MachineNotOwned => {
+            PortError::new(PortErrorKind::Forbidden, "e2ee_machine_not_owned")
+        }
+        RpcAuthRejection::InvalidLedger => {
+            PortError::new(PortErrorKind::Internal, "e2ee_invalid-ledger")
+        }
+    }
+}
+
 fn find_target_machine<'a>(
     ledger: &'a LedgerStateSnapshot,
     machine_id: &str,
@@ -261,11 +399,6 @@ fn find_target_machine<'a>(
         .values()
         .find(|d| d.kind == DeviceKind::Machine && d.machine_id.as_deref() == Some(machine_id))
         .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_machine_not_owned"))
-}
-
-fn device_signing_pk(dev: &ActiveDevice) -> PortResult<[u8; 97]> {
-    <[u8; 97]>::try_from(dev.key_bundle.signing_public_key())
-        .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_invalid-ledger"))
 }
 
 fn require_non_guest_member(
@@ -368,6 +501,17 @@ fn map_content_open_err(err: ContentError) -> PortError {
 }
 
 impl LoroE2eeRuntimeEngine {
+    pub(super) fn prune_expired_feature_originals(&self, workspace_id: &WorkspaceId) {
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let mut guard = self.desktop_rpc_originals.write();
+        if let Some(ws_originals) = guard.get_mut(workspace_id) {
+            ws_originals.prune_expired_features(now_ms);
+            if ws_originals.dispatches.is_empty() && ws_originals.features.is_empty() {
+                guard.remove(workspace_id);
+            }
+        }
+    }
+
     pub(super) async fn require_open_desktop_reader(
         &self,
         workspace_id: &WorkspaceId,
@@ -464,6 +608,10 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_upgrade-required",
             ));
         }
+        self.load_retained_ledger_view(gid).await
+    }
+
+    pub(super) async fn load_retained_ledger_view(&self, gid: [u8; 32]) -> PortResult<LedgerView> {
         let scope = self.custody_scope(gid);
         let stored = self
             .store
@@ -488,20 +636,7 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_invalid-ledger",
             ));
         }
-        let expected = RetainedStateExpectation {
-            genesis: ckpt.genesis,
-            position: ckpt.length.saturating_sub(1),
-            head: ckpt.head,
-            state_digest: Some(ckpt.state_digest),
-            supported_capabilities: None,
-        };
-        self.verifier
-            .restore_retained_state(
-                &ckpt.retained_state_v7,
-                &expected,
-                &ProtocolProfile::LODY_V1,
-            )
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+        self.restore_retained_runtime(&ckpt)
     }
 
     pub(super) async fn handle_desktop_content_streams_token(
@@ -517,10 +652,11 @@ impl LoroE2eeRuntimeEngine {
         let cloud = self.require_cloud_rpc()?;
         let rejected_token = optional_str(payload, "rejectedToken").map(ToOwned::to_owned);
         let rpc_only = payload.get("rpcOnly").and_then(Value::as_bool);
+        let credential_hex = custody.credential_hex;
         let reply = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeContentStreamsToken {
                 workspace_id: workspace_id.0.clone(),
-                credential: custody.credential_hex,
+                credential: credential_hex.clone(),
                 rejected_token,
                 rpc_only,
             })
@@ -531,6 +667,32 @@ impl LoroE2eeRuntimeEngine {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "invalid encrypted content bucket",
+            ));
+        }
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let expires_at_epoch_ms = reply
+            .get("expiresIn")
+            .and_then(Value::as_u64)
+            .map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)))
+            .or_else(|| reply.get("expiresAt").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let grant = lody_ports::StreamsSyncToken {
+            token: reply
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            sync_url: reply
+                .get("gatewayBaseUrl")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            expires_at_epoch_ms,
+        };
+        if !super::is_usable_content_grant(&grant, credential_hex.as_str(), now_ms) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invalid encrypted content grant",
             ));
         }
         Ok(reply)
@@ -832,32 +994,30 @@ impl LoroE2eeRuntimeEngine {
         let (ledger, ledger_pos, ledger_head) = self
             .load_verified_ledger_for_desktop(workspace_id, genesis)
             .await?;
-        let _role = require_non_guest_member(&ledger, &custody.device_id)?;
-        if ledger.rotation_required {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "e2ee_key-update-required",
-            ));
-        }
-        let target = find_target_machine(&ledger, &target_machine_id)?;
-        let target_device_id = target.device_id;
-        let target_signing_pk = device_signing_pk(target)?;
+        let method = "session/dispatch-turn";
+        let peers = authorize_rpc_ledger_peers(
+            &ledger,
+            &custody.device_id,
+            &target_machine_id,
+            method,
+            &normalized_args,
+            None,
+        )
+        .map_err(map_rpc_auth_rejection)?;
+        let target_device_id = peers.target_device_id;
+        let target_signing_pk = peers.target_signing_pk;
         let epoch = ledger.epoch;
-        let own_device = ledger
-            .devices
-            .get(&custody.device_id)
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_device_revoked"))?;
-        let requester_device = hex::encode(own_device.key_bundle.transport_public_key());
+        let requester_device = hex::encode(&peers.requester_transport_pk);
         let requester_device_id = hex::encode(custody.device_id);
 
         let key = (session_id.clone(), user_turn_id.clone());
-        if let Some(existing) = self
+        let existing_dispatch = self
             .desktop_rpc_originals
             .read()
             .get(workspace_id)
             .and_then(|o| o.dispatches.get(&key))
-            .cloned()
-        {
+            .cloned();
+        if let Some(existing) = existing_dispatch {
             if existing.target_machine_id != target_machine_id
                 || existing.target_device_id != target_device_id
             {
@@ -875,6 +1035,10 @@ impl LoroE2eeRuntimeEngine {
                 ));
             }
             if existing.epoch == epoch {
+                if let Some(ws_originals) = self.desktop_rpc_originals.write().get_mut(workspace_id)
+                {
+                    ws_originals.touch_dispatch(&key);
+                }
                 return Ok(json!({
                     "requestId": existing.request_id,
                     "targetMachineId": existing.target_machine_id,
@@ -912,10 +1076,7 @@ impl LoroE2eeRuntimeEngine {
         let epoch_key = custody
             .open_installed_epoch(epoch, &ledger.epoch_commitment)?
             .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "e2ee_key-update-required"))?;
-        let resource = format!(
-            "rpc:{}",
-            URL_SAFE_NO_PAD.encode(target_machine_id.as_bytes())
-        );
+        let resource = rpc_resource_id(&target_machine_id);
         let req_key = Zeroizing::new(
             derive_content_key_v1(
                 &epoch_key,
@@ -927,12 +1088,9 @@ impl LoroE2eeRuntimeEngine {
             .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?,
         );
         let p384 = derive_device_p384_key(&custody.secrets.signature_seed, &profile);
-        let (signer, _) = parse_p384_signing_key(p384.private_scalar())
-            .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
 
         let req_id_bytes = random_bytes::<16>()?;
         let request_id = hex::encode(req_id_bytes);
-        let method = "session/dispatch-turn";
         let params_bytes = Zeroizing::new(
             serde_json::to_vec(&json!({
                 "sessionId": session_id,
@@ -944,29 +1102,20 @@ impl LoroE2eeRuntimeEngine {
             }))
             .map_err(|_| invalid_input("e2ee_rpc_invalid"))?,
         );
-        let mut body = Zeroizing::new(vec![0u8]);
-        body.extend_from_slice(&req_id_bytes);
-        body.extend_from_slice(&0u64.to_be_bytes());
-        body.extend_from_slice(&(method.len() as u16).to_be_bytes());
-        body.extend_from_slice(method.as_bytes());
-        body.extend_from_slice(&(params_bytes.len() as u32).to_be_bytes());
-        body.extend_from_slice(&params_bytes);
-
-        let frame = seal_content_v1_with_nonce(
+        let nonce = random_bytes::<24>()?;
+        let (frame, request_digest) = seal_dispatch_request_frame(
             &req_key,
             &genesis,
             epoch,
             &resource,
-            ContentPurpose::RpcRequest,
-            None,
             &custody.device_id,
-            &signer,
-            &[],
-            &body,
-            &random_bytes::<24>()?,
+            p384.private_scalar(),
+            &req_id_bytes,
+            method,
+            &params_bytes,
+            &nonce,
         )
         .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
-        let request_digest: [u8; 32] = Sha256::digest(&frame).into();
 
         let retained = RetainedDispatchOriginal {
             target_machine_id: target_machine_id.clone(),
@@ -980,18 +1129,16 @@ impl LoroE2eeRuntimeEngine {
             e2ee_intent: e2ee_intent.clone(),
             args_canonical,
             frame: frame.clone(),
+            acknowledged: false,
+            created_at_ms: 0,
+            last_touched_seq: 0,
         };
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let mut guard = self.desktop_rpc_originals.write();
-        let entry = guard
+        let final_entry = guard
             .entry(workspace_id.clone())
             .or_default()
-            .dispatches
-            .entry(key)
-            .or_insert(retained.clone());
-        if entry.epoch != epoch {
-            *entry = retained;
-        }
-        let final_entry = entry.clone();
+            .insert_dispatch(key, retained, epoch, now_ms);
         drop(guard);
 
         Ok(json!({
@@ -1084,10 +1231,7 @@ impl LoroE2eeRuntimeEngine {
         let epoch_key = custody
             .open_epoch_by_number(saved.epoch)?
             .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "e2ee_key-pending"))?;
-        let resource = format!(
-            "rpc:{}",
-            URL_SAFE_NO_PAD.encode(target_machine_id.as_bytes())
-        );
+        let resource = rpc_resource_id(target_machine_id);
         let resp_key = Zeroizing::new(
             derive_content_key_v1(
                 &epoch_key,
@@ -1098,66 +1242,36 @@ impl LoroE2eeRuntimeEngine {
             )
             .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?,
         );
-        let (plain, _) = open_content_v1(
+        let req_id_bytes = decode_hex_exact::<16>(&saved.request_id)
+            .map_err(|_| PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_response_binding"))?;
+        match open_and_verify_response_frame(
             &frame,
             &genesis,
             &resource,
-            ContentPurpose::RpcResponse,
+            saved.epoch,
+            &saved.target_device_id,
+            &saved.target_signing_pk,
+            &resp_key,
+            &req_id_bytes,
+            &saved.request_digest,
+            true,
+            Some((session_id, user_turn_id)),
+            false,
             None,
-            &[],
-            |ep, signer| {
-                if ep == saved.epoch && *signer == saved.target_device_id {
-                    Ok(saved.target_signing_pk)
-                } else {
-                    Err(ContentError {
-                        kind: ContentErrorKind::Unauthorized,
-                        message: "wrong RPC signer".to_string(),
-                    })
+        ) {
+            Ok(OpenedResponseFrame::DispatchAck(ack)) => {
+                let now_ms = self.clock.now_epoch_ms().as_u64();
+                if let Some(ws_originals) = self.desktop_rpc_originals.write().get_mut(workspace_id)
+                {
+                    ws_originals.mark_dispatch_acknowledged(&key, &saved.request_id, now_ms);
                 }
-            },
-            |_| Ok((*resp_key).clone()),
-        )
-        .map_err(|_| PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_response_binding"))?;
-        let bytes = Zeroizing::new(plain);
-        if bytes.len() < 58 || bytes[0] != 0 {
-            return Err(PortError::new(
+                Ok(ack)
+            }
+            _ => Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "e2ee_rpc_response_binding",
-            ));
+            )),
         }
-        if hex::encode(&bytes[1..17]) != saved.request_id || bytes[17..49] != saved.request_digest {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_rpc_response_binding",
-            ));
-        }
-        let kind = bytes[49];
-        let seq = u32::from_be_bytes([bytes[50], bytes[51], bytes[52], bytes[53]]);
-        let payload_len = u32::from_be_bytes([bytes[54], bytes[55], bytes[56], bytes[57]]) as usize;
-        if kind != 0 || seq != 0 || payload_len != bytes.len().saturating_sub(58) {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_rpc_response_binding",
-            ));
-        }
-        let ack: Value = serde_json::from_slice(&bytes[58..])
-            .map_err(|_| PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_response_binding"))?;
-        let ack_ok = ack.get("type").and_then(Value::as_str)
-            == Some("session/dispatch-turn_response")
-            && ack.get("sessionId").and_then(Value::as_str) == Some(session_id)
-            && ack.get("userTurnId").and_then(Value::as_str) == Some(user_turn_id)
-            && ack.get("accepted").and_then(Value::as_bool).is_some()
-            && matches!(
-                ack.get("disposition").and_then(Value::as_str),
-                Some("accepted" | "duplicate" | "already-terminal" | "not-owned" | "error")
-            );
-        if !ack_ok {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_rpc_response_binding",
-            ));
-        }
-        Ok(ack)
     }
 
     pub(super) async fn handle_desktop_prepare_feature_rpc(
@@ -1199,39 +1313,25 @@ impl LoroE2eeRuntimeEngine {
         };
         let input_canonical = canonical_json_str(input)?;
 
+        let req_params = request.get("params").unwrap_or(&Value::Null);
         let custody = self.unseal_workspace_custody(workspace_id).await?;
         let genesis = custody.scope.group_id;
         let (ledger, _, _) = self
             .load_verified_ledger_for_desktop(workspace_id, genesis)
             .await?;
-        let own_dev = ledger
-            .devices
-            .get(&custody.device_id)
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_device_revoked"))?;
-        let own_member = ledger
-            .members
-            .get(&own_dev.membership_id)
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_member_removed"))?;
-        if policy.lane == E2eeRpcLane::Write && own_member.role == Role::Guest {
-            return Err(PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_denied"));
-        }
-        if ledger.rotation_required {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "e2ee_key-update-required",
-            ));
-        }
-        let target = find_target_machine(&ledger, &target_machine_id)?;
-        if policy.owner_only && target.membership_id != own_dev.membership_id {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_machine_not_owned",
-            ));
-        }
-        let target_device_id = target.device_id;
-        let target_signing_pk = device_signing_pk(target)?;
+        let peers = authorize_rpc_ledger_peers(
+            &ledger,
+            &custody.device_id,
+            &target_machine_id,
+            &method,
+            req_params,
+            Some(policy),
+        )
+        .map_err(map_rpc_auth_rejection)?;
+        let target_device_id = peers.target_device_id;
+        let target_signing_pk = peers.target_signing_pk;
         let epoch = ledger.epoch;
-        let requester_device = hex::encode(own_dev.key_bundle.transport_public_key());
+        let requester_device = hex::encode(&peers.requester_transport_pk);
         let requester_device_id = hex::encode(custody.device_id);
 
         if let Some(existing) = self
@@ -1297,13 +1397,6 @@ impl LoroE2eeRuntimeEngine {
             .map_err(|_| invalid_input("e2ee_feature_invalid"))?,
         );
         let is_v3 = is_code_collab_v3_e2ee_method(&method);
-        let count = wire_bytes.len().div_ceil(FEATURE_PAGE_BYTES).max(1);
-        if count > FEATURE_MAX_PAGES || (is_v3 && count != 1) {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "e2ee_feature_size",
-            ));
-        }
 
         let ttl_ms = if policy.lane == E2eeRpcLane::Read {
             60_000 + CLOCK_SKEW_TOLERANCE_MS
@@ -1315,10 +1408,7 @@ impl LoroE2eeRuntimeEngine {
         let epoch_key = custody
             .open_installed_epoch(epoch, &ledger.epoch_commitment)?
             .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "e2ee_key-update-required"))?;
-        let resource = format!(
-            "rpc:{}",
-            URL_SAFE_NO_PAD.encode(target_machine_id.as_bytes())
-        );
+        let resource = rpc_resource_id(&target_machine_id);
         let req_key = Zeroizing::new(
             derive_content_key_v1(
                 &epoch_key,
@@ -1331,50 +1421,30 @@ impl LoroE2eeRuntimeEngine {
         );
         let profile = ProtocolProfile::LODY_V1;
         let p384 = derive_device_p384_key(&custody.secrets.signature_seed, &profile);
-        let (signer, _) = parse_p384_signing_key(p384.private_scalar())
-            .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
 
-        let mut frames = Vec::with_capacity(count);
-        let mut digest = Sha256::new();
-        for (idx, chunk) in wire_bytes.chunks(FEATURE_PAGE_BYTES).enumerate() {
-            let mut body = Zeroizing::new(vec![0u8]);
-            body.extend_from_slice(&req_id_bytes);
-            body.extend_from_slice(&expires_at.to_be_bytes());
-            body.extend_from_slice(&(method.len() as u16).to_be_bytes());
-            body.extend_from_slice(method.as_bytes());
-            body.extend_from_slice(&((8 + chunk.len()) as u32).to_be_bytes());
-            body.extend_from_slice(&(idx as u32).to_be_bytes());
-            body.extend_from_slice(&(count as u32).to_be_bytes());
-            body.extend_from_slice(chunk);
-
-            let frame = seal_content_v1_with_nonce(
-                &req_key,
-                &genesis,
-                epoch,
-                &resource,
-                ContentPurpose::RpcRequest,
-                None,
-                &custody.device_id,
-                &signer,
-                &[],
-                &body,
-                &random_bytes::<24>()?,
-            )
-            .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
-            if is_v3
-                && e2ee_code_collab_v3_sealed_envelope_bytes(frame.len())
-                    .is_none_or(|n| n > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
-            {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "e2ee_feature_size",
-                ));
+        let (frames, request_digest) = seal_feature_request_frames(
+            &req_key,
+            &genesis,
+            epoch,
+            &resource,
+            &custody.device_id,
+            p384.private_scalar(),
+            &req_id_bytes,
+            &method,
+            &wire_bytes,
+            FEATURE_PAGE_BYTES,
+            expires_at,
+            is_v3,
+            random_bytes::<24>,
+        )?
+        .map_err(|err| match err {
+            RpcSealError::SizeExceeded => {
+                PortError::new(PortErrorKind::InvalidInput, "e2ee_feature_size")
             }
-            digest.update((frame.len() as u32).to_be_bytes());
-            digest.update(&frame);
-            frames.push(frame);
-        }
-        let request_digest: [u8; 32] = digest.finalize().into();
+            RpcSealError::CryptoFailed => {
+                PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed")
+            }
+        })?;
 
         let retained = RetainedFeatureOriginal {
             target_machine_id: target_machine_id.clone(),
@@ -1388,19 +1458,15 @@ impl LoroE2eeRuntimeEngine {
             requester_device_id: requester_device_id.clone(),
             input_canonical,
             frames,
-            response_pages: BTreeMap::new(),
+            response_pages: FeatureResponseReassembler::default(),
+            created_at_ms: 0,
         };
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let mut guard = self.desktop_rpc_originals.write();
-        let entry = guard
+        let final_entry = guard
             .entry(workspace_id.clone())
             .or_default()
-            .features
-            .entry(request_id)
-            .or_insert(retained.clone());
-        if entry.epoch != epoch {
-            *entry = retained;
-        }
-        let final_entry = entry.clone();
+            .insert_feature(request_id, retained, epoch, now_ms);
         drop(guard);
 
         let frames_hex: Vec<String> = final_entry.frames.iter().map(hex::encode).collect();
@@ -1492,10 +1558,7 @@ impl LoroE2eeRuntimeEngine {
         let epoch_key = custody
             .open_epoch_by_number(saved.epoch)?
             .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "e2ee_key-pending"))?;
-        let resource = format!(
-            "rpc:{}",
-            URL_SAFE_NO_PAD.encode(target_machine_id.as_bytes())
-        );
+        let resource = rpc_resource_id(target_machine_id);
         let resp_key = Zeroizing::new(
             derive_content_key_v1(
                 &epoch_key,
@@ -1506,118 +1569,63 @@ impl LoroE2eeRuntimeEngine {
             )
             .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?,
         );
-        let (plain, _) = open_content_v1(
+        let req_id_bytes = decode_hex_exact::<16>(&saved.request_id)
+            .map_err(|_| PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_response_binding"))?;
+        let opened = open_and_verify_response_frame(
             &frame,
             &genesis,
             &resource,
-            ContentPurpose::RpcResponse,
+            saved.epoch,
+            &saved.target_device_id,
+            &saved.target_signing_pk,
+            &resp_key,
+            &req_id_bytes,
+            &saved.request_digest,
+            false,
             None,
-            &[],
-            |ep, signer| {
-                if ep == saved.epoch && *signer == saved.target_device_id {
-                    Ok(saved.target_signing_pk)
-                } else {
-                    Err(ContentError {
-                        kind: ContentErrorKind::Unauthorized,
-                        message: "wrong feature RPC signer".to_string(),
-                    })
-                }
-            },
-            |_| Ok((*resp_key).clone()),
+            is_v3,
+            None,
         )
-        .map_err(|_| PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_response_binding"))?;
-        let bytes = Zeroizing::new(plain);
-        if bytes.len() < 58 || bytes[0] != 0 {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_feature_page",
-            ));
-        }
-        if hex::encode(&bytes[1..17]) != saved.request_id || bytes[17..49] != saved.request_digest {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_rpc_response_binding",
-            ));
-        }
-        let kind = bytes[49];
-        let sequence = u32::from_be_bytes([bytes[50], bytes[51], bytes[52], bytes[53]]);
-        let payload_len = u32::from_be_bytes([bytes[54], bytes[55], bytes[56], bytes[57]]) as usize;
-        if payload_len != bytes.len().saturating_sub(58) {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_feature_page",
-            ));
-        }
-        let page_payload = &bytes[58..];
-        if kind == 2 {
-            // Authenticated error frame from machine (`[code_len(2), code, msg_len(4), msg]`)
-            if page_payload.len() < 2 {
+        .map_err(|err| match err {
+            ResponseOpenFailure::CryptoBinding => {
+                PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_response_binding")
+            }
+            ResponseOpenFailure::FrameFormat => {
+                PortError::new(PortErrorKind::Forbidden, "e2ee_feature_page")
+            }
+        })?;
+
+        let (sequence, total_pages, total_bytes, chunk) = match opened {
+            OpenedResponseFrame::AuthenticatedError { code, message } => {
+                let mut guard = self.desktop_rpc_originals.write();
+                if let Some(ws_originals) = guard.get_mut(workspace_id) {
+                    ws_originals.features.remove(request_id);
+                }
+                return Ok(json!({
+                    "response": {
+                        "ok": false,
+                        "error": {
+                            "code": code,
+                            "message": message,
+                        }
+                    }
+                }));
+            }
+            OpenedResponseFrame::FeaturePage {
+                seq,
+                total_pages,
+                total_bytes,
+                chunk,
+            } => (seq, total_pages, total_bytes, chunk),
+            OpenedResponseFrame::DispatchAck(_) => {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "e2ee_feature_page",
                 ));
             }
-            let code_len = u16::from_be_bytes([page_payload[0], page_payload[1]]) as usize;
-            let end = 2usize.saturating_add(code_len);
-            let code = page_payload
-                .get(2..end)
-                .and_then(|s| std::str::from_utf8(s).ok())
-                .unwrap_or("e2ee_rpc_error");
-            let msg_len = page_payload
-                .get(end..end + 4)
-                .and_then(|s| s.try_into().ok())
-                .map(u32::from_be_bytes)
-                .unwrap_or(0) as usize;
-            let message = page_payload
-                .get(end + 4..end + 4 + msg_len)
-                .and_then(|s| std::str::from_utf8(s).ok())
-                .unwrap_or(code);
-            let mut guard = self.desktop_rpc_originals.write();
-            if let Some(ws_originals) = guard.get_mut(workspace_id) {
-                ws_originals.features.remove(request_id);
-            }
-            return Ok(json!({
-                "response": {
-                    "ok": false,
-                    "error": {
-                        "code": code,
-                        "message": message,
-                    }
-                }
-            }));
-        }
-        if !matches!(kind, 0 | 1) || page_payload.len() < 8 {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_feature_page",
-            ));
-        }
-        let total_pages = u32::from_be_bytes([
-            page_payload[0],
-            page_payload[1],
-            page_payload[2],
-            page_payload[3],
-        ]);
-        let total_bytes = u32::from_be_bytes([
-            page_payload[4],
-            page_payload[5],
-            page_payload[6],
-            page_payload[7],
-        ]);
-        if total_pages == 0
-            || total_pages as usize > FEATURE_MAX_PAGES
-            || sequence >= total_pages
-            || total_bytes as usize > MAX_FEATURE_RESULT_BYTES
-            || (is_v3 && (sequence != 0 || kind != 1 || total_pages != 1))
-        {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_feature_page",
-            ));
-        }
-        let chunk = page_payload[8..].to_vec();
+        };
 
-        let assembled: Option<Vec<u8>> = {
+        let assembled: Option<Zeroizing<Vec<u8>>> = {
             let mut guard = self.desktop_rpc_originals.write();
             let entry = guard
                 .get_mut(workspace_id)
@@ -1625,43 +1633,21 @@ impl LoroE2eeRuntimeEngine {
                 .ok_or_else(|| {
                     PortError::new(PortErrorKind::NotFound, "e2ee_rpc_original_missing")
                 })?;
-            entry
+            let maybe_combined = entry
                 .response_pages
-                .entry(sequence)
-                .or_insert((total_pages, total_bytes, chunk));
-            if entry.response_pages.len() == total_pages as usize {
-                let mut combined = Vec::with_capacity(total_bytes as usize);
-                for seq in 0..total_pages {
-                    let Some((tp, tb, data)) = entry.response_pages.get(&seq) else {
-                        return Ok(json!({ "response": Value::Null }));
-                    };
-                    if *tp != total_pages || *tb != total_bytes {
-                        return Err(PortError::new(
-                            PortErrorKind::Forbidden,
-                            "e2ee_feature_page",
-                        ));
-                    }
-                    combined.extend_from_slice(data);
-                }
-                if combined.len() != total_bytes as usize {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "e2ee_feature_page",
-                    ));
-                }
-                if let Some(ws_originals) = guard.get_mut(workspace_id) {
-                    ws_originals.features.remove(request_id);
-                }
-                Some(combined)
-            } else {
-                None
+                .push_page(sequence, total_pages, total_bytes, chunk)
+                .map_err(|_| PortError::new(PortErrorKind::Forbidden, "e2ee_feature_page"))?;
+            if maybe_combined.is_some()
+                && let Some(ws_originals) = guard.get_mut(workspace_id)
+            {
+                ws_originals.features.remove(request_id);
             }
+            maybe_combined
         };
 
         let Some(combined) = assembled else {
             return Ok(json!({ "response": Value::Null }));
         };
-        let combined = Zeroizing::new(combined);
         let mut outcome: Value = serde_json::from_slice(&combined)
             .map_err(|_| PortError::new(PortErrorKind::Forbidden, "e2ee_feature_invalid"))?;
         if method == "code-collab/open-text"

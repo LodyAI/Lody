@@ -66,10 +66,17 @@ export class AuthIpc extends ProductWindowIpcService {
       if (window.webContents !== sender) window.destroy()
     }
     await dropAllWorkspaceConversationSearch().catch(() => {})
-    await getIpcServiceDeps()
-      .appServerRuntime?.prepareSignOut()
-      .catch(() => {})
-    await closeDesktopE2eeAccount({ signOut: () => getIpcServiceDeps().authService.signOut() })
+    const { appServerRuntime, authService, cliService } = getIpcServiceDeps()
+    await appServerRuntime?.prepareSignOut().catch(() => {})
+    try {
+      await closeDesktopE2eeAccount({ signOut: () => authService.signOut() })
+    } finally {
+      if (appServerRuntime?.isHostControlActive) {
+        await appServerRuntime.finishSignOut().catch(() => {})
+      } else {
+        await cliService.terminateAutoStart().catch(() => {})
+      }
+    }
   }
 
   @IpcMethod()

@@ -126,17 +126,11 @@ function InlineAttachmentsSettingsPanel() {
   const autoInsertItems: Array<{ value: ComposerInlineAttachmentAutoInsertMode; label: string }> = [
     {
       value: 'all',
-      label: t(
-        'extensions.inlineAttachments.autoInsert.all',
-        'Paste, drop, and + picker'
-      ),
+      label: t('extensions.inlineAttachments.autoInsert.all', 'Paste, drop, and + picker'),
     },
     {
       value: 'paste-and-drop',
-      label: t(
-        'extensions.inlineAttachments.autoInsert.pasteAndDrop',
-        'Paste and drop only'
-      ),
+      label: t('extensions.inlineAttachments.autoInsert.pasteAndDrop', 'Paste and drop only'),
     },
     {
       value: 'non-empty-only',
@@ -164,10 +158,7 @@ function InlineAttachmentsSettingsPanel() {
     },
     {
       value: 'full',
-      label: t(
-        'extensions.inlineAttachments.chipDetail.full',
-        'Full (always show file size)'
-      ),
+      label: t('extensions.inlineAttachments.chipDetail.full', 'Full (always show file size)'),
     },
     {
       value: 'minimal',
@@ -181,10 +172,7 @@ function InlineAttachmentsSettingsPanel() {
   const atMenuItems: Array<{ value: ComposerInlineAttachmentAtMenuMode; label: string }> = [
     {
       value: 'top-flat',
-      label: t(
-        'extensions.inlineAttachments.atMenu.topFlat',
-        'Pin draft attachments at top of @'
-      ),
+      label: t('extensions.inlineAttachments.atMenu.topFlat', 'Pin draft attachments at top of @'),
     },
     {
       value: 'category-only',
@@ -196,10 +184,7 @@ function InlineAttachmentsSettingsPanel() {
   ];
 
   return (
-    <CompactSection
-      boxed
-      title={t('settings.plugins.preferencesHeading', 'Preferences')}
-    >
+    <CompactSection boxed title={t('settings.plugins.preferencesHeading', 'Preferences')}>
       <CompactRow
         label={t('extensions.inlineAttachments.enable', 'Enable inline attachment chips')}
       >
@@ -276,9 +261,7 @@ function InlineAttachmentsSettingsPanel() {
             </Select.Root>
           </CompactRow>
 
-          <CompactRow
-            label={t('extensions.inlineAttachments.atMenuLabel', 'Recall from @ menu')}
-          >
+          <CompactRow label={t('extensions.inlineAttachments.atMenuLabel', 'Recall from @ menu')}>
             <Select.Root
               items={atMenuItems}
               value={policy.atMenuMode}

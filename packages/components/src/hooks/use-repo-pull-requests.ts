@@ -21,10 +21,7 @@ import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import {
-  subscribeGitHubWorkspaceInvalidation,
-  withGitHubTokenRetry,
-} from '@/lib/github-token';
+import { subscribeGitHubWorkspaceInvalidation, withGitHubTokenRetry } from '@/lib/github-token';
 import type { LegacyWorkspaceQueryStatus } from '@/lib/legacy-workspace-admission';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from './use-github-workspace';
 import { useVisibleLocalProjects } from './use-visible-local-projects';
@@ -165,7 +162,8 @@ export function planRepoPullRequestFetches({
     githubStatus !== 'pending' &&
     hostedReposSettled;
   const allowMachineGitHubRpc =
-    isLocalPlatform || (legacyStatus !== 'pending' && githubStatus !== 'pending' && hostedReposSettled);
+    isLocalPlatform ||
+    (legacyStatus !== 'pending' && githubStatus !== 'pending' && hostedReposSettled);
   const allowMachineGitLabRpc = isLocalPlatform || legacyStatus !== 'pending';
 
   // Build ordered candidate map (GitHub + GitLab): session/recent repos first, then remaining hosted repos.
@@ -564,7 +562,8 @@ export function useRepoPullRequests({
     ]
   );
 
-  const hasHostedGitHub = !isLocalPlatform && githubStatus === 'allowed' && hostedRepoByKey.size > 0;
+  const hasHostedGitHub =
+    !isLocalPlatform && githubStatus === 'allowed' && hostedRepoByKey.size > 0;
   const hostedReposSettled = !canQueryHostedRepos || workspaceRepos !== undefined;
 
   const fetchPlans = useMemo(
@@ -773,8 +772,7 @@ export function useRepoPullRequests({
   }, [queryResults]);
 
   const hasAnyRemoteAccess = useMemo(
-    () =>
-      hasHostedGitHub || publicReadableRepoKeys.size > 0 || machineAccessibleRepoKeys.size > 0,
+    () => hasHostedGitHub || publicReadableRepoKeys.size > 0 || machineAccessibleRepoKeys.size > 0,
     [hasHostedGitHub, machineAccessibleRepoKeys, publicReadableRepoKeys]
   );
 

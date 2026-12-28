@@ -1206,7 +1206,22 @@ const runProductionSignedTurn = async (
   }
 };
 
-const createRetryFixture = (createSession: (config: SessionConfig) => Promise<unknown>) => {
+const createRetryFixture = (
+  createSession: (config: SessionConfig) => Promise<unknown>,
+  options?: {
+    acpSessionConfig?: Partial<{
+      cliType: 'builtin' | 'registry' | 'custom';
+      agentType: string;
+      agentConfigId: string;
+      modelId: string;
+    }>;
+    backoffDetail?: string;
+    sessionManagerOverrides?: Record<string, unknown>;
+    createAssistantEntry?: boolean;
+    getAcpCapabilities?: () => Promise<unknown>;
+    updateAcpCapabilities?: ReturnType<typeof vi.fn>;
+  }
+) => {
   let history: SessionHistoryInput[] = [];
   const sessionDoc = withHistoryPort({
     getMetaState: vi.fn(async () => undefined),
@@ -1219,6 +1234,7 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
         history = update(history);
       }
     ),
+    waitUntilSynced: vi.fn(async () => {}),
     roomId: 'session-session-start-retry',
   });
   const sessionManager = {
@@ -1228,19 +1244,40 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
     setSessionError: vi.fn(),
     terminateSession: vi.fn(),
     validateSessionCredentials: vi.fn(async () => {}),
+    ...options?.sessionManagerOverrides,
   } as unknown as SessionManager;
   let backoffStarted!: () => void;
   const backoff = new Promise<void>((resolve) => {
     backoffStarted = resolve;
   });
+  const updateAcpCapabilities = options?.updateAcpCapabilities ?? vi.fn(async () => {});
+  const targetDetail = options?.backoffDetail ?? 'Retrying after a temporary system error';
   const deps = createBaseDeps({
     sessionManager,
     beginConversationTurn: vi.fn(() => 'assistant-start-retry'),
     setSessionActivePresencePhase: vi.fn(
       (_sessionId: SessionId, _phase: SessionActivePresencePhase, detail?: string) => {
-        if (detail === 'Retrying after a temporary system error') backoffStarted();
+        if (detail === targetDetail) backoffStarted();
       }
     ),
+    ...(options?.createAssistantEntry
+      ? {
+          createAssistantEntryForTurn: vi.fn(async (_sid, doc, turnId, _model, parentId) => {
+            await doc.updateHistory?.((entries: SessionHistoryInput[]) => [
+              ...entries,
+              {
+                id: turnId,
+                role: 'assistant',
+                userTurnId: parentId,
+                timestamp: '2026-10-16T00:00:00.000Z',
+                items: [{ type: 'text', text: 'ok' }],
+                fileDiff: [],
+                finished: true,
+              } as SessionHistoryInput,
+            ]);
+          }),
+        }
+      : {}),
     recordChatFailure: vi.fn(async (_sessionDoc: unknown, reason: string, message?: string) => {
       await sessionDoc.updateHistory?.((entries: SessionHistoryInput[]) => [
         ...entries,
@@ -1259,7 +1296,8 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
         getDocMeta: vi.fn(async () => undefined),
       },
       getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-      updateAcpCapabilities: vi.fn(async () => {}),
+      ...(options?.getAcpCapabilities ? { getAcpCapabilities: options.getAcpCapabilities } : {}),
+      updateAcpCapabilities,
     } as unknown as LoroDocumentManager,
   });
   const service = new SessionExecutionService(deps);
@@ -1269,7 +1307,12 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
       sessionId: 'session-start-retry' as SessionId,
       machineId: 'machine-1',
       workspaceId: 'workspace-1' as WorkspaceId,
-      acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+      acpSessionConfig: {
+        prompt: 'hello',
+        cliType: 'builtin',
+        agentType: 'codex',
+        ...options?.acpSessionConfig,
+      } as never,
       userTurnId: 'turn-start-retry',
       userId: 'user-2',
       userName: 'User 2',
@@ -1279,7 +1322,7 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
     history
       .flatMap((entry) => entry.items ?? [])
       .filter((item) => item.type === 'system_notice' && item.name === 'chat_failed');
-  return { service, sessionManager, backoff, start, notices };
+  return { service, sessionManager, backoff, start, notices, updateAcpCapabilities };
 };
 
 const cancelCompletions = [

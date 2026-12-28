@@ -23,7 +23,12 @@ import { Effect, Exit, Layer, Result } from 'effect'
 import { z } from 'zod'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import { translateAppText } from '../../app-language'
-import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } from '@lody/platform'
+import type {
+  E2eeMemberJoinReceipt,
+  E2eeRefreshKeyMode,
+  E2eeRefreshOptions,
+  E2eeWorkspaceRuntime
+} from '@lody/platform'
 import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
 import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
 import { joinWorkspaceFromAnchor } from '@lody/e2ee-client/checkpoint-join'
@@ -1065,7 +1070,10 @@ export class E2eeIpc extends ProductWindowIpcService {
     return false
   }
   @IpcMethod()
-  async prepareMemberJoin(source: E2eeMemberOffer, options?: { readonly linkSecret?: string }) {
+  async prepareMemberJoin(
+    source: E2eeMemberOffer,
+    options?: { readonly linkSecret?: string }
+  ): Promise<E2eeMemberJoinReceipt> {
     sender()
     const offer = MemberOfferSchema.parse(source)
     const linkSecret =

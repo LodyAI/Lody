@@ -7,7 +7,6 @@ import { ArrowDown } from 'lucide-react';
 import { themeColors } from '../../style/theme-colors.stylex';
 
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
-const HOVER_WITH_MOTION = '@media (hover: hover) and (prefers-reduced-motion: no-preference)';
 
 const orbitSpin = stylex.keyframes({
   to: { transform: 'rotate(360deg)' },
@@ -102,19 +101,6 @@ const styles = stylex.create({
     position: 'relative',
     width: space[4],
     height: space[4],
-    transitionProperty: {
-      default: 'transform',
-      [REDUCED_MOTION]: 'none',
-    },
-    transitionDuration: duration.fast,
-    transitionTimingFunction: ease.standard,
-    transform: {
-      default: null,
-      [HOVER_WITH_MOTION]: {
-        default: null,
-        [stylex.when.ancestor(':hover')]: 'translateY(1.5px)',
-      },
-    },
   },
   iconSmall: {
     width: 14,
@@ -157,13 +143,17 @@ export function ScrollToLatestButton({
       size={size}
       shape="pill"
       data-scroll-to-latest={visible ? '' : undefined}
-      xstyle={[stylex.defaultMarker(), styles.button, isDark && styles.buttonDark, xstyle]}
+      xstyle={[styles.button, isDark && styles.buttonDark, xstyle]}
       onClick={onClick}
       aria-label={ariaLabel}
     >
       <span {...stylex.props(styles.touchTarget)} aria-hidden="true" />
       {showWorkingRing ? (
-        <span data-scroll-to-latest-working-ring="" {...stylex.props(styles.orbit)} aria-hidden="true">
+        <span
+          data-scroll-to-latest-working-ring=""
+          {...stylex.props(styles.orbit)}
+          aria-hidden="true"
+        >
           <svg viewBox="0 0 32 32" fill="none" {...stylex.props(styles.orbitSvg)}>
             <circle
               cx="16"

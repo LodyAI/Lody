@@ -353,6 +353,36 @@ it('forwards recovery-only confirmation to the runtime before removing the last 
   }
 });
 
+it.each(['e2ee_member_removed', 'e2ee_device_revoked', undefined] as const)(
+  'only confirmed member removal permits a new invitation after reload (%s)',
+  async (code) => {
+    const pins = personalEntryPins('member-removal');
+    const run = <A>(work: Effect.Effect<A, unknown>) => Effect.runPromise(work);
+    const old = await offerFor('workspace-A', 10);
+    const next = { ...old, membershipId: '21'.repeat(16), pairingSessionId: '21'.repeat(16) };
+    const identity = {
+      device: old.endorser,
+      deviceId: 'ab'.repeat(32),
+      installationId: 'cd'.repeat(32),
+    };
+    await run(pins.prepare('A', old, 'member'));
+    await run(pins.finish('A', old, 'ready'));
+    await run(pins.retire('A', old, false, code ? { code, identity } : undefined));
+    if (code) await run(pins.erased('A', old.workspaceId, identity));
+    pins.close();
+
+    await run(pins.prepare('A', next, 'member'));
+    pins.close();
+    const confirms = () => run(pins.confirmsMemberRemoval('A', next, identity.installationId));
+    expect(await confirms()).toBe(code === 'e2ee_member_removed');
+    expect(await run(pins.confirmsMemberRemoval('A', next, 'ee'.repeat(32)))).toBe(false);
+    expect(await run(pins.confirmsMemberRemoval('A', old, identity.installationId))).toBe(false);
+    await run(pins.finish('A', next, 'ready'));
+    expect(await confirms()).toBe(false);
+    pins.close();
+  }
+);
+
 it('claimMemberJoin retains the open reader after admission so retries skip claim and reopen', async () => {
   const pins = personalEntryPins('member-join-retry-pins');
   const offer = await offerFor('ws-join-retry', 21);

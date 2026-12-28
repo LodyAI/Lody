@@ -74,9 +74,10 @@ export type BotCollabRequestBase = {
   readonly reviewBeforeSend?: boolean;
   /**
    * When true, the requester's Primary Bot daemon automatically enqueues one
-   * idempotent factual wake turn on `fromSessionId` once the request settles
-   * (`completed`, `rejected`, or `failed`). Set for agent-initiated
-   * `lody_bot_request(action: "send")`; omitted for direct user `@` mentions.
+   * idempotent factual wake turn on the Bot's current `activeSessionId` (surviving
+   * Bot machine switches) once the request settles (`completed`, `rejected`, or
+   * `failed`). Set for agent-initiated `lody_bot_request(action: "send")`; omitted
+   * for direct user `@` mentions.
    */
   readonly wakeOnSettle?: boolean;
   readonly createdAt: number;

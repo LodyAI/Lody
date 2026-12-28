@@ -55,6 +55,7 @@ export type GenuiProps = Record<string, unknown> & { children?: ReactNode };
 export type GenuiRenderer = (props: GenuiProps) => ReactNode;
 
 const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+const HEADING_TAGS = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'] as const;
 const num = (v: unknown, fallback = 0): number =>
   typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 const bool = (v: unknown, fallback = false): boolean => (typeof v === 'boolean' ? v : fallback);
@@ -213,7 +214,13 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
   },
-  text: { color: colors.label, margin: 0, whiteSpace: 'pre-wrap', lineHeight: text.bodyLeading },
+  text: {
+    color: colors.label,
+    margin: 0,
+    whiteSpace: 'pre-wrap',
+    lineHeight: text.bodyLeading,
+    textWrap: 'pretty',
+  },
   span: { whiteSpace: 'pre-wrap' },
   textMuted: { color: colors.secondaryLabel },
   textSuccess: { color: colors.success },
@@ -238,13 +245,12 @@ const styles = stylex.create({
   listNone: { listStyleType: 'none', paddingInlineStart: 0 },
   listItem: { minWidth: 0 },
   code: {
-    display: 'inline-block',
     borderRadius: radius.mini,
     backgroundColor: `color-mix(in oklab, ${colors.label} 6%, transparent)`,
     paddingInline: '5px',
     paddingBlock: '1px',
     fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-    fontSize: '0.9em',
+    fontSize: '0.86em',
     lineHeight: text.subheadlineLeading,
     color: colors.label,
   },
@@ -252,7 +258,31 @@ const styles = stylex.create({
   iconSuccess: { color: colors.success },
   iconWarning: { color: colors.warning },
   iconAccent: { color: colors.accent },
-  heading: { color: colors.label, margin: 0, fontWeight: 600, lineHeight: text.headlineLeading },
+  heading: {
+    color: colors.label,
+    margin: 0,
+    fontWeight: 600,
+    textWrap: 'balance',
+  },
+  headingH1: {
+    fontSize: text.titleSize,
+    lineHeight: text.titleLeading,
+    letterSpacing: '-0.025em',
+  },
+  headingH2: {
+    fontSize: text.headlineSize,
+    lineHeight: text.headlineLeading,
+    letterSpacing: '-0.02em',
+  },
+  headingH3: {
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    letterSpacing: '-0.01em',
+  },
+  headingH4: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+  },
   badgeRow: { display: 'inline-flex', alignItems: 'center' },
   field: {
     display: 'flex',
@@ -343,6 +373,7 @@ const styles = stylex.create({
     borderCollapse: 'collapse',
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.label,
   },
   tableHeadCell: {
@@ -740,11 +771,7 @@ function GenuiNumberField({
   const labelText = str(label);
   const handler = changeHandler(onChange, onValueChange);
   const currentValue =
-    typeof value === 'number' && Number.isFinite(value)
-      ? value
-      : value === null
-        ? null
-        : undefined;
+    typeof value === 'number' && Number.isFinite(value) ? value : value === null ? null : undefined;
   const minVal = typeof min === 'number' && Number.isFinite(min) ? min : undefined;
   const maxVal = typeof max === 'number' && Number.isFinite(max) ? max : undefined;
   const stepVal = typeof step === 'number' && Number.isFinite(step) && step > 0 ? step : 1;
@@ -1023,8 +1050,7 @@ function collectTableCells(input: unknown): TableCellDef[] {
           ? 'start'
           : undefined;
   const rawWidth = input.props.width;
-  const width =
-    typeof rawWidth === 'number' || typeof rawWidth === 'string' ? rawWidth : undefined;
+  const width = typeof rawWidth === 'number' || typeof rawWidth === 'string' ? rawWidth : undefined;
   return [
     {
       align,
@@ -1442,11 +1468,7 @@ type SvgTag =
   | 'text'
   | 'tspan';
 
-function svgElement(
-  tag: SvgTag,
-  allowed: ReadonlySet<string>,
-  interactive = false
-): GenuiRenderer {
+function svgElement(tag: SvgTag, allowed: ReadonlySet<string>, interactive = false): GenuiRenderer {
   return ({ children, ...rest }) =>
     createElement(
       tag as 'svg',
@@ -1610,8 +1632,10 @@ function resolveBorder(value: unknown): string | undefined {
   if (value === 'strong') return `1px solid color-mix(in oklab, ${colors.label} 24%, transparent)`;
   if (value === 'dashed') return `1px dashed ${colors.separator}`;
   if (value === 'accent') return `1px solid color-mix(in oklab, ${colors.accent} 55%, transparent)`;
-  if (value === 'success') return `1px solid color-mix(in oklab, ${colors.success} 55%, transparent)`;
-  if (value === 'warning') return `1px solid color-mix(in oklab, ${colors.warning} 55%, transparent)`;
+  if (value === 'success')
+    return `1px solid color-mix(in oklab, ${colors.success} 55%, transparent)`;
+  if (value === 'warning')
+    return `1px solid color-mix(in oklab, ${colors.warning} 55%, transparent)`;
   if (value === 'danger')
     return `1px solid color-mix(in oklab, ${colors.destructive} 60%, transparent)`;
   if (typeof value === 'string' && SAFE_COLOR.test(value.trim())) {
@@ -2142,16 +2166,30 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
   Diff: (props) => <GenuiDiff {...props} />,
   Link: (props) => <GenuiLink {...props} />,
   Heading: ({ children, level, align }) => {
-    const Tag = `h${Math.min(Math.max(num(level, 3), 1), 6)}` as 'h3';
+    const clamped = Math.min(Math.max(Math.round(num(level, 3)), 1), 6);
+    const Tag = HEADING_TAGS[clamped - 1] ?? 'h3';
+    const levelStyle =
+      clamped === 1
+        ? styles.headingH1
+        : clamped === 2
+          ? styles.headingH2
+          : clamped === 3
+            ? styles.headingH3
+            : styles.headingH4;
     return (
-      <Tag {...stylex.props(styles.heading)} style={{ textAlign: textAlignValue(align) }}>
+      <Tag
+        {...stylex.props(styles.heading, levelStyle)}
+        style={{ textAlign: textAlignValue(align) }}
+      >
         {children}
       </Tag>
     );
   },
   Badge: ({ children, tone, onClick }) => {
     const badge = (
-      <Badge tone={str(tone, 'neutral') as 'neutral' | 'success' | 'warning' | 'danger' | 'running'}>
+      <Badge
+        tone={str(tone, 'neutral') as 'neutral' | 'success' | 'warning' | 'danger' | 'running'}
+      >
         {children}
       </Badge>
     );
@@ -2178,9 +2216,7 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
     ) as 'running' | 'neutral' | 'success' | 'warning' | 'danger';
     const maxVal = Math.max(1, num(max, 100));
     const current =
-      value === null || value === undefined
-        ? null
-        : Math.max(0, Math.min(maxVal, num(value, 0)));
+      value === null || value === undefined ? null : Math.max(0, Math.min(maxVal, num(value, 0)));
     return (
       <Progress
         value={current}

@@ -1,5 +1,3 @@
-import { prefersReducedMotion } from './tiles';
-
 /**
  * The motion of a "now" list opening over its column and closing back into its tile
  * (`now-board.tsx`). Real elements animated with the Web Animations API, never snapshots, so the
@@ -134,14 +132,6 @@ export function spring(response: number, damping: number): Spring {
   };
   springCache.set(cacheKey, result);
   return result;
-}
-
-export function canAnimateFocus(element: Element | null): element is HTMLElement {
-  return (
-    element != null &&
-    typeof (element as HTMLElement).animate === 'function' &&
-    !prefersReducedMotion()
-  );
 }
 
 /** The tile's box inside the board, as insets, from offsets (which ignore transforms). */

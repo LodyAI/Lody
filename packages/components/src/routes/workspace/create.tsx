@@ -4,7 +4,11 @@ import { ConvexError } from 'convex/values';
 import { createFileRoute, Navigate, useNavigate } from '@tanstack/react-router';
 import { useCallback, useState, useEffect, useRef } from 'react';
 import { useCloudAction, usePlatform, usePlatformSession } from '@lody/platform/react';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useSetAtom } from 'jotai';
+import type { E2eeWorkspaceCreateResult } from '@lody/cloud-api';
+import type { WorkspaceId } from '@lody/shared';
+import { setWorkspaceContextAtom } from '@/atoms/workspace-context';
+import { cacheWorkspaceInfo } from '@/lib/local-storage-cache';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
 import { E2eeSavedCreationRequests } from '@/components/e2ee/e2ee-saved-creation-requests';
@@ -49,6 +53,7 @@ import {
   getPreferredOrdinaryWorkspaceSlug,
   getPreferredWorkspaceSlug,
   readPreferredWorkspaceSlug,
+  writePreferredWorkspaceSlug,
 } from '@/lib/workspace';
 import { RouteMessage } from '@/components/route-message';
 import { useAuthSignOut } from '../../providers/convex-provider';
@@ -277,6 +282,42 @@ function CreateWorkspaceAuthed({
     [moveFrom]
   );
 
+  const setWorkspaceContext = useSetAtom(setWorkspaceContextAtom);
+  const openCreatedWorkspace = useCallback(
+    async (
+      result:
+        | E2eeWorkspaceCreateResult
+        | { workspaceId: string; slug: string; checkoutPending: true },
+      checkoutUrl?: string | null
+    ) => {
+      await startMove(result.workspaceId);
+      if (accountRef.current !== accountId) return;
+      // Desktop opens checkout externally and tracks payment on the billing page.
+      if (checkoutUrl) {
+        const opened = isElectronRenderer() && (await openExternalUrl(checkoutUrl));
+        if (accountRef.current !== accountId) return;
+        if (!opened) {
+          window.location.assign(checkoutUrl);
+          return;
+        }
+      }
+      if ('contentMode' in result) {
+        // The directory and membership query can lag behind the first chat.
+        // On restart HomeRoute needs the selection and RuntimeProvider needs
+        // its ID to find the saved proof. Neither hint grants access.
+        cacheWorkspaceInfo(result.slug, result.workspaceId, result.name);
+        writePreferredWorkspaceSlug(result.slug);
+        setWorkspaceContext({ slug: result.slug, workspaceId: result.workspaceId as WorkspaceId });
+      }
+      await navigateRef.current({
+        to: result.checkoutPending ? '/$workspaceName/settings/billing' : '/$workspaceName/chat',
+        params: { workspaceName: result.slug },
+        replace: true,
+      });
+    },
+    [accountId, setWorkspaceContext, startMove]
+  );
+
   const refreshPendingLists = useCallback(() => {
     setPendingLists((previous) =>
       keepSameRequestLists(previous, readPendingRequestLists(accountId))
@@ -341,13 +382,9 @@ function CreateWorkspaceAuthed({
       lastSubmittedIntentRef.current = null;
       setError(null);
       setSavedRequestError(null);
-      void startMove(result.workspaceId).then(() =>
-        navigateRef.current({
-          to: result.checkoutPending ? '/$workspaceName/settings/billing' : '/$workspaceName/chat',
-          params: { workspaceName: result.slug },
-          replace: true,
-        })
-      );
+      void openCreatedWorkspace(result).catch((error: unknown) => {
+        console.error('Failed to open the recovered workspace', error);
+      });
     });
     return () => {
       active = false;
@@ -361,7 +398,7 @@ function CreateWorkspaceAuthed({
     isConvexAuthenticated,
     platform.e2eeWorkspaces,
     refreshPendingLists,
-    startMove,
+    openCreatedWorkspace,
   ]);
 
   const trimmedWorkspaceName = workspaceName.trim();
@@ -529,12 +566,7 @@ function CreateWorkspaceAuthed({
       if (accountRef.current !== accountId) return;
       lastSubmittedIntentRef.current = null;
       refreshPendingLists();
-      await startMove(result.workspaceId);
-      await navigate({
-        to: result.checkoutPending ? '/$workspaceName/settings/billing' : '/$workspaceName/chat',
-        params: { workspaceName: result.slug },
-        replace: true,
-      });
+      await openCreatedWorkspace(result);
     } catch (err) {
       refreshPendingLists();
       if (accountRef.current !== accountId) return;
@@ -669,23 +701,6 @@ function CreateWorkspaceAuthed({
     return { successUrl: billingUrl, cancelUrl: billingUrl };
   };
 
-  /** Without a URL, the billing page offers the pending checkout again. */
-  const openCheckout = async (workspaceId: string, slug: string, url: string | null) => {
-    // Retried until the checkout is paid; the local workspace stays usable until then.
-    await startMove(workspaceId);
-    // Desktop pays in the system browser; land the app on the new
-    // workspace's billing page, which tracks the pending checkout.
-    if (url && !(isElectronRenderer() && (await openExternalUrl(url)))) {
-      window.location.assign(url);
-      return;
-    }
-    await navigate({
-      to: '/$workspaceName/settings/billing',
-      params: { workspaceName: slug },
-      replace: true,
-    });
-  };
-
   const handleCreateWorkspace = async () => {
     if (!accountId || !accountConfirmed || submitInFlight.current || creating) return;
     const startMs = getPerformanceNowMs();
@@ -771,15 +786,10 @@ function CreateWorkspaceAuthed({
             return null;
           });
           if (accountRef.current !== accountId) return;
-          await openCheckout(result.workspaceId, result.slug, checkout?.url ?? null);
+          await openCreatedWorkspace(result, checkout?.url);
           return;
         }
-        await startMove(result.workspaceId);
-        await navigate({
-          to: '/$workspaceName/chat',
-          params: { workspaceName: result.slug },
-          replace: true,
-        });
+        await openCreatedWorkspace(result);
         return;
       }
       if (paidRequired) {
@@ -799,7 +809,10 @@ function CreateWorkspaceAuthed({
           checkout_started: Boolean(result.url),
           duration_ms: getDurationSinceMs(startMs),
         });
-        await openCheckout(result.workspaceId, result.workspaceSlug, result.url);
+        await openCreatedWorkspace(
+          { workspaceId: result.workspaceId, slug: result.workspaceSlug, checkoutPending: true },
+          result.url
+        );
         return;
       }
 

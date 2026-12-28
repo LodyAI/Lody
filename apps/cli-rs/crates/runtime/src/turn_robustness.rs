@@ -20,20 +20,43 @@ use tokio_util::sync::CancellationToken;
 /// `SESSION_START_RETRY_DELAYS_MS` (`apps/cli/src/session/session-start-stage.ts:34`).
 pub(crate) const SESSION_START_RETRY_DELAYS_MS: [u64; 2] = [1_000, 3_000];
 
+/// Base delay before retrying once after a degraded ACP startup, matching TS
+/// `DEGRADED_ACP_STARTUP_RETRY_DELAY_MS`.
+pub(crate) const DEGRADED_ACP_STARTUP_RETRY_DELAY_MS: u64 = 1_500;
+
 /// Applies turn config options in dependency order, collecting rejected option keys instead
 /// of aborting the turn. Matches TS `message-handler.ts:2338-2347`.
 pub(crate) async fn apply_turn_config_options_with_warnings(
     port: &Arc<dyn AcpSessionPort>,
     turn: &LoroPendingUserTurn,
 ) -> Vec<String> {
+    apply_turn_config_options_with_warnings_fenced(port, turn, || true)
+        .await
+        .0
+}
+
+/// Applies turn config options in dependency order while checking `should_continue` before each
+/// `set_config_option` RPC. Stops immediately and returns `(rejected, true)` when fenced out so
+/// a mid-turn steer worker cannot mutate a warm ACP session after turn ownership ends.
+pub(crate) async fn apply_turn_config_options_with_warnings_fenced<F>(
+    port: &Arc<dyn AcpSessionPort>,
+    turn: &LoroPendingUserTurn,
+    should_continue: F,
+) -> (Vec<String>, bool)
+where
+    F: Fn() -> bool + Send + 'static,
+{
     let port_for_cfg = Arc::clone(port);
     let model_opt = turn.model_id.clone();
     let mode_opt = turn.mode_id.clone();
     let extra_opts = turn.config_option_values.clone();
     tokio::task::spawn_blocking(move || {
         let mut rejected = Vec::new();
-        let mut record_if_err = |key: &str, res: PortResult<()>| {
-            if let Err(err) = res {
+        let mut try_set = |key: &str, value: &Value| -> bool {
+            if !should_continue() {
+                return false;
+            }
+            if let Err(err) = port_for_cfg.set_config_option(key, value) {
                 lody_telemetry::tracing::debug!(
                     config_option = key,
                     error = %err,
@@ -41,6 +64,7 @@ pub(crate) async fn apply_turn_config_options_with_warnings(
                 );
                 rejected.push(key.to_owned());
             }
+            true
         };
 
         let mut applied_preset = false;
@@ -48,10 +72,9 @@ pub(crate) async fn apply_turn_config_options_with_warnings(
             && preset.as_str().is_some_and(|s| !s.trim().is_empty())
         {
             applied_preset = true;
-            record_if_err(
-                "agent_preset",
-                port_for_cfg.set_config_option("agent_preset", preset),
-            );
+            if !try_set("agent_preset", preset) {
+                return (rejected, true);
+            }
         }
 
         let mut applied_model = false;
@@ -59,15 +82,16 @@ pub(crate) async fn apply_turn_config_options_with_warnings(
             && !model_id.trim().is_empty()
         {
             applied_model = true;
-            record_if_err(
-                "model",
-                port_for_cfg.set_config_option("model", &json!(model_id)),
-            );
+            if !try_set("model", &json!(model_id)) {
+                return (rejected, true);
+            }
         } else if let Some(model_val) = extra_opts.get("model")
             && model_val.as_str().is_some_and(|s| !s.trim().is_empty())
         {
             applied_model = true;
-            record_if_err("model", port_for_cfg.set_config_option("model", model_val));
+            if !try_set("model", model_val) {
+                return (rejected, true);
+            }
         }
 
         let mut applied_mode = false;
@@ -77,34 +101,31 @@ pub(crate) async fn apply_turn_config_options_with_warnings(
         {
             applied_mode = true;
             applied_perm_mode = true;
-            record_if_err(
-                "mode",
-                port_for_cfg.set_config_option("mode", &json!(mode_id)),
-            );
+            if !try_set("mode", &json!(mode_id)) {
+                return (rejected, true);
+            }
         } else if let Some(mode_val) = extra_opts.get("mode")
             && mode_val.as_str().is_some_and(|s| !s.trim().is_empty())
         {
             applied_mode = true;
             applied_perm_mode = true;
-            record_if_err("mode", port_for_cfg.set_config_option("mode", mode_val));
+            if !try_set("mode", mode_val) {
+                return (rejected, true);
+            }
         } else if let Some(perm_val) = extra_opts.get("permission_mode")
             && perm_val.as_str().is_some_and(|s| !s.trim().is_empty())
         {
             applied_perm_mode = true;
-            record_if_err(
-                "permission_mode",
-                port_for_cfg.set_config_option("permission_mode", perm_val),
-            );
+            if !try_set("permission_mode", perm_val) {
+                return (rejected, true);
+            }
         }
 
         for priority_key in ["ultracode", "fast_mode"] {
             if let Some(val) = extra_opts.get(priority_key) {
                 let valid = val.is_boolean() || val.as_str().is_some_and(|s| !s.trim().is_empty());
-                if valid {
-                    record_if_err(
-                        priority_key,
-                        port_for_cfg.set_config_option(priority_key, val),
-                    );
+                if valid && !try_set(priority_key, val) {
+                    return (rejected, true);
                 }
             }
         }
@@ -123,12 +144,14 @@ pub(crate) async fn apply_turn_config_options_with_warnings(
             if !valid {
                 continue;
             }
-            record_if_err(&k, port_for_cfg.set_config_option(&k, &v));
+            if !try_set(&k, &v) {
+                return (rejected, true);
+            }
         }
-        rejected
+        (rejected, false)
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|_| (Vec::new(), true))
 }
 
 pub(crate) fn format_config_warning_message(rejected_keys: &[String]) -> String {

@@ -931,4 +931,129 @@ describe('BotCollabRequestService', () => {
       },
     });
   });
+
+  it('wakes the requester Primary Bot latest activeSessionId on live Flock switch and avoids duplicate wakes for already-woken origin turns', async () => {
+    const fixture = await createTestHarness();
+    const bobOldMachine = 'machine-bob-old' as MachineId;
+    const bobNewMachine = 'machine-bob-new' as MachineId;
+    const bobOldSessionId = 'session-bob-old' as SessionId;
+    const bobNewSessionId = 'session-bob-new' as SessionId;
+    const bobPrimaryBotId = derivePrimaryBotId(workspaceId, 'bob');
+    const baseNow = Date.parse('2026-12-27T08:00:00.000Z');
+
+    // Start with Bob's Primary Bot on bobOldMachine.
+    const oldBot = makeBot({
+      id: bobPrimaryBotId,
+      kind: 'primary',
+      ownerUserId: 'bob',
+      visibility: 'workspace',
+      name: 'Bob Assistant',
+      activeSessionId: bobOldSessionId,
+      machineId: bobOldMachine,
+      revision: 1,
+    });
+    writeWorkspaceBotToFlock(fixture.flock, oldBot);
+    await fixture.setMeta(bobOldSessionId, {
+      id: bobOldSessionId,
+      machineId: bobOldMachine,
+      userId: 'bob',
+      createdAt: new Date(baseNow - 20_000).toISOString(),
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      isArchived: false,
+      bot: { version: 1, botId: bobPrimaryBotId },
+    });
+
+    // Request 1 already settled and was woken on the old host before switching.
+    seedRequest(fixture, 'req-already-woken', {
+      fromSessionId: bobOldSessionId,
+      fromBotId: bobPrimaryBotId,
+      prompt: 'Already handled on old machine',
+      status: 'completed',
+      wakeOnSettle: true,
+      replyText: 'Handled on old host.',
+      createdAt: baseNow - 15_000,
+      updatedAt: baseNow - 10_000,
+      completedAt: baseNow - 10_000,
+    });
+
+    const enqueueOld = vi.fn();
+    const oldMachineService = createService(fixture, {
+      userId: 'bob',
+      machineId: bobOldMachine,
+      now: () => baseNow + 1_000,
+      enqueueSessionCheck: enqueueOld,
+    });
+    await oldMachineService.scanSettledOutgoingRequests();
+    expect(enqueueOld).toHaveBeenCalledWith(bobOldSessionId);
+
+    // Request 2 settles while the old machine is not scanning, and Bob switches machines
+    // while newMachineService is already running and watching `{workspaceId}:wf`.
+    seedRequest(fixture, 'req-after-switch', {
+      fromSessionId: bobOldSessionId,
+      fromBotId: bobPrimaryBotId,
+      prompt: 'Check release status',
+      status: 'completed',
+      wakeOnSettle: true,
+      replyText: 'Release is green.',
+      createdAt: baseNow - 5_000,
+      updatedAt: baseNow,
+      completedAt: baseNow,
+    });
+
+    let resolveWoken!: (sessionId: SessionId) => void;
+    const wokenPromise = new Promise<SessionId>((resolve) => {
+      resolveWoken = resolve;
+    });
+    const enqueueNew = vi.fn((sessionId: SessionId) => {
+      resolveWoken(sessionId);
+    });
+    const newMachineService = createService(fixture, {
+      userId: 'bob',
+      machineId: bobNewMachine,
+      now: () => baseNow + 1_000,
+      enqueueSessionCheck: enqueueNew,
+    });
+    await newMachineService.start();
+    expect(enqueueNew).not.toHaveBeenCalled();
+
+    // Archive old session, create new session on bobNewMachine, and switch WorkspaceBot in Flock.
+    await fixture.setMeta(bobOldSessionId, {
+      id: bobOldSessionId,
+      machineId: bobOldMachine,
+      userId: 'bob',
+      createdAt: new Date(baseNow - 20_000).toISOString(),
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      isArchived: true,
+      bot: { version: 1, botId: bobPrimaryBotId },
+    });
+    await fixture.setMeta(bobNewSessionId, {
+      id: bobNewSessionId,
+      machineId: bobNewMachine,
+      userId: 'bob',
+      createdAt: new Date(baseNow).toISOString(),
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      isArchived: false,
+      bot: { version: 1, botId: bobPrimaryBotId },
+    });
+    writeWorkspaceBotToFlock(fixture.flock, {
+      ...oldBot,
+      machineId: bobNewMachine,
+      activeSessionId: bobNewSessionId,
+      revision: 2,
+    });
+
+    // Wait for the `{workspaceId}:wf` Flock watcher to enqueue the wake turn, then flush.
+    await expect(wokenPromise).resolves.toBe(bobNewSessionId);
+    await newMachineService.scanSettledOutgoingRequests();
+    await newMachineService.dispose();
+
+    // Only `req-after-switch` is woken on bobNewSessionId; `req-already-woken` must NOT duplicate.
+    expect(enqueueNew).toHaveBeenCalledTimes(1);
+    expect(enqueueNew).toHaveBeenCalledWith(bobNewSessionId);
+    const queued = await fixture.readQueue(bobNewSessionId);
+    expect(queued.map((entry) => entry.userTurnId)).toEqual(['bot_collab_result:req-after-switch']);
+  });
 });

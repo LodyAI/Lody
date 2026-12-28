@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
@@ -22,6 +23,8 @@ import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useStableNow } from '@/hooks/use-stable-now';
 import type { SessionListEntry } from '@/lib/session-visibility';
 import type { VisibleLocalProjectEntry } from '@/lib/visible-local-project-index';
+import type { ConversationSearchStatus } from '@/lib/conversation-search-native';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import {
   CommandPaletteView,
@@ -173,6 +176,32 @@ export function buildCommandPaletteResults({
   return [...scored, ...sessionScored.slice(0, MAX_SESSION_RESULTS)]
     .sort((a, b) => b.score - a.score)
     .map((entry) => entry.result);
+}
+
+export function formatSearchCoverage(
+  t: TFunction,
+  language: string,
+  status: Pick<
+    ConversationSearchStatus,
+    'indexedSessions' | 'totalReadableSessions' | 'coveredSince'
+  >
+) {
+  const counts = { indexed: status.indexedSessions, total: status.totalReadableSessions };
+  if (status.coveredSince == null) {
+    return t('commands.palette.conversationSearch.coverage', {
+      ...counts,
+      defaultValue: '{{indexed}} of {{total}} sessions indexed',
+    });
+  }
+  const since = new Intl.DateTimeFormat(toIntlLocaleOrEn(language), {
+    month: 'short',
+    day: 'numeric',
+  }).format(status.coveredSince);
+  return t('commands.palette.conversationSearch.coverageSince', {
+    ...counts,
+    since,
+    defaultValue: '{{indexed}} of {{total}} sessions indexed · since {{since}}',
+  });
 }
 
 export function CommandPalette() {
@@ -391,12 +420,6 @@ export function CommandPalette() {
 
   const conversationSearchView = useMemo<ConversationSearchViewProps | undefined>(() => {
     if (!contentSearch.available) return undefined;
-    const formatDate = (ms: number) =>
-      new Intl.DateTimeFormat(i18n.language || undefined, {
-        month: 'short',
-        day: 'numeric',
-      }).format(new Date(ms));
-
     return {
       enabled: contentSearch.enabled,
       isSearching,
@@ -460,19 +483,7 @@ export function CommandPalette() {
         loadMore: t('commands.palette.conversationSearch.loadMore', {
           defaultValue: 'Load more results',
         }),
-        coverage: (status) =>
-          status.coveredSince != null
-            ? t('commands.palette.conversationSearch.coverageSince', {
-                indexed: status.indexedSessions,
-                total: status.totalReadableSessions,
-                since: formatDate(status.coveredSince),
-                defaultValue: '{{indexed}} of {{total}} sessions indexed · since {{since}}',
-              })
-            : t('commands.palette.conversationSearch.coverage', {
-                indexed: status.indexedSessions,
-                total: status.totalReadableSessions,
-                defaultValue: '{{indexed}} of {{total}} sessions indexed',
-              }),
+        coverage: (status) => formatSearchCoverage(t, i18n.language, status),
         indexingNewContent: t('commands.palette.conversationSearch.indexingNewContent', {
           defaultValue: 'Indexing new content...',
         }),

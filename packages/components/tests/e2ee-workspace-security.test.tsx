@@ -60,7 +60,8 @@ vi.mock('@tanstack/react-router', () => ({
   },
   useRouter: () => ({ history: { canGoBack: () => false, back: () => {} } }),
 }));
-vi.mock('../src/hooks/use-authenticated-convex', () => ({
+vi.mock('../src/hooks/use-authenticated-convex', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/hooks/use-authenticated-convex')>()),
   useAuthenticatedConvex: () => ({ requestAuthRecovery: vi.fn() }),
 }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
@@ -2503,10 +2504,17 @@ describe('encrypted workspace settings', () => {
         },
       };
     };
-    const mountMembers = (initial: typeof ledgerVector.records) => {
+    const mountMembers = (
+      initial: typeof ledgerVector.records,
+      memberRole: 'owner' | 'admin' = 'owner',
+      ownerRemovalRotatesKey = false
+    ) => {
       localStorage.clear();
       const ledgers = new Map<string, ReturnType<typeof ledgerOf>>();
-      const ledger = (id: string) => ledgers.get(id) ?? ledgerOf(id, initial);
+      const ledger = (id: string) => {
+        const view = ledgers.get(id) ?? ledgerOf(id, initial);
+        return { ...view, status: { ...view.status, memberRole } };
+      };
       const replacements: ({ workspaceId: string } & PromiseWithResolvers<void>)[] = [];
       const reads: { gate?: Promise<void> } = {};
       const members = {
@@ -2543,7 +2551,9 @@ describe('encrypted workspace settings', () => {
               return ledger(id);
             },
             setMemberRole: async () => {},
-            removeMember: async (id: string) => {
+            ownerRemovalRotatesKey,
+            removeMember: async (id: string, target: string) => {
+              if (target !== guest) throw new Error('unexpected removal target');
               ledgers.set(id, ledgerOf(id, removed));
             },
             updateKeys: (workspaceId: string) => {
@@ -2583,9 +2593,7 @@ describe('encrypted workspace settings', () => {
       expect(replacements.map((attempt) => attempt.workspaceId)).toEqual(['a']);
     });
 
-    it('replaces the key chosen with a removal even when the ledger takes time to reload', async () => {
-      const { show, replacements, reads } = mountMembers(ledgerVector.records);
-      await show('a');
+    const openGuestRemoval = async () => {
       await act(async () =>
         document
           .querySelector<HTMLButtonElement>(
@@ -2594,15 +2602,47 @@ describe('encrypted workspace settings', () => {
           .click()
       );
       await act(async () => byId('e2ee-member-remove')!.click());
-      const reload = Promise.withResolvers<void>();
-      reads.gate = reload.promise;
-      await act(async () => byId('e2ee-member-remove-confirm')!.click());
-      await act(async () => reload.resolve());
-      for (let tick = 0; tick < 20; tick++) await act(async () => {});
-      expect(document.querySelector(`[data-membership-id="${guest}"]`)).toBeNull();
-      expect(replacements).toHaveLength(1);
-      expect(page()).toContain('e2ee.members.rotateRetrying');
+    };
+
+    it('explains automatic key replacement to the owner on an atomic runtime before confirmation', async () => {
+      const { show } = mountMembers(ledgerVector.records, 'owner', true);
+      await show('a');
+      await openGuestRemoval();
+      expect(byId('e2ee-member-remove-dialog')?.textContent).toContain(
+        'e2ee.members.removeEffectRotate'
+      );
+      expect(byId('e2ee-member-remove-rotate')).toBeNull();
+      expect(byId('e2ee-member-remove-confirm')?.disabled).toBe(false);
     });
+
+    it.each([
+      ['owner', false, true],
+      ['owner', false, false],
+      ['admin', true, true],
+      ['admin', true, false],
+    ] as const)(
+      'honors %s removal with ownerRemovalRotatesKey=%s and checkbox=%s across a delayed reload',
+      async (actor, atomic, checked) => {
+        const { show, replacements, reads } = mountMembers(ledgerVector.records, actor, atomic);
+        await show('a');
+        await openGuestRemoval();
+        const checkbox = byId('e2ee-member-remove-rotate')!;
+        expect(checkbox.getAttribute('aria-checked')).toBe('true');
+        expect(byId('e2ee-member-remove-dialog')?.textContent).not.toContain(
+          'e2ee.members.removeEffectRotate'
+        );
+        if (!checked) await act(async () => checkbox.click());
+        const reload = Promise.withResolvers<void>();
+        reads.gate = reload.promise;
+        await act(async () => byId('e2ee-member-remove-confirm')!.click());
+        await act(async () => reload.resolve());
+        for (let tick = 0; tick < 20; tick++) await act(async () => {});
+        expect(document.querySelector(`[data-membership-id="${guest}"]`)).toBeNull();
+        expect(replacements.map((attempt) => attempt.workspaceId)).toEqual(checked ? ['a'] : []);
+        if (checked) expect(page()).toContain('e2ee.members.rotateRetrying');
+        else expect(byId('e2ee-rotation-required-rotate')).not.toBeNull();
+      }
+    );
   });
 
   const renderSharing = () =>

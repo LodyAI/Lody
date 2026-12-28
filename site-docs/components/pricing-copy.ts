@@ -99,7 +99,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: 'Free forever',
         monthlyNote: 'Free forever',
-        description: 'For personal projects and small teams getting started with Lody',
+        description: 'For individuals and small teams getting started with Lody',
         cta: 'Get started',
         href: localizeSitePath('/download', 'en'),
         tone: 'calm',
@@ -117,14 +117,14 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         id: 'plus',
         name: 'Plus',
-        eyebrow: 'Most teams choose',
+        eyebrow: 'Most popular',
         yearly: REGULAR_PLUS_YEARLY,
         monthly: REGULAR_PLUS_MONTHLY,
         prefix: '$',
         unit: '/ seat / month',
         yearlyNote: 'Billed yearly',
         monthlyNote: 'Billed monthly',
-        description: 'For teams that work together across projects every day',
+        description: 'For power users and teams working across projects',
         featured: true,
         cta: 'Upgrade in web app',
         href: '/login',
@@ -161,7 +161,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
     featureSections: [
       {
-        title: 'Workspace and team',
+        title: 'Workspace',
         rows: [
           { feature: 'Workspaces', availability: ['2', 'Unlimited', 'Unlimited'] },
           {
@@ -313,7 +313,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: '永久免费',
         monthlyNote: '永久免费',
-        description: '适合个人项目和刚开始使用 Lody 的小团队',
+        description: '适合个人开发者和刚开始使用 Lody 的小团队',
         cta: '开始使用',
         href: localizeSitePath('/download', 'zh'),
         tone: 'calm',
@@ -331,14 +331,14 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         id: 'plus',
         name: 'Plus',
-        eyebrow: '多数团队选择',
+        eyebrow: '最受欢迎',
         yearly: REGULAR_PLUS_YEARLY,
         monthly: REGULAR_PLUS_MONTHLY,
         prefix: '$',
         unit: '/ 席位 / 月',
         yearlyNote: '按年计费',
         monthlyNote: '按月计费',
-        description: '适合每天在多个项目里协作的团队',
+        description: '适合重度用户和跨项目协作的团队',
         featured: true,
         cta: '在网页版升级',
         href: '/login',
@@ -375,7 +375,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
     featureSections: [
       {
-        title: '工作区与团队',
+        title: '工作区',
         rows: [
           { feature: '工作区数量', availability: ['2 个', '不限', '不限'] },
           {
@@ -524,14 +524,14 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         id: 'plus',
         name: 'Plus',
-        eyebrow: '多數團隊選擇',
+        eyebrow: '最受歡迎',
         yearly: REGULAR_PLUS_YEARLY,
         monthly: REGULAR_PLUS_MONTHLY,
         prefix: '$',
         unit: '/ 席次 / 月',
         yearlyNote: '按年計費',
         monthlyNote: '按月計費',
-        description: '適合全天使用單一 Lody 工作區並希望減少協作斷層的團隊。',
+        description: '適合重度使用者和跨專案協作的團隊。',
         featured: true,
         cta: '於 Web 應用程式升級',
         href: '/login',
@@ -568,7 +568,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
     featureSections: [
       {
-        title: '工作區與團隊',
+        title: '工作區',
         rows: [
           { feature: '工作區數量', availability: ['2 個', '無上限', '無上限'] },
           {
@@ -721,7 +721,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         id: 'plus',
         name: 'Plus',
-        eyebrow: '多くのチームに選ばれています',
+        eyebrow: '人気No.1',
         yearly: REGULAR_PLUS_YEARLY,
         monthly: REGULAR_PLUS_MONTHLY,
         prefix: '$',
@@ -729,7 +729,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         yearlyNote: '年額一括請求',
         monthlyNote: '月額請求',
         description:
-          'ひとつの Lody ワークスペースを日常の開発拠点として使い、連携の抜け漏れを減らしたいチーム向け。',
+          'ヘビーユーザーや複数プロジェクトを横断して開発するチーム向け。',
         featured: true,
         cta: 'Web アプリでアップグレード',
         href: '/login',
@@ -766,7 +766,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
     featureSections: [
       {
-        title: 'ワークスペースとチーム',
+        title: 'ワークスペース',
         rows: [
           { feature: 'ワークスペース数', availability: ['2', '無制限', '無制限'] },
           {
@@ -927,7 +927,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         id: 'plus',
         name: 'Plus',
-        eyebrow: '대부분의 팀이 선택',
+        eyebrow: '가장 인기 있는 요금제',
         yearly: REGULAR_PLUS_YEARLY,
         monthly: REGULAR_PLUS_MONTHLY,
         prefix: '$',
@@ -935,7 +935,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         yearlyNote: '연간 청구',
         monthlyNote: '월간 청구',
         description:
-          '하루 종일 Lody 워크스페이스를 열어두고 협업 공백을 줄이고자 하는 팀을 위한 요금제.',
+          '파워 유저와 여러 프로젝트를 넘나들며 작업하는 팀을 위한 요금제.',
         featured: true,
         cta: '웹 앱에서 업그레이드',
         href: '/login',
@@ -972,7 +972,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
     featureSections: [
       {
-        title: '워크스페이스 및 팀',
+        title: '워크스페이스',
         rows: [
           { feature: '워크스페이스', availability: ['2개', '무제한', '무제한'] },
           {
@@ -1127,7 +1127,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         id: 'plus',
         name: 'Plus',
-        eyebrow: 'El más elegido por equipos',
+        eyebrow: 'El más popular',
         yearly: REGULAR_PLUS_YEARLY,
         monthly: REGULAR_PLUS_MONTHLY,
         prefix: '$',
@@ -1135,7 +1135,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         yearlyNote: 'Facturación anual',
         monthlyNote: 'Facturación mensual',
         description:
-          'Para equipos que trabajan todo el día en Lody y quieren menos fricción al coordinarse.',
+          'Para usuarios avanzados y equipos que trabajan en varios proyectos.',
         featured: true,
         cta: 'Actualizar en la app web',
         href: '/login',
@@ -1172,7 +1172,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
     featureSections: [
       {
-        title: 'Espacio de trabajo y equipo',
+        title: 'Espacio de trabajo',
         rows: [
           { feature: 'Espacios de trabajo', availability: ['2', 'Ilimitados', 'Ilimitados'] },
           {
@@ -1360,7 +1360,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         id: 'plus',
         name: 'Plus',
-        eyebrow: 'Le choix de la plupart des équipes',
+        eyebrow: 'Le plus populaire',
         yearly: REGULAR_PLUS_YEARLY,
         monthly: REGULAR_PLUS_MONTHLY,
         prefix: '$',
@@ -1368,7 +1368,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         yearlyNote: 'Facturé annuellement',
         monthlyNote: 'Facturé mensuellement',
         description:
-          'Pour les équipes qui gardent un espace Lody ouvert toute la journée et veulent réduire les ruptures de coordination.',
+          'Pour les utilisateurs avancés et les équipes travaillant sur plusieurs projets.',
         featured: true,
         cta: "Mettre à niveau dans l'app web",
         href: '/login',
@@ -1406,7 +1406,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
     featureSections: [
       {
-        title: 'Espace de travail et équipe',
+        title: 'Espace de travail',
         rows: [
           { feature: 'Espaces de travail', availability: ['2', 'Illimités', 'Illimités'] },
           {
@@ -1586,7 +1586,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         id: 'plus',
         name: 'Plus',
-        eyebrow: 'Выбор большинства команд',
+        eyebrow: 'Самый популярный',
         yearly: REGULAR_PLUS_YEARLY,
         monthly: REGULAR_PLUS_MONTHLY,
         prefix: '$',
@@ -1594,7 +1594,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         yearlyNote: 'Оплата раз в год',
         monthlyNote: 'Оплата раз в месяц',
         description:
-          'Для команд, которые весь день работают в общем пространстве Lody и хотят меньше разрывов в коммуникации.',
+          'Для продвинутых пользователей и команд, работающих над несколькими проектами.',
         featured: true,
         cta: 'Обновить в веб-приложении',
         href: '/login',
@@ -1632,7 +1632,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
     featureSections: [
       {
-        title: 'Рабочее пространство и команда',
+        title: 'Рабочее пространство',
         rows: [
           {
             feature: 'Рабочие пространства',

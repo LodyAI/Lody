@@ -277,6 +277,14 @@ pub(crate) fn is_native_preview_comment_doc_id(doc_id: &str) -> bool {
         && doc_id.len() > PREVIEW_COMMENT_DOC_PREFIX.len()
 }
 
+/// Returns `true` for session-scoped documents (`session-*`, excluding legacy
+/// `session-comment-*`, and `preview-comment-*`) that require per-session authorization.
+pub fn is_session_scoped_doc_id(doc_id: &str) -> bool {
+    (doc_id.starts_with(SESSION_DOC_PREFIX)
+        && !doc_id.starts_with(LEGACY_SESSION_COMMENT_DOC_PREFIX))
+        || doc_id.starts_with(PREVIEW_COMMENT_DOC_PREFIX)
+}
+
 /// Resolves a `session-*` or `preview-comment-*` docId to its governing `session-*` docId.
 /// Returns `None` for non-session documents (e.g. `schedule-*`).
 pub(crate) fn target_session_doc_id(doc_id: &str) -> Option<String> {

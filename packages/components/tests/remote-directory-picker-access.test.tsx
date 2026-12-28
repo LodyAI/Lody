@@ -439,4 +439,85 @@ describe('RemoteDirectoryPicker machine ownership', () => {
       delete (window as unknown as { ipc?: unknown }).ipc;
     }
   });
+
+  it('preserves path separator on deep paths, tooltips collapsed breadcrumbs, labels edit/go icons, and clears empty search', async () => {
+    const deepPath = '/Users/zoe/Workspaces/customer-platform/src/features/local-project-import';
+    const { ops } = createOps();
+    ops.listRoots = async () => ({
+      ok: true,
+      value: { platform: 'darwin', pathSeparator: '/', homeDir: deepPath },
+    });
+    ops.browseDir = async () => ({
+      ok: true,
+      value: {
+        path: deepPath,
+        parentPath: '/Users/zoe/Workspaces/customer-platform/src/features',
+        entries: [
+          {
+            name: 'components',
+            absolutePath: `${deepPath}/components`,
+            isSymlink: false,
+            hidden: false,
+          },
+        ],
+        truncated: false,
+      },
+    });
+
+    await act(async () =>
+      root?.render(
+        <RemoteDirectoryPicker
+          machines={machines}
+          initialMachineId={ownMachineId}
+          ops={ops}
+          onAdded={vi.fn()}
+          onClose={vi.fn()}
+        />
+      )
+    );
+
+    // Collapsed breadcrumb ellipsis carries the hidden prefix path as its tooltip.
+    const ellipsis = Array.from(container!.querySelectorAll('span')).find(
+      (el) => el.textContent === '…'
+    );
+    expect(ellipsis?.getAttribute('title')).toBe('/Users/zoe/Workspaces/customer-platform');
+
+    // Footer path keeps the trailing slash on the non-shrinking tail span.
+    const footerPath = container!.querySelector<HTMLParagraphElement>(`p[title="${deepPath}"]`);
+    expect(footerPath).not.toBeNull();
+    const pathSpans = Array.from(footerPath!.querySelectorAll('span')).map((el) => el.textContent);
+    expect(pathSpans).toEqual([
+      '/Users/zoe/Workspaces/customer-platform/src',
+      '/features/local-project-import',
+    ]);
+
+    // Icon buttons expose explicit aria-labels matching their titles.
+    const editPathBtn = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Edit path"]'
+    );
+    expect(editPathBtn).not.toBeNull();
+    await act(async () => editPathBtn!.click());
+    const goBtn = container!.querySelector<HTMLButtonElement>('button[aria-label="Go"]');
+    expect(goBtn).not.toBeNull();
+
+    // Filtering to zero matches offers a one-click Clear button that restores entries.
+    const searchInput = container!.querySelector<HTMLInputElement>(
+      'input[aria-label="Search folders"]'
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        searchInput,
+        'nonexistent'
+      );
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container!.textContent).toContain('No folders match');
+    const clearBtn = Array.from(container!.querySelectorAll('button')).find(
+      (el) => el.textContent === 'Clear'
+    );
+    expect(clearBtn).toBeDefined();
+    await act(async () => clearBtn!.click());
+    expect(searchInput.value).toBe('');
+    expect(container!.textContent).toContain('components');
+  });
 });

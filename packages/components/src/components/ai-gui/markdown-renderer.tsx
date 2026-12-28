@@ -245,6 +245,7 @@ const markdownStyles = stylex.create({
     marginTop: 0,
     marginBottom: { default: conversation.paragraphGap, ':has(+ ul)': space[2], ':last-child': 0 },
     textAlign: 'start',
+    textWrap: 'pretty',
     display: { default: 'block', ':is(li > p)': 'inline' },
     paddingInline: {
       default: conversation.railInset,
@@ -324,6 +325,7 @@ const markdownStyles = stylex.create({
     fontWeight: 600,
     color: conversation.strong,
     fontSize: 'var(--markdown-body-font-size)',
+    textWrap: 'balance',
   },
   h1: {
     marginTop: { default: space[6], ':first-child': 0 },

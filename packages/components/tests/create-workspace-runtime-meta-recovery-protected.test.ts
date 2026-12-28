@@ -3083,7 +3083,11 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         if (channel === 'nativeWorkspaceMeta.ownsTodayPages') return true;
         if (channel === 'nativeWorkspaceMeta.warmEncryptedRpc') return true;
         if (channel === 'nativeWorkspaceMeta.sendEncryptedDispatch') {
-          return { type: 'session/dispatch-turn_response', accepted: true, disposition: 'accepted' };
+          return {
+            type: 'session/dispatch-turn_response',
+            accepted: true,
+            disposition: 'accepted',
+          };
         }
         if (channel === 'nativeWorkspaceMeta.sendEncryptedFeatureRpc') {
           return { requesterDevice, response: { ok: true, result: { pong: true } } };
@@ -3177,18 +3181,19 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       expect(mocks.streamsTransportConstructors).not.toHaveBeenCalled();
       expect(vi.mocked(createLoroStreamsJsonStreamClient)).not.toHaveBeenCalled();
       expect(createTokenProvider).not.toHaveBeenCalled();
-      expect(mocks.presenceStart).toHaveBeenCalledWith(
-        expect.objectContaining({
-          webSocketEnabled: false,
-          baseUrl: 'https://app-server.invalid',
-        })
-      );
+      expect(mocks.presenceStart).toHaveBeenCalledWith({ mode: 'app-server' });
+      mocks.presenceStop.mockClear();
+      mocks.presenceStart.mockClear();
+      mocks.reconnect.mockClear();
+      dispatchWindowEvent('online');
+      await flushPromises();
+      expect(mocks.presenceStop).not.toHaveBeenCalled();
+      expect(mocks.presenceStart).not.toHaveBeenCalled();
+      expect(mocks.reconnect).not.toHaveBeenCalled();
       expect(
         invocations.some((entry) => entry.channel === 'nativeWorkspaceMeta.warmEncryptedRpc')
       ).toBe(true);
-      await expect(runtime.getWorkspaceStreamsGrant?.()).rejects.toThrow(
-        'app_server_owns_streams'
-      );
+      await expect(runtime.getWorkspaceStreamsGrant?.()).rejects.toThrow('app_server_owns_streams');
 
       const prepared = await runtime.prepareEncryptedDispatch!('machine-1', {
         sessionId: 'sess-1',
@@ -3206,6 +3211,21 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       expect(
         invocations.some((entry) => entry.channel === 'nativeWorkspaceMeta.sendEncryptedDispatch')
       ).toBe(true);
+      const sendInvocation = invocations.find(
+        (entry) => entry.channel === 'nativeWorkspaceMeta.sendEncryptedDispatch'
+      );
+      expect(sendInvocation?.payload).toMatchObject({
+        workspaceId: 'workspace-app-srv-enc',
+        targetMachineId: 'machine-1',
+        requestId,
+        prepared: {
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex: 'deadbeef',
+        },
+      });
     } finally {
       await runtime.dispose();
       setElectronIpcBridgeOverride(null);

@@ -405,7 +405,7 @@ describe('live agent status', () => {
   it('omits the working ring on the scroll-to-latest button while waiting on permission', async () => {
     await render(
       liveTurn([{ type: 'text', text: 'May I run this?' }]),
-      { label: 'Waiting for permission', tone: 'warning', shimmer: false },
+      { label: 'Waiting for permission', tone: 'warning' },
       { scrollAway: true }
     );
     const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
@@ -784,7 +784,39 @@ describe('live agent status', () => {
     expect(document.body.textContent).not.toContain('No configuration recorded');
   });
 
-  it('shows average output speed from effective duration (including reasoning, excluding permission wait) and hides it for live or sub-second turns', async () => {
+  it('excludes overlapping tool waits from output speed without shortening the displayed duration', async () => {
+    const start = Date.parse('2026-09-19T00:00:01Z');
+    await render(
+      liveTurn(
+        [
+          { ...toolCall('build'), startedAtMs: start + 2_000, endedAtMs: start + 10_000 },
+          { ...toolCall('test'), startedAtMs: start + 6_000, endedAtMs: start + 14_435 },
+          { type: 'text', text: 'Done.' },
+        ],
+        {
+          finished: true,
+          endedAt: start + 20_000,
+          tokenUsage: {
+            inputTokens: 100,
+            outputTokens: 600,
+            reasoningOutputTokens: 200,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+          },
+        }
+      ),
+      { label: 'Working' }
+    );
+    await openTurnInfo();
+    expect(popoverValue('Duration')?.textContent).toBe('20s');
+    expect(popoverValue('Output')?.textContent).toBe('800');
+    expect(popoverValue('Output speed')?.textContent).toBe('105.8 tok/s');
+    expect(popoverValue('Output speed')?.getAttribute('title')).toContain(
+      '800 output tokens (including reasoning) ÷ 7.565 s'
+    );
+  });
+
+  it('uses recorded permission wait without tool timings and updates speed in an open popover', async () => {
     const startMs = Date.parse('2026-09-19T00:00:01Z');
     await render(
       liveTurn([{ type: 'text', text: 'Done.' }], {
@@ -803,24 +835,11 @@ describe('live agent status', () => {
       }),
       { label: 'Working' }
     );
-    const openPopover = async () => {
-      const info = container.querySelector<HTMLButtonElement>('[aria-label="Turn configuration"]');
-      await act(async () => {
-        info!
-          .closest('[data-virtual-index]')!
-          .dispatchEvent(new MouseEvent('pointerover', { bubbles: true }));
-      });
-      await act(async () =>
-        container.querySelector<HTMLButtonElement>('[aria-label="Turn configuration"]')!.click()
-      );
-    };
-    const value = (label: string) =>
-      [...document.body.querySelectorAll('dt')].find((dt) => dt.textContent === label)
-        ?.nextElementSibling;
-
-    await openPopover();
-    expect(value('Output speed')?.textContent).toBe('149.3 tok/s');
-    expect(value('Output speed')?.getAttribute('title')).toContain('tool calls');
+    await openTurnInfo();
+    expect(popoverValue('Output speed')?.textContent).toBe('149.3 tok/s');
+    expect(popoverValue('Output speed')?.getAttribute('title')).toContain(
+      '10,752 output tokens (including reasoning) ÷ 72 s'
+    );
 
     // Sub-second turns display 0s duration and omit output speed rather than inflating it.
     await render(
@@ -837,8 +856,8 @@ describe('live agent status', () => {
       }),
       { label: 'Working' }
     );
-    expect(value('Output')?.textContent).toBe('500');
-    expect(value('Output speed')).toBeUndefined();
+    expect(popoverValue('Output')?.textContent).toBe('500');
+    expect(popoverValue('Output speed')).toBeUndefined();
 
     // Very slow multi-tool turns display <0.1 tok/s instead of rounding to 0 tok/s.
     await render(
@@ -855,7 +874,7 @@ describe('live agent status', () => {
       }),
       { label: 'Working' }
     );
-    expect(value('Output speed')?.textContent).toBe('<0.1 tok/s');
+    expect(popoverValue('Output speed')?.textContent).toBe('<0.1 tok/s');
 
     // Live (unfinished) turns never show a finished output speed even if usage arrived early.
     await render(
@@ -872,8 +891,8 @@ describe('live agent status', () => {
       }),
       { label: 'Working' }
     );
-    expect(value('Output')?.textContent).toBe('1K');
-    expect(value('Output speed')).toBeUndefined();
+    expect(popoverValue('Output')?.textContent).toBe('1K');
+    expect(popoverValue('Output speed')).toBeUndefined();
   });
 
   it('keeps a live-expanded thought group open when the turn completes, without snapping the outer group shut on inner collapse', async () => {
@@ -975,6 +994,31 @@ describe('live agent status', () => {
         clientHeight: 600,
         scrollTop: 1800,
         replyRoomHeight: 240,
+        disclosureSpace: true,
+        isSticky: false,
+      })
+    ).toBe(true);
+    // Long conversation with residual sent-message reply room (not disclosure space)
+    // stays hidden when real content ends inside the viewport.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1800,
+        replyRoomHeight: 500,
+        disclosureSpace: false,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Once real content extends >120px below the viewport, residual sent reply room
+    // does not suppress the FAB.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1000,
+        replyRoomHeight: 500,
+        disclosureSpace: false,
         isSticky: false,
       })
     ).toBe(true);
@@ -1068,5 +1112,41 @@ describe('live agent status', () => {
     expect(
       container.querySelector('[data-scroll-to-latest-state="hidden"]')?.closest('[inert]')
     ).not.toBeNull();
+  });
+
+  it('clears an active viewport text selection and re-enters follow when the scroll-to-bottom FAB is clicked', async () => {
+    await render(
+      liveTurn([{ type: 'text', text: 'Selectable assistant prose.' }], { finished: true }),
+      { label: 'Working' },
+      { scrollAway: true }
+    );
+    const viewport = container.querySelector<HTMLElement>('[data-message-selection-scroll]')!;
+    const fab = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(fab).not.toBeNull();
+
+    // Select prose inside the viewport, suppressing auto-follow until cleared.
+    const walker = document.createTreeWalker(viewport, NodeFilter.SHOW_TEXT);
+    let textNode: Node | null = null;
+    while (walker.nextNode()) {
+      if (walker.currentNode.textContent?.includes('Selectable assistant prose.')) {
+        textNode = walker.currentNode;
+        break;
+      }
+    }
+    expect(textNode).not.toBeNull();
+    await act(async () => {
+      document
+        .getSelection()!
+        .setBaseAndExtent(textNode!, 0, textNode!, textNode!.textContent!.length);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(document.getSelection()!.isCollapsed).toBe(false);
+
+    // Clicking the FAB clears the viewport selection so follow resumes instead of no-oping.
+    await act(async () => {
+      fab!.click();
+    });
+    expect(document.getSelection()!.isCollapsed).toBe(true);
+    expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
   });
 });

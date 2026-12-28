@@ -799,15 +799,17 @@ impl DaemonRuntime {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
         };
-        // Writing earlier would create a plaintext room in a workspace that turns out encrypted.
-        if mode != WorkspaceSecurityMode::Unknown {
-            self.maybe_publish_machine_dotlody_path(workspace_id);
-        }
         self.ensure_not_shutting_down()?;
         let view = self
             .workspaces
             .write()
             .attach(workspace_id, mode, &self.root_cancel)?;
+        // The TS encrypted catalog can precede the personal keyring. Until then even
+        // a local probe can create a permanent plaintext room in the shared engine.
+        if view.security_mode == WorkspaceSecurityMode::Unknown {
+            return Ok(view);
+        }
+        self.maybe_publish_machine_dotlody_path(workspace_id);
         self.ensure_workspace_supervisor(workspace_id);
         project_ops::schedule_workspace_project_git_refresh(self, workspace_id);
         crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
@@ -845,19 +847,6 @@ impl DaemonRuntime {
                 workspace_id: workspace_id.clone(),
                 workspace_encrypted,
             });
-    }
-
-    pub(crate) fn enable_attachment_backfill_for_mounted_workspaces(&self) {
-        let workspace_ids: Vec<WorkspaceId> = self
-            .workspaces
-            .read()
-            .list_views()
-            .into_iter()
-            .map(|v| v.workspace_id)
-            .collect();
-        for ws in workspace_ids {
-            self.maybe_enable_attachment_backfill(&ws);
-        }
     }
 
     pub(crate) fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
@@ -901,8 +890,14 @@ impl DaemonRuntime {
 
     /// Runs once the cloud connection is attached: the state it needs may predate it.
     pub(crate) fn wake_mounts_after_cloud_attach(&self) {
-        for view in self.workspaces.read().list_views() {
+        let views = self.workspaces.read().list_views();
+        for view in views {
+            // Both machine restore and attachment scans can create Meta on first access.
+            if view.security_mode == WorkspaceSecurityMode::Unknown {
+                continue;
+            }
             self.spawn_restore_machine_document(&view.workspace_id);
+            self.maybe_enable_attachment_backfill(&view.workspace_id);
         }
         for wake in self.workspaces.read().supervisor_wakes() {
             wake.notify_one();
@@ -1779,6 +1774,8 @@ impl DaemonRuntime {
                     prompt_text: patch.prompt_text,
                     rule: patch.rule,
                 };
+                self.catch_up_schedule_for_edit(&workspace_id, &valid_sched)
+                    .await?;
                 let mut out = self.deps.schedule_repo.propose_schedule_edit(
                     &workspace_id,
                     &invoking_session_id,

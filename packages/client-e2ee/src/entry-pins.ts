@@ -24,7 +24,7 @@ type Pin = {
    * installations whose protection key is still to be deleted; it is written in the
    * transaction that stops routing and cleared only after deletion, so a restart resumes it.
    */
-  lost?: { code: PersonalAccessLossCode; erase: PinnedIdentity[] };
+  lost?: { code: PersonalAccessLossCode; installationId?: string; erase: PinnedIdentity[] };
 };
 const sameIdentity = (a: PinnedIdentity, b: PinnedIdentity) =>
   a.device === b.device && a.deviceId === b.deviceId && a.installationId === b.installationId;
@@ -52,11 +52,17 @@ export function assertPersonalEntryOffer(old: Pin | null, offer: PersonalPairing
 }
 const failure = () => new PersonalHostError({ code: 'storage' });
 const parseLost = (raw: unknown): NonNullable<Pin['lost']> => {
-  const { code, erase } = (raw ?? {}) as { code?: unknown; erase?: unknown };
+  const { code, installationId, erase } = (raw ?? {}) as {
+    code?: unknown;
+    installationId?: unknown;
+    erase?: unknown;
+  };
+  if (installationId !== undefined && typeof installationId !== 'string') throw failure();
   if ((code !== 'e2ee_device_revoked' && code !== 'e2ee_member_removed') || !Array.isArray(erase))
     throw failure();
   return {
     code,
+    ...(installationId === undefined ? {} : { installationId }),
     erase: erase.map((row: Partial<Record<keyof PinnedIdentity, unknown>> | null) => {
       const { device, deviceId, installationId } = row ?? {};
       if (
@@ -310,6 +316,24 @@ export function personalEntryPins(databaseName: string) {
     listReady: (accountId: string) => Effect.map(listAccountPins(accountId), ({ ready }) => ready),
     listAccountPins,
     close,
+    /** A new member request can replace only the installation whose membership ended.
+     * Older pins kept just the confirmed code after erasure, until the next ready pin. */
+    confirmsMemberRemoval: (
+      accountId: string,
+      next: PersonalPairingOffer,
+      installationId: string
+    ) =>
+      transact(accountId, next.workspaceId, false, (pin) => ({
+        result:
+          pin?.phase === 'pending' &&
+          pin.kind === 'member' &&
+          samePersonalOffer(pin.offer, next) &&
+          pin.lost?.code === 'e2ee_member_removed' &&
+          (pin.lost.installationId !== undefined
+            ? pin.lost.installationId === installationId
+            : pin.lost.erase.length === 0 ||
+              pin.lost.erase.some((row) => row.installationId === installationId)),
+      })),
     prepare: (accountId: string, offer: PersonalPairingOffer, kind?: 'member') =>
       transact(accountId, offer.workspaceId, true, (old) => {
         if (Result.isFailure(verifyPersonalOffer(offer)))
@@ -364,6 +388,7 @@ export function personalEntryPins(databaseName: string) {
         const recorded = lost
           ? {
               code: lost.code,
+              installationId: lost.identity.installationId,
               erase: erase.some((row) => sameIdentity(row, lost.identity))
                 ? erase
                 : [...erase, { ...lost.identity }],
@@ -383,7 +408,7 @@ export function personalEntryPins(databaseName: string) {
         const keep = pin.phase !== 'ready' || erase.length > 0;
         return {
           result: undefined,
-          next: { ...pin, ...(keep ? { lost: { code: lost.code, erase } } : {}) },
+          next: { ...pin, ...(keep ? { lost: { ...lost, erase } } : {}) },
         };
       }),
   };

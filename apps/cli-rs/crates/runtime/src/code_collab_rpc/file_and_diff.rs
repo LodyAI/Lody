@@ -590,6 +590,11 @@ impl RuntimeCodeCollabRpc {
 
         let home_dir = lody_env::home_dir();
         let expand = |raw: &str| -> std::path::PathBuf {
+            let raw = if cfg!(windows) {
+                lody_ports::strip_leading_slash_windows_drive(raw)
+            } else {
+                raw
+            };
             if let Some(ref home) = home_dir {
                 if raw == "~" {
                     return home.clone();

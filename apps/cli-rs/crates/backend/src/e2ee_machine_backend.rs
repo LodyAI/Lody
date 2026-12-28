@@ -376,6 +376,13 @@ struct ClaimErrorCodeWire {
     code: Option<String>,
 }
 
+/// The relay can advertise its encrypted content route without changing the
+/// strict v2 JSON consumed by older CLIs. This hint never grants access.
+pub(crate) struct PairingPreflight {
+    pub display: RemoteMachineDescribeResponse,
+    pub compatible_storage: Option<bool>,
+}
+
 /// Async HTTP/Convex client covering Machine Pairing v2, Machine Sharing v4, and
 /// Encrypted Attachment chunked transfers.
 pub struct E2eeMachineBackend {
@@ -445,18 +452,13 @@ impl E2eeMachineBackend {
         &self.convex_base_url
     }
 
-    /// Queries `{convex_base_url}/api/time` for authenticated server time in epoch milliseconds.
+    /// Reads the Worker clock from the validated server origin, independent of Convex and Streams.
     pub async fn fetch_server_time_ms(&self) -> Option<u64> {
-        let url = build_convex_rpc_url(&self.convex_base_url, "time");
-        let resp = self.http.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let val: Value = resp.json().await.ok()?;
-        val.get("serverTimeMs")
-            .or_else(|| val.get("now"))
-            .or_else(|| val.get("timestamp"))
-            .and_then(Value::as_u64)
+        crate::server_clock::probe_server_time_ms(
+            &self.http_no_redirect,
+            &self.profile.server_origin,
+        )
+        .await
     }
 
     /// Resolves the default attachment HTTP base URL from `blob_service_url`,
@@ -715,6 +717,16 @@ impl E2eeMachineBackend {
         ingress_url: &str,
         request: &E2eeMachinePairingDescribeRequest,
     ) -> Option<RemoteMachineDescribeResponse> {
+        self.pairing_preflight(ingress_url, request)
+            .await
+            .map(|p| p.display)
+    }
+
+    pub(crate) async fn pairing_preflight(
+        &self,
+        ingress_url: &str,
+        request: &E2eeMachinePairingDescribeRequest,
+    ) -> Option<PairingPreflight> {
         let base = ingress_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return None;
@@ -731,12 +743,19 @@ impl E2eeMachineBackend {
         if !resp.status().is_success() {
             return None;
         }
+        let compatible_storage = resp
+            .headers()
+            .get("x-lody-e2ee-content-bucket")
+            .map(|bucket| bucket == crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID);
         let raw_body = resp.text().await.ok()?;
         let parsed: RemoteMachineDescribeResponse = serde_json::from_str(&raw_body).ok()?;
         if parsed.pairing_session_id != request.pairing_session_id {
             return None;
         }
-        Some(parsed)
+        Some(PairingPreflight {
+            display: parsed,
+            compatible_storage,
+        })
     }
 
     /// `POST {ingress_url}/api/e2ee/machine-pairing/claim` with `redirect: Policy::none()`.

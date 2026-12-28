@@ -4,6 +4,7 @@ use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events}
 use crate::loro_prompt_blocks::{
     build_loro_prompt_blocks_with_decorations, prepend_agent_switch_replay_block,
 };
+use crate::loro_session_runner::steer_config::ActiveTurnConfig;
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
     execute_native_completion_sink, map_native_activity,
@@ -69,9 +70,17 @@ pub(crate) struct WarmLoroAgent {
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
     pub is_builtin_grok: bool,
+    pub reuse_policy: lody_kernel::WarmAgentReusePolicy,
     pub github_credential_lease: Option<Arc<crate::git_credential_broker::GitCredentialLease>>,
     pub credential_owner_user_id: Option<String>,
     pub _mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl WarmLoroAgent {
+    pub(crate) fn is_reusable(&self) -> bool {
+        !self.exited.load(Ordering::SeqCst)
+            && self.reuse_policy == lody_kernel::WarmAgentReusePolicy::Reusable
+    }
 }
 
 impl Drop for WarmLoroAgent {
@@ -110,6 +119,7 @@ impl Drop for InFlightTurnGuard {
     fn drop(&mut self) {
         let mut guard = self.slot.lock();
         guard.in_flight_turn_id = None;
+        guard.in_flight_human_requester = None;
         guard.sync_work_hold(&self.session_id);
     }
 }
@@ -135,6 +145,7 @@ pub(crate) struct SessionSlot {
     pub absorbed_turn_ids: Vec<String>,
     pub turn_cancel: CancellationToken,
     pub settling_mutex: Arc<tokio::sync::Mutex<()>>,
+    pub steer_config_mutex: Arc<tokio::sync::Mutex<()>>,
     pub drain_wake: Arc<Notify>,
     pub history_sync_tx: watch::Sender<u64>,
     pub drain_active_tx: watch::Sender<bool>,
@@ -147,6 +158,7 @@ pub(crate) struct SessionSlot {
     pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
+    pub in_flight_human_requester: Option<lody_ports::UserId>,
     pub pre_submit_canceled_turn_id: Option<String>,
     pub ownership_lost: bool,
     /// `stop_session_runtime` is cancelling this slot's turn and will evict it.
@@ -158,6 +170,7 @@ pub(crate) struct SessionSlot {
         Option<tokio::sync::oneshot::Receiver<(lody_ports::TurnDiffBaseline, bool)>>,
     pub turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector,
     pub cancel_drain_deadline_ms: Option<u64>,
+    pub active_turn_config: Option<ActiveTurnConfig>,
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
@@ -190,6 +203,7 @@ impl SessionSlot {
             absorbed_turn_ids: Vec::new(),
             turn_cancel: CancellationToken::new(),
             settling_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            steer_config_mutex: Arc::new(tokio::sync::Mutex::new(())),
             drain_wake: Arc::new(Notify::new()),
             history_sync_tx,
             drain_active_tx,
@@ -202,6 +216,7 @@ impl SessionSlot {
             last_acp_failure: None,
             active_assistant_id: None,
             in_flight_turn_id: None,
+            in_flight_human_requester: None,
             pre_submit_canceled_turn_id: None,
             ownership_lost: false,
             stopping: false,
@@ -211,6 +226,7 @@ impl SessionSlot {
             turn_diff_baseline_rx: None,
             turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector::default(),
             cancel_drain_deadline_ms: None,
+            active_turn_config: None,
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
@@ -340,6 +356,48 @@ impl SessionSlot {
         }
     }
 
+    pub(crate) async fn retire_warm_from_slot_bounded(
+        slot: &Arc<Mutex<SessionSlot>>,
+        expected_instance_id: Option<&str>,
+        timeout: Duration,
+    ) {
+        let (pump, warm) = {
+            let mut guard = slot.lock();
+            let matches = match expected_instance_id {
+                Some(id) => guard.warm.as_ref().is_some_and(|w| w.instance_id == id),
+                None => guard.warm.is_some(),
+            };
+            if !matches {
+                return;
+            }
+            (guard.idle_pump.take(), guard.warm.take())
+        };
+        if let Some(p) = pump {
+            p.stop_notify.notify_one();
+            drop(p.join.await);
+        }
+        if let Some(w) = warm {
+            w.active_generation.store(0, Ordering::SeqCst);
+            let port = Arc::clone(&w.port);
+            let handle = tokio::task::spawn_blocking(move || port.terminate());
+            match tokio::time::timeout(timeout, handle).await {
+                Ok(join_res) => {
+                    if let Some(res) = join_res.warn_on_err("loro_runner.drop_warm_terminate_join")
+                    {
+                        res.log_debug_if_err("loro_runner.drop_warm_terminate");
+                    }
+                }
+                Err(_) => {
+                    lody_telemetry::tracing::warn!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        instance_id = %w.instance_id,
+                        "loro_runner.drop_warm_terminate timed out; continuing without blocking slot"
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn detach_warm_from_slot(slot: &Arc<Mutex<SessionSlot>>, agent_instance_id: &str) {
         let (pump, warm) = {
             let mut guard = slot.lock();
@@ -385,7 +443,7 @@ impl SessionSlot {
             .is_err()
         });
         if let Some(warm) = &self.warm
-            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd || credentials_stale)
+            && (!warm.is_reusable() || warm.cwd != cwd || credentials_stale)
         {
             // Retire dead warm handle inside kernel phase if still cached.
             if let Some(w) = self.warm.take() {
@@ -421,6 +479,7 @@ impl SessionSlot {
                         owner_uid
                     },
                     advertises_session_activity: warm.port.advertises_session_activity(),
+                    reuse_policy: warm.reuse_policy,
                 }),
             };
         }
@@ -776,6 +835,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
                 )
                 .await;
             }
+            slot.lock().active_turn_config = Some(ActiveTurnConfig::from_turn(turn));
             let port_send = Arc::clone(&port);
             let goal_control_owned = goal_control.cloned();
             tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
@@ -1536,6 +1596,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
     gitlab_config_entries: Vec<(String, String)>,
     git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
     github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
+    identity: lody_env::AgentSessionIdentity,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -1564,6 +1625,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
                 }
                 spec.resume_session_id = resume_owned;
                 spec.session_config = session_config;
+                identity.apply(&mut spec.env);
                 Ok(())
             },
             |spec| {
@@ -1688,6 +1750,7 @@ pub(crate) async fn dp_lookup_owned_session_meta(
         .filter(|info| info.machine_id == mid)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dp_promote_first_queued(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
@@ -1696,6 +1759,7 @@ pub(crate) async fn dp_promote_first_queued(
     new_turn_id: String,
     ts: String,
     now_ms: Option<u64>,
+    expected_user_turn_id: Option<String>,
 ) -> Option<String> {
     match tokio::task::spawn_blocking(move || {
         dp.mutate_loro_session_doc(
@@ -1706,6 +1770,7 @@ pub(crate) async fn dp_promote_first_queued(
                 new_turn_id,
                 timestamp: ts,
                 now_ms,
+                expected_user_turn_id,
             },
         )
     })
@@ -1736,7 +1801,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub warm_agent_seq: &'a AtomicU64,
     pub shutdown_token: &'a CancellationToken,
     pub workspace_id: &'a WorkspaceId,
-    pub session_id: &'a str,
+    pub identity: &'a lody_env::AgentSessionIdentity,
     pub cfg: &'a AgentConfigRecord,
     pub managed_profile: Option<&'a crate::managed_profile::ResolvedManagedProfile>,
     pub cwd: &'a Path,
@@ -1759,6 +1824,7 @@ pub(crate) async fn install_warm_acp_port(
     port: Arc<dyn AcpSessionPort>,
     active_generation: Arc<AtomicU64>,
     ev_rx: mpsc::UnboundedReceiver<TaggedAcpEvent>,
+    reuse_policy: lody_kernel::WarmAgentReusePolicy,
 ) -> Result<WarmAgentHandle, String> {
     let seq = req.warm_agent_seq.fetch_add(1, Ordering::Relaxed);
     let instance_id = format!("loro-warm-{seq}");
@@ -1782,6 +1848,7 @@ pub(crate) async fn install_warm_acp_port(
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
                 is_builtin_grok: req.cfg.cli_type == "builtin" && req.cfg.agent_type == "grok",
+                reuse_policy,
                 github_credential_lease: req
                     .github_cred_launch
                     .and_then(|g| g.lease.as_ref().map(Arc::clone)),
@@ -1827,6 +1894,7 @@ pub(crate) async fn install_warm_acp_port(
         mcp_selection_digest: req.mcp_selection_digest.to_string(),
         owner_user_id: requester_uid,
         advertises_session_activity: port.advertises_session_activity(),
+        reuse_policy,
     })
 }
 
