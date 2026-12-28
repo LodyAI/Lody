@@ -78,7 +78,9 @@ const SPLASHES: readonly (readonly [x: number, y: number, size: number])[] = [
   [-1.46, 0.6, 0.02],
 ];
 /** How long the first water takes to run across the page. Most of it happens under the dive. */
-const FLOOD_MS = 3400;
+const FLOOD_MS = 2400;
+/** Lets the last of the way in be seen first. */
+const REST_AFTER_MS = 400;
 /** On the dark sheet a whole stage of paint would glare. */
 const FLOOD_AT_NIGHT = 0.68;
 
@@ -112,6 +114,9 @@ function floodWashes(
     ),
   ];
 }
+
+/** Between two pieces of work, lets the page draw. */
+const breath = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 30));
 
 /** Shifts the paper no further than keeps it covering the stage. */
 const keepCovered = (shift: number, paper: number, stage: number): number => {
@@ -198,6 +203,10 @@ export class Film {
   private calendarStarted = false;
   private job = 0;
   private disposed = false;
+  private moveOn = () => {};
+  private readonly movedOn = new Promise<void>((resolve) => {
+    this.moveOn = resolve;
+  });
   private replaying = false;
   private raf = 0;
   private resizeTimer = 0;
@@ -231,12 +240,9 @@ export class Film {
     this.fleet = new Fleet(parts.fleet, parts.boats, input.still);
     this.reel = createReel(input.frames.length);
     parts.film.style.height = `${(this.reel.length * SCROLL_PER_UNIT + 1) * 100}cqh`;
-    this.sizeWindow();
     const side = Math.round(840 * Math.min(this.sharpness, 1.25));
     parts.jellyfishCanvas.width = parts.jellyfishCanvas.height = side;
     this.geometry = this.measure();
-    void this.startPainting();
-    void this.startScene();
     this.listen();
 
     let width = parts.stage.clientWidth;
@@ -253,11 +259,23 @@ export class Film {
       }, 200);
     });
     this.resize.observe(parts.stage);
+    void this.open();
+  }
+
+  /**
+   * The first scene is up before anything else is touched: it is being uncovered
+   * while the rest is still paint in its tubes. The rest follows once nothing is
+   * moving, or as soon as the reader moves on.
+   */
+  private async open(): Promise<void> {
+    await Promise.all([this.startScene(), this.startPainting()]);
+    if (this.disposed) return;
     this.raf = requestAnimationFrame(this.tick);
   }
 
   dispose(): void {
     this.disposed = true;
+    this.moveOn();
     cancelAnimationFrame(this.raf);
     window.clearTimeout(this.resizeTimer);
     this.listeners.abort();
@@ -270,6 +288,11 @@ export class Film {
     this.floodPainter.dispose();
     this.studioPainter.dispose();
     this.scene?.dispose();
+  }
+
+  /** Nothing is moving any more, so what lies further down can be got ready. */
+  prepareRest(): void {
+    window.setTimeout(this.moveOn, REST_AFTER_MS);
   }
 
   /** Goes back to the whole painting and paints it again from the first day. */
@@ -346,6 +369,7 @@ export class Film {
       jellyfishCanvas: one<HTMLCanvasElement>('jellyfish-canvas'),
       young: all('young') as HTMLCanvasElement[],
       heroText: one('text-hero'),
+      onward: one('onward'),
       dayText: one('text-day'),
       dayFrames: all('day-frame'),
       cupsText: one('text-cups'),
@@ -533,6 +557,7 @@ export class Film {
 
   /* -------------------------------------------------------------- painting */
 
+  /** Resolves once the first scene is being painted. */
   private async startPainting(): Promise<void> {
     const job = ++this.job;
     const { parts, input } = this;
@@ -549,53 +574,75 @@ export class Film {
       dark: input.dark,
       transparent: true,
     };
+    const orPlainly = () => {
+      if (!stale() && !this.painting) this.paintPlainly();
+    };
     try {
-      const long = Math.max(g.paperWidth, g.paperHeight);
-      const density = Math.min(
-        MOST_CANVAS / long,
-        Math.max(1.9, Math.min(devicePixelRatio || 1, 2) * 1.35)
-      );
-      parts.painting.width = Math.round(g.paperWidth * density);
-      parts.painting.height = Math.round(g.paperHeight * density);
-      this.painting = this.painter.live(parts.painting, g.washes, options, (wash) => {
-        if (this.replaying) input.onReplay({ from: wash.from, to: wash.to });
-      });
-
+      await this.floodPainter.prepare();
+      if (stale()) return;
       const q = Math.min(devicePixelRatio || 1, 1.5);
       parts.flood.width = Math.round(g.vw * q);
       parts.flood.height = Math.round(g.vh * q);
       this.floodPainting = this.floodPainter.live(parts.flood, g.flood, options);
       if (input.still) this.floodPainting.show(g.flood.length);
       else this.floodPainting.paintTo(g.flood.length, FLOOD_MS);
-
-      parts.dabs.width = Math.round(parts.dabs.offsetWidth * q);
-      parts.dabs.height = Math.round(parts.dabs.offsetHeight * q);
-      this.calendarPainting = this.calendarPainter.live(parts.dabs, g.dabs, options);
-      this.calendarPainting.show(1);
-
-      const look = { portrait: g.portrait, dark: input.dark };
-      for (const canvas of parts.legend) {
-        const pigment = Number(canvas.dataset.pigment) as 0 | 1 | 2 | 3;
-        const [dab] = composePainting(
-          { days: [{ sessions: 2, pigment }], peakIndex: -1, seed: 40 + pigment },
-          look
-        );
-        const aimed = aimAt(dab!, canvas, { x: 33, y: 33, radius: 25 });
-        if (!(await this.studioPainter.paint(canvas, [aimed], options, stale))) return;
-      }
-      if (!g.coral) return;
-      parts.coral.width = Math.round(g.vw * q);
-      parts.coral.height = Math.round(g.vh * q);
-      const aimed = aimAt(
-        { ...g.coral, peak: true },
-        { width: g.vw, height: g.vh },
-        { x: g.coralPoint[0], y: g.coralPoint[1], radius: g.coralRadius }
-      );
-      await this.studioPainter.paint(parts.coral, [aimed], options, stale);
     } catch {
-      if (stale()) return;
-      if (!this.painting) this.paintPlainly();
+      orPlainly();
+      return;
     }
+    void this.paintRest(g, options, stale).catch(orPlainly);
+  }
+
+  /** Everything further down the page. */
+  private async paintRest(g: Geometry, options: PaintOptions, stale: () => boolean): Promise<void> {
+    const { parts, input } = this;
+    await this.movedOn;
+    if (stale()) return;
+    const q = Math.min(devicePixelRatio || 1, 1.5);
+    await this.calendarPainter.prepare();
+    if (stale()) return;
+    parts.dabs.width = Math.round(parts.dabs.offsetWidth * q);
+    parts.dabs.height = Math.round(parts.dabs.offsetHeight * q);
+    this.calendarPainting = this.calendarPainter.live(parts.dabs, g.dabs, options);
+    this.calendarPainting.show(1);
+
+    await breath();
+    if (stale()) return;
+    await this.painter.prepare();
+    if (stale()) return;
+    const long = Math.max(g.paperWidth, g.paperHeight);
+    const density = Math.min(
+      MOST_CANVAS / long,
+      Math.max(1.9, Math.min(devicePixelRatio || 1, 2) * 1.35)
+    );
+    parts.painting.width = Math.round(g.paperWidth * density);
+    parts.painting.height = Math.round(g.paperHeight * density);
+    this.painting = this.painter.live(parts.painting, g.washes, options, (wash) => {
+      if (this.replaying) input.onReplay({ from: wash.from, to: wash.to });
+    });
+
+    await breath();
+    if (stale()) return;
+    await this.studioPainter.prepare();
+    const look = { portrait: g.portrait, dark: input.dark };
+    for (const canvas of parts.legend) {
+      const pigment = Number(canvas.dataset.pigment) as 0 | 1 | 2 | 3;
+      const [dab] = composePainting(
+        { days: [{ sessions: 2, pigment }], peakIndex: -1, seed: 40 + pigment },
+        look
+      );
+      const aimed = aimAt(dab!, canvas, { x: 33, y: 33, radius: 25 });
+      if (stale() || !(await this.studioPainter.paint(canvas, [aimed], options, stale))) return;
+    }
+    if (!g.coral) return;
+    parts.coral.width = Math.round(g.vw * q);
+    parts.coral.height = Math.round(g.vh * q);
+    const aimed = aimAt(
+      { ...g.coral, peak: true },
+      { width: g.vw, height: g.vh },
+      { x: g.coralPoint[0], y: g.coralPoint[1], radius: g.coralRadius }
+    );
+    await this.studioPainter.paint(parts.coral, [aimed], options, stale);
   }
 
   /** Without WebGL: the same places and colors, laid with plain canvas layers. */
@@ -653,19 +700,28 @@ export class Film {
     input.onPlain();
   }
 
+  /** Resolves once the jellyfish can be drawn. */
   private async startScene(): Promise<void> {
     const { art } = this.input;
     try {
       const scene = (this.scene = new SceneRenderer());
-      const [jellyfish, view] = await Promise.all([
-        scene.loadJellyfish(art.jellyfish),
-        scene.loadWindow({ skies: art.skies, wall: art.wall }),
-      ]);
+      const jellyfish = await scene.loadJellyfish(art.jellyfish);
       if (this.disposed) return;
       this.paintJellyfish = (frame) => jellyfish(this.parts.jellyfishCanvas, frame);
-      this.paintWindow = view;
+      /* Until it is there, and if it never is, the sky images stand in for the window. */
+      void this.movedOn
+        .then(() => {
+          this.sizeWindow();
+          return scene.loadWindow({ skies: art.skies, wall: art.wall });
+        })
+        .then(
+          (view) => {
+            this.paintWindow = view;
+          },
+          () => {}
+        );
     } catch {
-      /* The sky images behind the canvas stand in for the window; the jellyfish holds still. */
+      /* The jellyfish holds still. */
       const images = await Promise.all(
         art.jellyfish.map(async (source) => {
           const image = new Image();
@@ -713,6 +769,7 @@ export class Film {
 
     const reach = this.geometry.vh * SCROLL_PER_UNIT;
     const wanted = clamp((scroller.scrollTop - film.offsetTop) / reach, 0, this.reel.length);
+    if (wanted > 0.02) this.moveOn();
     if (this.replaying && (this.painting?.isDone() || wanted < this.reel.length - 0.4)) {
       this.replaying = false;
       this.painting?.settle();
@@ -786,6 +843,7 @@ export class Film {
     });
 
     this.say(parts.heroText, u, -0.3, 0.55);
+    parts.onward.dataset.on = String(u < 0.06);
     this.say(parts.dayText, u, 4.42, 6.8);
     this.say(parts.cupsText, u, 7.42, 8.2);
     this.say(parts.boatsText, u, 9.3, 11.3);

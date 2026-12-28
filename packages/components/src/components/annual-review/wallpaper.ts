@@ -1,4 +1,5 @@
 import type { SinceYouCameStory } from '@/lib/annual-review';
+import { loadImage } from './paint/texture';
 import { jellyfishBlue } from './art';
 import { toPaintingInput } from './film/film';
 import { composePainting } from './paint/composition';
@@ -9,13 +10,6 @@ export const WALLPAPERS = {
   phone: { width: 1290, height: 2796 },
 } as const;
 export type WallpaperKind = keyof typeof WALLPAPERS;
-
-export async function loadImage(source: string): Promise<HTMLImageElement> {
-  const image = new Image();
-  image.src = source;
-  await image.decode();
-  return image;
-}
 
 export const toPng = (canvas: HTMLCanvasElement): Promise<Blob> =>
   new Promise((resolve, reject) => {

@@ -1,6 +1,12 @@
 import { paintUnit, type Wash } from './composition';
 import { FULLSCREEN_VERTEX, VIEW_FRAGMENT, WASH_FRAGMENT } from './watercolor-shader';
-import { createProgram, releaseContext, type Program } from './webgl';
+import {
+  beginProgram,
+  programsReady,
+  releaseContext,
+  type PendingProgram,
+  type Program,
+} from './webgl';
 
 const PAPER_LIGHT = '#f8f4ea';
 const PAPER_DARK = '#111a2b';
@@ -56,6 +62,7 @@ type Layer = { readonly buffer: WebGLFramebuffer; readonly textures: readonly We
 export class WatercolorPainter {
   private gl: WebGL2RenderingContext | null = null;
   private readonly surface = document.createElement('canvas');
+  private pending: readonly PendingProgram[] = [];
   private washProgram!: Program;
   private viewProgram!: Program;
   private layers: Layer[] = [];
@@ -68,6 +75,13 @@ export class WatercolorPainter {
     releaseContext(this.gl);
     this.gl = null;
     this.layers = [];
+  }
+
+  /** Gets the brushes ready without holding up the page. */
+  async prepare(): Promise<void> {
+    if (this.gl) return;
+    this.open();
+    await programsReady(this.pending);
   }
 
   /** Paints a finished picture, a few washes per frame. Resolves `false` when abandoned. */
@@ -200,6 +214,15 @@ export class WatercolorPainter {
   }
 
   private context(): WebGL2RenderingContext {
+    const gl = this.open();
+    [this.washProgram, this.viewProgram] = this.pending.map((program) => program(true)!) as [
+      Program,
+      Program,
+    ];
+    return gl;
+  }
+
+  private open(): WebGL2RenderingContext {
     if (this.disposed) throw new Error('The painter has been put away');
     if (this.gl) return this.gl;
     const gl = this.surface.getContext('webgl2', { preserveDrawingBuffer: true, antialias: false });
@@ -210,8 +233,9 @@ export class WatercolorPainter {
       releaseContext(gl);
       throw new Error('This device cannot paint in watercolor');
     }
-    this.washProgram = createProgram(gl, FULLSCREEN_VERTEX, WASH_FRAGMENT);
-    this.viewProgram = createProgram(gl, FULLSCREEN_VERTEX, VIEW_FRAGMENT);
+    this.pending = [WASH_FRAGMENT, VIEW_FRAGMENT].map((fragment) =>
+      beginProgram(gl, FULLSCREEN_VERTEX, fragment)
+    );
     this.surface.addEventListener('webglcontextlost', () => {
       this.gl = null;
       this.layers = [];

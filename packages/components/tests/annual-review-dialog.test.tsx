@@ -156,8 +156,8 @@ describe('Since you came', () => {
     };
     const water = () => document.querySelector('[data-part="dive"]');
     const isHidden = () => {
-      const { opacity, maskImage } = (sheet() as HTMLElement).style;
-      return opacity === '0' || maskImage !== '';
+      const { opacity, clipPath } = (sheet() as HTMLElement).style;
+      return opacity === '0' || clipPath !== '';
     };
 
     beforeEach(() => {
@@ -194,6 +194,80 @@ describe('Since you came', () => {
       expect(water()).not.toBeNull();
       await play(1200);
       expect(water()).toBeNull();
+    });
+
+    /* Browsers without a graphics card, or busy ones, draw a frame now and then. */
+    it('lets a stalling machine see the light spread instead of cutting to the page', async () => {
+      const { store } = await openApp(root, '/acme/today');
+      await act(async () => store.set(openAnnualReviewAtom));
+      const seen: number[] = [];
+      for (let i = 0; i < 60 && water(); i += 1) {
+        clock += 480;
+        const due = frames;
+        frames = [];
+        await act(async () => due.forEach((frame) => frame(clock)));
+        seen.push(
+          parseFloat(
+            (sheet() as HTMLElement).style.clipPath.match(/circle\(([\d.]+)/)?.[1] ?? 'NaN'
+          )
+        );
+      }
+      expect(water()).toBeNull();
+      const rings = seen.filter((ring) => ring > 0);
+      const { innerWidth, innerHeight } = window;
+      expect(rings.at(-1)).toBeGreaterThan(Math.hypot(innerWidth, innerHeight) / 4);
+      expect(clock).toBeLessThan(12_000);
+    });
+
+    it('keeps the sheet and the dark behind it until the water has covered the page', async () => {
+      type Running = { finish: () => void; finished: Promise<void> };
+      const running = new Map<Element, Running>();
+      const { getAnimations } = Element.prototype;
+      vi.stubGlobal('BASE_UI_ANIMATIONS_DISABLED', false);
+      Element.prototype.getAnimations = function (this: Element) {
+        return (running.has(this) ? [running.get(this)] : []) as Animation[];
+      };
+      Element.prototype.animate = function (this: Element) {
+        let finish = () => {};
+        const finished = new Promise<void>((resolve) => (finish = resolve));
+        running.set(this, { finish, finished });
+        return running.get(this) as unknown as Animation;
+      };
+      try {
+        const { store } = await openApp(root, '/acme/today');
+        await act(async () => store.set(openAnnualReviewAtom));
+        await play(4600);
+        await act(async () => button('Close').click());
+        const dim = () => document.querySelector<HTMLElement>('[data-part="dim"]');
+
+        /* The clock runs on while hardly a frame is drawn. */
+        clock += 2000;
+        await play(80);
+        expect(water()).not.toBeNull();
+        expect(sheet()).not.toBeNull();
+        expect(Number(dim()!.style.opacity)).toBe(1);
+
+        await play(1600);
+        expect(water()).toBeNull();
+        expect(sheet()).toBeNull();
+      } finally {
+        Reflect.deleteProperty(Element.prototype, 'animate');
+        Element.prototype.getAnimations = getAnimations;
+      }
+    });
+
+    it('turns round under water when it is opened again before it has closed', async () => {
+      const { store } = await openApp(root, '/acme/today');
+      await act(async () => store.set(openAnnualReviewAtom));
+      await play(4600);
+      await act(async () => button('Close').click());
+      await play(600);
+      const under = water();
+      await act(async () => store.set(openAnnualReviewAtom));
+      expect(water()).toBe(under);
+      await play(4600);
+      expect(water()).toBeNull();
+      expect(isHidden()).toBe(false);
     });
 
     it('shows the sheet at once when the water is lost half way', async () => {

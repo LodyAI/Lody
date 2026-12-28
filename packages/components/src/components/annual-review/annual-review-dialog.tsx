@@ -17,6 +17,7 @@ import { useResolvedTheme } from '@/theme-provider';
 import { Dialog } from '@/ui/dialog';
 import type { Point } from './opening/dive';
 import { useDive } from './opening/use-dive';
+import { WayInContext } from './opening/way-in';
 import { nightPaper, paper } from './paper.stylex';
 import { BlankPaper, EmptyPaper, SinceYouCame } from './since-you-came';
 
@@ -43,18 +44,11 @@ const styles = stylex.create({
     transitionDuration: duration.slow,
     overflow: 'hidden',
   },
-  /* The light brings the sheet, so the sheet itself has nowhere to come from. */
+  /* The light brings the sheet and takes it away, so the sheet itself never moves. */
   carried: { transitionDuration: '0ms' },
-  /* Stays until the light has drawn in again. */
-  carriedAway: {
-    transitionDuration: '1ms',
-    transitionDelay: '.5s',
-    pointerEvents: 'none',
-  },
-  /* What stays behind the sheet is the last of the water. */
-  water: { backgroundColor: 'rgb(6 18 38/.62)', transitionDuration: '.6s' },
-  /* The page is back in use at once; only its light takes a moment. */
-  surfacing: { transitionDuration: '.45s', transitionDelay: '.05s', pointerEvents: 'none' },
+  leaving: { pointerEvents: 'none' },
+  /* What stays behind the sheet is the last of the water. The dive decides how much. */
+  water: { position: 'absolute', inset: 0, backgroundColor: 'rgb(6 18 38/.62)', opacity: 0 },
   /* Its own scrap of paper, so it stays readable over pale paper and deep water alike. */
   close: {
     position: 'absolute',
@@ -85,8 +79,9 @@ export function AnnualReviewSheet({
   const isMobile = useIsMobile();
   const sheetRef = useRef<HTMLDivElement>(null);
   const dark = useResolvedTheme() === 'dark';
-  const dive = useDive({ open, origin, dark, sheetRef });
-  const dives = dive !== 'none';
+  const dimRef = useRef<HTMLDivElement>(null);
+  const { stage, wayIn } = useDive({ open, origin, dark, sheetRef, dimRef });
+  const dives = stage !== 'none';
   return (
     <Dialog.Root open={open} onOpenChange={(next) => !next && onClose()}>
       <Dialog.Content
@@ -99,15 +94,25 @@ export function AnnualReviewSheet({
           sheetRef.current?.querySelector<HTMLElement>('[data-part="scroller"]') ?? true
         }
         className={dives ? undefined : stylex.props(sheetMotion).className}
-        backdropXstyle={dives && [styles.water, !open && styles.surfacing]}
+        backdropXstyle={!open && styles.leaving}
+        /* Fading by the clock, it could be gone before the water is there. */
+        backdropStyle={
+          dives
+            ? { opacity: 1, transitionDuration: '0ms', backgroundColor: 'transparent' }
+            : undefined
+        }
+        backdropContent={
+          dives ? <div ref={dimRef} data-part="dim" {...stylex.props(styles.water)} /> : null
+        }
         xstyle={[
           isMobile ? styles.wholeScreen : styles.sheet,
-          dives && (open ? styles.carried : styles.carriedAway),
+          dives && styles.carried,
+          dives && !open && styles.leaving,
         ]}
-        style={dive === 'unlit' ? { opacity: 0 } : undefined}
+        style={stage === 'unlit' ? { opacity: 0 } : undefined}
       >
         <Dialog.Title visuallyHidden>{t('annualReview.entry', 'Since you came')}</Dialog.Title>
-        {children}
+        <WayInContext value={wayIn}>{children}</WayInContext>
         <div {...stylex.props(dark && nightPaper, styles.close)}>
           <Dialog.Close
             render={

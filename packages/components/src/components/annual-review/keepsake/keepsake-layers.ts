@@ -4,7 +4,7 @@ import { toPaintingInput } from '../film/film';
 import { composePainting } from '../paint/composition';
 import { WatercolorPainter } from '../paint/watercolor';
 import { shorten, wrapWords } from '../postcard-image';
-import { loadImage } from '../wallpaper';
+import { loadImage } from '../paint/texture';
 import { drawWorkspaceTile } from '../workspace-tile';
 import { CARD_HEIGHT } from './fog';
 

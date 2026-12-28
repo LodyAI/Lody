@@ -1,10 +1,10 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   annualReviewDismissedVersionAtom,
   createStorySessionsAtom,
@@ -25,6 +25,7 @@ import {
   storyDayStart,
   type StorySessionInput,
 } from '@/lib/annual-review';
+import { loadAnnualReviewDialog } from '@/lib/workspace-route-code';
 import { useResolvedTheme } from '@/theme-provider';
 import { jellyfishBlue, paperDark, paperLight } from './art';
 import { nightPaper, paper } from './paper.stylex';
@@ -32,6 +33,8 @@ import { createUnits } from './story-copy';
 import { createStoryFormat } from './story-format';
 
 const WIDE_CONTAINER = '@container (min-width: 1024px)';
+
+const REDUCED = '@media (prefers-reduced-motion: reduce)';
 
 const cardStyles = stylex.create({
   card: {
@@ -52,7 +55,12 @@ const cardStyles = stylex.create({
     boxShadow: paper.card,
     color: paper.ink,
     userSelect: 'none',
+    transitionProperty: 'opacity,translate',
+    transitionDuration: { default: '.5s', [REDUCED]: '0s' },
+    transitionTimingFunction: ease.standard,
   },
+  /* Comes up whole: until its picture is there it would be seen filling in. */
+  onItsWay: { opacity: 0, translate: { default: '0 10px', [REDUCED]: 'none' } },
   grain: (image: string) => ({ backgroundImage: image }),
   jellyfish: {
     position: 'absolute',
@@ -99,6 +107,15 @@ const cardStyles = stylex.create({
   compactJellyfish: { width: '20px', height: '20px' },
 });
 
+/** Someone is about to open it: whatever that takes a moment to load can start now. */
+function prepareOpening(): void {
+  void loadAnnualReviewDialog().catch(() => {});
+  void import('./opening/water').then(
+    ({ prepareWater }) => prepareWater(),
+    () => {}
+  );
+}
+
 /** How long someone has been here, and how much they have said. */
 function measureStay(sessions: readonly StorySessionInput[], now: number) {
   let first = Number.POSITIVE_INFINITY;
@@ -134,16 +151,27 @@ export function AnnualReviewInvitationCard({
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const units = createUnits(t, createStoryFormat(locale));
   const dark = tone === 'dark';
+  const [arrived, setArrived] = useState(false);
   return (
     <div
       data-testid="annual-review-invitation-card"
+      onPointerEnter={prepareOpening}
+      onFocus={prepareOpening}
       {...stylex.props(
         dark && nightPaper,
         cardStyles.card,
+        !arrived && cardStyles.onItsWay,
         cardStyles.grain(`url(${JSON.stringify(dark ? paperDark : paperLight)})`)
       )}
     >
-      <img src={jellyfishBlue} alt="" draggable={false} {...stylex.props(cardStyles.jellyfish)} />
+      <img
+        src={jellyfishBlue}
+        alt=""
+        draggable={false}
+        onLoad={() => setArrived(true)}
+        onError={() => setArrived(true)}
+        {...stylex.props(cardStyles.jellyfish)}
+      />
       <Button
         variant="ghost"
         size="mini"
@@ -298,7 +326,11 @@ export function AnnualReviewCompactPillHost({
 
   return (
     <div {...stylex.props(wideComposer ? cardStyles.compactWrapWideMode : cardStyles.compactWrap)}>
-      <div {...stylex.props(dark && nightPaper, cardStyles.compact)}>
+      <div
+        onPointerEnter={prepareOpening}
+        onFocus={prepareOpening}
+        {...stylex.props(dark && nightPaper, cardStyles.compact)}
+      >
         <Button
           variant="ghost"
           size="small"

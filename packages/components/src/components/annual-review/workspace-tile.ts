@@ -1,7 +1,7 @@
 import type { StoryWorkspace } from '@/lib/annual-review';
 import { resolveAvatarEntry } from '@/lib/avatar-cache';
 import { workspaceLetterTile } from '@/lib/workspace-identity';
-import { loadImage } from './wallpaper';
+import { loadImage } from './paint/texture';
 
 /** A picture must not wait for a logo that is slow to come. */
 const LOGO_PATIENCE_MS = 2000;

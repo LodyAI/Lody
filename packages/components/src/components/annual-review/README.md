@@ -21,8 +21,18 @@ be warm for someone who arrived a week ago.
   until the first scene is there. Closing draws the light back to the same place. Openers
   pass the pressed element to `openAnnualReviewAtom`; without one it starts in the middle.
 - The water is only drawn over the page. Focus, Escape and the workspace never wait for
-  it, and a slow device or a lost context ends it at once. With reduced motion or without
-  WebGL2 the sheet opens like any large dialog.
+  it. With reduced motion or without WebGL2 the sheet opens like any large dialog.
+- The sheet, the dark behind it and the water move by the same drawn frames, never by timers
+  of their own. A device that stalls sees the next step late; it must never see the white
+  workspace through a gap. One that is slow throughout is hurried along, and a lost context
+  fades out. Neither is cut.
+- Opening again while it closes turns it round from where it is.
+- Little may happen at the press. The water is prepared when the pointer or focus reaches the
+  invitation (`opening/water.ts`). The story is put together once the page is under water, and
+  what the first scene does not show waits until the dive is over or the reader scrolls
+  (`prepareRest`). The ending is laid out when it comes near.
+- The first scene says to scroll down, and stops saying it after the first scroll. Pressing
+  it goes to the calendar.
 
 ## The first scene
 

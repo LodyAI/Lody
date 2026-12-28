@@ -1,9 +1,5 @@
-import { FILM_ART } from '../art';
 import { clamp, ease, mix } from '../film/timeline';
-import { JELLYFISH_FRAGMENT, SCENE_VERTEX } from '../paint/scene-shaders';
-import { createProgram, releaseContext, type Program } from '../paint/webgl';
-import { loadImage } from '../wallpaper';
-import { PLACED_VERTEX, WATER_FRAGMENT } from './dive-shader';
+import type { Water } from './water';
 
 export type Point = { readonly x: number; readonly y: number };
 /** Middle and size of the square the jellyfish is painted in, and how far it is turned. */
@@ -15,10 +11,14 @@ export type DiveInput = {
   readonly origin: Point | null;
   /** The sheet, once it is mounted and until it is gone. */
   readonly sheet: () => HTMLElement | null;
+  /** What darkens the workspace behind the sheet. */
+  readonly dim: () => HTMLElement | null;
   /** The film's own jellyfish, once the film is up. */
   readonly filmJellyfish: () => JellyfishPlace | null;
   /** The dive has the sheet in hand, so nobody else needs to hide it. */
   readonly onHold: () => void;
+  /** The workspace is under water, and what is set up now is not seen to hold anything up. */
+  readonly onSunk: () => void;
   /** Nothing is left on screen, and the dive has disposed itself. */
   readonly onEnd: () => void;
 };
@@ -33,8 +33,15 @@ const HANDED_OVER = 0.84;
 const RETURN_MS = 720;
 /** How long the jellyfish hovers for a story that is still being read. */
 const PATIENCE_MS = 1500;
-/** A machine too slow to show this is not made to sit through it. */
+/** How long the water may take to be ready before the story opens without it. */
+const WATER_PATIENCE_MS = 1200;
+/** A machine too slow to show this is not made to sit through it: from here on it hurries. */
 const LONGEST_MS = 4500;
+/** One slow frame is a hitch, and no part of the way is skipped. Two are a slow machine. */
+const HITCH_MS = 50;
+const SLOW_FRAME_MS = 250;
+/** Without water the sheet comes and goes by fading. */
+const FADE_MS = 240;
 /** The painting's square when its animal is the size of an icon beside a label. */
 const RESTING_SIZE = 66;
 const ABOVE_DIALOG = '81';
@@ -56,37 +63,39 @@ function float(at: Floating, goal: number, brisk: number, seconds: number): void
   at.value = goal + off;
 }
 
-export function canDive(): boolean {
-  return (
-    typeof WebGL2RenderingContext !== 'undefined' &&
-    !window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-}
-
 /**
  * The way in and out of the story. The workspace sinks under water, the
  * jellyfish swims up from what was pressed, and the paper comes to light around
  * it. Leaving is the same way back. It only draws over the page: focus, keys
  * and the dialog never wait for it.
+ *
+ * Nothing else keeps time here. The sheet and the dark behind it stay until the
+ * water says so, because a machine that stalls would otherwise lose them before the
+ * water covers what is underneath, and the workspace would flash through.
  */
 export class Dive {
-  private readonly veil = document.createElement('div');
-  private readonly canvas = document.createElement('canvas');
-  private readonly gl: WebGL2RenderingContext;
-  private readonly water: Program;
-  private readonly jellyfish: Program;
-  private textures: WebGLTexture[] = [];
-  private readonly startedAt = performance.now();
+  private readonly canvas: HTMLCanvasElement;
+  private readonly lost = () => this.end();
+  private startedAt = performance.now();
   private leavingAt = 0;
+  private dark = 0;
   private deep = 0;
   private swum = 0;
   private lit = 0;
   private hovered = 0;
+  private sunk = false;
   private last = 0;
+  private lastTook = 0;
   private raf = 0;
   private sharpness = Math.min(devicePixelRatio || 1, 1.5);
   private frameTime = 16;
   private held: HTMLElement | null = null;
+  /** The window size the sheet was last measured in. */
+  private measured = '';
+  /** Keeps the closed dialog from taking its sheet away. */
+  private stay: Animation | null = null;
+  /** The film's own jellyfish, looked up once a frame. */
+  private film: JellyfishPlace | null = null;
   private stage = { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight };
   private body: { x: number; y: number; size: number; turn: number; vx: number; vy: number };
   /** On its way. `size` is a logarithm. */
@@ -95,84 +104,90 @@ export class Dive {
 
   constructor(
     private readonly input: DiveInput,
+    private readonly water: Water,
     leaving: boolean
   ) {
-    const { canvas, veil } = this;
-    const gl = canvas.getContext('webgl2', { premultipliedAlpha: true, antialias: false });
-    if (!gl) throw new Error('This device cannot draw the water');
-    this.gl = gl;
-    this.water = createProgram(gl, SCENE_VERTEX, WATER_FRAGMENT);
-    this.jellyfish = createProgram(gl, PLACED_VERTEX, JELLYFISH_FRAGMENT);
-    canvas.addEventListener('webglcontextlost', () => this.end());
+    const { canvas } = water;
+    this.canvas = canvas;
+    canvas.addEventListener('webglcontextlost', this.lost);
     canvas.dataset.part = 'dive';
-    for (const element of [veil, canvas]) {
-      element.setAttribute('aria-hidden', 'true');
-      Object.assign(element.style, {
-        position: 'fixed',
-        inset: '0',
-        width: '100%',
-        height: '100%',
-        pointerEvents: 'none',
-      });
-    }
-    canvas.style.zIndex = ABOVE_DIALOG;
-    /* Under the dialog, so only the workspace blurs. */
-    veil.style.zIndex = '1';
-    if (leaving) {
-      this.deep = this.swum = this.lit = 1;
-      this.leavingAt = this.startedAt;
-    }
+    canvas.setAttribute('aria-hidden', 'true');
+    Object.assign(canvas.style, {
+      position: 'fixed',
+      inset: '0',
+      width: '100%',
+      height: '100%',
+      pointerEvents: 'none',
+      opacity: '1',
+      zIndex: ABOVE_DIALOG,
+    });
+    this.film = input.filmJellyfish();
+    if (leaving) this.dark = this.deep = this.swum = this.lit = 1;
     this.hold();
-    const from = leaving ? input.filmJellyfish() : null;
+    if (leaving) this.leave();
+    const from = leaving ? this.film : null;
     this.body = { ...this.start, size: RESTING_SIZE, turn: 0, ...from, vx: 0, vy: 0 };
     this.way = {
       x: { value: this.body.x, speed: 0 },
       y: { value: this.body.y, speed: 0 },
       size: { value: Math.log(this.body.size), speed: 0 },
     };
-    document.body.append(veil, canvas);
-    void this.loadJellyfish();
+    this.shade();
     this.draw(this.startedAt);
+    document.body.append(canvas);
     this.raf = requestAnimationFrame(this.tick);
   }
 
   /** Turns back towards what was pressed, from wherever it has got to. */
   leave(): void {
-    if (!this.leavingAt) this.leavingAt = performance.now();
+    if (this.leavingAt) return;
+    this.leavingAt = performance.now();
+    this.stay = this.held?.animate?.([{ opacity: 1 }, { opacity: 1 }], 60_000) ?? null;
+  }
+
+  /** Opened again before it was gone: goes on from here instead of starting over. */
+  comeBack(): void {
+    if (!this.leavingAt) return;
+    this.leavingAt = 0;
+    this.startedAt = performance.now();
+    this.canvas.style.opacity = '1';
+    this.stay?.finish();
+    this.stay = null;
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    this.canvas.removeEventListener('webglcontextlost', this.lost);
     this.canvas.remove();
-    this.veil.remove();
+    /* A drawing buffer as large as the window is not kept while nothing is drawn. */
+    this.canvas.width = this.canvas.height = 1;
     this.light(null);
-    releaseContext(this.gl);
+    const dim = this.input.dim();
+    if (dim) dim.style.opacity = '1';
+    this.stay?.finish();
   }
 
   private end(): void {
     if (this.disposed) return;
+    /* Cut short, whatever is not there yet, or not gone yet, still has to come or go. */
+    const abrupt = this.leavingAt ? this.lit > 0 : this.lit < 1;
+    const { held, leavingAt, stay } = this;
+    const dim = this.input.dim();
+    const fades = abrupt && typeof held?.animate === 'function';
+    if (fades && leavingAt) this.stay = null;
     this.dispose();
+    if (dim && leavingAt) dim.style.opacity = '0';
+    if (fades) {
+      const between = (from: number, to: number) => [{ opacity: from }, { opacity: to }];
+      const fading = held.animate(leavingAt ? between(1, 0) : between(0, 1), FADE_MS);
+      dim?.animate(leavingAt ? between(this.dark, 0) : between(this.dark, 1), FADE_MS);
+      if (leavingAt) fading.onfinish = () => stay?.finish();
+    }
     this.input.onHold();
+    if (!leavingAt) this.input.onSunk();
     this.input.onEnd();
-  }
-
-  private async loadJellyfish(): Promise<void> {
-    const images = await Promise.all(FILM_ART.jellyfish.map(loadImage)).catch(() => []);
-    if (this.disposed) return;
-    const { gl } = this;
-    this.textures = images.map((image) => {
-      const texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-      gl.generateMipmap(gl.TEXTURE_2D);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      return texture;
-    });
   }
 
   /** Takes over the sheet as soon as the dialog has mounted it. */
@@ -181,10 +196,13 @@ export class Dive {
     if (!sheet) return;
     if (sheet !== this.held) {
       this.held = sheet;
+      this.measured = '';
       this.shine();
       this.input.onHold();
     }
-    if (this.leavingAt) return;
+    const size = `${window.innerWidth} ${window.innerHeight}`;
+    if (this.leavingAt || this.measured === size) return;
+    this.measured = size;
     const { offsetWidth: width, offsetHeight: height } = sheet;
     this.stage = {
       x: (window.innerWidth - width) / 2,
@@ -196,19 +214,25 @@ export class Dive {
 
   /** There is only ever one jellyfish on screen. */
   private get handedOver(): boolean {
-    return !this.leavingAt && this.lit >= HANDED_OVER && this.input.filmJellyfish() !== null;
+    return !this.leavingAt && this.lit >= HANDED_OVER && this.film !== null;
   }
 
   /** On the way out the film's own one stays until this one can be drawn. */
   private get theirs(): boolean {
-    return this.handedOver || (this.leavingAt > 0 && this.textures.length < 3);
+    return this.handedOver || (this.leavingAt > 0 && this.water.textures.length < 3);
   }
 
-  private light(mask: string | null): void {
+  private light(shape: string | null): void {
     if (!this.held) return;
-    this.held.style.maskImage = mask ?? '';
+    this.held.style.clipPath = shape ?? '';
     const own = this.held.querySelector<HTMLElement>('[data-part="jellyfish"]');
-    own?.style.setProperty('scale', mask === null || this.theirs ? 'none' : '0');
+    own?.style.setProperty('scale', shape === null || this.theirs ? 'none' : '0');
+  }
+
+  /** The dark behind the sheet comes with the water and goes with it. */
+  private shade(): void {
+    const dim = this.input.dim();
+    if (dim) dim.style.opacity = this.dark.toFixed(3);
   }
 
   private readonly tick = (now: number): void => {
@@ -216,34 +240,54 @@ export class Dive {
     this.raf = requestAnimationFrame(this.tick);
     const raw = this.last ? now - this.last : 16;
     this.last = now;
-    /* The first frames share the machine with a film being set up; no part of the way is skipped. */
-    const elapsed = Math.min(raw, 50);
+    const slow = this.lastTook > HITCH_MS;
+    this.lastTook = raw;
+    let elapsed = Math.min(raw, slow ? SLOW_FRAME_MS : HITCH_MS);
+    this.film = this.input.filmJellyfish();
+    const { programs, lost } = this.water;
+    if (lost) return this.end();
     this.frameTime = this.frameTime * 0.85 + raw * 0.15;
     if (this.frameTime > 28 && this.sharpness > 0.5) {
       this.sharpness *= 0.75;
       this.frameTime = 16;
     }
     this.hold();
+    const since = now - (this.leavingAt || this.startedAt);
+    if (since > LONGEST_MS) elapsed = Math.max(elapsed, Math.min(raw, SLOW_FRAME_MS * 2));
 
+    if (!programs) {
+      /* It darkens at once; the water follows as soon as it can. */
+      if (!this.leavingAt) this.dark = Math.min(1, this.dark + elapsed / SINK_MS);
+      this.shade();
+      if (since > WATER_PATIENCE_MS) this.end();
+      return;
+    }
     if (this.leavingAt) {
       this.lit = Math.max(0, this.lit - elapsed / (LIGHT_MS * 0.42));
       this.deep = Math.max(this.deep, this.lit > 0 ? 1 : 0);
       if (this.lit < 0.45) this.swum = Math.max(0, this.swum - elapsed / RETURN_MS);
-      if (this.swum < 0.5) this.deep = Math.min(this.deep, ease(this.swum, 0, 0.5));
+      if (this.lit <= 0 && this.swum < 0.5)
+        this.deep = Math.min(this.deep, ease(this.swum, 0, 0.5));
+      this.dark = Math.min(this.dark, this.deep);
       /* Nothing waits where it was pressed, so it fades on arrival. */
       this.canvas.style.opacity = `${ease(this.swum, 0, 0.25)}`;
-      if (this.swum <= 0 || now - this.leavingAt > LONGEST_MS) return this.end();
+      if (this.lit <= 0 && this.swum <= 0) return this.end();
     } else {
+      this.dark = Math.min(1, this.dark + elapsed / SINK_MS);
       this.deep = Math.min(1, this.deep + elapsed / SINK_MS);
+      if (this.deep >= 1 && !this.sunk) {
+        this.sunk = true;
+        this.input.onSunk();
+      }
       this.swum = Math.min(1, this.swum + elapsed / SWIM_MS);
       if (this.swum >= LIGHT_FROM) {
         this.hovered += elapsed;
-        if (this.lit > 0 || this.input.filmJellyfish() || this.hovered > PATIENCE_MS)
-          this.lit += elapsed / LIGHT_MS;
+        if (this.lit > 0 || this.film || this.hovered > PATIENCE_MS) this.lit += elapsed / LIGHT_MS;
       }
-      if (this.lit >= 1 || now - this.startedAt > LONGEST_MS) return this.end();
+      if (this.lit >= 1) return this.end();
     }
     this.shine();
+    this.shade();
     this.swim(elapsed);
     this.draw(now);
   };
@@ -274,19 +318,13 @@ export class Dive {
   private shine(): void {
     if (!this.held) return;
     const { ring, middle, stage } = this;
-    const at = `${middle.x - stage.x}px ${middle.y - stage.y}px`;
-    this.light(
-      ring > 0.5
-        ? `radial-gradient(circle at ${at},#000 ${Math.max(0, ring - 2)}px,transparent ${ring}px)`
-        : 'linear-gradient(transparent,transparent)'
-    );
-    this.veil.style.backdropFilter = `blur(${(ease(this.deep, 0, 1) * 9).toFixed(1)}px)`;
+    const at = `${(middle.x - stage.x).toFixed(1)}px ${(middle.y - stage.y).toFixed(1)}px`;
+    this.light(`circle(${ring > 0.5 ? ring.toFixed(1) : 0}px at ${at})`);
   }
 
   /** From the button straight to its place in the film, upright all the way, and back. */
   private swim(elapsed: number): void {
-    const { body, stage, way } = this;
-    const film = this.input.filmJellyfish();
+    const { body, film, stage, way } = this;
     const large = Math.min(stage.width * 1.5, stage.height * 1.15, 980);
     const leaving = this.leavingAt > 0;
     if (leaving && this.theirs) return;
@@ -313,7 +351,10 @@ export class Dive {
   }
 
   private draw(now: number): void {
-    const { gl, canvas, water, jellyfish, body } = this;
+    const { canvas, body } = this;
+    const { gl, programs, textures } = this.water;
+    if (!programs) return;
+    const { water, jellyfish } = programs;
     const { innerWidth: width, innerHeight: height } = window;
     const w = Math.max(1, Math.round(width * this.sharpness));
     const h = Math.max(1, Math.round(height * this.sharpness));
@@ -342,7 +383,7 @@ export class Dive {
     gl.uniform1f(water.at('T'), seconds);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    if (this.textures.length < 3 || this.handedOver) return;
+    if (textures.length < 3 || this.handedOver) return;
     const half = body.size / 2;
     const [cos, sin] = [Math.cos(body.turn) * half, Math.sin(body.turn) * half];
     gl.enable(gl.BLEND);
@@ -350,7 +391,7 @@ export class Dive {
     gl.useProgram(jellyfish.handle);
     ['A', 'B', 'C'].forEach((name, index) => {
       gl.activeTexture(gl.TEXTURE0 + index);
-      gl.bindTexture(gl.TEXTURE_2D, this.textures[index]!);
+      gl.bindTexture(gl.TEXTURE_2D, textures[index]!);
       gl.uniform1i(jellyfish.at(name), index);
     });
     gl.uniform2f(jellyfish.at('middle'), (body.x / width) * 2 - 1, 1 - (body.y / height) * 2);

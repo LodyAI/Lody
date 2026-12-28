@@ -1,6 +1,16 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
+import {
+  memo,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type RefObject,
+} from 'react';
 import { useTranslation } from 'react-i18next';
+import { ArrowDown } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { Button } from '@lody/ui/button';
 import type { AgentConfigCliType } from '@lody/shared';
 import type { SinceYouCameStory } from '@/lib/annual-review';
 import { parseDateKey } from '@/lib/annual-review';
@@ -14,12 +24,14 @@ import {
   FILM_ART,
   letter as letterArt,
 } from '../art';
+import { WayInContext } from '../opening/way-in';
 import { Phrase, splitWords, WithLody, WithWorkspace } from '../phrase';
 import type { StoryCopy } from '../story-copy';
 import type { CalendarGrid } from './calendar-grid';
 import type { DayFrame } from './day-frames';
 import { Film } from './film';
 import { film as styles } from './film-styles';
+import { SCROLL_PER_UNIT } from './timeline';
 
 const MOST_BOATS = 42;
 const CUP_SLICES = 30;
@@ -32,7 +44,7 @@ const SHALLOWS = 0.3;
 
 const url = (source: string) => `url(${JSON.stringify(source)})`;
 
-export type FilmHandle = { readonly replay: () => void };
+export type FilmHandle = { readonly replay: () => void; readonly prepareRest: () => void };
 
 export type FilmViewProps = {
   readonly scrollerRef: RefObject<HTMLElement | null>;
@@ -82,6 +94,11 @@ export function FilmView(props: FilmViewProps) {
       film.dispose();
     };
   }, [dark, frames, grid, handleRef, scrollerRef, still, story]);
+
+  const wayInIsOver = useContext(WayInContext) === 'over';
+  useEffect(() => {
+    if (wayInIsOver) handleRef.current?.prepareRest();
+  }, [dark, frames, grid, handleRef, scrollerRef, still, story, wayInIsOver]);
 
   return (
     <section ref={rootRef} data-part="film" {...stylex.props(styles.film)}>
@@ -134,6 +151,24 @@ export function FilmView(props: FilmViewProps) {
           ))}
         </div>
         <Words copy={copy} />
+        <div data-part="onward" data-on="false" {...stylex.props(styles.onward)}>
+          <Button
+            variant="ghost"
+            size="small"
+            shape="pill"
+            onClick={() => {
+              const scroller = scrollerRef.current;
+              /* As far as the calendar. */
+              const top = (scroller?.clientHeight ?? 0) * SCROLL_PER_UNIT;
+              scroller?.scrollBy({ top, behavior: still ? 'instant' : 'smooth' });
+            }}
+          >
+            {t('annualReview.onward', 'Scroll down')}
+            <span aria-hidden="true" {...stylex.props(styles.onwardArrow)}>
+              <ArrowDown size={14} strokeWidth={2} />
+            </span>
+          </Button>
+        </div>
       </div>
     </section>
   );

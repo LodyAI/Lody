@@ -1,5 +1,7 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { canDive, Dive, type JellyfishPlace, type Point } from './dive';
+import { startTransition, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { Dive, type JellyfishPlace, type Point } from './dive';
+import type { WayIn } from './way-in';
+import { canDive, releaseWater, takeWater } from './water';
 
 /** `none`: open and close like any dialog. `unlit`: the sheet waits, unseen, to be taken over. */
 export type DiveStage = 'none' | 'unlit' | 'held';
@@ -31,13 +33,20 @@ export function useDive({
   origin,
   dark,
   sheetRef,
+  dimRef,
 }: {
   readonly open: boolean;
   readonly origin: Point | null;
   readonly dark: boolean;
   readonly sheetRef: RefObject<HTMLElement | null>;
-}): DiveStage {
-  const [stage, setStage] = useState<DiveStage>('none');
+  /** What darkens the workspace behind the sheet, while there is a dive. */
+  readonly dimRef: RefObject<HTMLElement | null>;
+}): { readonly stage: DiveStage; readonly wayIn: WayIn } {
+  /* Nothing may show before the water does. */
+  const [stage, setStage] = useState<DiveStage>(() => (canDive() ? 'unlit' : 'none'));
+  /* Setting up the story takes long enough to be seen, so it waits until it is under water. */
+  const [sunk, setSunk] = useState(false);
+  const [over, setOver] = useState(false);
   const from = useRef({ origin, dark });
   from.current = { origin, dark };
   const dive = useRef<Dive | null>(null);
@@ -46,12 +55,11 @@ export function useDive({
   useLayoutEffect(() => {
     if (open === wasOpen.current) return;
     wasOpen.current = open;
-    if (!open && dive.current) {
-      dive.current.leave();
+    if (dive.current) {
+      if (open) dive.current.comeBack();
+      else dive.current.leave();
       return;
     }
-    dive.current?.dispose();
-    dive.current = null;
     if (!canDive()) {
       setStage('none');
       return;
@@ -62,27 +70,44 @@ export function useDive({
         {
           ...from.current,
           sheet: () => sheetRef.current,
+          dim: () => dimRef.current,
           filmJellyfish: () => filmJellyfish(sheetRef.current),
           onHold: () => setStage('held'),
+          onSunk: () => startTransition(() => setSunk(true)),
           onEnd: () => {
             dive.current = null;
+            if (wasOpen.current) {
+              setOver(true);
+              return;
+            }
+            releaseWater();
+            /* The next visit starts dry; by then the sheet of this one is gone. */
+            requestAnimationFrame(() => {
+              if (wasOpen.current) return;
+              setSunk(false);
+              setOver(false);
+              setStage('unlit');
+            });
           },
         },
+        takeWater(),
         !open
       );
       dive.current = next;
     } catch {
       setStage('none');
     }
-  }, [open, sheetRef]);
+  }, [dimRef, open, sheetRef]);
 
   useLayoutEffect(
     () => () => {
       dive.current?.dispose();
       dive.current = null;
       wasOpen.current = false;
+      releaseWater();
     },
     []
   );
-  return stage;
+  const through = stage === 'none' || over;
+  return { stage, wayIn: through ? 'over' : sunk ? 'sunk' : 'sinking' };
 }

@@ -2,7 +2,8 @@ import type { PostcardArt } from './art';
 import { paperLight } from './art';
 import { splitWords } from './phrase';
 import { prepareSign, type Sign } from './sign-picture';
-import { loadImage, toPng } from './wallpaper';
+import { loadImage } from './paint/texture';
+import { toPng } from './wallpaper';
 
 export type PostcardText = {
   readonly name: string;

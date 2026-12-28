@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
@@ -22,6 +22,7 @@ import { buildCalendarGrid } from './film/calendar-grid';
 import { buildDayFrames } from './film/day-frames';
 import { film as filmStyles } from './film/film-styles';
 import { FilmView, type FilmHandle } from './film/film-view';
+import { WayInContext } from './opening/way-in';
 import { paper } from './paper.stylex';
 import { LodyName, Phrase } from './phrase';
 import { PostcardSection } from './postcard';
@@ -208,14 +209,16 @@ export function EmptyPaper({
   );
 }
 
-export function SinceYouCame({
-  story,
-  quotes,
-  identity,
-  dark,
-  noteOwner,
-  runExport,
-}: {
+export function SinceYouCame(props: SinceYouCameProps) {
+  /* Setting up the story would stall the first moves of the way in. */
+  return useContext(WayInContext) !== 'sinking' ? (
+    <WholeStory {...props} />
+  ) : (
+    <BlankPaper dark={props.dark} />
+  );
+}
+
+type SinceYouCameProps = {
   /** Must keep its identity: a new story starts the film over. */
   readonly story: SinceYouCameStory;
   readonly quotes: StoryQuotes;
@@ -223,7 +226,9 @@ export function SinceYouCame({
   readonly dark: boolean;
   readonly noteOwner: string;
   readonly runExport: RunExport;
-}) {
+};
+
+function WholeStory({ story, quotes, identity, dark, noteOwner, runExport }: SinceYouCameProps) {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const scrollerRef = useRef<HTMLDivElement>(null);

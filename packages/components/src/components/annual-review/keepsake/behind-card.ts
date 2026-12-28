@@ -4,7 +4,7 @@ import { toPaintingInput } from '../film/film';
 import { clamp } from '../film/timeline';
 import { composePainting } from '../paint/composition';
 import { WatercolorPainter } from '../paint/watercolor';
-import { loadImage } from '../wallpaper';
+import { loadImage } from '../paint/texture';
 import { PORTRAIT, type Shot } from './keepsake';
 
 /** What a picture of the card has behind it: sharp, and as an open lens sees it. */

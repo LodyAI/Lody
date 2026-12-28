@@ -1,5 +1,6 @@
 import { JELLYFISH_FRAGMENT, SCENE_VERTEX, WINDOW_FRAGMENT } from './scene-shaders';
-import { createProgram, releaseContext, type Program } from './webgl';
+import { beginProgram, programsReady, releaseContext, type Program } from './webgl';
+import { createTexture, loadImage, nextFrame } from './texture';
 
 /** Weights of the four painted skies: dawn, day, dusk, night. */
 type SkyMix = [number, number, number, number];
@@ -63,8 +64,6 @@ export function windowView(aspect: number): { readonly width: number; readonly h
 export class SceneRenderer {
   private gl: WebGL2RenderingContext | null;
   private readonly surface = document.createElement('canvas');
-  private readonly window: Program;
-  private readonly jellyfish: Program;
 
   constructor() {
     const gl = this.surface.getContext('webgl2', {
@@ -74,8 +73,6 @@ export class SceneRenderer {
     });
     if (!gl) throw new Error('This device cannot animate the paintings');
     this.gl = gl;
-    this.window = createProgram(gl, SCENE_VERTEX, WINDOW_FRAGMENT);
-    this.jellyfish = createProgram(gl, SCENE_VERTEX, JELLYFISH_FRAGMENT);
     this.surface.addEventListener('webglcontextlost', () => {
       this.gl = null;
     });
@@ -90,11 +87,12 @@ export class SceneRenderer {
     readonly skies: readonly [string, string, string, string];
     readonly wall: string;
   }): Promise<(canvas: HTMLCanvasElement, frame: WindowFrame) => void> {
+    const program = await this.program(WINDOW_FRAGMENT);
     const textures = await this.load([...sources.skies, sources.wall]);
     return (canvas, frame) => {
       const view = windowView(canvas.width / canvas.height);
       const [x, y, zoom] = frame.camera;
-      this.draw(this.window, canvas, ['A', 'B', 'C', 'D', 'E'], textures, (gl, at) => {
+      this.draw(program, canvas, ['A', 'B', 'C', 'D', 'E'], textures, (gl, at) => {
         gl.uniform1f(at('T'), frame.seconds);
         gl.uniform4f(at('w'), ...skyAt(frame.hour));
         gl.uniform4f(at('view'), x, y, view.width / zoom, view.height / zoom);
@@ -107,9 +105,10 @@ export class SceneRenderer {
   async loadJellyfish(
     sources: readonly [pale: string, blue: string, coral: string]
   ): Promise<(canvas: HTMLCanvasElement, frame: JellyfishFrame) => void> {
+    const program = await this.program(JELLYFISH_FRAGMENT);
     const textures = await this.load(sources);
     return (canvas, frame) =>
-      this.draw(this.jellyfish, canvas, ['A', 'B', 'C'], textures, (gl, at) => {
+      this.draw(program, canvas, ['A', 'B', 'C'], textures, (gl, at) => {
         gl.uniform1f(at('T'), frame.seconds);
         gl.uniform3f(at('m'), ...frame.mix);
         gl.uniform1f(at('lean'), frame.lean);
@@ -118,25 +117,21 @@ export class SceneRenderer {
       });
   }
 
-  private load(sources: readonly string[]): Promise<WebGLTexture[]> {
-    return Promise.all(
-      sources.map(async (source) => {
-        const image = new Image();
-        image.src = source;
-        await image.decode();
-        const gl = this.gl;
-        if (!gl) throw new Error('The scene was put away');
-        const texture = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-        gl.generateMipmap(gl.TEXTURE_2D);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        return texture;
-      })
-    );
+  private async program(fragment: string): Promise<Program> {
+    if (!this.gl) throw new Error('The scene was put away');
+    const [program] = await programsReady([beginProgram(this.gl, SCENE_VERTEX, fragment)]);
+    return program!;
+  }
+
+  private async load(sources: readonly string[]): Promise<WebGLTexture[]> {
+    const images = await Promise.all(sources.map(loadImage));
+    const textures: WebGLTexture[] = [];
+    for (const image of images) {
+      if (!this.gl) throw new Error('The scene was put away');
+      textures.push(createTexture(this.gl, image));
+      await nextFrame();
+    }
+    return textures;
   }
 
   private draw(

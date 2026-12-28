@@ -201,16 +201,30 @@ export function EndingSection({
   const [seen, setSeen] = useState(() => typeof IntersectionObserver !== 'function');
   const [dabs, setDabs] = useState<ReadonlyMap<string, string> | null>(null);
 
+  /* Getting this ready is felt, so it waits until the reader is on the way to it. */
+  const [near, setNear] = useState(() => typeof IntersectionObserver !== 'function');
+  useEffect(() => {
+    if (near || !sectionRef.current) return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) setNear(true);
+      },
+      { root: sectionRef.current.closest('[data-part="scroller"]'), rootMargin: '0px 0px 250% 0px' }
+    );
+    observer.observe(sectionRef.current);
+    return () => observer.disconnect();
+  }, [near]);
+
   useLayoutEffect(() => {
     const section = sectionRef.current;
-    if (!section) return undefined;
+    if (!section || !near) return undefined;
     const fit = () => setNarrow(section.clientWidth < NARROW_BELOW);
     fit();
     if (typeof ResizeObserver !== 'function') return undefined;
     const observer = new ResizeObserver(fit);
     observer.observe(section);
     return () => observer.disconnect();
-  }, []);
+  }, [near]);
 
   const [measure, setMeasure] = useState(createMeasure);
   useEffect(() => {
@@ -242,7 +256,7 @@ export function EndingSection({
 
   const [tile, setTile] = useState<string | null>(null);
   useEffect(() => {
-    if (!workspace) return undefined;
+    if (!workspace || !near) return undefined;
     let gone = false;
     void drawWorkspaceTile(workspace, 128).then(
       (canvas) => gone || setTile(canvas.toDataURL()),
@@ -251,7 +265,7 @@ export function EndingSection({
     return () => {
       gone = true;
     };
-  }, [workspace]);
+  }, [near, workspace]);
 
   /* Once the card stands, so the two never ask the graphics card for work at the same time. */
   const ready = card !== null;
@@ -323,12 +337,13 @@ export function EndingSection({
   const lit = card?.fog ? card : null;
   const [encoding, setEncoding] = useState<Awaited<ReturnType<typeof clipEncoding>>>(null);
   useEffect(() => {
+    if (!near) return undefined;
     let gone = false;
     void clipEncoding().then((found) => gone || setEncoding(found));
     return () => {
       gone = true;
     };
-  }, []);
+  }, [near]);
   const saveFilm = async (onProgress: (share: number) => void) => {
     const { layers, fog, hold } = lit ?? {};
     if (!layers || !fog || !hold || !encoding) return false;

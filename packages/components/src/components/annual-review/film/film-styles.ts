@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { radius } from '@lody/ui/tokens/scales.stylex';
 import { paper } from '../paper.stylex';
 
 const NARROW = '@container (max-width: 820px)';
@@ -12,6 +13,12 @@ const steam = stylex.keyframes({
   from: { transform: 'rotate(-24deg) scale(.86)', opacity: 0.5 },
   '50%': { opacity: 1 },
   to: { transform: 'rotate(46deg) scale(1.2)', opacity: 0.35 },
+});
+
+const sink = stylex.keyframes({
+  '0%': { translate: '0 -2px' },
+  '55%': { translate: '0 3px' },
+  '100%': { translate: '0 -2px' },
 });
 
 const EDGES =
@@ -682,6 +689,32 @@ export const film = stylex.create({
     marginBlock: '16px 26px',
     fontSize: 'clamp(36px,4.7cqw,68px)',
     overflowWrap: 'anywhere',
+  },
+  /* On its own scrap of paper: paint and tentacles pass under it. Gone with the first scroll. */
+  onward: {
+    position: 'absolute',
+    insetInline: 0,
+    bottom: 'calc(20px + env(safe-area-inset-bottom, 0px))',
+    zIndex: 13,
+    width: 'fit-content',
+    marginInline: 'auto',
+    borderRadius: radius.full,
+    backgroundColor: paper.sheet,
+    boxShadow: paper.card,
+    color: paper.ink,
+    opacity: { default: 0, ':is([data-on="true"])': 1 },
+    visibility: { default: 'hidden', ':is([data-on="true"])': 'visible' },
+    transitionProperty: 'opacity,visibility',
+    transitionDuration: { default: '.3s', ':is([data-on="true"])': '.7s', [REDUCED]: '0s' },
+    /* First the sentence, then where to go from it. */
+    transitionDelay: { default: '0s', ':is([data-on="true"])': '1.4s' },
+  },
+  onwardArrow: {
+    display: 'inline-flex',
+    animationName: { default: sink, [REDUCED]: 'none' },
+    animationDuration: '1.9s',
+    animationTimingFunction: 'ease-in-out',
+    animationIterationCount: 'infinite',
   },
   day: {
     left: { default: 'max(40px,5.6cqw)', [NARROW]: '22px' },

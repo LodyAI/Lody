@@ -1,5 +1,5 @@
 import { lodyMark } from './art';
-import { loadImage } from './wallpaper';
+import { loadImage } from './paint/texture';
 
 const ADDRESS = 'lody.ai';
 
