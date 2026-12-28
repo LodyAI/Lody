@@ -7,13 +7,16 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
 ## Module boundaries
 
 - `src/main/index.ts` owns pre-application startup and the cloud desktop lease;
-  `application.ts` owns lifecycle wiring, IPC registration and dependency injection.
-  Keep credential stores and business imports behind the entry's dynamic import.
+  `application.ts` owns lifecycle wiring, IPC registration, and dependency injection.
+  Keep credential stores and business imports behind dynamic imports so `out/main/index.js`
+  emits no pre-startup local `./*.js` Rollup chunk; `app-server-bridge.ts` imports
+  `tryReadLocalDaemonRunFile` from the pure leaf `@lody/shared/node/local-daemon-run-file`
+  (`node:fs` and `zod` only).
   Pre-ready APIs stay in `desktop-bootstrap`; buffer launch URLs before any await.
-  Quit must retain ownership if the embedded CLI has not confirmed exit.
+  Quit retains ownership if the embedded CLI has not confirmed exit.
   Nightly reserves the CLI Host before application import and passes that identity
-  to `CliService`; Worker stop/restart and control-only mode must not release it.
-  Stable/local keep their existing external-runtime policy.
+  to `CliService`; worker stop/restart and control-only mode must not release it.
+  Stable/local keep their external-runtime policy.
 - Put domain services in `src/main/services/*`, and IPC handlers and input validation in
   `src/main/ipc/*`.
 - Exported helpers in `src/main/services/e2ee-recovery-vault.mts` are also consumed across repository boundaries by external test harnesses; retain backward-compatible parameter overloads until external callers migrate.
@@ -26,17 +29,22 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
 - Electron main and preload code must not import runtime values from the
   `@lody/shared` root barrel. Use a narrow subpath so Node bundles do not pull in
   renderer modules or `loro-crdt` WASM.
-- Invoke signatures come from the `IpcService` classes and the one constructor list in
-  `register-services.ts`; every public instance method is renderer-facing and must have
-  `@IpcMethod()`. Do not restore parallel handwritten invoke contracts or per-method
-  preload lists. `packages/components` intentionally imports the inferred service type
-  across the app/package boundary with `import type`; the import is erased and must never
-  become a runtime dependency. Shared push/send maps remain in
-  `@lody/shared/electron-ipc`. Preload exposes only `{ invoke, on, send }`, permits invoke
-  channels by the service groups in `preload/ipc-invoke-policy.ts`, and keeps push/send
-  allowlists. The `e2ee` group alone admits an explicit method list; every `E2eeIpc`
-  `@IpcMethod()` must be on it, which `e2ee-account-runtime.test.mjs` derives from the
-  class. There is no `window.api`. Validate foreign input at the IPC class boundary.
+- Invoke signatures come from `IpcService` classes and `register-services.ts`; every
+  public method carries `@IpcMethod()`. Do not restore handwritten invoke contracts or
+  per-method preload lists. `packages/components` imports inferred service types via
+  `import type` only. Push/send maps stay in `@lody/shared/electron-ipc`. Preload
+  exposes `{ invoke, on, send }`, gates invokes by `preload/ipc-invoke-policy.ts`,
+  and keeps push/send allowlists; only `e2ee` lists explicit methods, derived from
+  `E2eeIpc` by `e2ee-account-runtime.test.mjs`. There is no `window.api`. Validate
+  foreign input at the IPC boundary.
+- Before changing app-server bridging, `UI_CLIENT_ALLOWED_E2EE_ACTIONS`,
+  `E2EE_BRIDGE_ALLOWED_METHODS`, or `WorkspaceStreamsPlane`, read
+  [utility bridge](../../../.agents/docs/electron-app-server-utility-bridge.md).
+  `UI_CLIENT_ALLOWED_E2EE_ACTIONS` must match `ui-allowed-e2ee-actions.json`
+  one-to-one, `app-server-doc-bridge.test.mjs` pins explicit diffs against
+  `preload/ipc-invoke-policy.ts` (`contentStreamGcToken` stays off when
+  `metadataMode === 'external'`), and `create-workspace-runtime.ts` keeps `streamsV3`
+  for plaintext cloud reads.
 - The E2E client-loss probe (`e2ee.inspectClientLoss` and `e2ee.clientLossEffects`) is the
   only channel pair outside the service classes. Main registers it, and preload admits it,
   only for unpackaged `LODY_E2E=1` windows through the main-supplied argument. It stays
@@ -57,10 +65,9 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   Runtime heap is approximate; only the startup override enables precise readings.
 
 - Generic update metadata may carry localized Markdown under
-  `vendor.lodyChangelog.locales.{en,zh_CN,zh_Hant,ja,ko,es,fr,ru}` in addition to the standard English
-  `releaseNotes` fallback. Main validates and bounds those remote strings before
-  exposing them through `ElectronUpdaterState`; renderer code must use the shared
-  safe Markdown renderer rather than raw HTML.
+  `vendor.lodyChangelog.locales.{en,zh_CN,zh_Hant,ja,ko,es,fr,ru}` beside `releaseNotes`.
+  Main validates and bounds these strings in `ElectronUpdaterState`; renderers use
+  the safe Markdown renderer, never raw HTML.
 - React root callbacks persist fatal IPC diagnostics; ErrorBoundary owns caught-error
   UI and PostHog. Deduplicate errors; report mounted only from a committed layout effect.
   Keep hang capture local and bounded, Wait tied to active stalls, and stack opt-in
@@ -93,12 +100,10 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   as Referer because a packaged `file:` renderer sends none (`embed-frames-core.ts`).
 - Before changing public-browser routing, isolation or its callers, read
   [the service boundary](main/services/AGENTS.md#public-browser).
-- Image preview export (`services/image-export-service.ts`) keeps the native
-  menu, clipboard, and save dialog here because the renderer holds the only copy
-  of the image (a `blob:` URL main cannot download). Bytes cross once, after the
-  menu selection. Naming/filter logic stays in `image-export-core.ts` so it runs
-  under `node --test` without the `electron` runtime. `context-menu.ts` draws every
-  other right-click and yields to it on images.
+- Image preview export (`services/image-export-service.ts`) keeps native menus,
+  clipboard, and save dialogs here because only the renderer holds the `blob:` URL.
+  Bytes cross once after selection; naming/filter logic stays in `image-export-core.ts`
+  for Electron-free tests. `context-menu.ts` yields to it on images.
 
 ## Local file resources
 
