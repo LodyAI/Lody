@@ -1467,3 +1467,104 @@ async fn ensure_ready_aborts_without_starting_reader_when_last_reader_closes_dur
         "spawn_reader must not start polling when closed during ensure_ready"
     );
 }
+
+#[tokio::test]
+async fn encrypted_rpc_succeeds_for_workspace_connected_via_available_without_attach() {
+    let h = RpcHarness::start("ws-rpc-primary", encrypted_mode()).await;
+    let ws2 = WorkspaceId("ws-rpc-connected-only".to_owned());
+    let (win, _rx) = h.window();
+
+    // Open the second encrypted workspace via desktopWorkspace.available (NOT attach_workspace).
+    let avail = win
+        .execute("available", json!({ "workspaceId": ws2.0 }))
+        .await
+        .expect("available connects second workspace");
+    assert_eq!(avail, json!(true));
+    assert!(h.runtime.is_workspace_connected(&ws2));
+    assert!(!h.runtime.is_workspace_attached(&ws2));
+
+    // warmEncryptedRpc succeeds and parks spawn_reader on read_wait.
+    assert_eq!(
+        win.execute("warmEncryptedRpc", json!({ "workspaceId": ws2.0 }))
+            .await
+            .expect("warmEncryptedRpc must succeed for connected-only workspace"),
+        json!(true)
+    );
+    wait_for_count(&h.http.read_calls_tx, 1).await;
+
+    // sendEncryptedFeatureRpc succeeds on the connected-only workspace.
+    let win_feat = Arc::clone(&win);
+    let ws2_feat = ws2.0.clone();
+    let feat_task = tokio::spawn(async move {
+        win_feat
+            .execute(
+                "sendEncryptedFeatureRpc",
+                json!({
+                    "workspaceId": ws2_feat,
+                    "requestId": "feat-conn-1",
+                    "request": { "machineId": "m-1", "method": "machine/ping" },
+                    "timeoutMs": 5000
+                }),
+            )
+            .await
+    });
+    wait_for_count(&h.http.append_calls_tx, 1).await;
+    {
+        let batch = serde_json::to_vec(&json!([
+            { "id": "feat-conn-1", "frame": "page-1" },
+            { "id": "feat-conn-1", "frame": "page-2" }
+        ]))
+        .expect("feature batch");
+        h.http
+            .state
+            .lock()
+            .read_results
+            .push_back(Ok(("2".to_owned(), batch)));
+    }
+    h.http.read_wait.notify_one();
+    let feat = feat_task
+        .await
+        .expect("feat join")
+        .expect("sendEncryptedFeatureRpc must succeed for connected-only workspace");
+    assert_eq!(
+        feat["response"],
+        json!({ "ok": true, "result": { "pong": true } })
+    );
+
+    // sendEncryptedDispatch succeeds on the connected-only workspace.
+    let win_disp = Arc::clone(&win);
+    let ws2_disp = ws2.0.clone();
+    let disp_task = tokio::spawn(async move {
+        win_disp
+            .execute(
+                "sendEncryptedDispatch",
+                json!({
+                    "workspaceId": ws2_disp,
+                    "targetMachineId": "m-1",
+                    "input": { "sessionId": "s1", "userTurnId": "t1" },
+                    "requestId": "req-disp-1",
+                    "timeoutMs": 5000
+                }),
+            )
+            .await
+    });
+    wait_for_count(&h.http.append_calls_tx, 2).await;
+    wait_for_count(&h.http.read_calls_tx, 2).await;
+    {
+        let batch = serde_json::to_vec(&json!([
+            { "id": "req-disp-1", "frame": "ack-frame" }
+        ]))
+        .expect("dispatch batch");
+        h.http
+            .state
+            .lock()
+            .read_results
+            .push_back(Ok(("3".to_owned(), batch)));
+    }
+    h.http.read_wait.notify_one();
+    let ack = disp_task
+        .await
+        .expect("disp join")
+        .expect("sendEncryptedDispatch must succeed for connected-only workspace");
+    assert_eq!(ack["accepted"], json!(true));
+}

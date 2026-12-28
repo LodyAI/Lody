@@ -677,7 +677,7 @@ impl EncryptedRpcChannel {
         let Some(runtime) = self.runtime.upgrade() else {
             return false;
         };
-        runtime.is_workspace_attached(&self.workspace_id)
+        runtime.is_workspace_connected(&self.workspace_id)
             && runtime
                 .e2ee_engine()
                 .is_workspace_unlocked(&self.workspace_id)
