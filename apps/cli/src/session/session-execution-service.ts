@@ -46,6 +46,7 @@ import {
   createPromptHandoffRun as makePromptHandoffRun,
   drainCancelledPromptEffect,
   resolveOperationBatchDeliveryStatus,
+  stopOutOfTurnActivityEffect,
   type PromptHandoffRun,
 } from './turn-prompt-lifecycle';
 import {
@@ -97,6 +98,7 @@ import {
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { subscribeSessionChanges } from '@/lib/loro/doc';
 import type {
+  OutOfTurnPresencePort,
   SessionActivePresenceLease,
   SessionActivePresencePhase,
   SessionInitializationStall,
@@ -231,7 +233,7 @@ import {
   localProjectsLegacy,
 } from '@lody/shared/node/local-project';
 import { findProgressMessageId } from '@lody/shared/session-data';
-import { Cause, Clock, Data, Effect, Exit, Fiber, Random, Scope } from 'effect';
+import { Cause, Clock, Data, Effect, Exit, Fiber, FiberMap, Random, Scope } from 'effect';
 import { createHash, randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join as joinPath } from 'node:path';
@@ -854,6 +856,7 @@ export type SessionExecutionServiceDeps = {
     phase?: SessionActivePresencePhase | null
   ) => Effect.Effect<SessionActivePresenceLease, unknown, Scope.Scope>;
   clearSessionActivePresence: (sessionId: SessionId) => void;
+  outOfTurnPresence?: OutOfTurnPresencePort;
   setSessionActivePresencePhase: (
     sessionId: SessionId,
     phase: SessionActivePresencePhase | null,
@@ -1514,6 +1517,10 @@ export class SessionExecutionService {
   }
   quiesceInboxExecutions(): void {
     this.shutdownAbort.abort();
+    void this.ownBookkeeping(
+      'shutdown' as SessionId,
+      Effect.runPromise(Scope.close(this.outOfTurnStopScope, Exit.void))
+    );
     for (const handle of this.turnControl.values()) {
       const runtime = handle.data;
       // A Turn whose prompt already ended is only finishing bookkeeping: not continued.
@@ -3736,9 +3743,103 @@ export class SessionExecutionService {
     if (!handle) return undefined;
     this.syncTurnWorkHold(handle.data);
     this.releasedTurnBySession.delete(options.sessionId);
+    this.interruptOutOfTurnStop(options.sessionId);
     // A newer Turn owns the Session's completion signals from here on.
     this.withdrawNativeWorkCompletion(options.sessionId);
     return handle.data;
+  }
+
+  private readonly outOfTurnStopScope = Effect.runSync(Scope.make());
+  private readonly outOfTurnStops = Effect.runSync(
+    Scope.provide(FiberMap.make<SessionId, 'settled' | 'retired', never>(), this.outOfTurnStopScope)
+  );
+
+  private interruptOutOfTurnStop(sessionId: SessionId): void {
+    if (!FiberMap.hasUnsafe(this.outOfTurnStops, sessionId)) return;
+    void this.ownBookkeeping(
+      sessionId,
+      Effect.runPromise(FiberMap.remove(this.outOfTurnStops, sessionId))
+    );
+  }
+
+  private readNativeWorkRunning(session: ISession | undefined | null): boolean {
+    if (!session || session.hasLiveAgentProcess?.() === false) return false;
+    try {
+      const work = session.agentClient?.getNativeWork?.();
+      return work === 'running' || work === 'requires_action';
+    } catch (cause) {
+      this.deps.logger.debug(
+        `[${session.sessionId}] Native agent work unreadable: ${formatErrorMessage(cause)}`
+      );
+      return false;
+    }
+  }
+
+  private stopOutOfTurnActivity(
+    sessionId: SessionId,
+    liveSession: ISession | undefined | null
+  ): Effect.Effect<void> {
+    const self = this;
+    return Effect.gen(function* () {
+      if (
+        !liveSession?.agentClient?.isCreated() ||
+        !liveSession.acpSessionId ||
+        liveSession.hasLiveAgentProcess?.() === false
+      ) {
+        self.deps.outOfTurnPresence?.clearOutOfTurnActivity(sessionId, 'all');
+        self.deps.clearSessionActivePresence(sessionId);
+        return;
+      }
+      if (self.shutdownAbort.signal.aborted) return;
+      const { acpSessionId, agentClient } = liveSession;
+      const clearOutOfTurn = (scope: 'late-stream' | 'all') => {
+        if (!self.shutdownAbort.signal.aborted && !self.turnControl.get(sessionId)) {
+          self.deps.outOfTurnPresence?.clearOutOfTurnActivity(sessionId, scope);
+        }
+      };
+
+      yield* FiberMap.remove(self.outOfTurnStops, sessionId);
+      yield* FiberMap.run(
+        self.outOfTurnStops,
+        sessionId,
+        stopOutOfTurnActivityEffect({
+          cancelDrainMs: TURN_BUDGETS.cancelDrainMs,
+          agentCleanupMs: TURN_BUDGETS.agentCleanupMs,
+          isStillActive: () =>
+            self.deps.sessionManager.getSession(sessionId) === liveSession &&
+            liveSession.hasLiveAgentProcess?.() !== false &&
+            (self.readNativeWorkRunning(liveSession) ||
+              self.deps.outOfTurnPresence?.getOutOfTurnActivity(sessionId) !== null),
+          clearOutOfTurn,
+          sendCancel: () =>
+            Effect.tryPromise({
+              try: () => agentClient.cancel(acpSessionId),
+              catch: (cause) => cause,
+            }),
+          retire: () =>
+            Effect.tryPromise({
+              try: () => {
+                if (
+                  self.shutdownAbort.signal.aborted ||
+                  self.turnControl.get(sessionId) ||
+                  self.deps.sessionManager.getSession(sessionId) !== liveSession ||
+                  liveSession.hasLiveAgentProcess?.() === false
+                ) {
+                  return Promise.resolve();
+                }
+                self.deps.logger.warn(
+                  `[${sessionId}] Out-of-turn agent did not stop after cancel; retiring agent process`
+                );
+                const pending =
+                  self.deps.sessionManager.retireSessionForReconfiguration(liveSession);
+                void self.ownBookkeeping(sessionId, pending);
+                return pending;
+              },
+              catch: (cause) => cause,
+            }),
+        })
+      );
+    });
   }
 
   /** Completion publications still waiting for agent work that outlived their Turn. */
@@ -3782,17 +3883,8 @@ export class SessionExecutionService {
     const session = sessionManager.getSession(sessionId);
     const client = session?.agentClient;
     if (!session || !client || session.hasLiveAgentProcess?.() === false) return undefined;
-    const readPending = (): 'running' | null => {
-      try {
-        const work = client.getNativeWork();
-        return work === 'running' || work === 'requires_action' ? 'running' : null;
-      } catch (cause) {
-        this.deps.logger.debug(
-          `[${sessionId}] Native agent work unreadable at release: ${formatErrorMessage(cause)}`
-        );
-        return null;
-      }
-    };
+    const readPending = (): 'running' | null =>
+      this.readNativeWorkRunning(session) ? 'running' : null;
     // An unreadable observation must not hold back completion; publish it as before.
     if (readPending() === null) return undefined;
     const isInstanceLive = () =>
@@ -3852,6 +3944,7 @@ export class SessionExecutionService {
   /** The Agent process ended or was replaced; its self-started work ends with it. */
   forgetReleasedTurn(sessionId: SessionId): void {
     this.releasedTurnBySession.delete(sessionId);
+    this.interruptOutOfTurnStop(sessionId);
   }
 
   private canContinueAfterRelease(runtime: TurnRuntimeState): boolean {
@@ -10777,6 +10870,7 @@ export class SessionExecutionService {
             }),
           handleInactiveStop: (targetSessionId, targetTurnId) =>
             this.tryPromise(async (): Promise<InactiveStopOutcome<TurnRuntimeState>> => {
+              let pausedInbox = false;
               const target = this.operationInbox?.pauseTarget(
                 this.deps.workspaceId,
                 targetSessionId,
@@ -10802,20 +10896,43 @@ export class SessionExecutionService {
                       turnId: successor.turnId,
                     };
                   }
-                  return { _tag: 'Paused' };
+                  pausedInbox = true;
                 }
               }
               // Stop always ends the turn the user sees: with no execution here, the
               // unfinished entry is closed instead of ignored.
-              if (
-                await this.closeDeadAssistantTurn(targetSessionId, {
-                  turnId: targetTurnId,
-                  requireSettledUserTurn: false,
-                })
-              ) {
+              const closedDeadTurn = pausedInbox
+                ? false
+                : await this.closeDeadAssistantTurn(targetSessionId, {
+                    turnId: targetTurnId,
+                    requireSettledUserTurn: false,
+                  });
+              if (closedDeadTurn) {
                 if (shouldPauseLegacyDrafts) await this.pauseQueuedDrafts(targetSessionId);
                 this.refreshCodeCollabSharedStateAfterTurn(targetSessionId);
-              } else {
+              }
+              const isStaleTargetedInterrupt =
+                !shouldPauseLegacyDrafts && this.releasedTurnBySession.has(targetSessionId);
+              if (!this.turnControl.get(targetSessionId) && !isStaleTargetedInterrupt) {
+                const liveSession = this.deps.sessionManager.getSession(targetSessionId);
+                const hasOutOfTurnWork =
+                  this.readNativeWorkRunning(liveSession) ||
+                  this.deps.outOfTurnPresence?.getOutOfTurnActivity(targetSessionId) != null;
+                if (hasOutOfTurnWork) {
+                  if (!pausedInbox && !closedDeadTurn && shouldPauseLegacyDrafts) {
+                    await this.pauseQueuedDrafts(targetSessionId);
+                  }
+                  await Effect.runPromise(this.stopOutOfTurnActivity(targetSessionId, liveSession));
+                  if (!closedDeadTurn) {
+                    this.refreshCodeCollabSharedStateAfterTurn(targetSessionId);
+                  }
+                  return pausedInbox ? { _tag: 'Paused' } : { _tag: 'NotLive' };
+                }
+              }
+              if (pausedInbox) {
+                return { _tag: 'Paused' };
+              }
+              if (!closedDeadTurn) {
                 const currentTurnId = this.turnControl.get(targetSessionId)?.turnId;
                 this.deps.logger.debug(
                   `[${targetSessionId}] Ignoring stop request for stale turn ${targetTurnId} (current=${currentTurnId ?? 'none'})`
