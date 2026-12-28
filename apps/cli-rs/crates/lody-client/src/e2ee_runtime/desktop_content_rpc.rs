@@ -40,7 +40,6 @@ use loro_e2ee::loro_e2ee_core::content::{
     parse_p384_signing_key, seal_content_v1_with_nonce, validate_snapshot_offset,
 };
 use loro_e2ee::loro_e2ee_core::pq_sig::{derive_device_p384_key, device_sign};
-use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, Role};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{ActiveDevice, LedgerStateSnapshot, LedgerView};
 use serde_json::{Value, json};
@@ -511,20 +510,7 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_invalid-ledger",
             ));
         }
-        let expected = RetainedStateExpectation {
-            genesis: ckpt.genesis,
-            position: ckpt.length.saturating_sub(1),
-            head: ckpt.head,
-            state_digest: Some(ckpt.state_digest),
-            supported_capabilities: None,
-        };
-        self.verifier
-            .restore_retained_state(
-                &ckpt.retained_state_v7,
-                &expected,
-                &ProtocolProfile::LODY_V1,
-            )
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+        self.restore_retained_runtime(&ckpt)
     }
 
     pub(super) async fn handle_desktop_content_streams_token(

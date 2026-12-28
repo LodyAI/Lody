@@ -13,7 +13,7 @@
 //!   clean Account Pairing / Recovery Restore for fresh devices.
 //! - Zero private key material crosses the JSON-RPC boundary.
 
-use super::custody::unseal_custody_blob;
+use super::custody::{LocalOnlyOfflineBackend, unseal_custody_blob, write_atomic_0600};
 use super::lifecycle::map_runtime_err;
 use super::pins::VerifiedPinProof;
 use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
@@ -24,31 +24,27 @@ use lody_ports::{
     E2eeAction, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
-use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
     DeviceKind, LedgerErrorCode, LedgerTip, Role,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
     CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, GroupLocalState,
-    LedgerCheckpointPayload, RuntimeError, SimControlCloud, StoreError, UpgradeHalt, WipeReason,
+    LedgerCheckpointPayload, RuntimeError, StoreError, UpgradeHalt, WipeReason,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 
 const DESKTOP_CREATIONS_FILE: &str = "e2ee_desktop_creations.json";
 const DESKTOP_RECORDS_DIR: &str = "e2ee_ledger_records";
 const MAX_HISTORY_PAGE_RECORDS: usize = 512;
 const MAX_RECORD_HEX_CHARS: usize = 16_384;
-pub(super) static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Durable progress stage of a Desktop workspace creation across crashes/restarts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,45 +172,9 @@ pub(super) fn validate_uuid_v4_like(raw: &str) -> PortResult<()> {
 }
 
 pub(super) fn write_private_json_atomic<T: Serialize>(path: &Path, value: &T) -> PortResult<()> {
-    let parent = path.parent().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("invalid path: {}", path.display()),
-        )
-    })?;
-    fs::create_dir_all(parent)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("mkdir failed: {e}")))?;
     let bytes = serde_json::to_vec(value)
         .map_err(|e| PortError::new(PortErrorKind::Internal, format!("serialize failed: {e}")))?;
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("e2ee"),
-        std::process::id(),
-        seq
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        drop(fs::remove_file(&tmp));
-        return Err(PortError::new(
-            PortErrorKind::Internal,
-            format!("write {} failed: {err}", path.display()),
-        ));
-    }
-    Ok(())
+    write_atomic_0600(path, &bytes)
 }
 
 pub(super) fn workspace_records_path(scoped_dir: &Path, workspace_id: &WorkspaceId) -> PathBuf {
@@ -630,19 +590,7 @@ impl LoroE2eeRuntimeEngine {
 
         let ledger_snap = rt.inspect_verified_ledger().await.ok().or_else(|| {
             ckpt.as_ref().and_then(|c| {
-                let expected = RetainedStateExpectation {
-                    genesis: c.genesis,
-                    position: c.length.saturating_sub(1),
-                    head: c.head,
-                    state_digest: Some(c.state_digest),
-                    supported_capabilities: None,
-                };
-                self.verifier
-                    .restore_retained_state(
-                        &c.retained_state_v7,
-                        &expected,
-                        &ProtocolProfile::LODY_V1,
-                    )
+                self.restore_retained_runtime(c)
                     .ok()
                     .map(|view| view.inspect_state())
             })
@@ -837,7 +785,7 @@ impl LoroE2eeRuntimeEngine {
 
         let temp_nonce = hex::encode(random_bytes::<8>()?);
         let temp_ws = WorkspaceId(format!("create-{request_id}-{temp_nonce}"));
-        let setup_cloud = Arc::new(SimControlCloud::default());
+        let setup_cloud = Arc::new(LocalOnlyOfflineBackend::local_create_capture());
         let setup_cfg = E2eeRuntimeConfig::new(
             self.control_backend().profile().server_id.as_str(),
             temp_ws.0.clone(),
@@ -1074,7 +1022,7 @@ impl LoroE2eeRuntimeEngine {
             let temp_cfg = E2eeRuntimeConfig::new(
                 self.control_backend().profile().server_id.as_str(),
                 temp_ws.0.clone(),
-                Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
+                Arc::new(LocalOnlyOfflineBackend::offline()) as Arc<dyn E2eeBackend>,
                 Arc::clone(&self.store),
                 Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
                 Arc::new(loro_e2ee::DirectKeyringSync::new()),
@@ -1734,21 +1682,7 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
-        let expected = RetainedStateExpectation {
-            genesis: ckpt.genesis,
-            position: ckpt.length.saturating_sub(1),
-            head: ckpt.head,
-            state_digest: Some(ckpt.state_digest),
-            supported_capabilities: None,
-        };
-        let current_view = self
-            .verifier
-            .restore_retained_state(
-                &ckpt.retained_state_v7,
-                &expected,
-                &ProtocolProfile::LODY_V1,
-            )
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let current_view = self.restore_retained_runtime(&ckpt)?;
 
         let (mut known_records, existing_pos) =
             self.load_workspace_records_and_position(workspace_id);

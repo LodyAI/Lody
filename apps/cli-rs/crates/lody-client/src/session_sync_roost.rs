@@ -233,44 +233,13 @@ pub(crate) fn retrying_roost_sync_state(
 pub(crate) fn terminal_e2ee_sync_state(
     e2ee_state: Option<&E2eeStateV2>,
 ) -> Option<(String, RoostHistorySyncState, bool)> {
-    match e2ee_state? {
-        E2eeStateV2::UpgradeRequired { .. } => Some((
-            "e2ee_upgrade_required".to_string(),
-            RoostHistorySyncState {
-                source: "streams".to_string(),
-                phase: "refused".to_string(),
-                http_status: None,
-                write_blocked: Some(true),
-            },
-            false,
-        )),
-        E2eeStateV2::PendingWipe { .. } | E2eeStateV2::Wiped { .. } => Some((
-            "e2ee_device_revoked".to_string(),
-            RoostHistorySyncState {
-                source: "streams".to_string(),
-                phase: "refused".to_string(),
-                http_status: Some(403),
-                write_blocked: Some(true),
-            },
-            true,
-        )),
-        E2eeStateV2::Locked { .. }
-        | E2eeStateV2::AwaitingApproval { .. }
-        | E2eeStateV2::LocalDataIncompatible { .. } => Some((
-            "e2ee_workspace_locked".to_string(),
-            RoostHistorySyncState {
-                source: "streams".to_string(),
-                phase: "refused".to_string(),
-                http_status: None,
-                write_blocked: Some(true),
-            },
-            true,
-        )),
-        E2eeStateV2::Plaintext { .. }
-        | E2eeStateV2::Unlocked { .. }
-        | E2eeStateV2::AwaitingKeys { .. }
-        | E2eeStateV2::SealingHeld { .. } => None,
-    }
+    let (reason, http_status, purge_cache) =
+        crate::rpc::roost_access::classify_terminal_e2ee_state_v2(e2ee_state?)?;
+    Some((
+        reason.to_string(),
+        crate::rpc::roost_access::refused_sync_state(http_status),
+        purge_cache,
+    ))
 }
 
 fn is_transient_seal_hold_message(msg: &str) -> bool {
