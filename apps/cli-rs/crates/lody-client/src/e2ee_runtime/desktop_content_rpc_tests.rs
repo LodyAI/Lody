@@ -3044,3 +3044,216 @@ async fn e2ee_pr2_feature_response_rejects_conflicting_duplicate_page_and_guest_
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+fn dummy_dispatch(
+    epoch: u32,
+    id: &str,
+) -> crate::e2ee_runtime::desktop_content_rpc::RetainedDispatchOriginal {
+    crate::e2ee_runtime::desktop_content_rpc::RetainedDispatchOriginal {
+        target_machine_id: "m-1".to_string(),
+        target_device_id: [1u8; 32],
+        target_signing_pk: [2u8; 97],
+        epoch,
+        request_id: id.to_string(),
+        request_digest: [3u8; 32],
+        requester_device: "dev".to_string(),
+        requester_device_id: "dev-id".to_string(),
+        e2ee_intent: "intent".to_string(),
+        args_canonical: "{}".to_string(),
+        frame: vec![0u8],
+        acknowledged: false,
+        created_at_ms: 0,
+        last_touched_seq: 0,
+    }
+}
+
+fn dummy_feature(
+    epoch: u32,
+    id: &str,
+    expires_at: u64,
+) -> crate::e2ee_runtime::desktop_content_rpc::RetainedFeatureOriginal {
+    crate::e2ee_runtime::desktop_content_rpc::RetainedFeatureOriginal {
+        target_machine_id: "m-1".to_string(),
+        target_device_id: [1u8; 32],
+        target_signing_pk: [2u8; 97],
+        epoch,
+        request_id: id.to_string(),
+        request_digest: [3u8; 32],
+        expires_at,
+        requester_device: "dev".to_string(),
+        requester_device_id: "dev-id".to_string(),
+        input_canonical: "{}".to_string(),
+        frames: vec![vec![0u8]],
+        response_pages: crate::streams_remote_rpc::e2ee_wire::FeatureResponseReassembler::default(),
+        created_at_ms: 0,
+    }
+}
+
+#[test]
+fn desktop_rpc_originals_never_evicts_fresh_inflight_dispatches_and_caps_acked() {
+    use crate::e2ee_runtime::desktop_content_rpc::{
+        DISPATCH_UNACKED_TTL_MS, DesktopRpcOriginals, MAX_RETAINED_ACKED_DISPATCH_ORIGINALS,
+    };
+
+    let base_now = 1_700_000_000_000_u64;
+    let mut orig = DesktopRpcOriginals::default();
+
+    // Prepare Dispatch 0 (in-flight, unacknowledged), then prepare 265 more dispatches
+    // (mix of unacknowledged and acknowledged) within TTL.
+    let inflight_key = ("s-inflight-0".to_string(), "t-1".to_string());
+    orig.insert_dispatch(
+        inflight_key.clone(),
+        dummy_dispatch(0, "req-inflight-0"),
+        0,
+        base_now,
+    );
+    for i in 0..(MAX_RETAINED_ACKED_DISPATCH_ORIGINALS + 5) {
+        let key = (format!("s-acked-{i}"), "t-1".to_string());
+        let req_id = format!("req-acked-{i}");
+        orig.insert_dispatch(key.clone(), dummy_dispatch(0, &req_id), 0, base_now + 1);
+        orig.mark_dispatch_acknowledged(&key, &req_id, base_now + 1);
+    }
+    for i in 0..10 {
+        let key = (format!("s-inflight-extra-{i}"), "t-1".to_string());
+        orig.insert_dispatch(
+            key,
+            dummy_dispatch(0, &format!("req-inflight-extra-{i}")),
+            0,
+            base_now + 2,
+        );
+    }
+
+    // Touch acked-5 (cache hit) so acked-6 becomes the oldest evicted entry when one more ack arrives.
+    orig.touch_dispatch(&("s-acked-5".to_string(), "t-1".to_string()));
+    let extra_key = ("s-acked-new".to_string(), "t-1".to_string());
+    orig.insert_dispatch(
+        extra_key.clone(),
+        dummy_dispatch(0, "req-acked-new"),
+        0,
+        base_now + 3,
+    );
+    orig.mark_dispatch_acknowledged(&extra_key, "req-acked-new", base_now + 3);
+
+    // Fresh in-flight Dispatch 0 and all 10 extra unacked dispatches remain intact.
+    assert!(orig.dispatches.contains_key(&inflight_key));
+    for i in 0..10 {
+        assert!(
+            orig.dispatches
+                .contains_key(&(format!("s-inflight-extra-{i}"), "t-1".to_string()))
+        );
+    }
+    // Acknowledged dispatches are capped at MAX_RETAINED_ACKED_DISPATCH_ORIGINALS;
+    // acked-0..=4 and acked-6 were evicted while touched acked-5 survived.
+    let acked_count = orig.dispatches.values().filter(|e| e.acknowledged).count();
+    assert_eq!(acked_count, MAX_RETAINED_ACKED_DISPATCH_ORIGINALS);
+    assert!(
+        orig.dispatches
+            .contains_key(&("s-acked-5".to_string(), "t-1".to_string()))
+    );
+    assert!(
+        !orig
+            .dispatches
+            .contains_key(&("s-acked-6".to_string(), "t-1".to_string()))
+    );
+
+    // Acknowledging Dispatch 0 with wrong request_id does not flip acknowledged;
+    // matching request_id succeeds.
+    orig.mark_dispatch_acknowledged(&inflight_key, "wrong-req", base_now + 4);
+    assert!(!orig.dispatches[&inflight_key].acknowledged);
+    orig.mark_dispatch_acknowledged(&inflight_key, "req-inflight-0", base_now + 4);
+    assert!(orig.dispatches[&inflight_key].acknowledged);
+
+    // Abandoned unacknowledged dispatches survive at exact TTL boundary and prune 1ms past it.
+    let boundary_key = ("s-boundary".to_string(), "t-1".to_string());
+    orig.insert_dispatch(
+        boundary_key.clone(),
+        dummy_dispatch(0, "req-boundary"),
+        0,
+        base_now + 10,
+    );
+    orig.prune_dispatches(base_now + 10 + DISPATCH_UNACKED_TTL_MS);
+    assert!(orig.dispatches.contains_key(&boundary_key));
+    // All extra unacked dispatches created at base_now + 2 are past TTL and pruned.
+    for i in 0..10 {
+        assert!(
+            !orig
+                .dispatches
+                .contains_key(&(format!("s-inflight-extra-{i}"), "t-1".to_string()))
+        );
+    }
+    orig.prune_dispatches(base_now + 10 + DISPATCH_UNACKED_TTL_MS + 1);
+    assert!(!orig.dispatches.contains_key(&boundary_key));
+}
+
+#[test]
+fn desktop_rpc_originals_keeps_unexpired_multipage_features_and_prunes_expired() {
+    use crate::e2ee_runtime::desktop_content_rpc::DesktopRpcOriginals;
+
+    const SKEW_MS: u64 = 10 * 60_000;
+    let base_now = 1_700_000_000_000_u64;
+    let mut orig = DesktopRpcOriginals::default();
+
+    // Insert Feature 0 with page 0 buffered (simulating an in-flight multi-page RPC).
+    let mut f0 = dummy_feature(0, "f-multipage-0", base_now + 60_000);
+    assert!(
+        f0.response_pages
+            .push_page(0, 2, 10, vec![1, 2, 3, 4, 5])
+            .expect("push page 0")
+            .is_none()
+    );
+    orig.insert_feature("f-multipage-0".to_string(), f0, 0, base_now);
+
+    // Prepare 135 more unexpired Feature RPCs while Feature 0 is awaiting page 2.
+    for i in 0..135 {
+        let id = format!("f-burst-{i}");
+        orig.insert_feature(
+            id.clone(),
+            dummy_feature(0, &id, base_now + 60_000),
+            0,
+            base_now + 1,
+        );
+    }
+    // Feature 0 and its buffered page 0 MUST remain intact for page 2 reassembly.
+    let mut saved_f0 = orig
+        .features
+        .get("f-multipage-0")
+        .expect("in-flight multipage feature must not be evicted")
+        .clone();
+    let combined = saved_f0
+        .response_pages
+        .push_page(1, 2, 10, vec![6, 7, 8, 9, 10])
+        .expect("push page 1")
+        .expect("page 1 completes multipage response");
+    assert_eq!(combined.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(orig.features.len(), 136);
+
+    // Entry with expires_at == 0 uses created_at_ms + CLOCK_SKEW_TOLERANCE_MS as deadline.
+    orig.insert_feature(
+        "f-zero-exp".to_string(),
+        dummy_feature(0, "f-zero-exp", 0),
+        0,
+        base_now,
+    );
+    // At exact deadline for f-zero-exp (base_now + SKEW_MS), it stays alive.
+    orig.prune_expired_features(base_now + SKEW_MS);
+    assert!(orig.features.contains_key("f-zero-exp"));
+    assert!(orig.features.contains_key("f-multipage-0"));
+
+    // 1ms past f-zero-exp deadline prunes f-zero-exp while f-multipage-0 still has 60s left.
+    orig.prune_expired_features(base_now + SKEW_MS + 1);
+    assert!(!orig.features.contains_key("f-zero-exp"));
+    assert!(orig.features.contains_key("f-multipage-0"));
+
+    // At exact deadline for f-multipage-0 and burst entries, they stay alive;
+    // 1ms past deadline, inserting a new feature prunes all expired abandoned entries.
+    orig.prune_expired_features(base_now + 60_000 + SKEW_MS);
+    assert_eq!(orig.features.len(), 136);
+    orig.insert_feature(
+        "f-fresh".to_string(),
+        dummy_feature(0, "f-fresh", base_now + 60_000 + SKEW_MS + 60_000),
+        0,
+        base_now + 60_000 + SKEW_MS + 1,
+    );
+    assert_eq!(orig.features.len(), 1);
+    assert!(orig.features.contains_key("f-fresh"));
+}

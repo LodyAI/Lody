@@ -71,6 +71,7 @@ pub(super) const DEFAULT_KEK_ID: &str = "e2ee-dek-v1";
 pub(super) const DEFAULT_WRITER_ID: &str = "default";
 pub(super) const DEFAULT_PAIRING_TTL_MS: u64 = 300_000;
 pub(super) const DEFAULT_OFFER_TTL_MS: u64 = 86_400_000;
+const DESKTOP_READERS_CLOSED_CAPACITY: usize = 64;
 
 const ACCOUNT_ID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ACCOUNT_ID_MAX_CHARS: usize = 49;
@@ -200,6 +201,7 @@ pub struct LoroE2eeRuntimeEngine {
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
     pub(super) desktop_readers: Arc<RwLock<open_key_round::ReadersMap>>,
+    desktop_readers_closed_tx: tokio::sync::broadcast::Sender<WorkspaceId>,
     open_key_rounds: Arc<open_key_round::OpenKeyRoundState>,
     pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub(super) desktop_workspace_locks: RwLock<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
@@ -277,6 +279,10 @@ impl LoroE2eeRuntimeEngine {
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
             desktop_readers: Arc::new(RwLock::new(desktop_lifecycle::desktop_readers_map())),
+            desktop_readers_closed_tx: tokio::sync::broadcast::channel(
+                DESKTOP_READERS_CLOSED_CAPACITY,
+            )
+            .0,
             open_key_rounds: Arc::new(open_key_round::OpenKeyRoundState::new()),
             desktop_creation_locks: RwLock::new(BTreeMap::new()),
             desktop_workspace_locks: RwLock::new(BTreeMap::new()),
@@ -491,6 +497,10 @@ impl LoroE2eeRuntimeEngine {
         lifecycle::resolve_runtime_for_command(self, workspace_id, group_id).await
     }
 
+    pub(super) fn notify_desktop_readers_closed(&self, workspace_id: &WorkspaceId) {
+        drop(self.desktop_readers_closed_tx.send(workspace_id.clone()));
+    }
+
     pub(super) fn active_remote_rpc(&self) -> PortResult<&dyn RemoteMachineRpcPort> {
         self.remote_rpc
             .as_deref()
@@ -511,6 +521,23 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
 
     fn release_desktop_reader(&self, workspace_id: &WorkspaceId, reader_owner: &str) {
         self.release_desktop_reader_lease(workspace_id, Some(reader_owner));
+    }
+
+    fn has_open_desktop_reader(&self, workspace_id: &WorkspaceId) -> bool {
+        self.desktop_readers
+            .read()
+            .get(workspace_id)
+            .is_some_and(|m| !m.is_empty())
+    }
+
+    fn subscribe_desktop_readers_closed(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<WorkspaceId>> {
+        Some(self.desktop_readers_closed_tx.subscribe())
+    }
+
+    fn is_workspace_unlocked(&self, workspace_id: &WorkspaceId) -> bool {
+        LoroE2eeRuntimeEngine::is_workspace_unlocked(self, workspace_id)
     }
 
     async fn clear_runtime_secrets(&self) {
@@ -535,7 +562,19 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             self.mark_workspace_unlocked(ws, false);
         }
         self.open_key_rounds.cancel_all();
-        self.desktop_readers.write().clear();
+        let closed_workspaces: Vec<WorkspaceId> = {
+            let mut readers = self.desktop_readers.write();
+            let wss = readers
+                .iter()
+                .filter(|(_, m)| !m.is_empty())
+                .map(|(ws, _)| ws.clone())
+                .collect();
+            readers.clear();
+            wss
+        };
+        for ws in &closed_workspaces {
+            self.notify_desktop_readers_closed(ws);
+        }
         self.desktop_rpc_originals.write().clear();
         self.desktop_local_pairings.write().clear();
         self.desktop_account_pairing.write().clear();

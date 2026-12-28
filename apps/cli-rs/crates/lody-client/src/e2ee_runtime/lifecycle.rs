@@ -993,7 +993,19 @@ impl LoroE2eeRuntimeEngine {
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
             self.open_key_rounds.cancel_all();
-            self.desktop_readers.write().clear();
+            let closed_workspaces: Vec<WorkspaceId> = {
+                let mut readers = self.desktop_readers.write();
+                let wss = readers
+                    .iter()
+                    .filter(|(_, m)| !m.is_empty())
+                    .map(|(ws, _)| ws.clone())
+                    .collect();
+                readers.clear();
+                wss
+            };
+            for ws in &closed_workspaces {
+                self.notify_desktop_readers_closed(ws);
+            }
             self.desktop_rpc_originals.write().clear();
             self.desktop_local_pairings.write().clear();
             self.desktop_account_pairing.write().clear();
