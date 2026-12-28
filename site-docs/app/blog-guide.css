@@ -34,3 +34,46 @@
 .blog-guide .guide-media figcaption > p {
   margin: 0;
 }
+.blog-guide .blog-prose table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  word-break: normal;
+  border-collapse: collapse;
+  font-size: 0.875em;
+  line-height: 1.5;
+  margin-block: 1.5em;
+}
+.blog-guide .blog-prose :is(th, td) {
+  padding: 10px 13px;
+  vertical-align: top;
+  min-width: 140px;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.blog-guide .blog-prose th {
+  background: hsl(var(--landing-surface-1));
+  color: hsl(var(--landing-ink));
+  font-weight: 560;
+}
+.blog-guide .blog-prose :is(th, td):first-child {
+  min-width: 118px;
+  white-space: nowrap;
+  font-weight: 560;
+  color: hsl(var(--landing-ink));
+}
+.blog-guide .guide-media-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-block: 26px 34px;
+}
+.blog-guide .guide-media-grid .guide-media {
+  margin-block: 0;
+}
+@media (max-width: 640px) {
+  .blog-guide .guide-media-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
