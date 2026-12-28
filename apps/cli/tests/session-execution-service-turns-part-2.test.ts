@@ -1707,6 +1707,56 @@ describe('SessionExecutionService', () => {
     expect(sharedSignal?.aborted).toBe(true);
   });
 
+  it('rejects immediately without spawning executeAcpRefresh when aborted during a non-forced cache-miss lookup', async () => {
+    let releaseCacheRead!: () => void;
+    const cacheReadEntered = new Promise<void>((resolve) => {
+      releaseCacheRead = resolve;
+    });
+    let resolveCacheRead!: (value: undefined) => void;
+    const cacheReadGate = new Promise<undefined>((resolve) => {
+      resolveCacheRead = resolve;
+    });
+    const fetchAcpCapabilities = vi.fn();
+    const deps = createBaseDeps({
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(),
+        getAgentConfigForMachineLaunch: vi.fn(async () =>
+          createLaunchConfig({ cliType: 'builtin', agentType: 'deepseek' })
+        ),
+        getAcpCapabilities: vi.fn(async () => {
+          releaseCacheRead();
+          return await cacheReadGate;
+        }),
+      } as unknown as LoroDocumentManager,
+      fetchAcpCapabilities,
+    });
+    const service = new SessionExecutionService(deps);
+    const controller = new AbortController();
+
+    const refreshPromise = service.refreshMachineAcpCapabilities(
+      {
+        type: 'machine/acp-capabilities-refresh',
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        configId: capabilityConfigId,
+        force: false,
+      },
+      { signal: controller.signal }
+    );
+
+    await cacheReadEntered;
+    controller.abort();
+    resolveCacheRead(undefined);
+
+    await expect(refreshPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchAcpCapabilities).not.toHaveBeenCalled();
+  });
+
   describe('ACP capability refresh cache', () => {
     const sourceVersion = 'opencode@1.0.0';
     const secretToken = 'sk-test-9f3a-low-entropy-token';

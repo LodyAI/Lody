@@ -892,10 +892,13 @@ async function startLocalAcpProtocol<T>(
     );
 
     let sawProtocolOutput = false;
+    let sawJsonRpc = false;
     agentProcess.stdout?.on('data', (chunk: Buffer | string) => {
       sawProtocolOutput = true;
+      if (sawJsonRpc) return;
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
       if (text.includes('"jsonrpc"')) {
+        sawJsonRpc = true;
         markRuntimeReady?.();
       }
     });

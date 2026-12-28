@@ -11303,6 +11303,9 @@ export class SessionExecutionService {
         return buildAcpCapabilitiesRefreshResponseFromCache(this.deps.machineId, message, cached);
       }
     }
+    if (options.signal?.aborted) {
+      throw createAcpRefreshAbortError();
+    }
 
     const invokeProgressSink = (
       sink: AcpBinaryProgressSink | undefined,
