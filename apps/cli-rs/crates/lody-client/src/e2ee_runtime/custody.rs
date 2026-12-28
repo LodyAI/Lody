@@ -301,6 +301,44 @@ fn hash_wrapped_dek(blob: &WrappedKekBlob) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+#[derive(Default)]
+pub(super) struct UnsealedDekCache {
+    entries: BTreeMap<WorkspaceId, CachedWorkspaceDek>,
+    ws_gens: BTreeMap<WorkspaceId, u64>,
+    clear_gen: u64,
+}
+
+impl UnsealedDekCache {
+    pub(super) fn clear_gen(&self) -> u64 {
+        self.clear_gen
+    }
+
+    pub(super) fn ws_gen(&self, ws: &WorkspaceId) -> u64 {
+        self.ws_gens.get(ws).copied().unwrap_or(0)
+    }
+
+    pub(super) fn evict_workspace(&mut self, ws: &WorkspaceId) {
+        let next = self.ws_gen(ws).wrapping_add(1);
+        self.ws_gens.insert(ws.clone(), next);
+        self.entries.remove(ws);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.clear_gen = self.clear_gen.wrapping_add(1);
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self, ws: &WorkspaceId) -> Option<&CachedWorkspaceDek> {
+        self.entries.get(ws)
+    }
+}
+
 pub(super) struct CachedWorkspaceDek {
     server_id: String,
     group_id: [u8; 32],
@@ -428,7 +466,18 @@ impl LoroE2eeRuntimeEngine {
         &self,
         ws: &WorkspaceId,
     ) -> PortResult<UnsealedWorkspaceCustody> {
-        self.unseal_workspace_custody_inner(ws, None, true, false)
+        self.unseal_workspace_custody_checked_uncached(ws, None, true)
+            .await
+    }
+
+    /// Always performs a fresh Keychain `unwrap_kek` with optional genesis check and secret opening.
+    pub(super) async fn unseal_workspace_custody_checked_uncached(
+        &self,
+        ws: &WorkspaceId,
+        expected_genesis_hex: Option<&str>,
+        open_secrets: bool,
+    ) -> PortResult<UnsealedWorkspaceCustody> {
+        self.unseal_workspace_custody_inner(ws, expected_genesis_hex, open_secrets, false)
             .await
     }
 
@@ -555,10 +604,12 @@ impl LoroE2eeRuntimeEngine {
         let logout_clear = self.logout_in_progress.load(Ordering::SeqCst) == 0;
         let wrapped_dek_hash = hash_wrapped_dek(&container.wrapped_dek);
 
-        let cached_dek = if use_cache && logout_clear {
-            let (hit, stale) = {
-                let guard = self.unsealed_deks.read();
-                match guard.get(ws) {
+        let (start_clear_gen, start_ws_gen, hit, stale) = {
+            let guard = self.unsealed_deks.read();
+            let clear_gen = guard.clear_gen();
+            let ws_gen = guard.ws_gen(ws);
+            if use_cache && logout_clear {
+                match guard.entries.get(ws) {
                     Some(cached)
                         if cached.logout_gen == start_logout_gen
                             && cached.server_id == scope.server_id
@@ -567,23 +618,26 @@ impl LoroE2eeRuntimeEngine {
                             && cached.key_id == container.key_id
                             && cached.wrapped_dek_hash == wrapped_dek_hash =>
                     {
-                        (Some(cached.dek.clone()), false)
+                        (clear_gen, ws_gen, Some(cached.dek.clone()), false)
                     }
-                    Some(_) => (None, true),
-                    None => (None, false),
+                    Some(_) => (clear_gen, ws_gen, None, true),
+                    None => (clear_gen, ws_gen, None, false),
                 }
-            };
-            if stale {
-                self.unsealed_deks.write().remove(ws);
-            }
-            if hit.is_some()
-                && self.logout_in_progress.load(Ordering::SeqCst) == 0
-                && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
-            {
-                hit
             } else {
-                None
+                (clear_gen, ws_gen, None, false)
             }
+        };
+        if stale {
+            let mut guard = self.unsealed_deks.write();
+            if guard.clear_gen() == start_clear_gen && guard.ws_gen(ws) == start_ws_gen {
+                guard.entries.remove(ws);
+            }
+        }
+        let cached_dek = if hit.is_some()
+            && self.logout_in_progress.load(Ordering::SeqCst) == 0
+            && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+        {
+            hit
         } else {
             None
         };
@@ -592,7 +646,7 @@ impl LoroE2eeRuntimeEngine {
             match open_custody_materials(&scope, container, dek, open_secrets) {
                 Ok(raw) => raw,
                 Err(err) => {
-                    self.unsealed_deks.write().remove(ws);
+                    self.unsealed_deks.write().evict_workspace(ws);
                     return Err(err);
                 }
             }
@@ -614,18 +668,25 @@ impl LoroE2eeRuntimeEngine {
                 && self.logout_in_progress.load(Ordering::SeqCst) == 0
                 && self.is_workspace_unlocked(ws)
             {
-                self.unsealed_deks.write().insert(
-                    ws.clone(),
-                    CachedWorkspaceDek {
-                        server_id: scope.server_id.clone(),
-                        group_id: scope.group_id,
-                        device_id: container.device_id,
-                        key_id: container.key_id.clone(),
-                        wrapped_dek_hash,
-                        logout_gen: start_logout_gen,
-                        dek: dek.clone(),
-                    },
-                );
+                let mut guard = self.unsealed_deks.write();
+                if self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+                    && self.logout_in_progress.load(Ordering::SeqCst) == 0
+                    && guard.clear_gen() == start_clear_gen
+                    && guard.ws_gen(ws) == start_ws_gen
+                {
+                    guard.entries.insert(
+                        ws.clone(),
+                        CachedWorkspaceDek {
+                            server_id: scope.server_id.clone(),
+                            group_id: scope.group_id,
+                            device_id: container.device_id,
+                            key_id: container.key_id.clone(),
+                            wrapped_dek_hash,
+                            logout_gen: start_logout_gen,
+                            dek: dek.clone(),
+                        },
+                    );
+                }
             }
 
             open_custody_materials(&scope, container, dek, open_secrets)?

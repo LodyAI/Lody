@@ -3705,3 +3705,159 @@ async fn e2ee_pr5_dek_cache_reuses_unwrap_and_fences_evictions() {
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn e2ee_pr5_inflight_unwrap_does_not_repopulate_after_last_reader_close() {
+    let dir = make_temp_dir("pr5-dek-race");
+    let ws = WorkspaceId("ws-pr5-dek-race".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (repo, srv) = spawn_pr2_repo_client();
+    let kek = Arc::new(Pr2TestKekPort::default());
+    let bridge = Arc::new(Pr2TestHostBridge {
+        kek: Arc::clone(&kek),
+    });
+    let cloud = Arc::new(Pr2CloudRpcStub::default());
+    let store: Arc<dyn E2eeStore> =
+        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"));
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(Pr2TestBackend {
+                profile: pr2_profile(),
+                account_id: account_id.to_string(),
+            }),
+            bridge,
+            store,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    engine
+        .pins
+        .load_and_bind(&dir, ServerId::official_cloud().as_str())
+        .expect("bind pins dir");
+
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": "req_pr5_dek_race_001",
+                "name": "PR5 Race Vault",
+                "slug": "pr5-race-vault",
+            }),
+        )
+        .await
+        .expect("prepare creation")
+    else {
+        panic!("expected json");
+    };
+    let genesis_hex = prep["genesisHashHex"].as_str().unwrap().to_string();
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_record_created",
+                json!({
+                    "workspaceId": ws.0,
+                    "genesisHash": genesis_hex,
+                    "requestId": "req_pr5_dek_race_001",
+                }),
+            )
+            .await
+            .expect("record created"),
+    );
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "reader-1" }),
+            )
+            .await
+            .expect("open reader-1"),
+    );
+
+    let seal_payload = json!({
+        "epoch": 0,
+        "room": { "kind": "meta" },
+        "context": {
+            "protocol": "loro-streams-crdt-payload-protection",
+            "version": 2,
+            "kind": "update_batch",
+        },
+        "plaintextB64": B64_STD.encode(b"race payload"),
+        "additionalDataB64": "",
+    });
+
+    // Scenario A: last desktop reader closes while desktop_seal is awaiting unwrap_kek.
+    engine.unsealed_deks.write().clear();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *kek.unwrap_gate.lock() = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let eng_task = Arc::clone(&engine);
+    let ws_task = ws.clone();
+    let payload_task = seal_payload.clone();
+    let inflight = tokio::spawn(async move {
+        eng_task
+            .execute_e2ee_command(&ws_task, "desktop_seal", payload_task)
+            .await
+    });
+    entered.notified().await;
+    engine.release_desktop_reader_lease(&ws, Some("reader-1"));
+    release.notify_one();
+    drop(inflight.await.expect("join"));
+    assert!(
+        engine.unsealed_deks.read().get(&ws).is_none(),
+        "in-flight unwrap_kek must not repopulate unsealed_deks after last desktop reader closed"
+    );
+
+    // Reopening and sealing must perform a fresh unwrap_kek.
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "reader-2" }),
+            )
+            .await
+            .expect("reopen reader-2"),
+    );
+    kek.unwrap_calls.store(0, Ordering::SeqCst);
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload.clone())
+            .await
+            .expect("seal after reopen"),
+    );
+    assert_eq!(
+        kek.unwrap_calls.load(Ordering::SeqCst),
+        1,
+        "reopen + seal must unwrap freshly instead of reusing pre-close in-flight DEK"
+    );
+
+    // Scenario B: cache clear() while unwrap_kek is in flight also prevents repopulation.
+    engine.unsealed_deks.write().clear();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *kek.unwrap_gate.lock() = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let eng_task = Arc::clone(&engine);
+    let ws_task = ws.clone();
+    let inflight = tokio::spawn(async move {
+        eng_task
+            .execute_e2ee_command(&ws_task, "desktop_seal", seal_payload)
+            .await
+    });
+    entered.notified().await;
+    engine.unsealed_deks.write().clear();
+    release.notify_one();
+    drop(inflight.await.expect("join").expect("seal ok"));
+    assert!(
+        engine.unsealed_deks.read().is_empty(),
+        "in-flight unwrap_kek must not repopulate unsealed_deks after clear()"
+    );
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

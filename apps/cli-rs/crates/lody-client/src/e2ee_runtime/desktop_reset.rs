@@ -278,7 +278,7 @@ impl LoroE2eeRuntimeEngine {
                 self.notify_desktop_readers_closed(ws);
             }
             self.private_rings.lock().reset_workspace(ws);
-            self.unsealed_deks.write().remove(ws);
+            self.unsealed_deks.write().evict_workspace(ws);
             let slot = self.workspaces.write().remove(ws);
             if let Some(WorkspaceE2eeSlot::Encrypted(s)) = slot {
                 drop(s.runtime.lock().await);

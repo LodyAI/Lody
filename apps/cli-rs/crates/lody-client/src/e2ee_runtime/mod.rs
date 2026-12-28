@@ -212,7 +212,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
     private_install: parking_lot::Mutex<()>,
     private_rings: parking_lot::Mutex<desktop_private::LoadedRings>,
-    unsealed_deks: RwLock<BTreeMap<WorkspaceId, custody::CachedWorkspaceDek>>,
+    unsealed_deks: RwLock<custody::UnsealedDekCache>,
     desktop_rpc_originals: RwLock<BTreeMap<WorkspaceId, desktop_content_rpc::DesktopRpcOriginals>>,
     desktop_local_pairings:
         RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
@@ -293,7 +293,7 @@ impl LoroE2eeRuntimeEngine {
             desktop_ledger_positions: RwLock::new(BTreeMap::new()),
             private_install: parking_lot::Mutex::new(()),
             private_rings: parking_lot::Mutex::default(),
-            unsealed_deks: RwLock::new(BTreeMap::new()),
+            unsealed_deks: RwLock::new(custody::UnsealedDekCache::default()),
             desktop_rpc_originals: RwLock::new(BTreeMap::new()),
             desktop_local_pairings: RwLock::new(BTreeMap::new()),
             desktop_account_pairing: RwLock::new(
