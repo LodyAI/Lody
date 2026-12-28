@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -110,11 +110,19 @@ struct SyncGrant {
     expires: u64,
 }
 
+#[derive(Default)]
+struct DirectoryCache {
+    entry: Option<(u64, Value)>,
+    /// Machines that received an authenticated `context_mismatch` against `entry`
+    /// and must refresh on their next lookup without disrupting unrelated machines.
+    stale_machines: HashSet<String>,
+}
+
 struct Session {
     workspace: WorkspaceId,
     user: String,
     credential: [u8; 32],
-    directory: tokio::sync::Mutex<Option<(u64, Value)>>,
+    directory: tokio::sync::Mutex<DirectoryCache>,
     admitted_v3: Arc<Mutex<HashSet<String>>>,
     identity: tokio::sync::Mutex<Option<Arc<Identity>>>,
     sync: tokio::sync::Mutex<Option<Arc<SyncGrant>>>,
@@ -143,6 +151,7 @@ pub(crate) struct ReadTarget {
     pub(crate) snapshot: Snapshot,
     identity: Arc<Identity>,
     deadline: u64,
+    context_mismatched: Arc<AtomicBool>,
 }
 
 impl LodyClientRuntime {
@@ -262,6 +271,17 @@ fn timeout() -> PortError {
 }
 
 impl Session {
+    async fn mark_machine_stale(&self, machine: &str, expected_deadline: u64) {
+        let mut cache = self.directory.lock().await;
+        if cache
+            .entry
+            .as_ref()
+            .is_some_and(|(deadline, _)| *deadline == expected_deadline)
+        {
+            cache.stale_machines.insert(machine.to_owned());
+        }
+    }
+
     // The directory covers every machine. Serialize concurrent misses but
     // never extend the deadline on a cache hit or failed refresh.
     async fn lookup(
@@ -274,14 +294,17 @@ impl Session {
         let start = clock();
         let mut refreshed = false;
         if cache
+            .entry
             .as_ref()
             .is_none_or(|(end, _)| *end <= start.saturating_add(5_000))
+            || cache.stale_machines.contains(machine)
         {
-            *cache = None;
-            *cache = Some((start.saturating_add(120_000), refresh.await?));
+            cache.entry = None;
+            cache.stale_machines.clear();
+            cache.entry = Some((start.saturating_add(120_000), refresh.await?));
             refreshed = true;
         }
-        let (deadline, rows) = cache.as_ref().ok_or_else(rejected)?;
+        let (deadline, rows) = cache.entry.as_ref().ok_or_else(rejected)?;
         if *deadline <= clock() {
             return Err(rejected());
         }
@@ -465,6 +488,7 @@ impl PlainReads {
             snapshot,
             identity,
             deadline,
+            context_mismatched: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -513,6 +537,10 @@ impl PlainReads {
 impl ReadTarget {
     pub(crate) fn binding(&self) -> (&str, &str) {
         (&self.identity.device, &self.identity.generation)
+    }
+
+    pub(crate) fn context_mismatch_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.context_mismatched)
     }
 
     fn authorize(&self, method: &str, params: &Value) -> PortResult<()> {
@@ -581,26 +609,59 @@ impl ReadTarget {
         Ok((message, cipher))
     }
 
+    fn state_valid(
+        &self,
+        now_ms: u64,
+        expires: u64,
+        directory: &DirectoryCache,
+        identity: Option<&Arc<Identity>>,
+        allow_changed_context: bool,
+    ) -> bool {
+        if now_ms >= expires {
+            return false;
+        }
+        if !allow_changed_context && directory.stale_machines.contains(&self.machine) {
+            return false;
+        }
+        let Some((_, rows)) = directory.entry.as_ref() else {
+            return false;
+        };
+        let Ok(Some(current)) = access_snapshot(rows, &self.machine) else {
+            return false;
+        };
+        let snapshot_ok = allow_changed_context || current == self.snapshot;
+        snapshot_ok && identity.is_some_and(|i| i.generation == self.identity.generation)
+    }
+
+    async fn check_inner(
+        &self,
+        rt: &LodyClientRuntime,
+        reads: &PlainReads,
+        expires: u64,
+        allow_changed_context: bool,
+    ) -> PortResult<()> {
+        let directory = self.session.directory.lock().await;
+        let identity = self.session.identity.lock().await;
+        reads.check(rt, &self.session).await?;
+        if !self.state_valid(
+            now(rt),
+            expires,
+            &directory,
+            identity.as_ref(),
+            allow_changed_context,
+        ) {
+            return Err(rejected());
+        }
+        Ok(())
+    }
+
     async fn check(
         &self,
         rt: &LodyClientRuntime,
         reads: &PlainReads,
         expires: u64,
     ) -> PortResult<()> {
-        let directory = self.session.directory.lock().await;
-        let identity = self.session.identity.lock().await;
-        reads.check(rt, &self.session).await?;
-        if now(rt) >= expires
-            || directory
-                .as_ref()
-                .is_none_or(|(deadline, _)| *deadline != self.deadline)
-            || !identity
-                .as_ref()
-                .is_some_and(|i| Arc::ptr_eq(i, &self.identity))
-        {
-            return Err(rejected());
-        }
-        Ok(())
+        self.check_inner(rt, reads, expires, false).await
     }
 
     pub(crate) async fn send(
@@ -664,6 +725,14 @@ impl ReadTarget {
             self.check(rt, &reads, expires).await?;
             let (next, body) = reads.http.read(&res, token, &offset).await?;
             if let Some(result) = open_reply(&body, &id, &self.machine, method, &cipher)? {
+                if result["status"] == "error" && result["code"] == "context_mismatch" {
+                    self.check_inner(rt, &reads, expires, true).await?;
+                    self.context_mismatched.store(true, Ordering::SeqCst);
+                    self.session
+                        .mark_machine_stale(&self.machine, self.deadline)
+                        .await;
+                    return Ok(result);
+                }
                 self.check(rt, &reads, expires).await?;
                 return Ok(result);
             }
@@ -1030,6 +1099,7 @@ mod tests {
             snapshot: access_snapshot(&directory(), "m").unwrap().unwrap(),
             identity: Arc::new(identity(&issued()).unwrap()),
             deadline: 200_000,
+            context_mismatched: Arc::new(AtomicBool::new(false)),
         };
         let params = json!({"sessionId":"child","ownerSessionId":"parent","hostInstance":"ab".repeat(16),
             "capabilityGeneration":1,"kind":"dir","path":"src/测试 目录","limit":1,"rootId":"main","cursor":"page_2"});
@@ -1101,6 +1171,7 @@ mod tests {
             snapshot: access_snapshot(&directory(), "m").unwrap().unwrap(),
             identity: Arc::new(identity(&issued()).unwrap()),
             deadline: 200_000,
+            context_mismatched: Arc::new(AtomicBool::new(false)),
         };
         let host = "ab".repeat(16);
         assert!(
@@ -1161,5 +1232,142 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn context_mismatch_marks_only_target_machine_stale_for_immediate_refresh() {
+        let session = Session {
+            workspace: WorkspaceId("ws".into()),
+            user: "user".into(),
+            credential: [9; 32],
+            directory: Default::default(),
+            admitted_v3: Default::default(),
+            identity: Default::default(),
+            sync: Default::default(),
+        };
+        let mut initial = directory();
+        let mut other = initial[0].clone();
+        other["machineId"] = json!("other");
+        other["codeCollabV3StreamsContext"]["capabilityGeneration"] = json!(5);
+        initial.as_array_mut().unwrap().push(other);
+
+        let (deadline, first) = session
+            .lookup("m", || 1_000, async { Ok(initial.clone()) })
+            .await
+            .unwrap();
+        assert_eq!(deadline, 121_000);
+        assert_eq!(first.unwrap().capability_generation, 1);
+
+        // Authenticated context_mismatch on "m" forces immediate refresh for "m"
+        // while keeping "other" on the cached directory snapshot.
+        session.mark_machine_stale("m", deadline).await;
+        assert_eq!(
+            session
+                .lookup("other", || 2_000, async { Err(rejected()) })
+                .await
+                .unwrap()
+                .1
+                .unwrap()
+                .capability_generation,
+            5
+        );
+
+        let mut restarted = initial.clone();
+        restarted[0]["codeCollabV3StreamsContext"]["hostInstance"] = json!("cd".repeat(16));
+        restarted[0]["codeCollabV3StreamsContext"]["capabilityGeneration"] = json!(2);
+        let (new_deadline, refreshed) = session
+            .lookup("m", || 2_500, async { Ok(restarted) })
+            .await
+            .unwrap();
+        assert_eq!(new_deadline, 122_500);
+        let snap = refreshed.unwrap();
+        assert_eq!(snap.host_instance, "cd".repeat(16));
+        assert_eq!(snap.capability_generation, 2);
+
+        // A late context_mismatch from the superseded deadline must not poison the fresh cache.
+        session.mark_machine_stale("m", deadline).await;
+        assert_eq!(
+            session
+                .lookup("m", || 3_000, async { Err(rejected()) })
+                .await
+                .unwrap()
+                .1
+                .unwrap()
+                .capability_generation,
+            2
+        );
+    }
+
+    #[test]
+    fn in_flight_check_survives_benign_directory_and_identity_refreshes_but_blocks_revocation() {
+        let id1 = Arc::new(identity(&issued()).unwrap());
+        let mut same_gen_raw = issued();
+        same_gen_raw["expiresAt"] = json!(1_001_000);
+        let id_same_gen = Arc::new(identity(&same_gen_raw).unwrap());
+        let mut rotated_gen_raw = issued();
+        rotated_gen_raw["authGeneration"] = json!("gen-2");
+        let id_rotated_gen = Arc::new(identity(&rotated_gen_raw).unwrap());
+
+        let target = ReadTarget {
+            session: Arc::new(Session {
+                workspace: WorkspaceId("ws".into()),
+                user: "user".into(),
+                credential: [8; 32],
+                directory: Default::default(),
+                admitted_v3: Default::default(),
+                identity: Default::default(),
+                sync: Default::default(),
+            }),
+            machine: "m".into(),
+            snapshot: access_snapshot(&directory(), "m").unwrap().unwrap(),
+            identity: Arc::clone(&id1),
+            deadline: 121_000,
+            context_mismatched: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Benign concurrent directory refresh (newer deadline, same machine row) +
+        // benign identity renewal (new Arc, same authGeneration) must not fail in-flight reads.
+        let refreshed_dir = DirectoryCache {
+            entry: Some((235_000, directory())),
+            stale_machines: HashSet::from(["other".to_owned()]),
+        };
+        assert!(target.state_valid(115_600, 121_000, &refreshed_dir, Some(&id_same_gen), false));
+
+        // Expired request fails closed.
+        assert!(!target.state_valid(121_000, 121_000, &refreshed_dir, Some(&id_same_gen), false));
+
+        // Rotated authGeneration rejects in-flight reads.
+        assert!(!target.state_valid(
+            115_600,
+            121_000,
+            &refreshed_dir,
+            Some(&id_rotated_gen),
+            false
+        ));
+
+        // Host restart (changed hostInstance) blocks stale data payloads, while still
+        // permitting an authenticated context_mismatch reply to trigger a 1-shot retry.
+        let mut restarted_rows = directory();
+        restarted_rows[0]["codeCollabV3StreamsContext"]["hostInstance"] = json!("cd".repeat(16));
+        let restarted_dir = DirectoryCache {
+            entry: Some((235_000, restarted_rows)),
+            stale_machines: HashSet::new(),
+        };
+        assert!(!target.state_valid(115_600, 121_000, &restarted_dir, Some(&id_same_gen), false));
+        assert!(target.state_valid(115_600, 121_000, &restarted_dir, Some(&id_same_gen), true));
+
+        // Revoked ownership or removed/null v3 context fails closed even for context_mismatch.
+        for revoked_rows in [
+            json!([{"machineId":"m","canManage":false,"codeCollabV3StreamsContext":directory()[0]["codeCollabV3StreamsContext"]}]),
+            json!([{"machineId":"m","canManage":true,"codeCollabV3StreamsContext":null}]),
+            json!([]),
+        ] {
+            let revoked_dir = DirectoryCache {
+                entry: Some((235_000, revoked_rows)),
+                stale_machines: HashSet::new(),
+            };
+            assert!(!target.state_valid(115_600, 121_000, &revoked_dir, Some(&id_same_gen), false));
+            assert!(!target.state_valid(115_600, 121_000, &revoked_dir, Some(&id_same_gen), true));
+        }
     }
 }
