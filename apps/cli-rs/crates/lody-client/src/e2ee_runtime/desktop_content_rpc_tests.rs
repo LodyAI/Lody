@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -95,6 +96,8 @@ impl LodyControlBackend for Pr2TestBackend {
 #[derive(Default)]
 struct Pr2TestKekPort {
     wrapped: SyncMutex<BTreeMap<(String, String), Vec<u8>>>,
+    unwrap_calls: AtomicUsize,
+    unwrap_gate: SyncMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 #[async_trait]
@@ -137,6 +140,12 @@ impl KekCustodyPort for Pr2TestKekPort {
         key_id: &str,
         wrapped_kek: &[u8],
     ) -> PortResult<Option<Vec<u8>>> {
+        self.unwrap_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.unwrap_gate.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         let key = (ns.to_string(), key_id.to_string());
         if self.wrapped.lock().get(&key).map(Vec::as_slice) != Some(wrapped_kek)
             || wrapped_kek.first() != Some(&0x5Au8)
@@ -3256,4 +3265,443 @@ fn desktop_rpc_originals_keeps_unexpired_multipage_features_and_prunes_expired()
     );
     assert_eq!(orig.features.len(), 1);
     assert!(orig.features.contains_key("f-fresh"));
+}
+
+#[tokio::test]
+async fn e2ee_pr5_dek_cache_reuses_unwrap_and_fences_evictions() {
+    let dir = make_temp_dir("pr5-dek-cache");
+    let ws = WorkspaceId("ws-pr5-dek-cache".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (repo, srv) = spawn_pr2_repo_client();
+    let kek = Arc::new(Pr2TestKekPort::default());
+    let bridge = Arc::new(Pr2TestHostBridge {
+        kek: Arc::clone(&kek),
+    });
+    let cloud = Arc::new(Pr2CloudRpcStub::default());
+    let store: Arc<dyn E2eeStore> =
+        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"));
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(Pr2TestBackend {
+                profile: pr2_profile(),
+                account_id: account_id.to_string(),
+            }),
+            bridge,
+            Arc::clone(&store),
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    engine
+        .pins
+        .load_and_bind(&dir, ServerId::official_cloud().as_str())
+        .expect("bind pins dir");
+
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": "req_pr5_dek_cache_001",
+                "name": "PR5 Vault",
+                "slug": "pr5-vault",
+            }),
+        )
+        .await
+        .expect("prepare creation")
+    else {
+        panic!("expected json");
+    };
+    let genesis_hex = prep["genesisHashHex"].as_str().unwrap().to_string();
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_record_created",
+                json!({
+                    "workspaceId": ws.0,
+                    "genesisHash": genesis_hex,
+                    "requestId": "req_pr5_dek_cache_001",
+                }),
+            )
+            .await
+            .expect("record created"),
+    );
+
+    // Open two desktop readers so we can test closing one vs closing the last.
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "reader-1" }),
+            )
+            .await
+            .expect("open reader-1"),
+    );
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "reader-2" }),
+            )
+            .await
+            .expect("open reader-2"),
+    );
+
+    let machine_id = "machine-pr5-dek";
+    let (machine_secrets, _) = admit_test_machine(&engine, &ws, &genesis_hex, machine_id).await;
+    let profile = ProtocolProfile::LODY_V1;
+    let machine_ident = machine_secrets.derive_identity(&profile).unwrap();
+    let genesis: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
+    let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
+    let epoch_key = custody.open_epoch_by_number(0).unwrap().unwrap();
+    let resource = format!("rpc:{}", URL_SAFE_NO_PAD.encode(machine_id.as_bytes()));
+    let resp_key = derive_content_key_v1(
+        &epoch_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RpcResponse,
+    )
+    .unwrap();
+    let machine_p384 = derive_device_p384_key(&machine_secrets.signature_seed, &profile);
+    let (machine_signer, _) = parse_p384_signing_key(machine_p384.private_scalar()).unwrap();
+
+    // Evict any warmup entry and assert an entire hot data-plane burst calls unwrap_kek ONCE.
+    engine.unsealed_deks.write().clear();
+    kek.unwrap_calls.store(0, Ordering::SeqCst);
+
+    // 1. desktop_prepare_dispatch
+    let dispatch_input = json!({
+        "sessionId": "sess-pr5-1",
+        "userTurnId": "turn-pr5-1",
+        "userId": account_id,
+        "timestamp": "2026-12-22T00:00:00.000Z",
+        "inputConfig": {
+            "prompt": "hello pr5",
+            "cliType": "builtin",
+            "agentType": "claude-code",
+        },
+    });
+    let ClientReply::Json {
+        data: disp_prep, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_prepare_dispatch",
+            json!({
+                "targetMachineId": machine_id,
+                "input": dispatch_input,
+            }),
+        )
+        .await
+        .expect("prepare dispatch")
+    else {
+        panic!("expected json");
+    };
+    let req_frame = hex::decode(disp_prep["frameHex"].as_str().unwrap()).unwrap();
+    let req_id_bytes = hex::decode(disp_prep["requestId"].as_str().unwrap()).unwrap();
+    let req_digest: [u8; 32] = Sha256::digest(&req_frame).into();
+    let ack_json = serde_json::to_vec(&json!({
+        "type": "session/dispatch-turn_response",
+        "sessionId": "sess-pr5-1",
+        "userTurnId": "turn-pr5-1",
+        "accepted": true,
+        "disposition": "accepted",
+    }))
+    .unwrap();
+    let mut resp_body = vec![0u8];
+    resp_body.extend_from_slice(&req_id_bytes);
+    resp_body.extend_from_slice(&req_digest);
+    resp_body.push(0u8);
+    resp_body.extend_from_slice(&0u32.to_be_bytes());
+    resp_body.extend_from_slice(&(ack_json.len() as u32).to_be_bytes());
+    resp_body.extend_from_slice(&ack_json);
+    let resp_frame = seal_content_v1_with_nonce(
+        &resp_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RpcResponse,
+        None,
+        &machine_ident.device_id,
+        &machine_signer,
+        &[],
+        &resp_body,
+        &[0x61; 24],
+    )
+    .unwrap();
+
+    // 2. desktop_accept_dispatch_response
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_accept_dispatch_response",
+                json!({
+                    "targetMachineId": machine_id,
+                    "input": dispatch_input,
+                    "frameHex": hex::encode(&resp_frame),
+                }),
+            )
+            .await
+            .expect("accept dispatch"),
+    );
+
+    // 3. desktop_prepare_feature_rpc + 2-page desktop_accept_feature_rpc_response
+    let feat_req_id = "cd".repeat(16);
+    let feature_input = json!({
+        "requestId": feat_req_id,
+        "request": {
+            "workspaceId": ws.0,
+            "machineId": machine_id,
+            "method": "machine/ping",
+            "params": {},
+        }
+    });
+    let ClientReply::Json {
+        data: feat_prep, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_prepare_feature_rpc",
+            json!({ "input": feature_input }),
+        )
+        .await
+        .expect("prepare feature rpc")
+    else {
+        panic!("expected json");
+    };
+    let mut feat_hasher = Sha256::new();
+    for v in feat_prep["frames"].as_array().unwrap() {
+        let fb = hex::decode(v.as_str().unwrap()).unwrap();
+        feat_hasher.update((fb.len() as u32).to_be_bytes());
+        feat_hasher.update(&fb);
+    }
+    let feat_digest: [u8; 32] = feat_hasher.finalize().into();
+    let feat_req_id_bytes = hex::decode(&feat_req_id).unwrap();
+    let outcome_bytes =
+        serde_json::to_vec(&json!({ "ok": true, "result": { "pong": 7 } })).unwrap();
+    let split = outcome_bytes.len() / 2;
+    let pages = [&outcome_bytes[..split], &outcome_bytes[split..]];
+    for (seq, chunk) in pages.iter().enumerate() {
+        let mut p_payload = Vec::new();
+        p_payload.extend_from_slice(&(pages.len() as u32).to_be_bytes());
+        p_payload.extend_from_slice(&(outcome_bytes.len() as u32).to_be_bytes());
+        p_payload.extend_from_slice(chunk);
+        let mut body = vec![0u8];
+        body.extend_from_slice(&feat_req_id_bytes);
+        body.extend_from_slice(&feat_digest);
+        body.push(if seq + 1 == pages.len() { 1u8 } else { 0u8 });
+        body.extend_from_slice(&(seq as u32).to_be_bytes());
+        body.extend_from_slice(&(p_payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(&p_payload);
+        let frame = seal_content_v1_with_nonce(
+            &resp_key,
+            &genesis,
+            0,
+            &resource,
+            ContentPurpose::RpcResponse,
+            None,
+            &machine_ident.device_id,
+            &machine_signer,
+            &[],
+            &body,
+            &[0x62 + seq as u8; 24],
+        )
+        .unwrap();
+        drop(
+            engine
+                .execute_e2ee_command(
+                    &ws,
+                    "desktop_accept_feature_rpc_response",
+                    json!({ "input": feature_input, "frameHex": hex::encode(frame) }),
+                )
+                .await
+                .expect("accept feature page"),
+        );
+    }
+
+    // 4. desktop_seal
+    let seal_payload = json!({
+        "epoch": 0,
+        "room": { "kind": "meta" },
+        "context": {
+            "protocol": "loro-streams-crdt-payload-protection",
+            "version": 2,
+            "kind": "update_batch",
+        },
+        "plaintextB64": B64_STD.encode(b"cached dek payload"),
+        "additionalDataB64": "",
+    });
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload.clone())
+            .await
+            .expect("desktop seal"),
+    );
+
+    assert_eq!(
+        kek.unwrap_calls.load(Ordering::SeqCst),
+        1,
+        "entire hot data-plane burst must call unwrap_kek only once"
+    );
+
+    // Closing one of two readers keeps DEK cached.
+    engine.release_desktop_reader_lease(&ws, Some("reader-1"));
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload.clone())
+            .await
+            .expect("seal with reader-2 still open"),
+    );
+    assert_eq!(kek.unwrap_calls.load(Ordering::SeqCst), 1);
+
+    // Closing the last desktop reader evicts DEK -> next unseal after reopening calls unwrap_kek.
+    engine.release_desktop_reader_lease(&ws, Some("reader-2"));
+    assert!(engine.unsealed_deks.read().get(&ws).is_none());
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "reader-3" }),
+            )
+            .await
+            .expect("reopen reader-3"),
+    );
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload.clone())
+            .await
+            .expect("seal after reopening"),
+    );
+    assert_eq!(kek.unwrap_calls.load(Ordering::SeqCst), 2);
+
+    // Locking the workspace evicts DEK.
+    engine.mark_workspace_unlocked(&ws, false);
+    assert!(engine.unsealed_deks.read().get(&ws).is_none());
+    engine.mark_workspace_unlocked(&ws, true);
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload.clone())
+            .await
+            .expect("seal after re-unlock"),
+    );
+    assert_eq!(kek.unwrap_calls.load(Ordering::SeqCst), 3);
+
+    // Bumping logout_gen / clear_runtime_secrets evicts DEK.
+    engine.logout_gen.fetch_add(1, Ordering::SeqCst);
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload.clone())
+            .await
+            .expect("seal after logout_gen bump"),
+    );
+    assert_eq!(kek.unwrap_calls.load(Ordering::SeqCst), 4);
+    engine.clear_runtime_secrets().await;
+    assert!(engine.unsealed_deks.read().is_empty());
+
+    // Re-unlock and reopen desktop reader to populate cache, then verify wrapped_dek change forces fresh unwrap.
+    engine.mark_workspace_unlocked(&ws, true);
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "reader-4" }),
+            )
+            .await
+            .expect("reopen reader-4"),
+    );
+    kek.unwrap_calls.store(0, Ordering::SeqCst);
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload.clone())
+            .await
+            .expect("seal populates cache"),
+    );
+    assert_eq!(kek.unwrap_calls.load(Ordering::SeqCst), 1);
+    let scope = engine.custody_scope(genesis);
+    let mut loaded = store.load(&scope).await.unwrap().unwrap();
+    let mut container = CustodyContainer::decode(&loaded.custody_blob).unwrap();
+    container.wrapped_dek.ciphertext.push(0xFF);
+    loaded.custody_blob = container.encode().unwrap();
+    let prev_rev = loaded.rev;
+    store
+        .save_atomic(&scope, Some(prev_rev), &loaded)
+        .await
+        .expect("persist mutated wrapped_dek");
+    let err = engine
+        .unseal_workspace_custody(&ws)
+        .await
+        .err()
+        .expect("mutated wrapped_dek must miss cache and fail unwrap");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert_eq!(
+        kek.unwrap_calls.load(Ordering::SeqCst),
+        2,
+        "changed wrapped_dek must bypass cache and call unwrap_kek"
+    );
+    assert!(
+        engine.unsealed_deks.read().get(&ws).is_none(),
+        "stale cached DEK must be evicted on wrapped_dek mismatch"
+    );
+
+    // Restore original wrapped_dek for concurrent logout_in_progress fencing test.
+    container.wrapped_dek.ciphertext.pop();
+    loaded.custody_blob = container.encode().unwrap();
+    let prev_rev = store.load(&scope).await.unwrap().unwrap().rev;
+    store
+        .save_atomic(&scope, Some(prev_rev), &loaded)
+        .await
+        .expect("restore wrapped_dek");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *kek.unwrap_gate.lock() = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let eng_task = Arc::clone(&engine);
+    let ws_task = ws.clone();
+    let inflight = tokio::spawn(async move { eng_task.unseal_workspace_custody(&ws_task).await });
+    entered.notified().await;
+    engine.logout_in_progress.fetch_add(1, Ordering::SeqCst);
+    release.notify_one();
+    drop(inflight.await.expect("join").expect("unseal ok"));
+    engine.logout_in_progress.fetch_sub(1, Ordering::SeqCst);
+    assert!(
+        engine.unsealed_deks.read().get(&ws).is_none(),
+        "concurrent logout_in_progress > 0 must prevent populating DEK cache after await"
+    );
+
+    // Reset workspace evicts any cached DEK.
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload)
+            .await
+            .expect("re-populate cache before reset"),
+    );
+    assert!(engine.unsealed_deks.read().get(&ws).is_some());
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_reset_identity",
+                json!({
+                    "confirm": true,
+                    "resetId": "22222222-2222-4222-8222-222222222222",
+                    "workspaceId": ws.0,
+                    "expectedAccountId": account_id,
+                }),
+            )
+            .await
+            .expect("reset workspace"),
+    );
+    assert!(engine.unsealed_deks.read().get(&ws).is_none());
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
 }

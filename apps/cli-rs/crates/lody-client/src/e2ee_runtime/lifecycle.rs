@@ -353,8 +353,11 @@ impl LoroE2eeRuntimeEngine {
                 slot.unlocked = unlocked;
             }
         }
-        if !unlocked && let Some(ring) = self.at_rest_keys.as_ref() {
-            ring.forget(&workspace_id.0);
+        if !unlocked {
+            self.unsealed_deks.write().remove(workspace_id);
+            if let Some(ring) = self.at_rest_keys.as_ref() {
+                ring.forget(&workspace_id.0);
+            }
         }
     }
 
@@ -426,6 +429,7 @@ impl LoroE2eeRuntimeEngine {
             slot.revoked_reason.get_or_insert(reason);
         }
         drop(guard);
+        self.unsealed_deks.write().remove(workspace_id);
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget(&workspace_id.0);
         }
@@ -1385,6 +1389,7 @@ impl LoroE2eeRuntimeEngine {
             slot.revoked_reason = Some(reason);
             slot.pending_pairing = None;
         }
+        self.unsealed_deks.write().remove(workspace_id);
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget(&workspace_id.0);
         }

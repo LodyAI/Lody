@@ -429,17 +429,17 @@ impl PresenceRows {
             .collect()
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn apply_entries(
         &mut self,
         event: Observed<Vec<EphemeralEntryWire>, Vec<EphemeralEntryWire>>,
-    ) -> Option<Vec<(String, Value)>> {
+    ) -> bool {
         let entries = match event {
             Observed::Snapshot(entries) => {
                 self.0.clear();
                 entries
             }
             Observed::Delta(entries) => entries,
-            Observed::Invalidated => return None,
+            Observed::Invalidated => return false,
         };
         for entry in entries {
             let key = (entry.origin, entry.key);
@@ -448,6 +448,24 @@ impl PresenceRows {
             } else {
                 self.0.remove(&key);
             }
+        }
+        true
+    }
+
+    pub(crate) fn snapshot_map(&self) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::with_capacity(self.0.len());
+        for ((_, key), value) in &self.0 {
+            map.insert(key.clone(), value.clone());
+        }
+        map
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        event: Observed<Vec<EphemeralEntryWire>, Vec<EphemeralEntryWire>>,
+    ) -> Option<Vec<(String, Value)>> {
+        if !self.apply_entries(event) {
+            return None;
         }
         Some(
             self.0
