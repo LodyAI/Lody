@@ -459,8 +459,8 @@ fn normalize_lexical_absolute_str(raw: &str) -> Option<String> {
         .strip_prefix("//?/")
         .filter(|rest| lody_ports::is_windows_drive_root(rest))
         .unwrap_or_else(|| lody_ports::strip_leading_slash_windows_drive(&normalized));
-    let (prefix, rest) = if stripped.starts_with('/') {
-        ("/".to_string(), &stripped[1..])
+    let (prefix, rest) = if let Some(rest) = stripped.strip_prefix('/') {
+        ("/".to_string(), rest)
     } else if lody_ports::is_windows_drive_root(stripped) {
         (
             format!("{}:/", stripped.as_bytes()[0].to_ascii_uppercase() as char),
