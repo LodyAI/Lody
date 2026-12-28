@@ -76,7 +76,8 @@ pub use code_collab::{
     CodeCollabSaveConflictReason, CodeCollabSaveTextRequest, CodeCollabSaveTextResponse,
     CodeCollabSearchFilesOk, CodeCollabTextFormat, CodeCollabV3GitBase,
     CodeCollabV3GitChangeCandidate, CodeCollabV3GitChangeList, CodeCollabV3GitDiffError,
-    is_valid_v3_root_id, parse_v3_diff_request, validate_v3_diff_request,
+    is_valid_v3_root_id, is_windows_drive_root, parse_v3_diff_request,
+    strip_leading_slash_windows_drive, validate_v3_diff_request,
 };
 pub use code_collab_v3::{
     CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_DEFAULT_LIMIT,
