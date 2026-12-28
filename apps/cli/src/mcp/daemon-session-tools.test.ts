@@ -27,6 +27,7 @@ import {
   workspaceFlockKeys,
   listWorkspaceAgentRoles,
   readBotRequestsForBotFromFlock,
+  readWorkspaceBotFromFlock,
   readWorkspaceFlockRowsFromFlock,
   readMachineFlockRowsFromFlock,
   SessionStatusFactory,
@@ -3236,6 +3237,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -3248,6 +3250,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
           exclude: [],
@@ -3261,6 +3264,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
           ],
           exclude: ['lody_bot_request'],
         },
@@ -3272,7 +3276,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_work_item',
           ],
-          exclude: ['lody_bot_trigger', 'lody_bot_connector', 'lody_bot_request'],
+          exclude: [
+            'lody_bot_trigger',
+            'lody_bot_connector',
+            'lody_bot_manage',
+            'lody_bot_request',
+          ],
         },
         {
           exposure: 'trigger',
@@ -3282,6 +3291,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -3293,6 +3303,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -5929,6 +5940,418 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         memoryId: 'bot-fallback-mem',
         file: { path: 'notes.md', content: 'bot default note' },
       });
+    });
+
+    it('creates, inspects, updates, resets, archives Specialist Bots and targets them with lody_bot_connector', async () => {
+      stubOwnerAccess('turn-bot-manage');
+      const memoryRepos = createMemoryRepoService();
+      const primaryBotId = derivePrimaryBotId(workspaceId, ownerUserId);
+      const primarySessionId = 'sess-primary-bot-manage' as SessionId;
+      const machineFlock = await manager.repo.openFlockDoc(
+        getMachineFlockDocId(workspaceId, machineId)
+      );
+      const sorbetConfigId = 'agent-lody-sorbet' as AgentConfigId;
+      const claudeConfigId = 'agent-claude-other' as AgentConfigId;
+      writeAgentConfigToFlock(machineFlock.flock, {
+        id: sorbetConfigId,
+        machineId,
+        name: 'Lody Agent',
+        description: '',
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        env: {},
+      });
+      writeAgentConfigToFlock(machineFlock.flock, {
+        id: claudeConfigId,
+        machineId,
+        name: 'Claude Code',
+        description: '',
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+      });
+
+      const workspaceFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+      const mcpServerId = 'mcp-linear' as McpServerId;
+      writeWorkspaceMcpServerToFlock(workspaceFlock.flock, {
+        id: mcpServerId,
+        name: 'Linear',
+        transport: 'http',
+        connection: { transport: 'http', url: 'https://mcp.linear.example/mcp' },
+        enabledByDefault: false,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      writeWorkspaceBotToFlock(workspaceFlock.flock, {
+        v: WORKSPACE_BOT_VERSION,
+        id: primaryBotId,
+        kind: 'primary',
+        ownerUserId,
+        visibility: 'workspace',
+        name: 'Zelda',
+        machineId,
+        agentConfigId: sorbetConfigId,
+        activeSessionId: primarySessionId,
+        createdAt: 1,
+        updatedAt: 1,
+        revision: 1,
+      });
+      await manager.repo.upsertDocMeta(getSessionRoomId(primarySessionId), {
+        id: primarySessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        title: 'Zelda',
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        agentConfigId: sorbetConfigId,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, botId: primaryBotId },
+      });
+
+      const primaryDoc = await manager.getOrCreateSessionDoc(primarySessionId);
+      const primaryBackend = await createSessionBackend(primaryDoc);
+      const activeTurnId = 'turn-bot-manage-open';
+      await primaryBackend.appendHistoryTurn({
+        id: activeTurnId,
+        role: 'assistant',
+        timestamp: '2026-12-06T00:00:01.000Z',
+        finished: false,
+        items: [],
+        fileDiff: [],
+      });
+
+      const triggerService = new BotTriggerService({
+        workspaceId,
+        machineId,
+        userId: ownerUserId,
+        manager,
+        dbPath: path.join(tempDir, 'bot-manage-connectors.sqlite'),
+        secretStore: new InMemoryConnectorSecretStore(),
+        registry: createDefaultConnectorRegistry(),
+        logger: createSilentLogger(),
+      });
+
+      const manageDaemon: DaemonWorkspace = {
+        ...withMemoryDaemon(memoryRepos, ownerUserId, undefined),
+        botTriggers: triggerService,
+        readActiveAssistantTurnId: (sid) => (sid === primarySessionId ? activeTurnId : undefined),
+      };
+
+      try {
+        // 1. Rejects non-Lody-Agent config on create
+        const unsupportedAgentRes = await call(
+          'lody_bot_manage',
+          { action: 'create', name: 'Bad Agent Bot', agentConfigId: claudeConfigId },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(unsupportedAgentRes.isError).toBe(true);
+        expect(JSON.stringify(unsupportedAgentRes.content)).toContain('BOT_AGENT_UNSUPPORTED');
+
+        // 2. Creates Specialist Bot with auto-provisioned Lody Memory, SOUL.md, MCPs, skills, runConfig
+        const createRes = await call(
+          'lody_bot_manage',
+          {
+            action: 'create',
+            name: 'Discord Ops',
+            description: 'Dedicated Discord support specialist',
+            instructions: 'Respond concisely to Discord questions and escalate blockers.',
+            visibility: 'private',
+            mcpServerIds: [mcpServerId],
+            skillNames: ['discord-triage'],
+            runConfig: { modelId: 'gpt-5', configOptionValues: { thought_level: 'high' } },
+          },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(createRes.isError, JSON.stringify(createRes.content)).not.toBe(true);
+        const created = parseToolJson(createRes);
+        expect(created).toMatchObject({
+          ok: true,
+          action: 'create',
+          bot: {
+            botKind: 'specialist',
+            ownerUserId,
+            name: 'Discord Ops',
+            description: 'Dedicated Discord support specialist',
+            visibility: 'private',
+            machineId,
+            agentConfigId: sorbetConfigId,
+            mcpServerIds: [mcpServerId],
+            skillNames: ['discord-triage'],
+            runConfig: { modelId: 'gpt-5', configOptionValues: { thought_level: 'high' } },
+            revision: 1,
+          },
+        });
+        const newBotId = created.bot.botId as BotId;
+        const newSessionId = created.bot.sessionId as SessionId;
+        const createdMemoryId = created.bot.memory?.memoryId as string;
+        expect(newBotId.startsWith(`bot:specialist:${ownerUserId}:`)).toBe(true);
+        expect(createdMemoryId).toBeTruthy();
+
+        const persistedBot = readWorkspaceBotFromFlock(workspaceFlock.flock, newBotId);
+        expect(persistedBot).toMatchObject({
+          id: newBotId,
+          kind: 'specialist',
+          activeSessionId: newSessionId,
+          agentConfigId: sorbetConfigId,
+        });
+        const createdSessionMeta = (await manager.repo.getDocMeta(getSessionRoomId(newSessionId)))
+          ?.meta as SessionMeta | undefined;
+        expect(createdSessionMeta).toMatchObject({
+          id: newSessionId,
+          machineId,
+          userId: ownerUserId,
+          title: 'Discord Ops',
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          agentConfigId: sorbetConfigId,
+          isArchived: false,
+          bot: { version: 1, botId: newBotId },
+        });
+        const initialSoul = await memoryRepos.readFile(createdMemoryId, ownerUserId, 'SOUL.md');
+        expect(initialSoul.content).toContain('# Discord Ops');
+        expect(initialSoul.content).toContain('Respond concisely to Discord questions');
+
+        // 3. lody_catalog action:"bots" supports botId lookup and exposes config to owner only
+        const catalogOwnerRes = await call(
+          'lody_catalog',
+          { action: 'bots', arguments: { botId: newBotId } },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(catalogOwnerRes.isError).not.toBe(true);
+        expect(parseToolJson(catalogOwnerRes)).toMatchObject({
+          ok: true,
+          total: 1,
+          items: [
+            {
+              botId: newBotId,
+              isOwner: true,
+              sessionId: newSessionId,
+              agentConfigId: sorbetConfigId,
+              mcpServerIds: [mcpServerId],
+              skillNames: ['discord-triage'],
+              memory: { providerId: 'lody-memory', memoryId: createdMemoryId },
+              runConfig: { modelId: 'gpt-5', configOptionValues: { thought_level: 'high' } },
+            },
+          ],
+        });
+
+        // 4. lody_bot_connector targets the newly created Specialist Bot (not Primary Bot)
+        const inspectTargetRes = await call(
+          'lody_bot_connector',
+          { action: 'inspect', botId: newBotId, pluginId: 'discord' },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(inspectTargetRes.isError, JSON.stringify(inspectTargetRes.content)).not.toBe(true);
+        expect(parseToolJson(inspectTargetRes)).toMatchObject({
+          ok: true,
+          botId: newBotId,
+          botName: 'Discord Ops',
+          connectorStatus: { discord: { status: 'needs_auth' } },
+        });
+
+        const presentStepRes = await call(
+          'lody_bot_connector',
+          {
+            action: 'present_setup_step',
+            botId: newBotId,
+            pluginId: 'discord',
+            stepId: 'portal',
+            markdown: 'Connect Discord to your new Specialist Bot:',
+          },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(presentStepRes.isError, JSON.stringify(presentStepRes.content)).not.toBe(true);
+        expect(parseToolJson(presentStepRes)).toMatchObject({
+          ok: true,
+          botId: newBotId,
+          botName: 'Discord Ops',
+          pluginId: 'discord',
+          stepId: 'portal',
+        });
+        const turnAfterCard = await primaryBackend.history.readTurn(activeTurnId);
+        expect(turnAfterCard.state).toBe('ready');
+        if (turnAfterCard.state === 'ready') {
+          const text = JSON.stringify(turnAfterCard.turn.items);
+          expect(text).toContain(newBotId);
+          expect(text).toContain('targetBotId');
+        }
+
+        // 5. Update Specialist Bot profile, SOUL.md, visibility, MCPs, runConfig
+        const updateRes = await call(
+          'lody_bot_manage',
+          {
+            action: 'update',
+            botId: newBotId,
+            name: 'Discord Concierge',
+            description: '',
+            visibility: 'workspace',
+            soul: '# Discord Concierge\n\nCustom soul content.\n',
+            mcpServerIds: [],
+            skillNames: null,
+            runConfig: null,
+          },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(updateRes.isError, JSON.stringify(updateRes.content)).not.toBe(true);
+        expect(parseToolJson(updateRes)).toMatchObject({
+          ok: true,
+          action: 'update',
+          soulUpdated: true,
+          bot: {
+            botId: newBotId,
+            name: 'Discord Concierge',
+            visibility: 'workspace',
+            mcpServerIds: [],
+            revision: 2,
+          },
+        });
+        const updatedSoul = await memoryRepos.readFile(createdMemoryId, ownerUserId, 'SOUL.md');
+        expect(updatedSoul.content).toBe('# Discord Concierge\n\nCustom soul content.\n');
+        const updatedSessionMeta = (await manager.repo.getDocMeta(getSessionRoomId(newSessionId)))
+          ?.meta as SessionMeta | undefined;
+        expect(updatedSessionMeta?.title).toBe('Discord Concierge');
+
+        // Teammate inspecting the now-workspace-shared Bot via lody_catalog does NOT see private config
+        const teammateSessionId = 'sess-teammate-catalog' as SessionId;
+        await manager.repo.upsertDocMeta(getSessionRoomId(teammateSessionId), {
+          id: teammateSessionId,
+          machineId,
+          userId: 'user-teammate',
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:00:00.000Z',
+        });
+        const teammateCatalogRes = await call(
+          'lody_catalog',
+          { action: 'bots', arguments: { botId: newBotId } },
+          withMemoryDaemon(memoryRepos, 'user-teammate', undefined),
+          teammateSessionId
+        );
+        expect(teammateCatalogRes.isError).not.toBe(true);
+        const teammateItem = parseToolJson(teammateCatalogRes).items[0];
+        expect(teammateItem).toMatchObject({
+          botId: newBotId,
+          isOwner: false,
+          canDirectChat: true,
+        });
+        expect(teammateItem.sessionId).toBeUndefined();
+        expect(teammateItem.memory).toBeUndefined();
+        expect(teammateItem.mcpServerIds).toBeUndefined();
+
+        // 6. Reset Specialist Bot conversation
+        const resetRes = await call(
+          'lody_bot_manage',
+          { action: 'reset', botId: newBotId },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(resetRes.isError, JSON.stringify(resetRes.content)).not.toBe(true);
+        const resetParsed = parseToolJson(resetRes);
+        const resetSessionId = resetParsed.sessionId as SessionId;
+        expect(resetParsed.previousSessionId).toBe(newSessionId);
+        expect(resetSessionId).not.toBe(newSessionId);
+        expect(
+          ((await manager.repo.getDocMeta(getSessionRoomId(newSessionId)))?.meta as SessionMeta)
+            ?.isArchived
+        ).toBe(true);
+        expect(readWorkspaceBotFromFlock(workspaceFlock.flock, newBotId)?.activeSessionId).toBe(
+          resetSessionId
+        );
+
+        // 7. Rejects Primary Bot mutations and self-archive/self-reset
+        const archivePrimaryRes = await call(
+          'lody_bot_manage',
+          { action: 'archive', botId: primaryBotId },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(archivePrimaryRes.isError).toBe(true);
+        expect(JSON.stringify(archivePrimaryRes.content)).toContain('Only Specialist Bots');
+
+        const selfArchiveRes = await call(
+          'lody_bot_manage',
+          { action: 'archive', botId: newBotId },
+          manageDaemon,
+          resetSessionId
+        );
+        expect(selfArchiveRes.isError).toBe(true);
+        expect(JSON.stringify(selfArchiveRes.content)).toContain('currently active Bot');
+
+        // 8. Rejects teammate member chat from calling lody_bot_manage at IPC gate
+        const teammateBotChatId = 'sess-teammate-shared-bot-chat' as SessionId;
+        await manager.repo.upsertDocMeta(getSessionRoomId(teammateBotChatId), {
+          id: teammateBotChatId,
+          machineId,
+          userId: 'user-teammate',
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:00:00.000Z',
+          bot: { version: 1, botId: newBotId },
+        });
+        await expect(
+          call(
+            'lody_bot_manage',
+            { action: 'create', name: 'Unauthorized Bot' },
+            withMemoryDaemon(memoryRepos, 'user-teammate', undefined),
+            teammateBotChatId
+          )
+        ).rejects.toThrow(
+          'Tool "lody_bot_manage" is not permitted in this session context (member)'
+        );
+
+        // 9. Archive Specialist Bot (and idempotent repeat)
+        const archiveRes = await call(
+          'lody_bot_manage',
+          { action: 'archive', botId: newBotId },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(archiveRes.isError, JSON.stringify(archiveRes.content)).not.toBe(true);
+        expect(parseToolJson(archiveRes)).toMatchObject({
+          ok: true,
+          action: 'archive',
+          botId: newBotId,
+          archivedSessionId: resetSessionId,
+        });
+        expect(readWorkspaceBotFromFlock(workspaceFlock.flock, newBotId)?.isArchived).toBe(true);
+        expect(
+          ((await manager.repo.getDocMeta(getSessionRoomId(resetSessionId)))?.meta as SessionMeta)
+            ?.isArchived
+        ).toBe(true);
+
+        const archiveAgainRes = await call(
+          'lody_bot_manage',
+          { action: 'archive', botId: newBotId },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(archiveAgainRes.isError).not.toBe(true);
+        expect(parseToolJson(archiveAgainRes)).toMatchObject({
+          ok: true,
+          action: 'archive',
+          alreadyArchived: true,
+          botId: newBotId,
+        });
+
+        // Archived Bot cannot be targeted by lody_bot_connector
+        const archivedConnRes = await call(
+          'lody_bot_connector',
+          { action: 'inspect', botId: newBotId, pluginId: 'discord' },
+          manageDaemon,
+          primarySessionId
+        );
+        expect(archivedConnRes.isError).toBe(true);
+      } finally {
+        await triggerService.dispose();
+      }
     });
   });
 });

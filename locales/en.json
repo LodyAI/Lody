@@ -10611,6 +10611,7 @@
   "e2ee.control.loadingFullHistory": "Loading…",
   "e2ee.control.loadFullHistoryFailed": "Could not load the earlier records. Check your connection and retry.",
   "bot.triggers.ownerOnly": "Only the Bot owner can configure connectors",
+  "bot.triggers.targetBotUnavailable": "Target Bot is not available or not owned by you",
   "bot.triggers.channel.pairTitle": "Pair {{provider}} Owner",
   "bot.triggers.channel.manageTitle": "Manage {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",

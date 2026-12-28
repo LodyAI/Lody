@@ -10612,6 +10612,7 @@
   "e2ee.control.loadingFullHistory": "読み込み中…",
   "e2ee.control.loadFullHistoryFailed": "以前のレコードを読み込めませんでした。接続を確認して再試行してください。",
   "bot.triggers.ownerOnly": "コネクターを設定できるのは Bot の所有者のみです",
+  "bot.triggers.targetBotUnavailable": "対象の Bot は利用できないか、あなたの所有ではありません",
   "bot.triggers.channel.pairTitle": "{{provider}} の所有者をペアリング",
   "bot.triggers.channel.manageTitle": "{{provider}} を管理",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",

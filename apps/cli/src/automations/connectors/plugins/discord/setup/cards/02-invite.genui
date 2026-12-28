@@ -111,6 +111,7 @@ const inviteUrl = validAppId
             pluginId: 'discord',
             mode: 'pairing',
             ...(CTX.connectionId ? { connectionId: CTX.connectionId } : {}),
+            ...(CTX.targetBotId ? { botId: CTX.targetBotId } : {}),
           })
         }
       >

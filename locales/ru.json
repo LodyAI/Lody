@@ -10760,6 +10760,7 @@
   "e2ee.control.loadingFullHistory": "Загрузка…",
   "e2ee.control.loadFullHistoryFailed": "Не удалось загрузить более ранние записи. Проверьте подключение и повторите попытку.",
   "bot.triggers.ownerOnly": "Настраивать коннекторы может только владелец Bot",
+  "bot.triggers.targetBotUnavailable": "Целевой Bot недоступен или не принадлежит вам",
   "bot.triggers.channel.pairTitle": "Привязать владельца {{provider}}",
   "bot.triggers.channel.manageTitle": "Управление {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",

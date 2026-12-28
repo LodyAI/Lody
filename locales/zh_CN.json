@@ -10607,6 +10607,7 @@
   "e2ee.control.loadingFullHistory": "正在加载…",
   "e2ee.control.loadFullHistoryFailed": "无法加载更早的记录，请检查网络后重试。",
   "bot.triggers.ownerOnly": "仅 Bot 拥有者可配置连接器",
+  "bot.triggers.targetBotUnavailable": "目标 Bot 不可用或不属于你",
   "bot.triggers.channel.pairTitle": "配对 {{provider}} 拥有者",
   "bot.triggers.channel.manageTitle": "管理 {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",

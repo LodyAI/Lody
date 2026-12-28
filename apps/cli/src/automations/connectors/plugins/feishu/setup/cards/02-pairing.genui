@@ -57,6 +57,7 @@ const [versionPublished, setVersionPublished] = useState(false)
             pluginId: 'feishu',
             mode: 'pairing',
             ...(CTX.connectionId ? { connectionId: CTX.connectionId } : {}),
+            ...(CTX.targetBotId ? { botId: CTX.targetBotId } : {}),
           })
         }
       >

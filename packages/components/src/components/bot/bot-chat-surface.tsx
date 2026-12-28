@@ -6,6 +6,7 @@ import {
   resolveActiveAssistantTurnId,
   resolveSessionConversationConfig,
   toBotProfile,
+  verifyWorkspaceBotOwnership,
   type BotCollabRequestKind,
   type BotId,
   type BotReplyRef,
@@ -47,6 +48,7 @@ import {
 } from '@/atoms';
 import { browserOnlineAtom } from '@/atoms/control-connection';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { developerModeEnabledAtom } from '@/atoms/settings';
@@ -1004,18 +1006,39 @@ export const BotChatSurface = memo(
     const showInitialSkeleton =
       contentSyncState === 'cold' && sessionHistoryLength === 0 && !sessionDocSynced;
 
+    const connectorTargetBot = useMemo(() => {
+      if (!connectorSetupRequest?.botId) return null;
+      const found = workspaceBots.find((entry) => entry.id === connectorSetupRequest.botId);
+      if (
+        !found ||
+        found.isArchived ||
+        !verifyWorkspaceBotOwnership(found, workspaceId) ||
+        !canManageWorkspaceBot(found, currentUserId)
+      ) {
+        return null;
+      }
+      return found;
+    }, [connectorSetupRequest?.botId, currentUserId, workspaceBots, workspaceId]);
+    const connectorTargetMachine = useAtomValue(
+      getMachineMetaByIdAtomFamily(connectorTargetBot?.machineId ?? undefined)
+    );
+
     const handleConnectorSetupCompleted = useCallback(
       (event: ConnectorSetupCompletedEvent) => {
         const label = event.remoteBotName
           ? `${event.pluginId} (${event.remoteBotName})`
           : event.pluginId;
+        const targetBotNote =
+          connectorTargetBot && connectorTargetBot.id !== bot?.id
+            ? ` for Bot "${connectorTargetBot.name}" (botId: ${connectorTargetBot.id})`
+            : '';
         const prompt =
           event.kind === 'connected'
-            ? `Connected ${label} (connectionId: ${event.connectionId}).`
-            : `Owner paired for ${label} (connectionId: ${event.connectionId}).`;
+            ? `Connected ${label}${targetBotNote} (connectionId: ${event.connectionId}).`
+            : `Owner paired for ${label}${targetBotNote} (connectionId: ${event.connectionId}).`;
         void dispatchInputBlocks([{ type: 'text', text: prompt }]);
       },
-      [dispatchInputBlocks]
+      [bot?.id, connectorTargetBot, dispatchInputBlocks]
     );
 
     const handleGenuiSendPrompt = useCallback(
@@ -1036,9 +1059,23 @@ export const BotChatSurface = memo(
           toast.error(t('bot.triggers.ownerOnly', 'Only the Bot owner can configure connectors'));
           return;
         }
+        if (request.botId) {
+          const found = workspaceBots.find((entry) => entry.id === request.botId);
+          if (
+            !found ||
+            found.isArchived ||
+            !verifyWorkspaceBotOwnership(found, workspaceId) ||
+            !canManageWorkspaceBot(found, currentUserId)
+          ) {
+            toast.error(
+              t('bot.triggers.targetBotUnavailable', 'Target Bot is not available or not owned by you')
+            );
+            return;
+          }
+        }
         setConnectorSetupRequest(request);
       },
-      [canManageBot, t]
+      [canManageBot, currentUserId, t, workspaceBots, workspaceId]
     );
 
     const genuiHost = useSessionGenuiHost(genuiTurnNotes, {
@@ -1225,15 +1262,29 @@ export const BotChatSurface = memo(
             </div>
           </div>
         </SessionConversationPage>
-        {canManageBot && !isArchivedSession && workspaceId && connectorSetupRequest ? (
+        {canManageBot &&
+        !isArchivedSession &&
+        workspaceId &&
+        connectorSetupRequest &&
+        (!connectorSetupRequest.botId || connectorTargetBot) ? (
           <ConnectorSetupDialog
-            key={`${connectorSetupRequest.pluginId}:${connectorSetupRequest.mode}:${connectorSetupRequest.connectionId ?? ''}`}
+            key={`${connectorSetupRequest.botId ?? ''}:${connectorSetupRequest.pluginId}:${connectorSetupRequest.mode}:${connectorSetupRequest.connectionId ?? ''}`}
             request={connectorSetupRequest}
-            coordinatorSessionId={session.id}
-            machineId={session.machineId}
+            coordinatorSessionId={
+              connectorTargetBot ? connectorTargetBot.activeSessionId : session.id
+            }
+            machineId={connectorTargetBot ? connectorTargetBot.machineId : session.machineId}
             workspaceId={workspaceId as WorkspaceId}
-            botName={botProfile?.name || bot?.name || session.title || 'Bot'}
-            machineName={sessionMachine?.name || session.machineId}
+            botName={
+              connectorTargetBot
+                ? connectorTargetBot.name
+                : botProfile?.name || bot?.name || session.title || 'Bot'
+            }
+            machineName={
+              connectorTargetBot
+                ? connectorTargetMachine?.name || connectorTargetBot.machineId
+                : sessionMachine?.name || session.machineId
+            }
             onClose={() =>
               setConnectorSetupRequest((current) =>
                 current === connectorSetupRequest ? null : current

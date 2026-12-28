@@ -10614,6 +10614,7 @@
   "e2ee.control.loadingFullHistory": "Chargement…",
   "e2ee.control.loadFullHistoryFailed": "Impossible de charger les enregistrements antérieurs. Vérifiez votre connexion et réessayez.",
   "bot.triggers.ownerOnly": "Seul le propriétaire du Bot peut configurer les connecteurs",
+  "bot.triggers.targetBotUnavailable": "Le Bot cible est indisponible ou ne vous appartient pas",
   "bot.triggers.channel.pairTitle": "Associer le propriétaire {{provider}}",
   "bot.triggers.channel.manageTitle": "Gérer {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",

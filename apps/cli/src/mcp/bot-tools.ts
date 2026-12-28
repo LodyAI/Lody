@@ -36,6 +36,7 @@ import {
   WORK_ITEM_SUMMARY_MAX_CHARS,
   WORK_ITEM_TITLE_MAX_CHARS,
   canDirectChatWorkspaceBot,
+  canManageWorkspaceBot,
   canReadWorkspaceBot,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
@@ -104,6 +105,7 @@ import {
 import type { SessionAttachmentTransfer } from '@/lib/session-attachment-transfer';
 import { getDaemonWorkspace, type DaemonWorkspace } from '@/lib/session-command-environment';
 import { createSessionBackend } from '@/session/session-backend';
+import { registerBotManageTool } from './bot-manage';
 import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import type { McpSessionContext } from './lody-mcp-server';
 import type { createSessionToolRegistrar } from './session-tool-router';
@@ -125,6 +127,15 @@ const BotConnectorToolInputSchema = z
       .enum(['inspect', 'present_setup_step', 'update_channel_policy'])
       .describe(
         'inspect: read live non-secret connector status, setup steps, pending pairings, and discovered groups; present_setup_step: emit a plugin-owned preset GenUI setup card into the Bot chat; update_channel_policy: apply confirmed non-secret channel routing settings (DM, group @mention, thread scope, allowedGroupIds).'
+      ),
+    botId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe(
+        'Optional owned Bot ID on this machine (for example a newly created Specialist Bot from lody_bot_manage) to configure instead of the current Bot.'
       ),
     pluginId: ConnectorPluginIdSchema.optional().describe(
       'Connector plugin ID (for example "discord" or "feishu"). Required for present_setup_step; optional filter for inspect.'
@@ -660,6 +671,13 @@ const BotTriggerToolInputSchema = z
 
 const BotCatalogInputSchema = z
   .object({
+    botId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('Optional exact Bot ID to read one accessible Bot with its configuration.'),
     query: z
       .string()
       .trim()
@@ -1387,22 +1405,41 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
     );
 
-    const resolveOwnerBotTriggerContext = async (toolName: string) => {
+    const resolveOwnerInteractiveBotContext = async (toolName: string) => {
       const ctx = await resolveBotToolContext({
         toolName,
         requireBotSession: true,
         requireInteractive: true,
         resolveCallerBot: true,
       });
-      if (ctx.callerBot && (!ctx.callerUserId || ctx.callerBot.ownerUserId !== ctx.callerUserId)) {
+      if (!ctx.requesterUserId) {
+        throw new Error(`${toolName} requires an authenticated Turn user`);
+      }
+      if (ctx.callerBot && ctx.callerBot.ownerUserId !== ctx.requesterUserId) {
         throw new Error(`${toolName} is only available to the owner of this Bot`);
       }
+      return {
+        ...ctx,
+        requesterUserId: ctx.requesterUserId,
+      };
+    };
+
+    const resolveOwnerBotTriggerContext = async (toolName: string) => {
+      const ctx = await resolveOwnerInteractiveBotContext(toolName);
       const triggerService = ctx.daemon.botTriggers;
       if (!triggerService) {
         throw new Error('Coordinator trigger service unavailable on this daemon');
       }
       return { ...ctx, triggerService };
     };
+
+    registerBotManageTool({
+      registerSessionTool,
+      isToolAllowed,
+      resolveOwnerInteractiveContext: resolveOwnerInteractiveBotContext,
+      jsonTextResult,
+      mcpErrorResult,
+    });
 
     if (isToolAllowed(BOT_TRIGGER_TOOL_NAME)) {
       registerSessionTool(
@@ -1567,22 +1604,62 @@ export function registerBotTools(deps: BotToolsDeps): void {
         },
         async (args) => {
           try {
-            const { sessionId, triggerService } =
+            const { daemon, workspaceId, sessionId, requesterUserId, triggerService } =
               await resolveOwnerBotTriggerContext(BOT_CONNECTOR_TOOL_NAME);
 
+            let targetSessionId = sessionId;
+            let explicitTargetBot: WorkspaceBot | null = null;
+            if (args.botId) {
+              const read = await readWorkspaceBotByIdStrict(
+                daemon.manager.repo,
+                workspaceId,
+                args.botId as BotId
+              );
+              if (!read.ok) {
+                throw new Error('Unable to verify target Bot from the workspace catalog');
+              }
+              if (
+                !read.bot ||
+                read.bot.isArchived ||
+                !verifyWorkspaceBotOwnership(read.bot, workspaceId) ||
+                !canManageWorkspaceBot(read.bot, requesterUserId)
+              ) {
+                throw new Error(`Target Bot not found or not owned by you: ${args.botId}`);
+              }
+              if (read.bot.machineId !== daemon.machineId) {
+                throw new Error(
+                  `Bot "${read.bot.name}" (${read.bot.id}) runs on machine ${read.bot.machineId}, not this machine (${daemon.machineId}). Open that Bot directly to configure its connectors.`
+                );
+              }
+              explicitTargetBot = read.bot;
+              targetSessionId = read.bot.activeSessionId;
+            }
+            const targetBotMeta = explicitTargetBot
+              ? { botId: explicitTargetBot.id, botName: explicitTargetBot.name }
+              : {};
+
             if (args.action === 'inspect') {
-              const snapshot = await triggerService.inspectConnectorSetup(sessionId, {
+              const snapshot = await triggerService.inspectConnectorSetup(targetSessionId, {
                 ...(args.pluginId ? { pluginId: args.pluginId } : {}),
               });
-              return jsonTextResult({ ok: true, ...snapshot });
+              return jsonTextResult({ ok: true, ...targetBotMeta, ...snapshot });
             }
 
             if (args.action === 'present_setup_step') {
-              const { genuiFence, ctx } = await triggerService.renderConnectorSetupStep(sessionId, {
-                pluginId: args.pluginId!,
-                stepId: args.stepId!,
-                ...(args.connectionId ? { connectionId: args.connectionId } : {}),
-              });
+              const { genuiFence, ctx } = await triggerService.renderConnectorSetupStep(
+                targetSessionId,
+                {
+                  pluginId: args.pluginId!,
+                  stepId: args.stepId!,
+                  ...(args.connectionId ? { connectionId: args.connectionId } : {}),
+                  ...(explicitTargetBot
+                    ? {
+                        targetBotId: explicitTargetBot.id,
+                        targetBotName: explicitTargetBot.name,
+                      }
+                    : {}),
+                }
+              );
               const intro = args.markdown?.trim();
               const combinedMarkdown = intro ? `${intro}\n\n${genuiFence}` : genuiFence;
 
@@ -1595,6 +1672,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
               if (ctx.pluginKind === 'channel') {
                 return jsonTextResult({
                   ok: true,
+                  ...targetBotMeta,
                   pluginKind: 'channel',
                   pluginId: ctx.pluginId,
                   stepId: args.stepId!,
@@ -1606,6 +1684,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
               }
               return jsonTextResult({
                 ok: true,
+                ...targetBotMeta,
                 pluginKind: 'trigger',
                 pluginId: ctx.pluginId,
                 stepId: args.stepId!,
@@ -1615,12 +1694,12 @@ export function registerBotTools(deps: BotToolsDeps): void {
               });
             }
 
-            const updated = await triggerService.updateChannelPolicy(sessionId, {
+            const updated = await triggerService.updateChannelPolicy(targetSessionId, {
               ...(args.connectionId ? { connectionId: args.connectionId } : {}),
               ...(args.pluginId ? { pluginId: args.pluginId } : {}),
               patch: args.channel!,
             });
-            return jsonTextResult({ ok: true, ...updated });
+            return jsonTextResult({ ok: true, ...targetBotMeta, ...updated });
           } catch (error) {
             return mcpErrorResult(error);
           }
@@ -1854,15 +1933,17 @@ export async function handleCatalogBots(
     async ({ ctx, requesterUserId, workspaceId, manager }) => {
       try {
         const allBots = await readWorkspaceBotsFromRepo(manager.repo, workspaceId);
+        const targetBotId = args.botId?.trim();
         const queryLower = args.query?.toLowerCase();
         const kindFilter = args.kind ?? 'all';
-        const scope = args.scope ?? 'mine';
+        const scope = args.scope ?? (targetBotId ? 'all' : 'mine');
         const includeArchived = args.includeArchived ?? false;
         const limit = args.limit ?? 50;
 
         const matching = allBots
           .filter((bot) => {
             if (!verifyWorkspaceBotOwnership(bot, workspaceId)) return false;
+            if (targetBotId && bot.id !== targetBotId) return false;
             const isOwn = bot.ownerUserId === requesterUserId;
             if (scope === 'mine' && !isOwn) return false;
             if (scope === 'shared') {
@@ -1912,11 +1993,20 @@ export async function handleCatalogBots(
             ...(bot.description ? { description: bot.description } : {}),
             visibility: bot.visibility,
             ...(bot.machineId ? { machineId: bot.machineId } : {}),
+            ...(isOwner && bot.agentConfigId ? { agentConfigId: bot.agentConfigId } : {}),
+            ...(isOwner && bot.runConfig ? { runConfig: bot.runConfig } : {}),
+            ...(isOwner && bot.memory ? { memory: bot.memory } : {}),
+            ...(isOwner && bot.mcpServerIds !== undefined
+              ? { mcpServerIds: bot.mcpServerIds }
+              : {}),
+            ...(isOwner && bot.skillNames ? { skillNames: bot.skillNames } : {}),
             isCurrent: Boolean(
               isOwner && bot.activeSessionId && bot.activeSessionId === ctx.sessionId
             ),
             isArchived: Boolean(bot.isArchived),
+            ...(isOwner ? { revision: bot.revision } : {}),
             createdAt: new Date(bot.createdAt).toISOString(),
+            ...(isOwner ? { updatedAt: new Date(bot.updatedAt).toISOString() } : {}),
           };
         });
 

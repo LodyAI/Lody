@@ -104,6 +104,7 @@ export const GenuiConnectorSetupRequestSchema = z
     pluginId: ConnectorPluginIdSchema,
     mode: ConnectorSetupModeSchema.default('credentials'),
     connectionId: z.string().trim().min(1).max(128).optional(),
+    botId: z.string().trim().min(1).max(200).optional(),
   })
   .strict();
 export type GenuiConnectorSetupRequest = z.infer<typeof GenuiConnectorSetupRequestSchema>;

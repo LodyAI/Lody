@@ -17,11 +17,11 @@ import { isBotBackgroundContextSession, isBotSession, readSessionBotId } from '.
 
 export const WORKSPACE_BOT_VERSION = 1 as const;
 export const DEFAULT_BOT_NAME = 'Lody';
-const BOT_NAME_MAX_CHARS = 120;
+export const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
 export const BOT_AVATAR_REV_MAX_CHARS = 64;
-const BOT_LIST_MAX_ITEMS = 64;
+export const BOT_LIST_MAX_ITEMS = 64;
 
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
