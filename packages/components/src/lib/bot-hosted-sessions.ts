@@ -29,7 +29,7 @@ type HostedSessionInput = Pick<
 /**
  * Which Bot's page a conversation belongs to, by session id. The Session list
  * leaves these out, so a conversation is listed here only when that page shows
- * it: one the Bot opened, one opened by such a conversation in turn, or a
+ * it: one the Bot started, one opened by such a conversation in turn, or a
  * channel, trigger or request context of the Bot. Everything else, including
  * conversations of a Bot this user cannot open, stays in the Session list.
  *
@@ -71,12 +71,18 @@ export function resolveBotHostedSessions(
       return parent ? resolveHost(parent) : null;
     }
     if (!isSessionInMyScope(session, currentUserId)) return null;
-    if (session.openedByBotId && ownedBotIds.has(session.openedByBotId)) {
-      return session.openedByBotId;
-    }
     const opener =
       byId.get(session.openedBySessionId ?? '') ?? byId.get(session.openedByRootSessionId ?? '');
-    return opener ? resolveHost(opener) : null;
+    const openerHost = opener ? resolveHost(opener) : null;
+    if (session.openedByBotId && ownedBotIds.has(session.openedByBotId)) {
+      // A Bot also stamps itself on a conversation it was handed. The opener, which
+      // never changes, tells that apart from one the Bot started.
+      const startedByUser = opener
+        ? !openerHost && !isBotSession(opener)
+        : !session.openedBySessionId;
+      if (!startedByUser) return session.openedByBotId;
+    }
+    return openerHost;
   };
 
   for (const session of sessions) {

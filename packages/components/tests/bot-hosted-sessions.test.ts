@@ -30,14 +30,30 @@ describe('resolveBotHostedSessions', () => {
     });
   });
 
+  // Adding a conversation to a work item stamps `openedByBotId`; only its opener says who started it.
   it("leaves the user's own conversations in the Session list, even handed to a Bot", () => {
     expect(
       resolve([
         chat('atlas-chat', 'atlas'),
-        session('mine', { workItemId: 'followed-by-atlas' }),
+        session('mine', { workItemId: 'mine', openedByBotId: 'atlas' }),
         session('opened-by-mine', { openedBySessionId: 'mine' }),
+        session('opened-by-mine-then-handed', {
+          openedBySessionId: 'mine',
+          workItemId: 'mine',
+          openedByBotId: 'atlas',
+        }),
       ])
     ).toEqual({});
+  });
+
+  it('keeps a child with its Bot after the conversation that opened it was reset or deleted', () => {
+    expect(
+      resolve([
+        chat('atlas-old-chat', 'atlas'),
+        session('before-reset', { openedByBotId: 'atlas', openedBySessionId: 'atlas-old-chat' }),
+        session('opener-deleted', { openedByBotId: 'atlas', openedBySessionId: 'deleted-chat' }),
+      ])
+    ).toEqual({ 'before-reset': 'atlas', 'opener-deleted': 'atlas' });
   });
 
   it('returns conversations to the Session list when their Bot cannot be opened', () => {
