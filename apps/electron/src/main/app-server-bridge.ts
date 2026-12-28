@@ -1,7 +1,10 @@
 import http from 'node:http'
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
-import { tryReadLocalDaemonRunFile, type LocalDaemonRunFile } from '@lody/shared/node/local-ipc'
+import {
+  tryReadLocalDaemonRunFile,
+  type LocalDaemonRunFile
+} from '@lody/shared/node/local-daemon-run-file'
 import { nodeProcessLive } from '@lody/shared/node/process'
 import {
   TerminalClientMessageSchema,
