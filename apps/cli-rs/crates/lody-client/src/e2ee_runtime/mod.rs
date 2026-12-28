@@ -22,10 +22,10 @@ mod member_admission;
 mod open_key_round;
 mod ops;
 mod pairing;
-mod password_wraps;
 mod pins;
 mod projection;
 mod recovery;
+mod recovery_core;
 mod staged_receive;
 
 pub use at_rest::AtRestKeyRing;
