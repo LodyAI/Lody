@@ -131,7 +131,7 @@ The list and composer share its totals; file diff bodies load when opened.
 | `public-browser-surface.tsx`                                                                                                              | Public engine host (Electron `WebContentsView`)                                          |
 | `managed-preview-surface.tsx`, `managed-preview-frame-cache.ts`                                                                           | Managed Preview host, bounded speculative frame, and opened-page LRU                     |
 | `session-preview-preload.tsx`                                                                                                             | Event-driven remote page preparation for the visible conversation                        |
-| `static-html-preview-document.ts`, `session-html-attachment-action.ts`                                                                    | Static `srcdoc` document policy for complete HTML text                                   |
+| `static-html-preview-document.ts`, `session-html-attachment-action.ts`                                                                    | Static document policy for complete HTML text and attachment routing                    |
 
 ## Long-form explanations
 

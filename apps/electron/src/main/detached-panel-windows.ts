@@ -5,6 +5,7 @@ import {
   type WindowOpenHandlerResponse
 } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { STATIC_HTML_PREVIEW_URL } from '@lody/shared/local-file-preview'
 import type {
   DetachedPanelWindowAction,
   DetachedPanelWindowOptions
@@ -81,6 +82,10 @@ export function allowDetachedPanelWindow(
       ...bounds,
       title: preparation.payload.title ?? 'Lody'
     },
+    allowFrameNavigation: ({ isMainFrame, url, frame }) =>
+      !isMainFrame &&
+      url === STATIC_HTML_PREVIEW_URL &&
+      (!frame?.url || frame.url === 'about:blank'),
     onCreated: (handle) => {
       detachedWindows.set(handle.name, handle)
       if (preparation.payload.shortcutPassthrough) {

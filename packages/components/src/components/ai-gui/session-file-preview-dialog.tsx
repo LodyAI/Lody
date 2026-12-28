@@ -11,9 +11,12 @@ import { dialog } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { isElectronRenderer } from '@/lib/electron';
 import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
 import { ReadOnlyHtmlPreview } from '../sessions/read-only-html-preview';
+import { StaticHtmlScriptPreview } from '../sessions/static-html-script-preview';
+import { getExecutableHtmlPreviewSupport } from '../sessions/managed-preview-frame-cache';
 import { VideoPlayer } from '../shared/video-player';
 import {
   formatFileSize,
@@ -66,7 +69,7 @@ export type SessionFilePreviewPanelProps = {
  * Pure preview body: header (name/size + actions), then the rendered/raw text.
  * Stateless w.r.t. fetching — the container feeds it `status`. Markdown files
  * default to the existing sanitized MarkdownRenderer with a Raw toggle. Complete
- * HTML uses the shared script-free sandbox preview. Copy always copies raw source.
+ * HTML runs in an isolated preview on desktop. Copy always copies raw source.
  */
 export function SessionFilePreviewPanel({
   file,
@@ -267,7 +270,24 @@ export function SessionFilePreviewPanel({
           pane && styles.fillHtmlPreview
         )}
       >
-        <ReadOnlyHtmlPreview text={status.text} />
+        {active &&
+          (isElectronRenderer() && getExecutableHtmlPreviewSupport() === 'automatic' ? (
+            <StaticHtmlScriptPreview
+              path={file.fileName}
+              text={status.text}
+              onNavigationRequest={() => {
+                setShowRaw(true);
+                toast.warning(
+                  t(
+                    'sessions.fileViewer.htmlPreview.navigationDisabled',
+                    'Navigation is disabled for self-contained HTML previews.'
+                  )
+                );
+              }}
+            />
+          ) : (
+            <ReadOnlyHtmlPreview text={status.text} />
+          ))}
       </div>
     );
   } else if (renderMarkdown) {
@@ -368,6 +388,7 @@ export function SessionFilePreviewDialog({
   // Re-key the panel per file so the rendered/raw toggle resets between files.
   const isMobile = useIsMobile();
   const panelKey = useMemo(() => panelProps.file.fileId, [panelProps.file.fileId]);
+  const active = open && panelProps.active !== false;
   if (isMobile) {
     return (
       <Drawer.Root side="bottom" open={open} onOpenChange={onOpenChange}>
@@ -379,7 +400,7 @@ export function SessionFilePreviewDialog({
             overflow: 'hidden',
           }}
         >
-          <SessionFilePreviewPanel key={panelKey} {...panelProps} variant="sheet" />
+          <SessionFilePreviewPanel key={panelKey} {...panelProps} active={active} variant="sheet" />
         </Drawer.Content>
       </Drawer.Root>
     );
@@ -387,7 +408,7 @@ export function SessionFilePreviewDialog({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content closeButton={false} width="48rem">
-        <SessionFilePreviewPanel key={panelKey} {...panelProps} variant="dialog" />
+        <SessionFilePreviewPanel key={panelKey} {...panelProps} active={active} variant="dialog" />
       </Dialog.Content>
     </Dialog.Root>
   );
