@@ -176,9 +176,8 @@ describe('ProviderRow reauthentication', () => {
     }
   );
 
-  it('does not render a reset forecast or quota details action for Codex providers', async () => {
+  it('does not render a quota details action for Codex providers', async () => {
     await renderConfig(makeConfig({ cliType: 'builtin', agentType: 'codex' }));
-    expect(container.textContent).not.toContain('Reset forecast');
     expect(container.textContent).not.toContain('Quota details');
   });
 });

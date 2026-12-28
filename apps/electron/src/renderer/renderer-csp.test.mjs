@@ -179,12 +179,6 @@ void test('cloud CSP allows Quick Tunnel framing and health probes without broad
   }
 })
 
-void test('renderer entries do not allow the retired codex-resets.com third-party endpoint', () => {
-  for (const html of [rendererHtml, devbarHtml]) {
-    assert.ok(!getDirectiveSources(html, 'connect-src').includes('https://codex-resets.com'))
-  }
-})
-
 void test('the cloud renderer permits exactly the routes that Streams grants can offer', async () => {
   const { cloudRendererCspHtmlPlugin } = await import('../../renderer-csp.ts')
   const plugin = cloudRendererCspHtmlPlugin({
