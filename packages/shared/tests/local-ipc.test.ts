@@ -25,6 +25,7 @@ import {
   makeLocalControlClientSocket,
   makeLocalProbeClientSocket,
   readLocalDaemonRunFile,
+  tryReadLocalDaemonRunFile,
   writeLocalDaemonRunFile,
 } from '../src/node/local-ipc';
 import {
@@ -158,6 +159,17 @@ describe('local IPC socket client', () => {
       expect(getLocalControlSocketPath()).toBe(run.controlSocketPath);
       expect(getLocalLoroDataPlaneSocketPath()).toBe(run.dataPlaneSocketPath);
       expect(readLocalDaemonRunFile()).toEqual(run);
+      expect(tryReadLocalDaemonRunFile(getLocalDaemonRunFilePath())).toEqual(run);
+      expect(tryReadLocalDaemonRunFile(undefined)).toBeNull();
+      expect(
+        tryReadLocalDaemonRunFile(path.join(makeTempDir('lody-missing-'), 'daemon.json'))
+      ).toBeNull();
+      const partialPath = path.join(makeTempDir('lody-partial-'), 'daemon.json');
+      fs.writeFileSync(
+        partialPath,
+        JSON.stringify({ dataPlaneSocketPath: 'x', token: 'a'.repeat(64) })
+      );
+      expect(tryReadLocalDaemonRunFile(partialPath)).toBeNull();
     } finally {
       if (descriptor) Object.defineProperty(process, 'platform', descriptor);
       vi.unstubAllEnvs();
