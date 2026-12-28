@@ -7,7 +7,7 @@ imageAlt: "並列する複数の Git worktree ブランチが点線でスマー�
 tag: ガイド
 ---
 
-2026 年 11 月 4 日に Meta が Conductor を買収した際、当初は Conductor Cloud を 11 月 20 日で終了すると発表されましたが、9 日後の 11 月 13 日に方針を撤回し、Meta 傘下で開発を継続することになりました。開発自体は続いたものの、この 9 日間の急転回をきっかけにオープンソースの Conductor 代替を探し始めた開発者は少なくありません。とくに Linux や Windows ユーザー、Android ユーザー、そしてスマホから進捗を確認するためだけに月額 50 ドルの Cloud プランを払いたくない人たちです。
+2026 年 11 月 4 日に Meta が Conductor を買収した際、当初は Conductor Cloud を 11 月 20 日で終了すると発表されましたが、8 日後の 11 月 12 日に方針を撤回し、Meta 傘下で開発を継続することになりました。開発自体は続いたものの、この 8 日間の急転回をきっかけにオープンソースの Conductor 代替を探し始めた開発者は少なくありません。とくに Linux や Windows ユーザー、Android ユーザー、そしてスマホから進捗を確認するためだけに月額 50 ドルの Cloud プランを払いたくない人たちです。
 
 私たちが [Lody](https://github.com/LodyAI/Lody) を作り続けている理由もそこにあります。デスクトップアプリ、CLI デーモン、ネイティブ iOS / Android クライアントはいずれも Apache 2.0 ライセンスのオープンソースで、ホスト型同期サービスと組み合わせることで VPN なしにスマホから自分のマシンへ接続できます。
 
@@ -19,13 +19,13 @@ Claude Code や Codex のセッションごとに独立した Git worktree（ワ
 
 <figure className="guide-media">
   <img
-    src="/_docs-assets/readme-hero-en.webp"
-    width="1980"
-    height="1380"
-    alt="サイドバーに並列セッションを表示した Lody デスクトップと、同じ進行中セッションを同期表示する iPhone を並べた画面。"
+    src="/_docs-assets/readme-orchestrate-en.webp"
+    width="1600"
+    height="1198"
+    alt="隔離されたブランチ上で Claude Code、Codex、Antigravity の並列セッションを管理する Lody デスクトップ画面。"
   />
   <figcaption>
-    Lody デスクトップの並列セッションとネイティブ iOS アプリのリアルタイム同期。
+    Lody デスクトップ上で隔離ブランチごとに並列実行される Claude Code・Codex・Antigravity のセッション。
   </figcaption>
 </figure>
 
