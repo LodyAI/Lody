@@ -8731,7 +8731,7 @@
   "harness.providers.groupTokens": "API 키",
   "harness.providers.groupTokensHint": "제공자별 공식 API 키를 연결합니다.",
   "harness.providers.groupLocal": "로컬 런타임 및 게이트웨이",
-  "harness.providers.groupLocalHint": "페어링된 기기의 로컬 모델 및 게이트웨이(Ollama, LM Studio, Magpie, CLIProxy, LiteLLM).",
+  "harness.providers.groupLocalHint": "이 기기의 로컬 모델 및 게이트웨이.",
   "harness.providers.groupCustom": "사용자 지정 엔드포인트",
   "harness.providers.groupCustomHint": "OpenAI 또는 Anthropic 호환 베이스 URL을 지원합니다.",
   "harness.providers.subtitle.openai": "키 또는 구독, OpenAI 백엔드. 모든 OpenAI 모델을 표시하며, 키를 쓰거나 Codex 외 모델이 필요할 때 이 행을 사용하세요.",

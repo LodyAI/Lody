@@ -8728,7 +8728,7 @@
   "harness.providers.groupTokens": "API keys",
   "harness.providers.groupTokensHint": "Brand tokens. Pick the endpoint your key belongs to.",
   "harness.providers.groupLocal": "Local runtimes & gateways",
-  "harness.providers.groupLocalHint": "Local models and gateways on the paired device (Ollama, LM Studio, Magpie, CLIProxy, LiteLLM).",
+  "harness.providers.groupLocalHint": "Local runtimes and gateways on this device.",
   "harness.providers.groupCustom": "Custom endpoints",
   "harness.providers.groupCustomHint": "Any OpenAI- or Anthropic-compatible base URL.",
   "harness.providers.subtitle.openai": "Key or subscription, OpenAI backend. Lists every OpenAI model; use this row for a key or non-Codex models.",

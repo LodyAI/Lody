@@ -8731,7 +8731,7 @@
   "harness.providers.groupTokens": "API キー",
   "harness.providers.groupTokensHint": "各プロバイダーの API キーを設定します。",
   "harness.providers.groupLocal": "ローカルランタイムとゲートウェイ",
-  "harness.providers.groupLocalHint": "ペアリングされたデバイス上のローカルモデルとゲートウェイ（Ollama、LM Studio、Magpie、CLIProxy、LiteLLM）。",
+  "harness.providers.groupLocalHint": "このデバイスのローカルモデルとゲートウェイ。",
   "harness.providers.groupCustom": "カスタムエンドポイント",
   "harness.providers.groupCustomHint": "OpenAI または Anthropic 互換の任意のベース URL。",
   "harness.providers.subtitle.openai": "キーまたはサブスクリプション、OpenAI バックエンド。すべての OpenAI モデルを表示します。キーを使う場合や Codex 以外のモデルが必要な場合はこちら。",

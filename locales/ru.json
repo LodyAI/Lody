@@ -8875,7 +8875,7 @@
   "harness.providers.groupTokens": "API-ключи",
   "harness.providers.groupTokensHint": "Официальные ключи провайдеров. Выберите подходящую точку доступа.",
   "harness.providers.groupLocal": "Локальные рантаймы и шлюзы",
-  "harness.providers.groupLocalHint": "Локальные модели и шлюзы на выбранном устройстве (Ollama, LM Studio, Magpie, CLIProxy, LiteLLM).",
+  "harness.providers.groupLocalHint": "Локальные модели и шлюзы на этом устройстве.",
   "harness.providers.groupCustom": "Пользовательские шлюзы",
   "harness.providers.groupCustomHint": "Любой базовый URL, совместимый с OpenAI или Anthropic.",
   "harness.providers.subtitle.openai": "Ключ или подписка, бэкенд OpenAI. Показывает все модели OpenAI; эта строка — для ключа или моделей не из Codex.",
