@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
   CODE_COLLAB_V3_MAX_DIFF_BLOB_BYTES,
+  CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
   CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
   CODE_COLLAB_V3_MAX_TEXT_BYTES,
   CodeCollabV3ContextRequestSchema,
@@ -958,6 +959,76 @@ describe('code-collab v3 shared schemas and byte budgets', () => {
         },
       }).success
     ).toBe(false);
+
+    // Chunked read (`requireDigest: false`) permits binary handles up to 100 MiB while keeping
+    // text capped at 10 MiB and rejecting > 100 MiB.
+    const chunkedFileReq = CodeCollabV3QueryRequestSchema.parse({
+      ...common,
+      kind: 'file',
+      path: 'media/clip.mp4',
+      requireDigest: false,
+    });
+    expect(
+      safeParseCodeCollabV3QueryResponseForRequest(chunkedFileReq, {
+        status: 'ok',
+        file: {
+          handle: 'h-chunked-bin',
+          version: 'v1',
+          rawBytes: CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
+          kind: 'binary',
+          blockBytes: 65536,
+        },
+      }).success
+    ).toBe(true);
+    expect(
+      safeParseCodeCollabV3QueryResponseForRequest(chunkedFileReq, {
+        status: 'ok',
+        file: {
+          handle: 'h-over-100m-bin',
+          version: 'v1',
+          rawBytes: CODE_COLLAB_V3_MAX_FILE_READ_BYTES + 1,
+          kind: 'binary',
+          blockBytes: 65536,
+        },
+      }).success
+    ).toBe(false);
+    expect(
+      safeParseCodeCollabV3QueryResponseForRequest(chunkedFileReq, {
+        status: 'ok',
+        file: {
+          handle: 'h-over-10m-text',
+          version: 'v1',
+          rawBytes: CODE_COLLAB_V3_MAX_TEXT_BYTES + 1,
+          kind: 'text',
+          blockBytes: 65536,
+        },
+      }).success
+    ).toBe(false);
+    const largeReadReq = CodeCollabV3ReadRequestSchema.parse({
+      ...common,
+      handle: 'h-chunked-bin',
+      offset: CODE_COLLAB_V3_MAX_FILE_READ_BYTES - 4,
+      length: 4,
+    });
+    const tailBlockData = encodeCodeCollabV3Base64(new Uint8Array([1, 2, 3, 4]));
+    expect(
+      safeParseCodeCollabV3ReadResponseForRequest(largeReadReq, {
+        status: 'ok',
+        blocks: [
+          {
+            version: 'v1',
+            offset: CODE_COLLAB_V3_MAX_FILE_READ_BYTES - 4,
+            rawLength: 4,
+            totalBytes: CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
+            encoding: 'raw',
+            encodedLength: 4,
+            blockDigest: digestA,
+            data: tailBlockData,
+          },
+        ],
+        nextOffset: null,
+      }).success
+    ).toBe(true);
     expect(
       safeParseCodeCollabV3DiffResponseForRequest(diffDetailReq, {
         status: 'ok',

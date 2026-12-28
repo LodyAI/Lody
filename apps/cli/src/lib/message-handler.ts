@@ -4858,6 +4858,7 @@ export class MessageHandler {
         writer: this.codeCollabV2Service,
         diffStore: this.diffBlobStoreReader,
         resolveWorkspace: this.resolveEncryptedCodeCollabV2Workspace,
+        canDownloadLargeFiles: this.canDownloadLargeFiles,
       });
     }
     const streamsTokens = config.encryptedWorkspace ? null : this.cloudPort.streamsTokens;
@@ -10083,7 +10084,7 @@ export class MessageHandler {
           const result =
             method === 'code-collab/v3-context'
               ? reader.local
-              : await reader.run(method, params, 'local', target);
+              : await reader.run(method, params, 'local', target, { remote: false });
           if (
             signal?.aborted ||
             this.cleanedUp ||
