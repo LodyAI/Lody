@@ -11,7 +11,7 @@ tag: Guide
 
 DeepSeek Harness (`@deepseek-ai/dsh`) doesn't have an official desktop or mobile app. It ships as a CLI, a local web UI (`npx @deepseek-ai/dsh web`) bound to `127.0.0.1:3080`, and an opt-in experimental Liveshare plugin. If you just want to reach one dev box from your laptop, forward port `3080` over SSH (`ssh -N -L 3080:127.0.0.1:3080 user@host`) or Tailscale in [Section 1](#1-reaching-dsh-web-over-ssh-or-tailscale) and skip the rest.
 
-If you want phone overlays, shareable snapshots, single-user remote wrappers, or single-host live sharing, [Section 2](#2-community-dsh-tools-plugins-and-deepseeks-experimental-liveshare) covers community tools like `ericleoo/dsh-mobile`, `zljr/dsh-share`, and `ds-harness-remote`, plus DeepSeek's Liveshare plugin. For native mobile apps, a multi-host sidebar, or shared team hosts, [Section 3](#3-running-deepseek-harness-in-lody) walks through running `dsh` in Lody. Every option below still runs `dsh` on your own hardware, so the host machine has to stay online.
+If you want phone overlays, companion mobile apps, shareable snapshots, single-user remote wrappers, or single-host live sharing, [Section 2](#2-community-dsh-tools-plugins-and-deepseeks-experimental-liveshare) covers community tools like `ericleoo/dsh-mobile`, `zljr/dsh-share`, and `ds-harness-remote`, plus DeepSeek's Liveshare plugin. For native iOS and Android apps with approval push alerts, a multi-host sidebar, or shared team hosts, [Section 3](#3-running-deepseek-harness-in-lody) walks through running `dsh` in Lody. Every option below still runs `dsh` on your own hardware, so the host machine has to stay online.
 
 ## 1. Reaching `dsh web` over SSH or Tailscale
 
@@ -111,20 +111,20 @@ The plugin only handles the host side. You still have to run or point it at a se
       <td>Lody</td>
       <td data-label="Clients">Local Electron + CLI (build from source); prebuilt desktop, mobile web, and <a href="/docs/mobile/">iOS/Android</a> (hosted)</td>
       <td data-label="Multi-host &amp; sharing">Multi-host sidebar and live shared sessions (hosted); switches across <code>dsh</code>, Claude Code, Codex, Kimi Code, Antigravity</td>
-      <td data-label="Traffic &amp; cost">Local-only (no relay) or hosted TLS relay (server-readable); Apache 2.0 clients, hosted Free or <a href="/price/">Plus</a></td>
+      <td data-label="Traffic &amp; cost">Local-only (no sync backend) or hosted sync backend over TLS (server-readable); Apache 2.0 clients, hosted Free or <a href="/price/">Plus</a></td>
     </tr>
   </tbody>
 </table>
 
 ## 3. Running DeepSeek Harness in Lody
 
-Lody talks to `dsh` over the [Agent Client Protocol (ACP)](/docs/acp-feature-support/) through a bundled Cordis adapter ([`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh)). You don't edit `cordis.patch.yml`: Lody generates an isolated `lody-acp` profile for its pinned `@deepseek-ai/dsh` version and queries available models and modes when a session starts.
+Lody talks to `dsh` over the [Agent Client Protocol (ACP)](/docs/acp-feature-support/) through a bundled Cordis adapter ([`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh)). You don't edit `cordis.patch.yml`: Lody generates an isolated `lody-acp` profile per provider for its pinned `@deepseek-ai/dsh` version and queries available models and modes when a session starts.
 
 A few practical details on how that isolated profile interacts with an existing `~/.dsh` setup:
 - Lody doesn't rewrite or migrate `~/.dsh/settings.yaml`, and disables `dsh`'s telemetry plugins (`session-telemetry-otel`, `plugin-package-inventory-deepseek`, `session-log-deepseek`).
 - On the host, it reads `llm-deepseek`, `llm-pi-ai`, and `agent-presets.default` from `$DSH_HOME/settings.yaml` (fallback `~/.dsh/settings.yaml`) and loads custom presets from `$DSH_HOME/.agent-presets` alongside your local repo and `DEEPSEEK_API_KEY`.
 - Project instructions (`AGENTS.md`) and workspace skills load inside **Standard mode** (`standard`), **PTC mode** (`ptc`), and **Creator mode** (`cordis`). MCP servers configured in `~/.dsh` don't carry over automatically because `lody-acp` mounts Lody's workspace **Settings → MCP** (`stdio` and Streamable HTTP) per session.
-- Custom Cordis plugins from your default `dsh` profile aren't inherited into `lody-acp`; you add them separately to Lody's provider-bound profile (see Section 5).
+- Custom Cordis plugins from your default `dsh` profile aren't inherited into `lody-acp`; you add them separately to that profile (see Section 5).
 - Session logs stay under `$DSH_HOME/sessions`. Manual sync under **Settings → Projects** reads existing local `dsh` transcripts without acquiring writer locks or rewriting `~/.dsh`; sending a new turn later resumes that session ID under Lody's managed profile, so keep active threads in one client rather than alternating back and forth.
 - Running standalone `dsh` alongside Lody on separate sessions works fine because Harness locks per session and Lody isolates its profile directory. Just avoid running external `dsh plugin` edits against Lody's profile while Lody is running.
 - Lody pins a tested `@deepseek-ai/dsh` version per release and validates the package manifest on launch—there isn't a user flag to override it, so upgrading `dsh` waits on a Lody release.
@@ -143,36 +143,9 @@ The screenshot below is a short test run on `@deepseek-ai/dsh@0.3.0-rc.4` (`Deep
     alt="Lody desktop workspace running a live DeepSeek-V4.1-Flash session by Alex Chen on dev-macbook for sample project acme-api, showing edited files, passing npm test output, and the Conversation Diff panel for src/rate-limiter.mjs."
   />
   <figcaption>
-    DeepSeek Harness (<code>DeepSeek-V4.1-Flash</code>) running on <code>dev-macbook</code> against a sample Node.js repo, with file edits and the Conversation Diff viewer open on the right.
+    DeepSeek Harness (<code>DeepSeek-V4.1-Flash</code>) running on <code>dev-macbook</code> against a sample Node.js repo, with file edits and the <strong>Conversation Diff</strong> viewer open on the right.
   </figcaption>
 </figure>
-
-### Checking diffs and following up from a phone
-
-Phone access goes through hosted workspaces (no direct LAN or Tailscale pairing yet). Mobile web gives you the thread, diffs, and composer; the native [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) and [Android](https://play.google.com/store/apps/details?id=ai.lody.android) apps add approval push alerts and lock-screen live status ([Mobile Access](/docs/mobile/)). Because `dsh` runs on the host daemon rather than the phone, dropping cell signal doesn't kill a turn. Reconnecting replays missed events, and pending approvals wait on the host until you answer or cancel.
-
-Below is the mobile web view attached to that same session on `dev-macbook`, showing the diff viewer and the live thread (including a teammate's follow-up from the shared session in the next section).
-
-<div className="guide-media-grid">
-  <figure className="guide-media">
-    <img
-      src="/_docs-assets/deepseek-harness-remote/mobile-dsh-diff.webp"
-      width="780"
-      height="1688"
-      alt="Lody mobile web view of the live DeepSeek Harness Conversation Diff for src/rate-limiter.mjs showing added and removed lines."
-    />
-    <figcaption>Mobile web diff viewer showing live changes to <code>src/rate-limiter.mjs</code>.</figcaption>
-  </figure>
-  <figure className="guide-media">
-    <img
-      src="/_docs-assets/deepseek-harness-remote/mobile-dsh-chat.webp"
-      width="780"
-      height="1688"
-      alt="Lody mobile web view of the same DeepSeek Harness session showing a teammate's follow-up turn, edited files, passing npm test output, and the mobile composer bar."
-    />
-    <figcaption>Viewing the thread and a teammate's follow-up from mobile web on the same live session running on <code>dev-macbook</code>.</figcaption>
-  </figure>
-</div>
 
 ### Multiple hosts and shared team sessions
 
@@ -197,6 +170,33 @@ Lody doesn't expose your `DEEPSEEK_API_KEY` or environment variables in the UI, 
   </figcaption>
 </figure>
 
+### Checking diffs and following up from a phone
+
+Phone access goes through hosted workspaces (no direct LAN or Tailscale pairing yet). Mobile web gives you the thread, diffs, and composer; the native [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) and [Android](https://play.google.com/store/apps/details?id=ai.lody.android) apps add approval push alerts and lock-screen live status ([Mobile Access](/docs/mobile/)). Because `dsh` runs on the host daemon rather than the phone, dropping cell signal doesn't kill a turn. Reconnecting replays missed events, and pending approvals wait on the host until you answer or cancel.
+
+Below is the mobile web view attached to that same shared session on `dev-macbook`, showing the diff viewer and Maya's follow-up turn.
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/mobile-dsh-diff.webp"
+      width="780"
+      height="1688"
+      alt="Lody mobile web view of the live DeepSeek Harness Conversation Diff for src/rate-limiter.mjs showing added and removed lines."
+    />
+    <figcaption>Mobile web diff viewer showing live changes to <code>src/rate-limiter.mjs</code>.</figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/mobile-dsh-chat.webp"
+      width="780"
+      height="1688"
+      alt="Lody mobile web view of the same DeepSeek Harness session showing Maya Patel's follow-up turn, edited files, passing npm test output, and the mobile composer bar."
+    />
+    <figcaption>Viewing the thread and Maya's follow-up from mobile web on the same live session running on <code>dev-macbook</code>.</figcaption>
+  </figure>
+</div>
+
 ## 4. DeepSeek Harness ACP controls vs. Claude Code and Codex
 
 Lody runs `dsh`, Claude Code, Codex, Kimi Code, and Antigravity over the same ACP layer, so you can swap agents mid-session on the same working tree ([how mid-session switching works](/blog/guides/switch-claude-code-codex-antigravity/)).
@@ -209,15 +209,15 @@ Lody runs `dsh`, Claude Code, Codex, Kimi Code, and Antigravity over the same AC
     alt="Lody desktop run-config popover inside the active DeepSeek Harness session showing Agent preset (Standard mode, locked mid-session), Model (DeepSeek-V4.1-Flash), Reasoning (Max), and the Agent submenu listing Claude Code, Kimi Code, Codex, and DeepSeek Harness."
   />
   <figcaption>
-    DeepSeek Harness controls alongside the mid-session Agent switcher. <strong>Agent preset</strong> (<strong>Standard mode</strong>) is locked once a session starts, while Agent, Model, and Reasoning can change between turns.
+    DeepSeek Harness controls alongside the mid-session Agent switcher. <strong>Agent preset</strong> (<strong>Standard mode</strong>) is locked once a session starts, while <strong>Agent</strong>, <strong>Model</strong>, and <strong>Reasoning</strong> can change between turns.
   </figcaption>
 </figure>
 
 Inside Lody, DeepSeek Harness exposes four native selector groups:
 - **Models:** discovered live from Harness (`DeepSeek-V4.1-Flash` / `deepseek-flash` and `DeepSeek-V4-Pro` / `deepseek-v4-pro` on official routes, or custom routes from `DEEPSEEK_BASE_URL` and `~/.dsh/settings.yaml`).
 - **Agent presets:** **Standard mode** (`standard`, full coding agent), **PTC mode** (`ptc`, tools exposed through the TypeScript PTC SDK), **Minimal mode** (`minimal`, single persistent shell), and **Creator mode** (`cordis`, runtime inspection and plugin authoring). Choose the preset before sending the first prompt—Harness fixes it once a session starts.
-- **Permission presets:** **Read-only** (blocks file edits and mutating commands without one-time approval, while still allowing file reads accessible to the host OS user), **Workspace write** (default; allows workspace reads and writes, asking on wider access), and **Full access** (no approval prompts).
-- **Reasoning effort:** `Off`, `Low`, `High`, and `Max`.
+- **Permission presets:** **Read-only** (blocks file edits and mutating commands without one-time approval, while still allowing local file reads), **Workspace write** (default; allows workspace reads and writes, asking on wider access), and **Full access** (no approval prompts).
+- **Reasoning effort:** **Off**, **Low**, **High**, and **Max**.
 
 Resume, mid-turn steering, forking from earlier turns, background tasks, and token/cost tracking behave the same across `dsh`, Claude Code, and Codex. Where `dsh` actually diverges is below (full table in [ACP Feature Support](/docs/acp-feature-support/)):
 
@@ -225,7 +225,7 @@ Resume, mid-turn steering, forking from earlier turns, background tasks, and tok
 | --- | --- | --- | --- |
 | **Subagent controls** | **Full** (lifecycle + list, cancel, output) | Partial (lifecycle only) | Partial (lifecycle only) |
 | **AskUserQuestion** | Standard, PTC, Creator (not Minimal) | Yes | Yes |
-| **MCP transports** | `stdio` + Streamable HTTP | `stdio` + HTTP + SSE | `stdio` + Streamable HTTP |
+| **MCP transports** | `stdio` + Streamable HTTP | `stdio` + Streamable HTTP + SSE | `stdio` + Streamable HTTP |
 | **Image input** | Vision models only (`DeepSeek-V4.1-Flash`) | Yes | Yes |
 | **5h/7d quota windows** | No (pay-as-you-go API keys) | Yes | Yes |
 | **Extra directories** | No | Yes | Yes |
@@ -266,21 +266,21 @@ llm-pi-ai:
 1. Install [Lody Desktop](/download/) on macOS, Windows, or Linux. For a headless Linux server, copy the one-line pairing command from **Settings → Machines → Add machine** and enable lingering with `loginctl enable-linger "$USER"`. The script authenticates without a browser using a short-lived pairing token and installs `lody` as a `systemd --user` service.
 2. Open **Settings → AI Providers**, select the machine, click **Add → DeepSeek Harness**, add `DEEPSEEK_API_KEY` if it isn't already in your host environment, and click **Test**. To configure it from the CLI instead, run:
 
-```bash
-lody agent-config create \
-  --workspace my-team \
-  --agent-type deepseek \
-  --name "DeepSeek Harness" \
-  --env "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY"
+   ```bash
+   lody agent-config create \
+     --workspace my-team \
+     --agent-type deepseek \
+     --name "DeepSeek Harness" \
+     --env "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY"
 
-lody agent-config refresh-capabilities "DeepSeek Harness" --workspace my-team
-```
+   lody agent-config refresh-capabilities "DeepSeek Harness" --workspace my-team
+   ```
 
 3. To add extra Cordis plugins inside Lody's provider-bound profile, run [`lody dsh`](/docs/cli-automation/#lody-dsh) interactively or pass the config ID from `lody agent-config list`. Omit `--profile`; Lody binds it to the provider:
 
-```bash
-lody dsh plugin add <package> --agent-config <configId>
-```
+   ```bash
+   lody dsh plugin add <package> --agent-config <configId>
+   ```
 
 4. On iOS or Android, sign into the same workspace and enable push alerts in **Settings → Preferences**.
 
