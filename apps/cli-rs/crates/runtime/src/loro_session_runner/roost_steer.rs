@@ -2,8 +2,8 @@ use super::{LoroSessionRunner, OfferAuthority};
 use crate::kernel_action_exec::{LoroActionStep, SessionSlot, execute_or_classify_loro_action};
 use lody_app::SessionSteerRpcOutcome;
 use lody_kernel::{
-    FrozenTurnInvocation, KernelEvent, SessionPhase, SteerOutcome, TurnSourceKind,
-    turn_id_matches_target,
+    FrozenTurnInvocation, KernelEvent, SessionPhase, SteerFlightState, SteerOutcome,
+    TurnSourceKind, turn_id_matches_target,
 };
 use lody_ports::{
     DataPlaneRoom, LoroMetaSessionInfo, LoroPendingUserTurn, PortError, PortErrorKind, PortResult,
@@ -145,29 +145,45 @@ impl LoroSessionRunner {
                         }
                     };
                     verdict = v;
-                    let steer_tid_for_release = steer_turn_id.clone();
-                    if outcome == SteerOutcome::Applied {
-                        slot.lock().absorbed_turn_ids.push(steer_turn_id.clone());
-                        drop(self.step_slot(
-                            &slot,
+                    // A delayed ACP verdict must not attach an input to the next generation.
+                    {
+                        let mut guard = slot.lock();
+                        if guard.ownership_lost
+                            || !matches!(
+                                &guard.state.phase,
+                                SessionPhase::Running(running)
+                                    if running.generation == generation
+                                        && matches!(&running.steer_flight, SteerFlightState::WaitingVerdict { replacement }
+                                            if replacement.turn_id == steer_turn_id)
+                            )
+                        {
+                            continue;
+                        }
+                        if outcome == SteerOutcome::Applied {
+                            guard.absorbed_turn_ids.push(steer_turn_id.clone());
+                            drop(self.step_locked(
+                                &mut guard,
+                                session_id,
+                                KernelEvent::UserTurnBecameDurable {
+                                    turn_id: steer_turn_id.clone(),
+                                },
+                                "steer_turn_durable",
+                            ));
+                        }
+                        drop(self.step_locked(
+                            &mut guard,
                             session_id,
-                            KernelEvent::UserTurnBecameDurable {
-                                turn_id: steer_turn_id,
+                            KernelEvent::SteerVerdictReceived {
+                                generation,
+                                outcome,
                             },
-                            "steer_turn_durable",
+                            "steer_verdict",
                         ));
                     }
-                    drop(self.step_slot(
-                        &slot,
-                        session_id,
-                        KernelEvent::SteerVerdictReceived {
-                            generation,
-                            outcome,
-                        },
-                        "steer_verdict",
-                    ));
                     if outcome == SteerOutcome::NotApplied {
-                        Self::release_rejected_steer_inbox_turn(&slot, &steer_tid_for_release);
+                        Self::release_rejected_steer_inbox_turn(&slot, &steer_turn_id);
+                    } else if outcome == SteerOutcome::Applied && !is_roost {
+                        sink.mark_applied_steer(&steer_turn_id).await;
                     }
                 }
                 LoroActionStep::Done

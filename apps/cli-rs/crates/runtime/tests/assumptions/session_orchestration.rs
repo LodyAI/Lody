@@ -1223,79 +1223,238 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
     runtime.shutdown().await;
 }
 
+struct DocChanges(WatchSignal);
+impl lody_ports::DataPlanePushSink for DocChanges {
+    fn notify_room_updated(&self, _: &str, room: DataPlaneRoom) {
+        if matches!(room, DataPlaneRoom::Doc { .. }) {
+            self.0.signal();
+        }
+    }
+    fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+}
+
+struct ActiveSession {
+    _temp: tempfile::TempDir,
+    dp: Arc<lody_engine::LoroEngineHub>,
+    ws: WorkspaceId,
+    sid: SessionId,
+    room: DataPlaneRoom,
+    acp: Arc<RecordingAcpState>,
+    runtime: DaemonRuntime,
+    changes: Arc<DocChanges>,
+    caller: VerifiedPrincipal,
+    sink: Arc<dyn AcpEventSink>,
+}
+
+async fn active_session(is_roost: bool) -> ActiveSession {
+    let temp = tempfile::tempdir().unwrap();
+    let dp = lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("m_rec".into())).unwrap();
+    let ws = WorkspaceId("local".into());
+    let sid = SessionId("permission".into());
+    let room = DataPlaneRoom::Doc {
+        doc_id: "session-permission".into(),
+    };
+    dp.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-permission"], &json!(true)),
+            (
+                &["m", "session-permission"],
+                &json!({
+                    "machineId": "m_rec", "cliType": "builtin", "agentType": "ok",
+                    "historyBackend": if is_roost { "roost" } else { "loro" },
+                }),
+            ),
+        ],
+    )
+    .unwrap();
+    dp.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: "local:mf:m_rec".into(),
+        },
+        &[(
+            &["agentConfig", "test"],
+            &json!({
+                "id": "test", "machineId": "m_rec", "cliType": "builtin",
+                "agentType": "ok", "name": "test", "env": {}
+            }),
+        )],
+    )
+    .unwrap();
+    let acp = Arc::new(RecordingAcpState::default());
+    let (runtime, _, _) = build_recording_runtime(
+        Arc::clone(&acp),
+        Arc::new(MemoryHistory::default()),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let runtime = runtime.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
+    let changes = Arc::new(DocChanges(WatchSignal::default()));
+    runtime.set_data_plane_push_sink(changes.clone());
+    let prompt = acp.prompt_notify.subscribe_next();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid,
+            serde_json::from_value(json!({
+                "turnId": "active", "prompt": "ask", "configOptionValues": {}, "status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let sink = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt)
+        .await
+        .unwrap();
+
+    ActiveSession {
+        _temp: temp,
+        dp,
+        ws,
+        sid,
+        room,
+        acp,
+        runtime,
+        changes,
+        caller,
+        sink,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successive_applied_steers_settle_every_input_in_both_histories() {
+    for (is_roost, terminal) in [
+        (true, "handled"),
+        (false, "handled"),
+        (true, "failed"),
+        (false, "failed"),
+    ] {
+        let session = active_session(is_roost).await;
+        let ActiveSession {
+            dp,
+            ws,
+            sid,
+            runtime,
+            changes,
+            caller,
+            sink,
+            ..
+        } = &session;
+        let rows = || {
+            if is_roost {
+                dp.roost_read_raw_entries(ws, &sid.0).unwrap()
+            } else {
+                dp.read_loro_session_history_entries(ws, &sid.0).unwrap()
+            }
+        };
+        let last_handled = || {
+            dp.read_session_meta_fields_map(ws, &sid.0)
+                .unwrap()
+                .unwrap()
+                .remove("lastHandledUserMsgId")
+        };
+        let before = last_handled();
+        for id in ["first", "middle", "last", "unrelated"] {
+            dp.mutate_loro_session_doc(
+                ws,
+                &sid.0,
+                is_roost,
+                &LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: id.into(),
+                    user_id: "local-host".into(),
+                    author: None,
+                    status: "pending_apply".into(),
+                    text: id.into(),
+                    items: None,
+                    input_config: json!({"prompt": id, "cliType": "builtin", "agentType": "ok"}),
+                    timestamp: "2026-12-01T00:00:00Z".into(),
+                },
+            )
+            .unwrap();
+            if id == "unrelated" {
+                continue;
+            }
+            let turn = serde_json::from_value(json!({
+                "turnId":id, "userId":"local-host", "prompt":id, "configOptionValues":{}, "status":"pending_apply"
+            })).unwrap();
+            let result = runtime
+                .steer_session_rpc(caller, ws, sid, Some("assistant-active"), turn)
+                .unwrap();
+            assert!(result.applied, "steer {id}, roost={is_roost}: {result:?}");
+            let entries = rows();
+            let entry = entries.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(entry["status"], "processing", "id={id}, roost={is_roost}");
+            assert_eq!(last_handled(), before, "completion before prompt end");
+        }
+        let mut changed = changes.0.subscribe();
+        if terminal == "handled" {
+            sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: "done".into(),
+            });
+            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".into(),
+            });
+        } else {
+            sink.on_acp_event(AcpInboundEvent::PromptFailed {
+                message: "agent could not finish".into(),
+                failure: None,
+            });
+        }
+        let final_rows = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let entries = rows();
+                if entries
+                    .iter()
+                    .any(|row| row["id"] == "last" && row["status"] == terminal)
+                    && last_handled().as_ref().and_then(Value::as_str) == Some("last")
+                {
+                    break entries;
+                }
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("no final history settlement");
+        runtime.shutdown().await;
+        for id in ["first", "middle", "last", "unrelated"] {
+            let matches = final_rows
+                .iter()
+                .filter(|row| row["id"] == id)
+                .collect::<Vec<_>>();
+            assert_eq!(matches.len(), 1);
+            let expected = if id == "unrelated" {
+                "pending_apply"
+            } else {
+                terminal
+            };
+            assert_eq!(matches[0]["status"], expected, "id={id}, roost={is_roost}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and_applied_steer() {
-    struct DocChanges(WatchSignal);
-    impl lody_ports::DataPlanePushSink for DocChanges {
-        fn notify_room_updated(&self, _: &str, room: DataPlaneRoom) {
-            if matches!(room, DataPlaneRoom::Doc { .. }) {
-                self.0.signal();
-            }
-        }
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-    }
     for is_roost in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let dp =
-            lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("m_rec".into())).unwrap();
-        let ws = WorkspaceId("local".into());
-        let sid = SessionId("permission".into());
-        let room = DataPlaneRoom::Doc {
-            doc_id: "session-permission".into(),
-        };
-        dp.flock_put_batch(
-            &ws,
-            &DataPlaneRoom::Meta,
-            &[
-                (&["e", "session-permission"], &json!(true)),
-                (
-                    &["m", "session-permission"],
-                    &json!({
-                        "machineId": "m_rec", "cliType": "builtin", "agentType": "ok",
-                        "historyBackend": if is_roost { "roost" } else { "loro" },
-                    }),
-                ),
-            ],
-        )
-        .unwrap();
-        dp.flock_put_batch(
-            &ws,
-            &DataPlaneRoom::FlockDoc {
-                flock_doc_id: "local:mf:m_rec".into(),
-            },
-            &[(
-                &["agentConfig", "test"],
-                &json!({
-                    "id": "test", "machineId": "m_rec", "cliType": "builtin",
-                    "agentType": "ok", "name": "test", "env": {}
-                }),
-            )],
-        )
-        .unwrap();
-        let acp = Arc::new(RecordingAcpState::default());
-        let (runtime, _, _) = build_recording_runtime(
-            Arc::clone(&acp),
-            Arc::new(MemoryHistory::default()),
-            vec![],
-            Duration::from_secs(60),
-        );
-        let runtime = runtime.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
-        runtime.set_offered_message_wait(std::time::Duration::ZERO);
-        let changes = Arc::new(DocChanges(WatchSignal::default()));
-        runtime.set_data_plane_push_sink(changes.clone());
-        let prompt = acp.prompt_notify.subscribe_next();
-        let caller = VerifiedPrincipal::LocalHost {
-            caller_pid: None,
-            account_id: None,
-        };
-        runtime.dispatch_session_turn(&caller, &ws, &sid, serde_json::from_value(json!({
-            "turnId": "active", "prompt": "ask", "configOptionValues": {}, "status": "pending",
-        })).unwrap()).unwrap();
-        let sink = wait_for_acp_sink(&acp).await;
-        tokio::time::timeout(Duration::from_secs(5), prompt)
-            .await
-            .unwrap();
-
+        let ActiveSession {
+            _temp,
+            dp,
+            ws,
+            sid,
+            room,
+            acp,
+            runtime,
+            changes,
+            caller,
+            sink,
+        } = active_session(is_roost).await;
         let options = vec![
             json!({"optionId":"allow", "kind":"allow_once", "name":"Allow"}),
             json!({"optionId":"deny", "kind":"reject_once", "name":"Deny"}),
