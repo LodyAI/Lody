@@ -17,10 +17,12 @@ export function E2eeLedgerAudit({
   workspaceId,
   history,
   read,
+  onVerified,
 }: {
   workspaceId: string;
   history: VerifiedLedgerHistory;
   read: PlatformE2eeWorkspaces['history'];
+  onVerified?: (verified: VerifiedLedgerHistory) => void;
 }) {
   const { t } = useTranslation();
   const active = useRef<AbortController | null>(null);
@@ -38,7 +40,7 @@ export function E2eeLedgerAudit({
     const total = history.view.length;
     setState({ phase: 'running', count: 0, total });
     try {
-      await auditLedgerHistory({
+      const result = await auditLedgerHistory({
         workspaceId,
         genesisHash: bytesToHex(history.view.genesis.toBytes()),
         expected: {
@@ -52,7 +54,10 @@ export function E2eeLedgerAudit({
           if (!controller.signal.aborted) setState({ phase: 'running', count, total });
         },
       });
-      if (!controller.signal.aborted) setState({ phase: 'done', count: total, total });
+      if (!controller.signal.aborted) {
+        onVerified?.(result.history);
+        setState({ phase: 'done', count: total, total });
+      }
     } catch (cause) {
       if (!controller.signal.aborted) {
         const code =

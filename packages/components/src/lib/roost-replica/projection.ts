@@ -346,7 +346,9 @@ export async function filterLatestVisibleEntries(
     }
   }
   return items.filter((item) => {
-    if (!isValidRoostPrimaryContent(toApplicationJson(item.primary.content), item.primary.businessId))
+    if (
+      !isValidRoostPrimaryContent(toApplicationJson(item.primary.content), item.primary.businessId)
+    )
       return false;
     const latest = latestByBusinessId.get(item.primary.businessId);
     return latest !== undefined && hex(latest) === hex(item.primary.turnId);

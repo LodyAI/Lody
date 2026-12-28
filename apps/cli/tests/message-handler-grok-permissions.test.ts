@@ -420,24 +420,4 @@ describe('Grok Always Approve in the durable permission flow', () => {
       configSubscriptions: 0,
     });
   });
-
-  it('unsubscribes on timeout so a later mode toggle cannot approve the expired call', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      const f = fixture();
-      const pending = f.invoke(request('expired'));
-      await f.waitForPending();
-      await vi.runOnlyPendingTimersAsync();
-      await expect(pending).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
-      f.setMode('always-approve');
-      expect(f.outcome('expired')).toEqual({ outcome: 'cancelled' });
-      expect(f.state()).toEqual({
-        awaitingUser: false,
-        historySubscriptions: 0,
-        configSubscriptions: 0,
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
 });

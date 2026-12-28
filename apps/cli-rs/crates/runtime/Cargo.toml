@@ -56,6 +56,7 @@ flock-rs.workspace = true
 lody-engine.workspace = true
 lody-sqlite.workspace = true
 lody-worktree.workspace = true
+loro-repo-types.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

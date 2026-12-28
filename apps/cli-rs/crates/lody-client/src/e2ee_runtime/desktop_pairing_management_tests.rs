@@ -170,12 +170,17 @@ impl ClientHostBridge for TestHostBridge {
 #[derive(Default)]
 struct SharedPairingCloud {
     sim: Arc<SimControlCloud>,
+    staged: SyncMutex<Option<loro_e2ee::EpochStagedGroupDto>>,
     workspace_geneses: SyncMutex<BTreeMap<String, [u8; 32]>>,
     mailbox: SyncMutex<BTreeMap<String, Vec<(String, String)>>>,
     pairing_requests: SyncMutex<BTreeMap<String, AccountPairingRequestRecord>>,
     pairing_claims: SyncMutex<BTreeMap<String, AccountPairingClaimReply>>,
     members: SyncMutex<member_tests::MemberRelay>,
+    lose_publish_reply: SyncMutex<bool>,
+    omit_inline_delivery: SyncMutex<bool>,
     fail_next_commit_staged_epoch: std::sync::atomic::AtomicBool,
+    fail_next_fetch_ledger: SyncMutex<Option<BackendError>>,
+    fail_next_fetch_envelopes: SyncMutex<Option<BackendError>>,
     fail_history: std::sync::atomic::AtomicBool,
     claim_gate: SyncMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
@@ -210,6 +215,9 @@ impl E2eeBackend for SharedPairingCloud {
         after_seq: u64,
         limit: u32,
     ) -> Result<loro_e2ee::LedgerPage, BackendError> {
+        if let Some(err) = self.fail_next_fetch_ledger.lock().take() {
+            return Err(err);
+        }
         self.sim.fetch_ledger_events(group, after_seq, limit).await
     }
     async fn append_ledger_event(
@@ -241,6 +249,9 @@ impl E2eeBackend for SharedPairingCloud {
         recipient: &[u8; 32],
         cursor: Option<&str>,
     ) -> Result<loro_e2ee::EnvelopePage, BackendError> {
+        if let Some(err) = self.fail_next_fetch_envelopes.lock().take() {
+            return Err(err);
+        }
         self.sim.fetch_envelopes(group, recipient, cursor).await
     }
     async fn ack_envelopes(
@@ -299,7 +310,9 @@ impl E2eeBackend for SharedPairingCloud {
         group: &[u8; 32],
         staged: loro_e2ee::EpochStagedGroupDto,
     ) -> Result<loro_e2ee::StageToken, BackendError> {
-        self.sim.stage_epoch_group(group, staged).await
+        let token = self.sim.stage_epoch_group(group, staged.clone()).await?;
+        *self.staged.lock() = Some(staged);
+        Ok(token)
     }
     async fn pairing_post(&self, channel_id: &str, msg_cbor: Vec<u8>) -> Result<(), BackendError> {
         self.sim.pairing_post(channel_id, msg_cbor).await
@@ -393,20 +406,48 @@ impl E2eeBackend for SharedPairingCloud {
     ) -> Result<AccountPairingPublishReply, BackendError> {
         let mut delivered = Vec::new();
         let mut invitations = Vec::new();
+        let omit = std::mem::take(&mut *self.omit_inline_delivery.lock());
         for inv in req.invitations {
-            if let Some(del) = inv.delivery {
-                self.mailbox
-                    .lock()
-                    .entry(inv.workspace_id.clone())
-                    .or_default()
-                    .push((del.id, del.frame_hex));
+            let delivery = inv.delivery.filter(|_| !omit);
+            // Mirror mobile-selfhost-server: the delivered frame carries the epoch.
+            let mailbox_preview = delivery.as_ref().map(|delivery| {
+                let routing =
+                    loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing(
+                        &hex::decode(&delivery.frame_hex).unwrap(),
+                    )
+                    .unwrap();
+                loro_e2ee::dto::AccountPairingApprovalMailboxPreviewDto {
+                    epoch: routing.epoch,
+                    items: vec![loro_e2ee::dto::AccountPairingMailboxItemDto {
+                        sender: hex::encode(routing.sender_device_id),
+                        frame_hex: delivery.frame_hex.clone(),
+                    }],
+                    next: None,
+                    slot: Value::Null,
+                }
+            });
+            if let Some(del) = delivery {
+                // ConvexE2eeBackend derives the inline id from the envelope routing,
+                // independently of the id supplied by the pairing runtime.
+                use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
+                let route = envelope_routing(&hex::decode(&del.frame_hex).unwrap()).unwrap();
+                let id = lody_core::e2ee::epoch_delivery_id(&route).unwrap();
+                let mut mailbox = self.mailbox.lock();
+                let stored = mailbox.entry(inv.workspace_id.clone()).or_default();
+                if let Some((_, original)) = stored.iter().find(|(key, _)| key == &id) {
+                    if original != &del.frame_hex {
+                        return Err(BackendError::Conflict);
+                    }
+                } else {
+                    stored.push((id, del.frame_hex));
+                }
                 delivered.push(inv.workspace_id.clone());
             }
             invitations.push(AccountPairingApprovalInvitationDto {
                 workspace_id: inv.workspace_id,
                 genesis_hash: inv.genesis_hash,
                 admission_record_hex: inv.admission_record_hex,
-                mailbox_preview: None,
+                mailbox_preview,
             });
         }
         let mut claims = self.pairing_claims.lock();
@@ -425,6 +466,9 @@ impl E2eeBackend for SharedPairingCloud {
         });
         if let Some(rec) = self.pairing_requests.lock().get_mut(&req.lookup_id) {
             rec.summary.status = AccountPairingStatus::Approved;
+        }
+        if std::mem::take(&mut *self.lose_publish_reply.lock()) {
+            return Err(BackendError::Network("lost publish reply".into()));
         }
         Ok(AccountPairingPublishReply {
             status: "approved".to_string(),
@@ -449,6 +493,24 @@ impl E2eeBackend for SharedPairingCloud {
 impl E2eeCloudRpcPort for SharedPairingCloud {
     async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
         match endpoint {
+            req @ E2eeConvexEndpoint::E2eeEpochStagingReadGroup { .. } => {
+                assert_eq!(req.kind().as_str(), "query");
+                assert_eq!(req.path(), "e2eeEpochStaging:readGroup");
+                let args = req.into_args()?;
+                let group = self.staged.lock();
+                let group = group
+                    .as_ref()
+                    .ok_or_else(|| PortError::capability_unavailable("readGroup"))?;
+                assert_eq!(
+                    args["key"],
+                    json!({
+                        "genesis": hex::encode(self.gid_for(args["workspaceId"].as_str().unwrap())?),
+                        "epoch": group.epoch, "commitment": group.commitment, "recordHash": group.record_hash,
+                    })
+                );
+                assert_eq!(args["credential"].as_str().unwrap().len(), 64);
+                Ok(json!(group))
+            }
             E2eeConvexEndpoint::E2eeWorkspacesHistory {
                 workspace_id,
                 from_index,
@@ -488,7 +550,7 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     "recordsHex": records_hex,
                     "checkpoint": { "headHash": last_hash, "length": page.head_seq },
                     "nextCursor": Value::Null,
-                    "position": format!("p1:{}:{}:head", workspace_id, page.head_seq),
+                    "position": format!("p1:{}:{}:offset-{}:0", workspace_id, page.head_seq, page.head_seq),
                 }))
             }
             E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
@@ -550,6 +612,17 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 }
                 Ok(json!({ "ok": true, "frameHex": frame_hex }))
             }
+            E2eeConvexEndpoint::E2eeMailboxRead {
+                workspace_id, id, ..
+            } => {
+                let mailbox = self.mailbox.lock();
+                Ok(json!(mailbox.get(&workspace_id).and_then(|items| {
+                    items
+                        .iter()
+                        .find(|(key, _)| key == &id)
+                        .map(|(_, frame)| frame)
+                })))
+            }
             E2eeConvexEndpoint::E2eeMailboxFetch { workspace_id, .. } => {
                 let items: Vec<Value> = self
                     .mailbox
@@ -561,6 +634,29 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     .map(|(id, frame_hex)| json!({ "id": id, "frameHex": frame_hex }))
                     .collect();
                 Ok(json!({ "items": items, "next": Value::Null }))
+            }
+            E2eeConvexEndpoint::E2eeMembersWorkspaces => {
+                let items: Vec<Value> = self
+                    .workspace_geneses
+                    .lock()
+                    .iter()
+                    .map(|(ws_id, gid)| {
+                        json!({
+                            "id": ws_id,
+                            "contentMode": "e2ee",
+                            "genesisHash": hex::encode(gid),
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(items))
+            }
+            E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } => {
+                let gid = self.gid_for(&workspace_id)?;
+                Ok(json!({
+                    "workspaceId": workspace_id,
+                    "contentMode": "e2ee",
+                    "genesisHash": hex::encode(gid),
+                }))
             }
             other => self.members.lock().call(other),
         }
@@ -743,8 +839,15 @@ async fn desktop_account_pairing_requester_direction_request_install_and_open() 
 
     let (device_a, _ba, dir_a, task_a) =
         build_device_engine("req-a", account_id, Arc::clone(&cloud), Arc::clone(&clock));
-    let (device_b, backend_b, dir_b, task_b) =
-        build_device_engine("req-b", account_id, Arc::clone(&cloud), Arc::clone(&clock));
+    let dir_b = make_temp_dir("req-b");
+    let kek = Arc::new(TestKekPort::default());
+    let (device_b, backend_b, task_b) = build_device_engine_at(
+        &dir_b,
+        kek.clone(),
+        account_id,
+        cloud.clone(),
+        clock.clone(),
+    );
 
     let genesis_hash = create_encrypted_workspace_on_device(
         &device_a,
@@ -828,6 +931,52 @@ async fn desktop_account_pairing_requester_direction_request_install_and_open() 
     assert_eq!(opened["hasCurrentKey"], true);
     assert_eq!(opened["genesisHash"], genesis_hash);
 
+    // The control page reopens with a prior observation and passes status.position
+    // straight back as history.after, even when the ledger hasn't advanced.
+    let history = cloud
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesHistory {
+            workspace_id: ws.0.clone(),
+            from_index: 0,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    let observed = json!({ "genesisHash": genesis_hash, "length": 1, "headHash": genesis_hash });
+    let reopen = json!({ "expectedAccountId": account_id, "observed": observed });
+    let reader = exec_json(&device_b, &ws, "desktop_open", reopen.clone())
+        .await
+        .unwrap();
+    assert_eq!(reader["deviceKind"], "personal");
+    assert_eq!(reader["hasDeviceCredential"], true);
+    let ledger = exec_json(&device_b, &ws, "desktop_ledger_view", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(ledger["recordsHex"], history["recordsHex"]);
+    let status = exec_json(&device_b, &ws, "desktop_status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status["position"], history["position"]);
+    let mut suffix = history.clone();
+    suffix["startIndex"] = history["checkpoint"]["length"].clone();
+    suffix["recordsHex"] = json!([]);
+    let synced = exec_json(
+        &device_b,
+        &ws,
+        "desktop_ingest_ledger_records",
+        json!({"page": suffix}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(synced["headHash"], history["checkpoint"]["headHash"]);
+    assert_eq!(synced["hasCurrentKey"], true);
+
+    // Simulate an existing profile whose old pairing wrote a made-up history position.
+    let (records, _) = device_b.load_workspace_records_and_position(&ws);
+    let legacy = format!("p1:{}:{}:pair", ws.0, records.len());
+    device_b
+        .persist_workspace_records(&ws, records, Some(legacy))
+        .unwrap();
+
     // 4. Account switch clears pairing state so a second account never sees Device B's state.
     *backend_b.account_id.lock() = Some("acct-other-user".to_string());
     device_b.clear_runtime_secrets().await;
@@ -841,10 +990,193 @@ async fn desktop_account_pairing_requester_direction_request_install_and_open() 
     .expect("accountPairingRequest after switch");
     assert!(after_switch.is_null());
 
-    task_a.abort();
+    drop(device_b);
     task_b.abort();
+    let (restarted, _, task) = build_device_engine_at(&dir_b, kek, account_id, cloud, clock);
+    let reopened = exec_json(&restarted, &ws, "desktop_open", reopen)
+        .await
+        .unwrap();
+    assert_eq!(reopened["deviceId"], opened["deviceId"]);
+    assert_eq!(reopened["hasCurrentKey"], true);
+    assert!(reopened["position"].is_null());
+    // Forgetting the offset must not discard previously verified originals.
+    let mut conflicting = history.clone();
+    conflicting["recordsHex"][0] = history["recordsHex"][1].clone();
+    let conflict = exec_json(
+        &restarted,
+        &ws,
+        "desktop_ingest_ledger_records",
+        json!({ "page": conflicting }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.message, "e2ee_local-evidence-conflict");
+    let repaired = exec_json(
+        &restarted,
+        &ws,
+        "desktop_ingest_ledger_records",
+        json!({"page": history}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repaired["position"], history["position"]);
+    assert_eq!(repaired["headHash"], synced["headHash"]);
+    task.abort();
+    task_a.abort();
     drop(std::fs::remove_dir_all(&dir_a));
     drop(std::fs::remove_dir_all(&dir_b));
+}
+
+/// The TS requester retains its device and credential but creates a new authenticated
+/// request after restart. Submit the same row under another code via the pairing port.
+async fn submit_retained_device(
+    cloud: &SharedPairingCloud,
+    lookup: &str,
+    secret: [u8; 16],
+) -> String {
+    use loro_e2ee::dto::{AccountPairingDirection, AccountPairingWorkspaceDto};
+    use loro_e2ee::loro_e2ee_core::protocol::pairing::{
+        decode_pairing_request, derive_pairing_keys, encode_pairing_request, encode_pairing_secret,
+        pairing_request_tag,
+    };
+    let original = cloud.pairing_read(lookup).await.unwrap().unwrap();
+    let mut request = decode_pairing_request(&hex::decode(original.request_hex).unwrap()).unwrap();
+    let keys = derive_pairing_keys(&secret);
+    request.lookup_id = keys.lookup_id;
+    cloud
+        .pairing_submit(AccountPairingSubmitRequest {
+            lookup_id: hex::encode(keys.lookup_id),
+            request_hex: hex::encode(encode_pairing_request(&request).unwrap()),
+            request_tag_hex: hex::encode(pairing_request_tag(&keys, &request).unwrap()),
+            direction: AccountPairingDirection::RequesterShows,
+            device_name: request.device_name,
+            expires_at: request.expires_at,
+            workspaces: original
+                .workspaces
+                .into_iter()
+                .map(|w| AccountPairingWorkspaceDto {
+                    workspace_id: w.workspace_id,
+                    genesis_hash: w.genesis_hash,
+                })
+                .collect(),
+        })
+        .await
+        .unwrap();
+    encode_pairing_secret(&secret)
+}
+
+async fn inspect_for_approval(owner: &LoroE2eeRuntimeEngine, code: &str, hints: &Value) -> Value {
+    let preview = exec_json(
+        owner,
+        &WorkspaceId("__account__".into()),
+        "desktop_inspect_account_pairing",
+        json!({"pairingString": code, "hints": hints}),
+    )
+    .await
+    .unwrap();
+    json!({
+        "pairingString": code,
+        "requestId": preview["requestId"],
+        "workspaceIds": [hints[0]["workspaceId"]],
+        "hints": hints,
+    })
+}
+
+async fn approve_device(owner: &LoroE2eeRuntimeEngine, payload: &Value) -> Value {
+    let reply = exec_json(
+        owner,
+        &WorkspaceId("__account__".into()),
+        "desktop_approve_account_pairing",
+        payload.clone(),
+    )
+    .await
+    .unwrap();
+    reply["workspaces"][0]["outcome"].clone()
+}
+
+#[tokio::test]
+async fn desktop_account_pairing_reapproval_and_lost_publish_reuse_one_delivery() {
+    let account = "0123456789abcdefghjkmnpqrstvwxyz";
+    let ws = WorkspaceId("ws-pair-repeat".into());
+    let scope = WorkspaceId("__account__".into());
+    let cloud = Arc::new(SharedPairingCloud::default());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let (owner, _, owner_dir, owner_task) =
+        build_device_engine("repeat-a", account, cloud.clone(), clock.clone());
+    let (peer, _, peer_dir, peer_task) =
+        build_device_engine("repeat-b", account, cloud.clone(), clock);
+    let genesis = create_encrypted_workspace_on_device(
+        &owner,
+        &cloud,
+        account,
+        &ws,
+        "req_pair_repeat_000001",
+    )
+    .await;
+    let hints = json!([{"workspaceId": ws.0, "genesisHash": genesis}]);
+    let request = exec_json(
+        &peer,
+        &scope,
+        "desktop_request_account_pairing",
+        json!({"hints": hints}),
+    )
+    .await
+    .unwrap();
+    let lookup = request["lookupId"].as_str().unwrap();
+    // Model the approval while the requester is offline. Only the second code
+    // is still available to the device that will claim and open the workspace.
+    let offline = submit_retained_device(&cloud, lookup, [1; 16]).await;
+    let first = inspect_for_approval(&owner, &offline, &hints).await;
+    assert_eq!(approve_device(&owner, &first).await, "admitted");
+    let original = cloud.mailbox.lock()[&ws.0].clone();
+    assert_eq!(original.len(), 1);
+    let next =
+        inspect_for_approval(&owner, request["pairingString"].as_str().unwrap(), &hints).await;
+    assert_ne!(first["requestId"], next["requestId"]);
+    assert!(
+        cloud
+            .pairing_claim(lookup)
+            .await
+            .unwrap()
+            .unwrap()
+            .approvals
+            .is_empty()
+    );
+    *cloud.lose_publish_reply.lock() = true;
+    assert_eq!(approve_device(&owner, &next).await, "awaiting-delivery");
+    let published = cloud.pairing_claim(lookup).await.unwrap().unwrap();
+    assert_eq!(published.status, AccountPairingStatus::Approved);
+    let mut changed = next.clone();
+    changed["workspaceIds"] = json!([ws.0, "another-workspace"]);
+    let error = exec_json(&owner, &scope, "desktop_approve_account_pairing", changed)
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "e2ee_pairing-used");
+    assert_eq!(approve_device(&owner, &next).await, "admitted");
+    assert_eq!(cloud.mailbox.lock()[&ws.0], original);
+    let polled = exec_json(
+        &peer,
+        &scope,
+        "desktop_account_pairing_request",
+        json!({"hints": hints}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(polled["status"], "joined");
+    let opened = exec_json(
+        &peer,
+        &ws,
+        "desktop_open",
+        json!({"expectedAccountId": account}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["hasCurrentKey"], true);
+
+    owner_task.abort();
+    peer_task.abort();
+    drop(std::fs::remove_dir_all(owner_dir));
+    drop(std::fs::remove_dir_all(peer_dir));
 }
 
 #[tokio::test]
@@ -1010,6 +1342,7 @@ async fn desktop_device_management_lists_revokes_and_rotates_devices() {
     }]);
 
     // Pair Device B and Device C onto the workspace via Device A.
+    let mut lookups = BTreeMap::new();
     for dev in [&device_b, &device_c] {
         let req = exec_json(
             dev,
@@ -1028,6 +1361,13 @@ async fn desktop_device_management_lists_revokes_and_rotates_devices() {
         )
         .await
         .expect("inspect");
+        lookups.insert(
+            prev["workspaces"][0]["deviceId"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            req["lookupId"].as_str().unwrap().to_string(),
+        );
         drop(
             exec_json(
                 &device_a,
@@ -1102,6 +1442,30 @@ async fn desktop_device_management_lists_revokes_and_rotates_devices() {
     assert_eq!(after_rotate["rotationRequired"], false);
     assert!(after_rotate["epoch"].as_u64().unwrap() > epoch_before_rotate);
 
+    // The surviving device needs a new slot after rotation. If inline
+    // delivery was skipped and the fallback receipt lost, retry that slot.
+    let lookup = &lookups[others[1]["deviceId"].as_str().unwrap()];
+    let before = cloud.mailbox.lock()[&ws.0].clone();
+    let code = submit_retained_device(&cloud, lookup, [2; 16]).await;
+    let retry = inspect_for_approval(&device_a, &code, &hints).await;
+    *cloud.omit_inline_delivery.lock() = true;
+    cloud.members.lock().machines.lose_next_mailbox_reply = true;
+    assert_eq!(approve_device(&device_a, &retry).await, "awaiting-delivery");
+    assert_eq!(approve_device(&device_a, &retry).await, "admitted");
+    let deliveries = cloud.mailbox.lock()[&ws.0].clone();
+    assert_eq!(deliveries.len(), before.len() + 1);
+    let (new_id, frame) = deliveries.last().unwrap();
+    assert!(before.iter().all(|(id, _)| id != new_id));
+    let route = loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing(
+        &hex::decode(frame).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json!(route.epoch), after_rotate["epoch"]);
+    assert_eq!(
+        hex::encode(route.recipient_device_id),
+        others[1]["deviceId"]
+    );
+
     // 4. revokeDeviceAndRotate (tag 12) atomically revokes Device C and bumps epoch.
     let epoch_before_atomic = after_rotate["epoch"].as_u64().unwrap();
     drop(
@@ -1120,6 +1484,11 @@ async fn desktop_device_management_lists_revokes_and_rotates_devices() {
     assert_eq!(after_atomic["devices"].as_array().unwrap().len(), 1);
     assert_eq!(after_atomic["rotationRequired"], false);
     assert!(after_atomic["epoch"].as_u64().unwrap() > epoch_before_atomic);
+    // A new code for the retired identity cannot reinstate its admission.
+    let code = submit_retained_device(&cloud, lookup, [3; 16]).await;
+    let revoked = inspect_for_approval(&device_a, &code, &hints).await;
+    assert_eq!(approve_device(&device_a, &revoked).await, "not-admitted");
+    assert_eq!(cloud.mailbox.lock()[&ws.0], deliveries);
 
     task_a.abort();
     task_b.abort();

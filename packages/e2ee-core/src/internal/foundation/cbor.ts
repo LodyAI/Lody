@@ -314,17 +314,18 @@ export const encodeEvidenceCbor = (value: CborValue): Result<Uint8Array<ArrayBuf
     return bytes;
   });
 
-/** Independent business-policy budget; it never widens ledger record limits. */
+/** The policy lists what a machine shares, so its size has no format cap; the host bounds a frame. */
+const UNBOUNDED = Number.MAX_SAFE_INTEGER;
+/** Independent business-policy profile; it never widens ledger record limits. */
 export const decodeMachineSharingCbor = (input: unknown): Result<CborValue> =>
-  decodeBounded(input, 256 * 1024, 4096, 256);
+  decodeBounded(input, UNBOUNDED, UNBOUNDED, 256);
 export const encodeMachineSharingCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
-  encodeBounded(value, 256 * 1024, 4096, 256);
-/** Outer MachineSharingPlaintextV4 budget (§18.2): 256 KiB policy + 7,168 B bundle/signature/CBOR headroom. */
-export const MACHINE_SHARING_OUTER_MAX_BYTES = 269_312;
+  encodeBounded(value, UNBOUNDED, UNBOUNDED, 256);
+/** Outer MachineSharingPlaintextV4 profile (§18.2). */
 export const decodeMachineSharingOuterCbor = (input: unknown): Result<CborValue> =>
-  decodeBounded(input, MACHINE_SHARING_OUTER_MAX_BYTES, 32, 256 * 1024);
+  decodeBounded(input, UNBOUNDED, 32, UNBOUNDED);
 export const encodeMachineSharingOuterCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
-  encodeBounded(value, MACHINE_SHARING_OUTER_MAX_BYTES, 32, 256 * 1024);
+  encodeBounded(value, UNBOUNDED, 32, UNBOUNDED);
 
 /** Local candidate envelope lists share staging's 4096-recipient limit, independently of ledger/snapshot arrays. */
 export const decodeCandidateEnvelopesCbor = (input: unknown): Result<CborValue> =>

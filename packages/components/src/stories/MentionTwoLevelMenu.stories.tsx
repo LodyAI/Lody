@@ -276,11 +276,11 @@ const UNAVAILABLE_AGENT_ROLES: MentionCandidate[] = [
   ),
   toAgentRoleCandidate(
     roleItem({
-      slug: 'Retired-Model-Reviewer',
-      role: agentRole({ id: 'retired-model-role' as AgentRoleId, name: 'Retired Model Reviewer' }),
-      availability: { kind: 'unavailable', reason: 'model_unavailable' },
+      slug: 'Retired-Mode-Reviewer',
+      role: agentRole({ id: 'retired-mode-role' as AgentRoleId, name: 'Retired Mode Reviewer' }),
+      availability: { kind: 'unavailable', reason: 'mode_unavailable' },
     }),
-    'Unavailable: its agent no longer offers the saved model. Edit this Role to pick another'
+    'Unavailable: its agent no longer offers the saved permission mode. Edit this Role to pick another'
   ),
 ];
 

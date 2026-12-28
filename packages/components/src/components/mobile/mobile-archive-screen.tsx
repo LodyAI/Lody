@@ -46,6 +46,7 @@ const styles = stylex.create({
   count: {
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   /** The space between the count and the actions. */

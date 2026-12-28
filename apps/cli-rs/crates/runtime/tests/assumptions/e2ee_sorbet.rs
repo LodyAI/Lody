@@ -90,6 +90,9 @@ impl SorbetControlPort for RecordingSorbetControl {
                     name: provider.name,
                     protocol: provider.protocol,
                     base_url: provider.base_url,
+                    auth_mode: provider.auth_mode,
+                    kind: provider.kind,
+                    preset_id: provider.preset_id,
                     models: provider.models,
                 };
                 let snapshot = SorbetStoreMirror {
@@ -117,6 +120,9 @@ impl SorbetControlPort for RecordingSorbetControl {
                     name: provider.name,
                     protocol: provider.protocol,
                     base_url: provider.base_url,
+                    auth_mode: provider.auth_mode,
+                    kind: provider.kind,
+                    preset_id: provider.preset_id,
                     models: Vec::new(),
                 },
             }),
@@ -134,6 +140,22 @@ impl SorbetControlPort for RecordingSorbetControl {
                     display_name: "GPT-5".to_string(),
                 }],
             }),
+            SorbetControlCommand::ProviderEndpointsList => {
+                Ok(SorbetControlResult::ProviderEndpointsList {
+                    endpoints: Vec::new(),
+                })
+            }
+            SorbetControlCommand::ProviderEndpointsSet { .. } => {
+                Ok(SorbetControlResult::ProviderEndpointsSet)
+            }
+            SorbetControlCommand::ProviderEndpointsReset { .. } => {
+                Ok(SorbetControlResult::ProviderEndpointsReset)
+            }
+            SorbetControlCommand::LocalProvidersProbe => {
+                Ok(SorbetControlResult::LocalProvidersProbe {
+                    results: Vec::new(),
+                })
+            }
             SorbetControlCommand::HostSettingsGet { .. } => {
                 Ok(SorbetControlResult::HostSettingsGet {
                     settings: SorbetHostSettings {
@@ -1228,6 +1250,9 @@ async fn store_mirror_sink_debounces_renews_on_clock_and_rejects_secret_leaks() 
             name: "Proxy 1".to_string(),
             protocol: SorbetCustomProviderProtocol::AnthropicMessages,
             base_url: "http://127.0.0.1:4000".to_string(),
+            auth_mode: None,
+            kind: None,
+            preset_id: None,
             models: Vec::new(),
         }],
         models: vec![SorbetAvailableModel {
@@ -1278,6 +1303,9 @@ async fn store_mirror_sink_debounces_renews_on_clock_and_rejects_secret_leaks() 
             name: "Bad".to_string(),
             protocol: SorbetCustomProviderProtocol::OpenaiResponses,
             base_url: "https://user:supersecret@proxy.example.com/v1".to_string(),
+            auth_mode: None,
+            kind: None,
+            preset_id: None,
             models: Vec::new(),
         }],
         ..Default::default()

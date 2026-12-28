@@ -65,6 +65,7 @@ export function E2eeMemberActions(props: {
   const { member, management } = props;
   if (member.role === 'owner') return null;
   const mayRemove = management.actorRole === 'owner' || member.role !== 'admin';
+  const optionalRotation = management.removalRotatesKey ? undefined : management.rotate;
   const roleChoices: readonly ('member' | 'admin')[] =
     member.role === 'guest'
       ? ['member', 'admin']
@@ -217,8 +218,9 @@ export function E2eeMemberActions(props: {
             <li>{t('e2ee.members.removeEffectDevices', { name: props.name })}</li>
             <li>{t('e2ee.members.removeEffectFuture', { name: props.name })}</li>
             <li>{t('e2ee.members.removeEffectHistory', { name: props.name })}</li>
+            {management.removalRotatesKey && <li>{t('e2ee.members.removeEffectRotate')}</li>}
           </ul>
-          {management.rotate && !management.removalRotatesKey && (
+          {optionalRotation && (
             <label {...stylex.props(styles.rotate)}>
               <Checkbox
                 checked={rotateAfter}
@@ -240,8 +242,7 @@ export function E2eeMemberActions(props: {
               onClick={() => {
                 void run(async () => {
                   await management.remove(member.membershipId);
-                  if (rotateAfter && management.rotate && !management.removalRotatesKey)
-                    await props.replaceKey(management.rotate);
+                  if (rotateAfter && optionalRotation) await props.replaceKey(optionalRotation);
                 });
               }}
             >

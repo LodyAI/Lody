@@ -10,7 +10,7 @@ export const BLOCKING_LAYER_SELECTOR =
   `${MODAL_OVERLAY_SELECTOR}, ` +
   '[role="menu"][data-state="open"], [role="menu"][data-open], ' +
   '[role="listbox"][data-state="open"], [role="listbox"][data-open], ' +
-  '[role="presentation"][data-open] > [role="listbox"]';
+  '[role="presentation"][data-open] [role="listbox"]';
 
 const OBSERVED_OVERLAY_ATTRIBUTES = [
   'data-state',

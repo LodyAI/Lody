@@ -1,8 +1,4 @@
-import {
-  parseAntigravityCliQuota,
-  isAntigravityBuiltinAgent,
-  isAntigravityRegistryAgent,
-} from './antigravity-quota';
+import { parseAntigravityCliQuota, isAntigravityBuiltinAgent } from './antigravity-quota';
 import {
   initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
@@ -98,7 +94,6 @@ import { truncateLogText } from '@/utils/log-format';
 import {
   type AcpLauncher,
   captureAcpSpawnFailed,
-  captureAcpSpawnStarted,
   classifyCliSpawnReason,
   resolveAcpLauncher,
 } from './acp-analytics';
@@ -243,6 +238,16 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
  */
 const sorbetConnectorProcesses = new WeakSet<ChildProcess>();
 
+const WINDOWS_STDIN_EOF_GRACE_MS = 1_500;
+
+function withoutPiExtensions(
+  runtimeOverrides: BuiltinRuntimeOverrides | undefined
+): BuiltinRuntimeOverrides | undefined {
+  if (!runtimeOverrides?.piExtensions?.length) return runtimeOverrides;
+  const { piExtensions: _omitted, ...rest } = runtimeOverrides;
+  return rest;
+}
+
 export async function terminateAcpProcessTree(
   child: ChildProcess,
   options: {
@@ -259,20 +264,39 @@ export async function terminateAcpProcessTree(
     return;
   }
   // Deliver stdin EOF before signalling the process group so stdio ACP adapters
-  // that stop child runtimes on `stdin` close (e.g. codex-acp) begin graceful
-  // teardown immediately instead of waiting out the SIGTERM grace window.
+  // that stop child runtimes on `stdin` close (e.g. codex-acp, acp-extension-pi)
+  // begin graceful teardown immediately instead of waiting out the SIGTERM grace window.
+  let endedStdin = false;
   try {
     const stdin = child.stdin;
     if (stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable) {
       stdin.end();
+      endedStdin = true;
     }
   } catch {
     /** Best-effort EOF before process-group termination. */
   }
+  const platform = options.nodeProcess?.platform ?? process.platform;
+  let remainingGraceMs = options.force ? 0 : options.exitTimeoutMs;
+  // On Windows, a graceful `taskkill /PID <pid> /T` fails immediately (255/128)
+  // on windowless Node/Electron adapters and their children, escalating straight
+  // to `/F` with zero grace. Give a clean `stdin` EOF exit a bounded window
+  // first so adapters like `acp-extension-pi` can shut down their child cleanly.
+  if (platform === 'win32' && !options.force && endedStdin && remainingGraceMs > 0) {
+    const eofGraceMs = Math.min(remainingGraceMs, WINDOWS_STDIN_EOF_GRACE_MS);
+    const exitedOnEof = await runPromiseSquashedLegacy(
+      waitUntilGone(childTree(child), eofGraceMs),
+      options.nodeProcess ? toShared({ nodeProcess: options.nodeProcess }) : undefined
+    );
+    if (exitedOnEof) {
+      return;
+    }
+    remainingGraceMs = Math.max(0, remainingGraceMs - eofGraceMs);
+  }
   await terminateChildTreeLegacy(
     child,
     {
-      graceMs: options.force ? 0 : options.exitTimeoutMs,
+      graceMs: remainingGraceMs,
       killWaitMs: options.exitTimeoutMs,
       processGroup: true,
     },
@@ -459,20 +483,16 @@ export class AcpQuotaCleanupError extends Error {
 
 export async function initializeAndReadAcpRateLimits(
   stream: Stream,
-  agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string },
   signal?: AbortSignal,
   cache?: {
     versionCache: ProtocolVersionCacheStore;
     cacheKey: ProtocolVersionCacheKey;
   }
 ) {
-  return await initializeAndQueryAcpRateLimits(stream, signal, {
-    ...cache,
-    ...(agent ? { agent } : {}),
-  });
+  return await initializeAndQueryAcpRateLimits(stream, signal, cache);
 }
 
-/** Core queries need no session; official Antigravity /usage needs an isolated scratch session. */
+/** Core queries need no session; builtin Antigravity reads quota via `agy --print /usage`. */
 export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions) {
   if (isAntigravityBuiltinAgent(options)) {
     // Never drop account-selecting ACP arguments and accidentally read another account.
@@ -514,67 +534,48 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
     return parseAntigravityCliQuota(JSON.parse(output.stdout.toString('utf8')));
   }
   const effectiveVersionCache = options.versionCache ?? daemonProtocolVersionCache;
-  const workdir = isAntigravityRegistryAgent(options)
-    ? fs.mkdtempSync(path.join(os.tmpdir(), 'lody-antigravity-quota-'))
-    : undefined;
-  let retainWorkdir = false;
-  try {
-    const started = await startLocalAcpProtocol(
-      workdir ? { ...options, workdir } : options,
-      async ({ stream, startupAbort, capabilitySourceVersion }) => {
-        const timeoutController = new AbortController();
-        const timer = setTimeout(
-          () => timeoutController.abort(new Error('Rate-limit query timed out')),
-          20_000
-        );
-        try {
-          const cache = capabilitySourceVersion
-            ? {
-                versionCache: effectiveVersionCache,
-                cacheKey: {
-                  agentIdentityKey: `${options.cliType}:${options.agentType}`,
-                  versionKey: capabilitySourceVersion,
-                },
-              }
-            : undefined;
-          const snapshot = await Promise.race([
-            initializeAndReadAcpRateLimits(
-              stream,
-              { ...options, workdir: workdir ?? options.workdir },
-              timeoutController.signal,
-              cache
-            ),
-            ...(startupAbort ? [startupAbort] : []),
-          ]);
-          return { snapshot };
-        } finally {
-          clearTimeout(timer);
-        }
-      },
-      true
-    );
-    try {
-      await terminateAcpProcessTree(started.agentProcess, {
-        logger: options.logger,
-        sessionLabel: 'provider-rate-limits',
-        exitTimeoutMs: 3000,
-      });
-    } catch (cause) {
-      throw new AcpQuotaCleanupError(started.agentProcess, cause);
-    }
-    return started.snapshot;
-  } catch (cause) {
-    retainWorkdir = cause instanceof AcpQuotaCleanupError;
-    throw cause;
-  } finally {
-    if (workdir && !retainWorkdir) {
+  const started = await startLocalAcpProtocol(
+    {
+      ...options,
+      runtimeOverrides: withoutPiExtensions(options.runtimeOverrides),
+    },
+    async ({ stream, startupAbort, capabilitySourceVersion }) => {
+      const timeoutController = new AbortController();
+      const timer = setTimeout(
+        () => timeoutController.abort(new Error('Rate-limit query timed out')),
+        20_000
+      );
       try {
-        fs.rmSync(workdir, { recursive: true, force: true });
-      } catch {
-        /* best effort */
+        const cache = capabilitySourceVersion
+          ? {
+              versionCache: effectiveVersionCache,
+              cacheKey: {
+                agentIdentityKey: `${options.cliType}:${options.agentType}`,
+                versionKey: capabilitySourceVersion,
+              },
+            }
+          : undefined;
+        const snapshot = await Promise.race([
+          initializeAndReadAcpRateLimits(stream, timeoutController.signal, cache),
+          ...(startupAbort ? [startupAbort] : []),
+        ]);
+        return { snapshot };
+      } finally {
+        clearTimeout(timer);
       }
-    }
+    },
+    true
+  );
+  try {
+    await terminateAcpProcessTree(started.agentProcess, {
+      logger: options.logger,
+      sessionLabel: 'provider-rate-limits',
+      exitTimeoutMs: 3000,
+    });
+  } catch (cause) {
+    throw new AcpQuotaCleanupError(started.agentProcess, cause);
   }
+  return started.snapshot;
 }
 
 // The connector can start a shared service on a cold launch. EOF disconnects it;
@@ -648,7 +649,12 @@ export async function setLocalAcpSessionArchived(
   const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-session-archive-'));
   try {
     const started = await startLocalAcpProtocol(
-      { ...options, workdir, signal },
+      {
+        ...options,
+        runtimeOverrides: withoutPiExtensions(options.runtimeOverrides),
+        workdir,
+        signal,
+      },
       async ({ stream, startupAbort, capabilitySourceVersion }) => ({
         result: await Promise.race([
           initializeAndSetAcpSessionArchived(stream, {
@@ -829,7 +835,6 @@ async function startLocalAcpProtocol<T>(
       }
     };
 
-    captureAcpSpawnStarted(spawnAnalyticsProps);
     let agentProcess: ChildProcess;
     let preparedLaunch: PreparedProfileLaunch | undefined;
     try {
@@ -1057,6 +1062,8 @@ export type ShutdownLocalAcpAgentOptions = {
   deleteSession?: boolean;
   closeSessionTimeoutMs?: number;
   exitTimeoutMs?: number;
+  /** Skip graceful wait when the caller already aborted or timed out. */
+  force?: boolean;
   /** Test seam for the OS process table. */
   nodeProcess?: NodeProcessApi;
 };
@@ -1093,6 +1100,7 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
       logger: options.logger,
       sessionLabel: options.sessionLabel,
       exitTimeoutMs,
+      force: options.force,
       nodeProcess: options.nodeProcess,
     });
   } catch (error) {

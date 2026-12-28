@@ -38,10 +38,14 @@ struct Original {
 }
 /// Keys of private conversations in use, so the shared engine never waits for custody.
 #[derive(Default)]
-pub(super) struct LoadedRings(BTreeMap<(WorkspaceId, String), LoadedRing>);
+pub(super) struct LoadedRings {
+    rings: BTreeMap<(WorkspaceId, String), LoadedRing>,
+    ws_gens: BTreeMap<WorkspaceId, u64>,
+}
 
 struct LoadedRing {
     generation: u64,
+    ws_generation: u64,
     device: [u8; 32],
     view: LedgerView,
     history: Keyring,
@@ -50,7 +54,17 @@ struct LoadedRing {
 }
 impl LoadedRings {
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.rings.clear();
+    }
+
+    pub(super) fn ws_gen(&self, ws: &WorkspaceId) -> u64 {
+        self.ws_gens.get(ws).copied().unwrap_or(0)
+    }
+
+    pub(super) fn reset_workspace(&mut self, ws: &WorkspaceId) {
+        let next = self.ws_gen(ws).saturating_add(1);
+        self.ws_gens.insert(ws.clone(), next);
+        self.rings.retain(|(ring_ws, _), _| ring_ws != ws);
     }
 }
 
@@ -58,6 +72,7 @@ struct Host<'a> {
     engine: &'a Engine,
     ws: &'a WorkspaceId,
     generation: u64,
+    ws_generation: u64,
     custody: &'a Custody,
     me: Personal<'a>,
     dir: PathBuf,
@@ -102,22 +117,30 @@ impl<'a> Host<'a> {
                     .chain_update(c.member_id)
                     .finalize(),
             ));
+        let generation = engine.logout_gen.load(Ordering::SeqCst);
+        let ws_generation = engine.private_rings.lock().ws_gen(ws);
         Ok(Self {
             engine,
             ws,
-            generation: engine.logout_gen.load(Ordering::Acquire),
+            generation,
+            ws_generation,
             custody: c,
             me,
             dir,
         })
     }
-    fn fence(&self) -> Result<()> {
-        if self.generation != self.engine.logout_gen.load(Ordering::Acquire)
-            || self.engine.logout_in_progress.load(Ordering::Acquire) != 0
+    fn fence_with_rings(&self, rings: &LoadedRings) -> Result<()> {
+        if self.generation != self.engine.logout_gen.load(Ordering::SeqCst)
+            || self.engine.logout_in_progress.load(Ordering::SeqCst) != 0
+            || self.ws_generation != rings.ws_gen(self.ws)
         {
             return Err(pending());
         }
         Ok(())
+    }
+    fn fence(&self) -> Result<()> {
+        let rings = self.engine.private_rings.lock();
+        self.fence_with_rings(&rings)
     }
     fn load<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         self.fence()?;
@@ -256,13 +279,20 @@ impl<'a> Host<'a> {
     }
     fn loaded(&self, id: &str) -> bool {
         let key = (self.ws.clone(), id.to_owned());
-        self.engine.private_rings.lock().0.contains_key(&key)
+        let rings = self.engine.private_rings.lock();
+        let current = self.engine.logout_gen.load(Ordering::SeqCst);
+        let ws_gen = rings.ws_gen(self.ws);
+        rings
+            .rings
+            .get(&key)
+            .is_some_and(|r| r.generation == current && r.ws_generation == ws_gen)
     }
     fn load_ring(&self, id: &str) -> Result<()> {
         let state = self.pinned(id)?;
         let owned = self.scope(id)?.member == self.custody.member_id;
         let ring = LoadedRing {
             generation: self.generation,
+            ws_generation: self.ws_generation,
             device: *self.me.device,
             view: self.me.view.clone(),
             history: self.ring(id, false, state.as_ref())?,
@@ -272,8 +302,8 @@ impl<'a> Host<'a> {
         };
         let key = (self.ws.clone(), id.to_owned());
         let mut rings = self.engine.private_rings.lock();
-        self.fence()?;
-        rings.0.insert(key, ring);
+        self.fence_with_rings(&rings)?;
+        rings.rings.insert(key, ring);
         Ok(())
     }
     async fn put(&self, to: &[u8; 32], version: &str, frame: String, init: bool) -> Result<()> {
@@ -726,8 +756,12 @@ impl Engine {
     ) -> std::result::Result<Vec<u8>, PrivateFrameError> {
         let key = (frame.workspace_id.clone(), frame.session_id.to_owned());
         let rings = self.private_rings.lock();
-        let current = self.logout_gen.load(Ordering::Acquire);
-        let ring = rings.0.get(&key).filter(|r| r.generation == current);
+        let current = self.logout_gen.load(Ordering::SeqCst);
+        let ws_gen = rings.ws_gen(frame.workspace_id);
+        let ring = rings
+            .rings
+            .get(&key)
+            .filter(|r| r.generation == current && r.ws_generation == ws_gen);
         use_ring(ring.ok_or(PrivateFrameError::MissingKey)?)
     }
 }

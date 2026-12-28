@@ -17,7 +17,7 @@ import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { userAtom } from '@/atoms';
 import { useAppCapability } from '@/lib/app-platform';
@@ -50,7 +50,7 @@ const styles = stylex.create({
   },
   previewValue: {
     fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, monospace)',
-    fontSize: '11.5px',
+    fontSize: text.captionSize,
     color: colors.label,
     wordBreak: 'break-all',
   },
@@ -84,7 +84,7 @@ const styles = stylex.create({
     gap: space[2],
   },
   errorText: {
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.destructive,
   },
   mobileFormPad: {

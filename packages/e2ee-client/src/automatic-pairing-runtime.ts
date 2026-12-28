@@ -263,8 +263,9 @@ export function makeAutomaticPairingRuntime(options: {
   const requesting = new Map<string, RequesterEntry>();
   const approving = new Map<string, ApproverEntry>();
   const notified = new Map<string, number>();
-  /** Requests whose announcement the relay accepted; only these get a `cancelled` notice. */
+  /** Requests whose announcement the relay accepted; only these get terminal notices. */
   const announced = new Set<string>();
+  const stopApprovalNotices = Deferred.makeUnsafe<void>();
   // Caches verified local identity presence for pending discovery only; approval still
   // opens the real workspace session and verifies the ledger before signing.
   const verifiedIdentities = new Set<string>();
@@ -761,6 +762,23 @@ export function makeAutomaticPairingRuntime(options: {
     const completeJoinedWorkspace = (state: E2eeAccountPairingRequestState) =>
       Effect.gen(function* () {
         const lookupId = requesterLookupIdOf(value.state) ?? state.lookupId;
+        // Settings can approve the displayed code without ever opening the inbox.
+        // Only this waiting entry binds the host's original to its discovery id.
+        if (
+          value.state._tag === 'Waiting' &&
+          state.lookupId === value.state.lookupId &&
+          state.direction === 'requester-shows' &&
+          (state.status === 'joined' || state.status === 'waiting') &&
+          announced.delete(value.context.id)
+        ) {
+          // The relay preserves earlier terminal states. Never hold key reception
+          // for this advisory write; an undelivered announcement expires normally.
+          const notice = relay.exchange({ id: value.context.id, terminal: 'approved' });
+          yield* Effect.forkDetach(
+            Effect.raceFirst(notice, Deferred.await(stopApprovalNotices)).pipe(Effect.ignore),
+            { startImmediately: true }
+          );
+        }
         toAdmittedSyncing(value);
         yield* updateKeys(value);
         if (lookupId) {
@@ -1382,6 +1400,7 @@ export function makeAutomaticPairingRuntime(options: {
       ),
     disposeAutomaticPairing() {
       closed = true;
+      Deferred.doneUnsafe(stopApprovalNotices, Exit.void);
       stopSiblingSettlement();
       requesting.clear();
       approving.clear();

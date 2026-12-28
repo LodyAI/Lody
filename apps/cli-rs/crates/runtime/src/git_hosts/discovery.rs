@@ -146,10 +146,23 @@ async fn read_git_remote_urls(root_path: &str) -> Vec<String> {
     urls
 }
 
+enum ParsedRemoteCandidate {
+    Explicit {
+        base_url: String,
+    },
+    Ssh {
+        host: String,
+        hostname: String,
+        mapped_host: Option<String>,
+        effective_host: String,
+        ssh_alias: Option<String>,
+    },
+}
+
 fn derive_candidate_from_remote_url(
     remote_url: &str,
     ssh_alias_to_host: &HashMap<String, String>,
-) -> Option<(String, Option<String>)> {
+) -> Option<ParsedRemoteCandidate> {
     let parsed = parse_git_remote_url(remote_url)?;
     if is_skipped_non_gitlab_host(&parsed.hostname) {
         return None;
@@ -164,25 +177,105 @@ fn derive_candidate_from_remote_url(
             let segments: Vec<&str> = parsed.path.split('/').filter(|s| !s.is_empty()).collect();
             if segments.len() >= 3 && segments[0].eq_ignore_ascii_case("gitlab") {
                 let candidate = format!("{origin}/{}", segments[0]);
-                if let Some(base) = normalize_git_host_base_url(&candidate) {
-                    return Some((base, None));
+                if let Some(base_url) = normalize_git_host_base_url(&candidate) {
+                    return Some(ParsedRemoteCandidate::Explicit { base_url });
                 }
             }
-            normalize_git_host_base_url(&origin).map(|base| (base, None))
+            normalize_git_host_base_url(&origin)
+                .map(|base_url| ParsedRemoteCandidate::Explicit { base_url })
         }
         RemoteScheme::Ssh | RemoteScheme::Scp => {
-            let mapped = ssh_alias_to_host.get(&parsed.hostname);
-            let effective = mapped.map(String::as_str).unwrap_or(&parsed.hostname);
-            if is_skipped_non_gitlab_host(effective) {
+            let mapped_host = ssh_alias_to_host.get(&parsed.hostname).cloned();
+            let effective_host = mapped_host
+                .clone()
+                .unwrap_or_else(|| parsed.hostname.clone());
+            if is_skipped_non_gitlab_host(&effective_host) {
                 return None;
             }
-            let base = normalize_git_host_base_url(&format!("https://{effective}"))?;
-            let ssh_alias = mapped
-                .filter(|m| m.as_str() != parsed.hostname.as_str())
-                .map(|_| parsed.hostname);
-            Some((base, ssh_alias))
+            let ssh_alias = mapped_host
+                .as_deref()
+                .filter(|m| *m != parsed.hostname.as_str())
+                .map(|_| parsed.hostname.clone());
+            Some(ParsedRemoteCandidate::Ssh {
+                host: parsed.host,
+                hostname: parsed.hostname,
+                mapped_host,
+                effective_host,
+                ssh_alias,
+            })
         }
     }
+}
+
+struct SshMatchTarget {
+    base_url: String,
+    base_hostname: String,
+    ssh_hosts: HashSet<String>,
+}
+
+fn extract_base_hostname(base_url: &str) -> Option<String> {
+    url::Url::parse(base_url)
+        .ok()?
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .filter(|h| !h.is_empty())
+}
+
+fn to_ssh_match_target(base_url: &str, ssh_hosts: Option<&[String]>) -> Option<SshMatchTarget> {
+    let base_hostname = extract_base_hostname(base_url)?;
+    let normalized_ssh_hosts: HashSet<String> = ssh_hosts
+        .unwrap_or(&[])
+        .iter()
+        .map(|entry| entry.trim().to_ascii_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    Some(SshMatchTarget {
+        base_url: base_url.to_owned(),
+        base_hostname,
+        ssh_hosts: normalized_ssh_hosts,
+    })
+}
+
+fn matches_ssh_target(
+    target: &SshMatchTarget,
+    host: Option<&str>,
+    hostname: &str,
+    mapped_host: Option<&str>,
+) -> bool {
+    if hostname == target.base_hostname {
+        return true;
+    }
+    if mapped_host.is_some_and(|mapped| mapped == target.base_hostname) {
+        return true;
+    }
+    if host.is_some_and(|h| target.ssh_hosts.contains(h)) {
+        return true;
+    }
+    if target.ssh_hosts.contains(hostname) {
+        return true;
+    }
+    if mapped_host.is_some_and(|mapped| target.ssh_hosts.contains(mapped)) {
+        return true;
+    }
+    false
+}
+
+fn collect_matching_base_urls(
+    targets: &[SshMatchTarget],
+    host: Option<&str>,
+    hostname: &str,
+    mapped_host: Option<&str>,
+) -> Vec<String> {
+    let mut matched = Vec::new();
+    let mut seen = HashSet::new();
+    for target in targets {
+        if matches_ssh_target(target, host, hostname, mapped_host)
+            && seen.insert(target.base_url.clone())
+        {
+            matched.push(target.base_url.clone());
+        }
+    }
+    matched
 }
 
 struct CandidateAccumulator {
@@ -330,29 +423,118 @@ pub async fn discover_gitlab_host_candidates_with_budget(
         .collect()
         .await;
 
+    struct PendingSshRemote {
+        project_name: String,
+        host: String,
+        hostname: String,
+        mapped_host: Option<String>,
+        effective_host: String,
+        ssh_alias: Option<String>,
+    }
+
+    let mut pending_ssh_remotes: Vec<PendingSshRemote> = Vec::new();
     for (project_name, remotes) in remote_results {
         for remote_url in remotes {
-            if let Some((base_url, ssh_alias)) =
-                derive_candidate_from_remote_url(&remote_url, &ssh_alias_to_host)
-            {
-                let sources: &[DiscoveredGitHostSource] = if ssh_alias.is_some() {
-                    &[
-                        DiscoveredGitHostSource::LocalProject,
-                        DiscoveredGitHostSource::SshConfig,
-                    ]
-                } else {
-                    &[DiscoveredGitHostSource::LocalProject]
-                };
-                add_candidate(
-                    &mut candidates,
-                    &base_url,
-                    sources,
-                    None,
+            match derive_candidate_from_remote_url(&remote_url, &ssh_alias_to_host) {
+                Some(ParsedRemoteCandidate::Explicit { base_url }) => {
+                    add_candidate(
+                        &mut candidates,
+                        &base_url,
+                        &[DiscoveredGitHostSource::LocalProject],
+                        None,
+                        None,
+                        Some(project_name.clone()),
+                        false,
+                    );
+                }
+                Some(ParsedRemoteCandidate::Ssh {
+                    host,
+                    hostname,
+                    mapped_host,
+                    effective_host,
                     ssh_alias,
-                    Some(project_name.clone()),
-                    false,
-                );
+                }) => {
+                    pending_ssh_remotes.push(PendingSshRemote {
+                        project_name: project_name.clone(),
+                        host,
+                        hostname,
+                        mapped_host,
+                        effective_host,
+                        ssh_alias,
+                    });
+                }
+                None => {}
             }
+        }
+    }
+
+    let stored_entries = store.list_entries(false);
+    let manual_targets: Vec<SshMatchTarget> = stored_entries
+        .iter()
+        .filter(|e| e.source == GitHostInstanceSource::Manual)
+        .filter_map(|e| to_ssh_match_target(&e.config.base_url, e.config.ssh_hosts.as_deref()))
+        .collect();
+    let mut secondary_targets: Vec<SshMatchTarget> = stored_entries
+        .iter()
+        .filter(|e| e.source != GitHostInstanceSource::Manual)
+        .filter_map(|e| to_ssh_match_target(&e.config.base_url, e.config.ssh_hosts.as_deref()))
+        .collect();
+    for acc in candidates.values() {
+        let ssh_hosts: Vec<String> = acc.ssh_hosts.iter().cloned().collect();
+        if let Some(target) = to_ssh_match_target(&acc.base_url, Some(&ssh_hosts)) {
+            secondary_targets.push(target);
+        }
+    }
+
+    let resolve_ssh_base_urls = |host: Option<&str>,
+                                 hostname: &str,
+                                 mapped_host: Option<&str>,
+                                 fallback_host: &str|
+     -> Vec<String> {
+        let manual_matches =
+            collect_matching_base_urls(&manual_targets, host, hostname, mapped_host);
+        if !manual_matches.is_empty() {
+            return manual_matches;
+        }
+        let secondary_matches =
+            collect_matching_base_urls(&secondary_targets, host, hostname, mapped_host);
+        if !secondary_matches.is_empty() {
+            return secondary_matches;
+        }
+        normalize_git_host_base_url(&format!("https://{fallback_host}"))
+            .into_iter()
+            .collect()
+    };
+
+    for pending in pending_ssh_remotes {
+        let base_urls = resolve_ssh_base_urls(
+            Some(&pending.host),
+            &pending.hostname,
+            pending.mapped_host.as_deref(),
+            &pending.effective_host,
+        );
+        let sources: &[DiscoveredGitHostSource] = if pending.ssh_alias.is_some() {
+            &[
+                DiscoveredGitHostSource::LocalProject,
+                DiscoveredGitHostSource::SshConfig,
+            ]
+        } else {
+            &[DiscoveredGitHostSource::LocalProject]
+        };
+        let candidate_ssh_host = pending.ssh_alias.as_deref().unwrap_or(&pending.hostname);
+        for base_url in base_urls {
+            let ssh_host = extract_base_hostname(&base_url)
+                .filter(|base_hostname| candidate_ssh_host != base_hostname)
+                .map(|_| candidate_ssh_host.to_owned());
+            add_candidate(
+                &mut candidates,
+                &base_url,
+                sources,
+                None,
+                ssh_host,
+                Some(pending.project_name.clone()),
+                false,
+            );
         }
     }
 
@@ -364,24 +546,25 @@ pub async fn discover_gitlab_host_candidates_with_budget(
             continue;
         }
         if entry.alias.contains("gitlab") || entry.host_name.contains("gitlab") {
-            let ssh_host = if entry.alias != entry.host_name {
-                Some(entry.alias.clone())
-            } else {
-                None
-            };
-            add_candidate(
-                &mut candidates,
-                &format!("https://{}", entry.host_name),
-                &[DiscoveredGitHostSource::SshConfig],
-                None,
-                ssh_host,
-                None,
-                false,
-            );
+            let base_urls =
+                resolve_ssh_base_urls(None, &entry.alias, Some(&entry.host_name), &entry.host_name);
+            for base_url in base_urls {
+                let ssh_host = extract_base_hostname(&base_url)
+                    .filter(|base_hostname| entry.alias != *base_hostname)
+                    .map(|_| entry.alias.clone());
+                add_candidate(
+                    &mut candidates,
+                    &base_url,
+                    &[DiscoveredGitHostSource::SshConfig],
+                    None,
+                    ssh_host,
+                    None,
+                    false,
+                );
+            }
         }
     }
 
-    let stored_entries = store.list_entries(false);
     let manual_ids: HashSet<String> = stored_entries
         .iter()
         .filter(|e| e.source == GitHostInstanceSource::Manual)

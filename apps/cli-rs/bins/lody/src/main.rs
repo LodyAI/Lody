@@ -600,6 +600,23 @@ fn resolve_connected_composition(
 }
 
 #[cfg(feature = "connected")]
+fn is_device_only_plan(plan: Option<&DispatchPlan>) -> bool {
+    matches!(
+        plan,
+        Some(
+            DispatchPlan::StartDaemonBackground {
+                paired_workspace: Some(_),
+                ..
+            } | DispatchPlan::RunDaemonForeground {
+                paired_workspace: Some(_),
+                ..
+            } | DispatchPlan::RunDaemonRunner { .. }
+                | DispatchPlan::OneShot(OneShotAction::Pair(_))
+        )
+    )
+}
+
+#[cfg(feature = "connected")]
 fn resolve_backend_with_bridge(
     host_env: &HostEnv,
     device_only: bool,
@@ -676,8 +693,9 @@ fn compose_runtime_connected(
     lease_mode: StorageLeaseMode,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
+    pair_profile: Option<lody_backend::ServerProfile>,
 ) -> PortResult<(
-    DaemonRuntime,
+    Arc<DaemonRuntime>,
     Arc<lody_engine::LoroEngineHub>,
     e2ee_wiring::WiredE2eeBundle,
 )> {
@@ -688,7 +706,16 @@ fn compose_runtime_connected(
         Arc::clone(&clock),
     )
     .get_or_create_machine_id()?;
-    let bundle = if device_only {
+    let bundle = if let Some(profile) = pair_profile {
+        e2ee_wiring::WiredE2eeBundle::prepare_with_profile_and_token(
+            host_env,
+            &effective_data_dir,
+            machine_id.0,
+            profile,
+            None,
+            Arc::clone(&clock),
+        )
+    } else if device_only {
         e2ee_wiring::WiredE2eeBundle::prepare_paired(
             host_env,
             &effective_data_dir,
@@ -723,7 +750,7 @@ fn compose_runtime_connected(
         e2ee_remote_control_enabled: true,
     )?;
     let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
-    Ok(((*runtime).clone(), engine_hub, bundle))
+    Ok((runtime, engine_hub, bundle))
 }
 
 #[cfg(any(not(feature = "connected"), test))]
@@ -735,7 +762,7 @@ fn compose_runtime(
     lease_mode: StorageLeaseMode,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
-) -> PortResult<(DaemonRuntime, Arc<lody_engine::LoroEngineHub>)> {
+) -> PortResult<(Arc<DaemonRuntime>, Arc<lody_engine::LoroEngineHub>)> {
     let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
     cfg.has_isolated_backend_profile = has_isolated_backend_profile;
     cfg.host_env = Some(host_env.clone());
@@ -756,7 +783,7 @@ fn compose_runtime(
         e2ee_remote_control_enabled: false,
     )?;
     let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
-    Ok(((*runtime).clone(), engine_hub))
+    Ok((runtime, engine_hub))
 }
 
 /// Validates a stored cloud credential before a background start, unless the caller supplied a
@@ -890,7 +917,8 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let plan = if doctor_action.is_some() {
+    #[cfg_attr(not(feature = "connected"), allow(unused_mut))]
+    let mut plan = if doctor_action.is_some() {
         None
     } else {
         let p = match parse_cli_args(&cli_args) {
@@ -1045,6 +1073,12 @@ fn main() -> ExitCode {
     }
 
     #[cfg(feature = "connected")]
+    let device_only = is_device_only_plan(plan.as_ref());
+    #[cfg(feature = "connected")]
+    let mut pair_runtime_profile: Option<lody_backend::ServerProfile> = None;
+    #[cfg(feature = "connected")]
+    let mut pair_profile_to_persist: Option<lody_backend::ServerProfile> = None;
+    #[cfg(feature = "connected")]
     let (
         ResolvedBackendComposition {
             effective_data_dir,
@@ -1064,19 +1098,36 @@ fn main() -> ExitCode {
             },
             None,
         )
+    } else if let Some(DispatchPlan::OneShot(OneShotAction::Pair(pair_args))) = plan.as_mut() {
+        let offer_token = match pair_args.resolve_offer_token() {
+            Ok(token) => token,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let resolved_pair =
+            match lody::pair_profile::resolve_pair_profile_for_offer(&host_env, offer_token) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    let formatted = pair_args.format_pairing_error(&err);
+                    eprintln!("{formatted}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        let effective_data_dir = resolved_pair.effective_data_dir(&host_env.data_dir);
+        let has_isolated_backend_profile = resolved_pair.has_isolated_backend_profile();
+        pair_runtime_profile = Some(resolved_pair.runtime_profile);
+        pair_profile_to_persist = resolved_pair.profile_to_persist;
+        (
+            ResolvedBackendComposition {
+                effective_data_dir,
+                has_isolated_backend_profile,
+                backend: None,
+            },
+            None,
+        )
     } else {
-        let device_only = matches!(
-            &plan,
-            Some(
-                DispatchPlan::StartDaemonBackground {
-                    paired_workspace: Some(_),
-                    ..
-                } | DispatchPlan::RunDaemonForeground {
-                    paired_workspace: Some(_),
-                    ..
-                } | DispatchPlan::RunDaemonRunner { .. }
-            )
-        );
         match resolve_backend_with_bridge(&host_env, device_only, &clock) {
             Ok(resolved) => resolved,
             Err(err) => {
@@ -1444,7 +1495,7 @@ fn main() -> ExitCode {
             let exit_res = tokio_rt.block_on(async {
                 #[cfg(feature = "connected")]
                 let (runtime, engine_hub, e2ee_bundle) = match compose_runtime_connected(
-                    paired_workspace.is_some(),
+                    device_only,
                     &host_env,
                     effective_data_dir.clone(),
                     has_isolated_backend_profile,
@@ -1452,8 +1503,9 @@ fn main() -> ExitCode {
                     StorageLeaseMode::OnlineHost,
                     Arc::clone(&clock),
                     Arc::clone(&ids),
+                    None,
                 ) {
-                    Ok((rt, hub, bundle)) => (Arc::new(rt), hub, bundle),
+                    Ok((rt, hub, bundle)) => (rt, hub, bundle),
                     Err(err) => return Err(err.to_string()),
                 };
                 #[cfg(not(feature = "connected"))]
@@ -1466,7 +1518,7 @@ fn main() -> ExitCode {
                     Arc::clone(&clock),
                     Arc::clone(&ids),
                 ) {
-                    Ok((rt, hub)) => (Arc::new(rt), hub),
+                    Ok((rt, hub)) => (rt, hub),
                     Err(err) => return Err(err.to_string()),
                 };
                 #[cfg(feature = "connected")]
@@ -1502,7 +1554,7 @@ fn main() -> ExitCode {
                         )
                         .map_err(|err| {
                             pairing_unavailable = err.disposition().is_auth_revoked();
-                            format!("failed to start paired machine sync: {err}. Check the pairing or pair again.")
+                            format!("failed to start paired machine sync: {err}. If this profile was paired with the TypeScript CLI, restart it with that CLI and the same --paired-workspace reference. Only pair again with Rust after confirming the workspace uses lody-ec. Approval replaces the old device.")
                         })?;
                     cloud_bridge = Some(bridge);
                 }
@@ -1854,8 +1906,10 @@ fn main() -> ExitCode {
                 };
             }
             #[cfg(feature = "connected")]
+            drop(cloud_bridge.take());
+            #[cfg(feature = "connected")]
             let compose_res = compose_runtime_connected(
-                false,
+                device_only,
                 &host_env,
                 effective_data_dir.clone(),
                 has_isolated_backend_profile,
@@ -1863,9 +1917,10 @@ fn main() -> ExitCode {
                 StorageLeaseMode::StorageOnly,
                 Arc::clone(&clock),
                 Arc::clone(&ids),
+                pair_runtime_profile.take(),
             )
             .and_then(|(rt, hub, bundle)| {
-                bundle.bind_and_restore_sync(&rt, hub, cloud_bridge.as_ref())?;
+                bundle.bind_and_restore_sync(&rt, hub, None)?;
                 Ok(rt)
             });
             #[cfg(not(feature = "connected"))]
@@ -1905,18 +1960,34 @@ fn main() -> ExitCode {
                 }
             };
             match action {
-                OneShotAction::Pair(args) if args.start_requested() => {
-                    let outcome = args.execute_outcome(&runtime);
+                OneShotAction::Pair(args) => {
+                    let start_requested = args.start_requested();
+                    let outcome = args.execute_outcome(runtime.as_ref());
                     // The one-shot runtime holds the storage lease the daemon must take over.
                     drop(runtime);
                     match outcome {
                         Ok(outcome) => {
-                            let daemon = start_paired_daemon(
-                                &host_env,
-                                &effective_data_dir,
-                                clock.as_ref(),
-                                outcome.reference(),
-                            );
+                            #[cfg(feature = "connected")]
+                            if let Some(profile) = pair_profile_to_persist.as_ref()
+                                && let Err(err) =
+                                    lody::pair_profile::persist_discovered_pair_profile(
+                                        &host_env.data_dir,
+                                        profile,
+                                    )
+                            {
+                                eprintln!("{err}");
+                                return ExitCode::FAILURE;
+                            }
+                            let daemon = if start_requested {
+                                start_paired_daemon(
+                                    &host_env,
+                                    &effective_data_dir,
+                                    clock.as_ref(),
+                                    outcome.reference(),
+                                )
+                            } else {
+                                DaemonStart::NotRequested
+                            };
                             println!("{}", outcome.render(&daemon));
                             match daemon {
                                 DaemonStart::Failed(message) => {
@@ -1937,7 +2008,7 @@ fn main() -> ExitCode {
                     }
                 }
                 action => match execute_offline_oneshot_with_data_dir(
-                    &runtime,
+                    runtime.as_ref(),
                     Some(&effective_data_dir),
                     action,
                 ) {
@@ -2513,5 +2584,261 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         trap_thread.join().unwrap();
         disc_thread.join().unwrap();
         assert_eq!(disc_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn storage_only_oneshot_drop_releases_storage_lease_and_engine_lock() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let data_dir = tmp.path().join("data");
+        let locks_dir = tmp.path().join("locks");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        std::fs::create_dir_all(&locks_dir).expect("create locks dir");
+
+        let host_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+            lody_env::keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .expect("construct isolated HostEnv");
+
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let (runtime, hub) = compose_runtime(
+            &host_env,
+            data_dir.clone(),
+            false,
+            None,
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            ids,
+        )
+        .expect("compose_runtime");
+
+        let contended = lody_sqlite::FileStorageLease::acquire(
+            &locks_dir,
+            StorageLeaseMode::OnlineHost,
+            std::time::Duration::ZERO,
+            clock.as_ref(),
+        )
+        .err()
+        .expect("OnlineHost lease must fail while StorageOnly runtime is alive");
+        assert_eq!(contended.kind, PortErrorKind::Timeout);
+
+        drop(hub);
+        drop(runtime);
+
+        let lease = lody_sqlite::FileStorageLease::acquire(
+            &locks_dir,
+            StorageLeaseMode::OnlineHost,
+            std::time::Duration::ZERO,
+            clock.as_ref(),
+        )
+        .expect("OnlineHost lease must be acquirable immediately after dropping runtime");
+        let reopened = lody_engine::LoroEngineHub::open_dir(
+            &data_dir,
+            lody_ports::MachineId("after-drop".to_string()),
+        )
+        .expect("LoroEngineHub must reopen immediately after dropping runtime");
+        drop(reopened);
+        drop(lease);
+    }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn connected_storage_only_oneshot_drop_releases_storage_lease_and_engine_lock() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let data_root = tmp.path().join("data");
+        let locks_dir = tmp.path().join("locks");
+        std::fs::create_dir_all(&data_root).expect("create data root");
+        std::fs::create_dir_all(&locks_dir).expect("create locks dir");
+
+        let self_hosted_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "inst-oneshot-lease",
+            "controlApiUrl": "http://127.0.0.1:46777",
+            "authIssuerUrl": "http://127.0.0.1:46777",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let profile = lody_backend::ServerProfile::from_discovery_json(
+            "http://127.0.0.1:46777",
+            self_hosted_doc,
+            lody_ports::BackendNetworkPolicy::default(),
+        )
+        .expect("self-hosted profile");
+        lody_backend::save_server_profile(&data_root, &profile).expect("save profile");
+        let scoped_dir = profile.scoped_data_dir(&data_root);
+        std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
+        std::fs::write(
+            scoped_dir.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok_oneshot_lease_test",
+                "user": { "id": "u_oneshot_lease" }
+            })
+            .to_string(),
+        )
+        .expect("write credentials");
+
+        let host_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_root.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+            lody_env::keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .expect("construct isolated HostEnv");
+
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let (resolved, cloud_bridge) =
+            resolve_connected_composition(&host_env, &clock).expect("resolve connected");
+        assert!(cloud_bridge.is_some(), "expected cloud_bridge for profile");
+
+        let (runtime, hub, bundle) = compose_runtime_connected(
+            false,
+            &host_env,
+            resolved.effective_data_dir.clone(),
+            resolved.has_isolated_backend_profile,
+            resolved.backend,
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            ids,
+            None,
+        )
+        .expect("compose_runtime_connected");
+        bundle
+            .bind_and_restore_sync(&runtime, hub, None)
+            .expect("bind_and_restore_sync");
+
+        drop(bundle);
+        drop(cloud_bridge);
+        drop(runtime);
+
+        let lease = lody_sqlite::FileStorageLease::acquire(
+            &locks_dir,
+            StorageLeaseMode::OnlineHost,
+            std::time::Duration::ZERO,
+            clock.as_ref(),
+        )
+        .expect("OnlineHost lease must be acquirable immediately after dropping connected runtime");
+        let reopened = lody_engine::LoroEngineHub::open_dir(
+            &resolved.effective_data_dir,
+            lody_ports::MachineId("after-drop".to_string()),
+        )
+        .expect("LoroEngineHub must reopen immediately after dropping connected runtime");
+        drop(reopened);
+        drop(lease);
+    }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn explicit_pair_plans_use_device_only_and_prepare_paired_despite_credentials() {
+        let parse = |args: &[&str]| {
+            parse_cli_args(&args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+                .expect("parse cli args")
+        };
+
+        for args in [
+            vec!["pair", "--offer", "tok_synth"],
+            vec!["pair", "--offer", "tok_synth", "--json", "--start"],
+            vec!["machine", "pair", "--offer", "tok_synth"],
+            vec!["machine", "pair", "--offer", "tok_synth", "--start"],
+            vec!["daemon", "start", "--paired-workspace", "acct/ws"],
+            vec!["start", "--paired-workspace", "acct/ws"],
+            vec!["daemon", "runner", "--paired-workspace", "acct/ws"],
+            vec!["daemon-runner"],
+        ] {
+            let plan = parse(&args);
+            assert!(
+                is_device_only_plan(Some(&plan)),
+                "expected device_only=true for {args:?}"
+            );
+        }
+
+        for args in [
+            vec!["start"],
+            vec!["daemon", "start"],
+            vec!["status"],
+            vec!["session", "list"],
+            vec!["login"],
+            vec!["logout"],
+        ] {
+            let plan = parse(&args);
+            assert!(
+                !is_device_only_plan(Some(&plan)),
+                "expected device_only=false for {args:?}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let data_root = tmp.path().join("data");
+        let locks_dir = tmp.path().join("locks");
+        std::fs::create_dir_all(&data_root).expect("create data root");
+        std::fs::create_dir_all(&locks_dir).expect("create locks dir");
+
+        let self_hosted_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "inst-pair-device-only",
+            "controlApiUrl": "http://127.0.0.1:46888",
+            "authIssuerUrl": "http://127.0.0.1:46888",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let profile = lody_backend::ServerProfile::from_discovery_json(
+            "http://127.0.0.1:46888",
+            self_hosted_doc,
+            lody_ports::BackendNetworkPolicy::default(),
+        )
+        .expect("self-hosted profile");
+        lody_backend::save_server_profile(&data_root, &profile).expect("save profile");
+        let scoped_dir = profile.scoped_data_dir(&data_root);
+        std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
+        std::fs::write(
+            scoped_dir.join("credentials.json"),
+            serde_json::json!({
+                "token": "ba_device_session_token_not_api_key",
+                "user": { "id": "u_pair_device_only" }
+            })
+            .to_string(),
+        )
+        .expect("write credentials");
+
+        let host_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_root.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+            lody_env::keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .expect("construct isolated HostEnv");
+
+        let plan = parse(&["pair", "--offer", "tok_synth", "--json", "--start"]);
+        let device_only = is_device_only_plan(Some(&plan));
+        assert!(device_only);
+
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let (resolved, bridge) =
+            resolve_backend_with_bridge(&host_env, device_only, &clock).expect("resolve backend");
+        assert_eq!(resolved.effective_data_dir, scoped_dir);
+        assert!(resolved.has_isolated_backend_profile);
+        assert!(resolved.backend.is_none());
+        assert!(bridge.is_none());
+
+        let (runtime, hub, bundle) = compose_runtime_connected(
+            device_only,
+            &host_env,
+            resolved.effective_data_dir,
+            resolved.has_isolated_backend_profile,
+            resolved.backend,
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            ids,
+            None,
+        )
+        .expect("compose_runtime_connected with prepare_paired");
+        drop(bundle);
+        drop(hub);
+        drop(runtime);
     }
 }

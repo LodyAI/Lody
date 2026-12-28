@@ -209,7 +209,9 @@ export function useSessionDeleteGuard(
       }
       for (const id of uniqueIds) {
         const meta = metasById.get(id)!;
-        const parentMeta = meta.parentSessionId ? (metasById.get(meta.parentSessionId) ?? null) : null;
+        const parentMeta = meta.parentSessionId
+          ? (metasById.get(meta.parentSessionId) ?? null)
+          : null;
         if (
           !canPermanentlyDeleteSession({
             session: meta,

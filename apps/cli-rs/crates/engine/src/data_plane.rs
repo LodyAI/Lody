@@ -379,6 +379,7 @@ fn e2ee_capabilities(
     caps["codeCollabV3E2eeDiffList"] = json!(1);
     if remote_control {
         caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+        caps["sessionInputWithdraw"] = json!(2);
         caps["e2eeAcpInteraction"] = json!(2);
         crate::sorbet_capabilities::advertise_encrypted_control(&mut caps);
     }
@@ -432,6 +433,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "gitHostControl": 4,
         "memoryProviders": 4,
         "sessionAgentSwitch": 1,
+        "sessionForkNewSession": 1,
         "sessionTitleRegeneration": 1,
         "iosSimulator": 1,
         "iosSimulatorControls": 2,
@@ -1370,12 +1372,12 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         self.update_acp_rows(workspace_id, &room, || {
             let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
-            // An empty catalog from the same launch is a failed read (network blip, auth
-            // lag), not the agent's real catalog: keep the usable row and write nothing.
+            // An empty or model-less degraded catalog from the same launch is a failed read
+            // (network blip, auth lag), not the agent's real catalog: keep the usable row and
+            // write nothing.
             if let Some(previous) = &previous
                 && previous.get("sourceVersion") == entry.get("sourceVersion")
-                && lody_ports::is_empty_acp_capability_catalog(entry)
-                && !lody_ports::is_empty_acp_capability_catalog(previous)
+                && lody_ports::is_degraded_acp_capability_regression(entry, previous)
             {
                 return Ok((tx, Vec::new()));
             }
@@ -1687,6 +1689,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 mutation,
                 LoroSessionDocMutation::EnqueueMqMessage { .. }
                     | LoroSessionDocMutation::WithdrawMqMessage { .. }
+                    | LoroSessionDocMutation::WithdrawUserDraft { .. }
             )
         {
             self.notify_push_sink(
@@ -2273,6 +2276,7 @@ mod tests {
     fn machine_protocol_capabilities_advertise_served_session_rpcs() {
         let caps = default_machine_protocol_capabilities();
         assert_eq!(caps["sessionAgentSwitch"], 1);
+        assert_eq!(caps["sessionForkNewSession"], 1);
         // Settings disables every key and form sign-in without this.
         assert_eq!(caps["acpAuthenticationInteractions"], 2);
         assert_eq!(caps["sessionTitleRegeneration"], 1);

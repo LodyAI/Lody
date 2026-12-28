@@ -3,7 +3,7 @@ import { formatDistance } from 'date-fns';
 import { useTranslation } from 'react-i18next';
 import { getServerNow, type LodyMachinePresenceResources } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
 import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import {
@@ -27,7 +27,7 @@ const styles = stylex.create({
     gap: '6px',
     height: '20px',
     lineHeight: '20px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
     flexShrink: 0,
@@ -67,7 +67,7 @@ const styles = stylex.create({
     minWidth: 0,
   },
   cardTitle: {
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
     lineHeight: '20px',
     fontWeight: 560,
     color: colors.label,
@@ -76,7 +76,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   cardPlan: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: '20px',
     color: colors.secondaryLabel,
     flexShrink: 0,
@@ -93,7 +93,7 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: space[2],
     height: '18px',
-    fontSize: '11.5px',
+    fontSize: text.footnoteSize,
     lineHeight: '18px',
     fontVariantNumeric: 'tabular-nums',
   },
@@ -129,8 +129,9 @@ const styles = stylex.create({
   },
   fillWidth: (width: string) => ({ width }),
   reset: {
-    fontSize: '10.5px',
+    fontSize: text.captionSize,
     lineHeight: '15px',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   cardFoot: {
@@ -142,8 +143,8 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -288,7 +289,10 @@ export function AgentQuotaHoverCard({
   const showFooter = Boolean(machineName || machineResources);
 
   return (
-    <div {...stylex.props(styles.card, bare && styles.cardBare, xstyle)} data-testid="agent-quota-hover-card">
+    <div
+      {...stylex.props(styles.card, bare && styles.cardBare, xstyle)}
+      data-testid="agent-quota-hover-card"
+    >
       <div {...stylex.props(styles.cardHead)}>
         <span {...stylex.props(styles.cardTitle)}>{agentName}</span>
         {planLabel ? <span {...stylex.props(styles.cardPlan)}>{planLabel}</span> : null}

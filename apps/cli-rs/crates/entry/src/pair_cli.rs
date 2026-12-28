@@ -546,6 +546,33 @@ impl<W: Write> PairTerminalPrinter<W> {
     }
 }
 
+fn masked_pairing_diagnostic_code(message: &str) -> Option<&'static str> {
+    const KNOWN_MASKED_CODES: &[&str] = &[
+        "e2ee_device_unauthorized",
+        "e2ee_device_revoked",
+        "e2ee_unauthorized",
+        "e2ee_account_mismatch",
+        "e2ee_not_authenticated",
+        "e2ee_invalid_credential",
+        "e2ee_pairing_key_revoked",
+        "e2ee_pairing_mac_invalid",
+        "e2ee_pairing_forbidden",
+        "e2ee_pairing_unavailable",
+        "e2ee_not_found",
+        "e2ee_workspace_missing",
+        "e2ee_missing_group",
+        "e2ee_invalid_input",
+    ];
+    message
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .find_map(|token| {
+            KNOWN_MASKED_CODES
+                .iter()
+                .copied()
+                .find(|&known| known == token)
+        })
+}
+
 fn classify_pairing_error_code(message: &str) -> &str {
     let prefix = message
         .split([':', ' ', '\t', '\r', '\n'])
@@ -559,6 +586,8 @@ fn classify_pairing_error_code(message: &str) -> &str {
         | "e2ee_pairing_conflict_create_new_command"
         | "e2ee_pairing_conflict"
         | "e2ee_pairing_superseded_create_new_command"
+        | "e2ee_pairing_storage_incompatible"
+        | "e2ee_pairing_storage_unconfirmed"
         | "e2ee_pairing_invalid_command"
         | "e2ee_binding_conflict"
         | "e2ee_member_removed"
@@ -597,6 +626,14 @@ fn human_pairing_error_parts(code: &str) -> (&'static str, &'static str) {
         "e2ee_pairing_superseded_create_new_command" => (
             "Pairing superseded",
             "This pairing command was replaced by a newer command.\nRun the latest command from the Lody app (e2ee_pairing_superseded_create_new_command).",
+        ),
+        "e2ee_pairing_storage_incompatible" => (
+            "Encrypted storage is incompatible with the Rust CLI",
+            "This workspace does not use lody-ec. No pairing request was sent.\nKeep using the TypeScript CLI. For an existing pairing, run `lody start --paired-workspace <account/workspace>` with that CLI and the same profile (e2ee_pairing_storage_incompatible).",
+        ),
+        "e2ee_pairing_storage_unconfirmed" => (
+            "Cannot confirm encrypted storage compatibility",
+            "The server did not confirm lody-ec. No pairing request was sent.\nUse the TypeScript CLI with the same profile and run `lody start --paired-workspace <account/workspace>`. Ask the operator to check the pairing service before retrying (e2ee_pairing_storage_unconfirmed).",
         ),
         "e2ee_pairing_invalid_command" => (
             "Invalid pairing command",
@@ -709,9 +746,10 @@ impl PairArgs {
         self.start
     }
 
-    /// Pairs and returns the receipt without a daemon start; see [`Self::start_requested`].
-    pub fn execute_outcome(self, service: &dyn ApplicationService) -> PortResult<PairOutcome> {
-        let offer = if self.offer == "-" {
+    /// Resolves and validates the offer token once (reading stdin if `--offer -`), caching it
+    /// in place so a subsequent [`Self::execute_outcome`] does not re-read stdin.
+    pub fn resolve_offer_token(&mut self) -> PortResult<&str> {
+        if self.offer == "-" {
             let mut input = String::new();
             io::stdin()
                 .lock()
@@ -719,33 +757,47 @@ impl PairArgs {
                 .read_to_string(&mut input)
                 .map_err(|_| invalid_offer_input_for(self.json))?;
             input.truncate(input.trim_end_matches(['\r', '\n']).len());
-            input
-        } else {
-            self.offer
-        };
-        if offer.is_empty()
-            || offer.len() > MAX_OFFER_BYTES
-            || !offer
+            self.offer = input;
+        }
+        if self.offer.is_empty()
+            || self.offer.len() > MAX_OFFER_BYTES
+            || !self
+                .offer
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         {
             return Err(invalid_offer_input_for(self.json));
         }
+        Ok(&self.offer)
+    }
+
+    /// Formats a pairing error using the same classification, masking, and human/JSON rendering
+    /// rules as [`Self::execute_outcome`].
+    pub fn format_pairing_error(&self, error: &PortError) -> PortError {
+        let code = classify_pairing_error_code(error.message());
+        if code == UNAVAILABLE {
+            lody_telemetry::tracing::warn!(
+                error_code = error.code().as_str(),
+                error_kind = ?error.kind(),
+                masked_code = masked_pairing_diagnostic_code(error.message()).unwrap_or("unknown"),
+                "e2ee pairing masked failure"
+            );
+        }
+        let message = if self.json {
+            code.to_owned()
+        } else {
+            format_human_pairing_error(code, should_use_pairing_color(io::stderr().is_terminal()))
+        };
+        PortError::with_code(error.code(), message)
+    }
+
+    /// Pairs and returns the receipt without a daemon start; see [`Self::start_requested`].
+    pub fn execute_outcome(mut self, service: &dyn ApplicationService) -> PortResult<PairOutcome> {
+        let offer = self.resolve_offer_token()?.to_owned();
         let color = !self.json && should_use_pairing_color(io::stdout().is_terminal());
         let receipt = service
             .pair_remote_machine_offer(&offer, self.json)
-            .map_err(|error| {
-                let code = classify_pairing_error_code(error.message());
-                let message = if self.json {
-                    code.to_owned()
-                } else {
-                    format_human_pairing_error(
-                        code,
-                        should_use_pairing_color(io::stderr().is_terminal()),
-                    )
-                };
-                PortError::with_code(error.code(), message)
-            })?;
+            .map_err(|error| self.format_pairing_error(&error))?;
         Ok(PairOutcome {
             receipt,
             json: self.json,
@@ -895,7 +947,13 @@ pub fn list_paired_workspaces(data_dir: &Path) -> Vec<PairedWorkspace> {
             continue;
         };
         for ws_dir in workspaces.flatten() {
-            let Some(record) = fs::read_to_string(ws_dir.path().join("remote-bootstrap.json"))
+            let Some(record) = fs::read_to_string(ws_dir.path().join("rust-remote-bootstrap.json"))
+                .or_else(|err| match err.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        fs::read_to_string(ws_dir.path().join("remote-bootstrap.json"))
+                    }
+                    _ => Err(err),
+                })
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             else {
@@ -989,11 +1047,31 @@ mod tests {
 
     #[test]
     fn preserves_identity_lost_and_formats_human_vs_json_pairing_errors() {
+        for code in [
+            "e2ee_pairing_storage_incompatible",
+            "e2ee_pairing_storage_unconfirmed",
+        ] {
+            assert_eq!(classify_pairing_error_code(code), code);
+            let guidance = format_human_pairing_error(code, false);
+            assert!(guidance.contains("TypeScript CLI"));
+            assert!(guidance.contains("lody start --paired-workspace"));
+            assert!(!guidance.contains("Reset"));
+        }
         let detail = "e2ee_identity_lost: /private/path/protection missing";
         assert_eq!(classify_pairing_error_code(detail), "e2ee_identity_lost");
         assert_eq!(
             classify_pairing_error_code("unexpected secret detail"),
             UNAVAILABLE
+        );
+        let masked_unauth = "convex mutation e2eeMachinePairing:complete failed: e2ee_device_unauthorized token=secret";
+        assert_eq!(classify_pairing_error_code(masked_unauth), UNAVAILABLE);
+        assert_eq!(
+            masked_pairing_diagnostic_code(masked_unauth),
+            Some("e2ee_device_unauthorized")
+        );
+        assert_eq!(
+            masked_pairing_diagnostic_code("unexpected secret detail token=secret"),
+            None
         );
         let human = format_human_pairing_error("e2ee_identity_lost", false);
         assert!(human.contains("e2ee_identity_lost"));

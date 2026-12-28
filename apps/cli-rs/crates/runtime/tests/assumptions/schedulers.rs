@@ -2188,3 +2188,105 @@ async fn cloud_workspace_mounts_skip_interrupted_prepare_on_restart_until_pairin
     runtime_local.shutdown().await;
     runtime.shutdown().await;
 }
+
+#[test]
+fn cloud_workspace_mounts_allow_personal_unlock_after_ts_encrypted_catalog_restart() {
+    use lody_app::ApplicationService;
+    use lody_engine::e2ee_keyring::{
+        HubKeyringAdapter, HubKeyringSigner, HubKeyringState, KeyringOwner,
+    };
+    use loro_repo_types::{ClientRequest, EncryptionPolicy, RoomKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-switch".into());
+    let genesis = [0x33; 32];
+    let mut catalog = json!({
+        "version": 1, "identity": {"userId": "owner"},
+        "machine": {"machineId": "reader", "machineName": "Reader"},
+        "workspaces": [{
+            "workspaceId": ws.0, "name": "Switch", "slug": "switch", "role": "owner",
+            "state": "active", "cachedAt": 1, "contentMode": "e2ee", "genesisHash": hex::encode(genesis)
+        }],
+        "sessions": []
+    });
+    std::fs::write(
+        dir.path().join("workspace-catalog.json.e2ee"),
+        catalog.to_string(),
+    )
+    .unwrap();
+
+    let ordinary = WorkspaceId("ws-ordinary".into());
+    catalog["workspaces"] = json!([{
+        "workspaceId": ordinary.0, "name": "Ordinary", "slug": "ordinary", "role": "owner",
+        "state": "active", "cachedAt": 1
+    }]);
+    std::fs::write(
+        dir.path().join("workspace-catalog.json"),
+        catalog.to_string(),
+    )
+    .unwrap();
+
+    // Queue a barrier behind both restores on a single blocking worker. The personal
+    // device gets its keys only afterwards, and the machine itself was never paired.
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (runtime, hub) = machine_agent_config::open_runtime_with_hub(dir.path(), "reader");
+    runtime.set_default_builtin_cli_types(Vec::new());
+    runtime.set_remote_sync_handle(Arc::new(NoopRemoteSyncHandle));
+    assert!(mounted(&runtime).iter().any(
+        |view| view.workspace_id == ws && view.security_mode == WorkspaceSecurityMode::Unknown
+    ));
+    executor
+        .block_on(tokio::task::spawn_blocking(|| ()))
+        .unwrap();
+
+    let machine = |id| {
+        hub.flock_get_optional(id, &RoomKey::meta(), &["e", "machine-reader"])
+            .unwrap()
+    };
+    assert_eq!(machine(&ordinary), Some(json!(true)));
+
+    HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal)
+        .apply_state(
+            &ws,
+            &HubKeyringState {
+                genesis,
+                content_version: 1,
+                admitted_writers: BTreeSet::new(),
+                admitted_devices: vec![],
+                epoch_keys: vec![(0, [0x55; 32])],
+                seal_epoch: Some(0),
+                local_signer: Some(HubKeyringSigner {
+                    writer: "default".into(),
+                    device_id: [0x11; 32],
+                    signing_key: vec![0x22; 48],
+                }),
+                sealing_held: false,
+                receiving_held: false,
+            },
+        )
+        .unwrap();
+    // Isolate the Meta route. The paused remote still checks the persisted room policy.
+    hub.execute(ClientRequest::ConfigureRemote {
+        namespace: ws.0.clone(),
+        remote: serde_json::from_value(json!({
+            "remote_id": "default", "base_url": "https://example.invalid", "paused": true,
+            "encrypted": true, "bucket": "lody-ec", "aad_domain": format!("lody-e2ee:{}", hex::encode(genesis)),
+            "routes": [{"kind": "meta", "stream_id": format!("{}:meta", ws.0)}]
+        })).unwrap(),
+    }).expect("personal device can attach the encrypted workspace");
+    hub.execute(ClientRequest::CreateRoom {
+        namespace: ws.0.clone(),
+        room: RoomKey::meta(),
+        encryption: EncryptionPolicy::Encrypted,
+        root_containers: Default::default(),
+        doc_schema: None,
+    })
+    .expect("first Meta open uses the encrypted policy");
+    assert_eq!(machine(&ws), None);
+    executor.block_on(runtime.shutdown());
+}

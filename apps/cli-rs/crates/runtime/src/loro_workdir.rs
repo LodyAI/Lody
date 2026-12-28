@@ -966,6 +966,7 @@ fn arm_setup_cancel(
 pub(crate) struct PreparedLoroTurnStart {
     pub cfg: AgentConfigRecord,
     pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
+    pub session_defaults: Option<Value>,
     pub workflow_provider_lease_id: Option<String>,
     pub cwd: PathBuf,
     pub fingerprint: String,
@@ -999,7 +1000,8 @@ pub(crate) async fn prepare_loro_turn_start(
         explicit_config_id.as_deref(),
         agent_role_id,
     );
-    let (cfg, managed_profile, workflow_provider_lease_id) = if is_plugin_provider {
+    let (cfg, managed_profile, session_defaults, workflow_provider_lease_id) = if is_plugin_provider
+    {
         let Some(acquire_cb) = workflow_provider_acquire.cloned() else {
             let err = PortError::new(
                 lody_ports::PortErrorKind::Unavailable,
@@ -1057,7 +1059,7 @@ pub(crate) async fn prepare_loro_turn_start(
             })
             .and_then(|r| r);
         match lease_res {
-            Ok(lease) => (lease.config, None, Some(lease.lease_id)),
+            Ok(lease) => (lease.config, None, None, Some(lease.lease_id)),
             Err(error) => {
                 fail_loro_agent_config_resolution(
                     sink,
@@ -1082,7 +1084,7 @@ pub(crate) async fn prepare_loro_turn_start(
         )
         .await
         {
-            Ok((cfg, profile)) => (cfg, profile, None),
+            Ok((cfg, profile, session_defaults)) => (cfg, profile, session_defaults, None),
             Err(error) => {
                 fail_loro_agent_config_resolution(
                     sink,
@@ -1148,6 +1150,7 @@ pub(crate) async fn prepare_loro_turn_start(
     Ok(PreparedLoroTurnStart {
         cfg,
         managed_profile,
+        session_defaults,
         workflow_provider_lease_id,
         cwd,
         fingerprint,

@@ -55,10 +55,12 @@ function getTicker(intervalMs: number): StableNowTicker {
   return ticker;
 }
 
-export function useStableNow(intervalMs = 60_000): Date {
+const noopSubscribe = () => () => {};
+
+export function useStableNow(intervalMs = 60_000, enabled = true): Date {
   const ticker = getTicker(intervalMs);
   return useSyncExternalStore(
-    ticker.subscribe,
+    enabled ? ticker.subscribe : noopSubscribe,
     () => ticker.snapshot,
     () => ticker.snapshot
   );

@@ -1,12 +1,14 @@
 use crate::cas::CasLease;
 use lody_app_protocol::{
-    ClientRole, HostPreemptedNotification, HybridFrameHeader, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, MAX_REASSEMBLED_MESSAGE_BYTES, OUTBOUND_BYTE_BUDGET_BYTES,
-    OUTBOUND_MESSAGE_BUDGET, RunnerInvocationScope, WIRE_FLAG_FIN, WIRE_FRAME_HEADER_BYTES,
-    WireFrame, WireFrameKind, WirePriority, error_codes, split_into_wire_chunks,
+    ClientRole, HostPreemptedNotification, HybridFrameHeader, JSONRPC_VERSION, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, MAX_REASSEMBLED_MESSAGE_BYTES, OUTBOUND_BYTE_BUDGET_BYTES,
+    OUTBOUND_MESSAGE_BUDGET, RequestId, RunnerInvocationScope, WIRE_FLAG_FIN,
+    WIRE_FRAME_HEADER_BYTES, WireFrame, WireFrameKind, WirePriority, error_codes,
+    split_into_wire_chunks,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use parking_lot::Mutex;
+use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -480,6 +482,13 @@ pub struct OutboundQueue {
     closed_tx: watch::Sender<bool>,
 }
 
+#[derive(Serialize)]
+struct JsonRpcOkResponseRef<'a, T: Serialize> {
+    jsonrpc: &'static str,
+    id: &'a RequestId,
+    result: &'a T,
+}
+
 impl OutboundQueue {
     /// Creates a new outbound queue with the given budget configuration.
     pub fn new(config: OutboundQueueConfig) -> Self {
@@ -723,19 +732,53 @@ impl OutboundQueue {
         let Ok(bytes) = serde_json::to_vec(resp) else {
             return;
         };
+        self.enqueue_json_response_bytes(priority, &resp.id, &bytes);
+    }
+
+    /// Enqueues a successful JSON-RPC response frame serialized directly from `&T` without
+    /// building an intermediate `serde_json::Value`, falling back to `INTERNAL_ERROR`, `BUSY`,
+    /// or `PAYLOAD_TOO_LARGE` error responses on failure.
+    pub fn enqueue_json_ok_response<T: Serialize>(
+        &self,
+        priority: WirePriority,
+        id: &RequestId,
+        result: &T,
+    ) {
+        let frame = JsonRpcOkResponseRef {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result,
+        };
+        let bytes = match serde_json::to_vec(&frame) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let err_resp = JsonRpcResponse::err(
+                    id.clone(),
+                    error_codes::INTERNAL_ERROR,
+                    err.to_string(),
+                    None,
+                );
+                self.enqueue_json_response(priority, &err_resp);
+                return;
+            }
+        };
+        self.enqueue_json_response_bytes(priority, id, &bytes);
+    }
+
+    fn enqueue_json_response_bytes(&self, priority: WirePriority, id: &RequestId, bytes: &[u8]) {
         if let Err(err) = self.try_enqueue_message(OutboundMessageSpec {
             priority,
             kind: WireFrameKind::RpcJson,
             base_flags: 0,
             stream_id: None,
             header: None,
-            payload: &bytes,
+            payload: bytes,
             record_in_replay: true,
             cas_lease: None,
         }) {
             let err_resp = match err {
                 OutboundEnqueueError::Busy(busy) => JsonRpcResponse::err(
-                    resp.id.clone(),
+                    id.clone(),
                     error_codes::BUSY,
                     busy.to_message(),
                     Some(json!({
@@ -745,7 +788,7 @@ impl OutboundQueue {
                     })),
                 ),
                 OutboundEnqueueError::PayloadTooLarge(too_large) => JsonRpcResponse::err(
-                    resp.id.clone(),
+                    id.clone(),
                     error_codes::PAYLOAD_TOO_LARGE,
                     too_large.to_message(),
                     Some(json!({
@@ -1261,4 +1304,122 @@ fn estimate_wire_frame_bytes(frame: &WireFrame) -> usize {
     WIRE_FRAME_HEADER_BYTES
         .saturating_add(hdr_bytes)
         .saturating_add(frame.payload.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::ser::Serializer;
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("boom"))
+        }
+    }
+
+    #[test]
+    fn enqueue_json_ok_response_matches_enqueue_json_response_wire_output() {
+        let queue_a = OutboundQueue::new(OutboundQueueConfig::default());
+        let queue_b = OutboundQueue::new(OutboundQueueConfig::default());
+        let id = RequestId::String("req-42".to_owned());
+        let payload = json!({ "items": [1, 2, 3], "nested": { "ok": true, "name": "lody" } });
+
+        queue_a.enqueue_json_response(
+            WirePriority::P1,
+            &JsonRpcResponse::ok(id.clone(), payload.clone()),
+        );
+        queue_b.enqueue_json_ok_response(WirePriority::P1, &id, &payload);
+
+        let (QueuedOutboundAction::Wire(frame_a), _, _) =
+            queue_a.pop_next_action().expect("frame a")
+        else {
+            panic!("expected wire frame");
+        };
+        let (QueuedOutboundAction::Wire(frame_b), _, _) =
+            queue_b.pop_next_action().expect("frame b")
+        else {
+            panic!("expected wire frame");
+        };
+        assert_eq!(frame_a.payload, frame_b.payload);
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&frame_b.payload).expect("valid json");
+        assert_eq!(
+            decoded,
+            json!({ "jsonrpc": "2.0", "id": "req-42", "result": payload })
+        );
+    }
+
+    #[test]
+    fn enqueue_json_ok_response_falls_back_on_busy_payload_too_large_and_serialize_error() {
+        let busy_queue = OutboundQueue::new(OutboundQueueConfig {
+            max_bytes: 200,
+            emergency_p0_reserve_bytes: 4096,
+            ..OutboundQueueConfig::default()
+        });
+        busy_queue.enqueue_json_ok_response(
+            WirePriority::P1,
+            &RequestId::Number(1),
+            &json!({ "data": "x".repeat(80) }),
+        );
+        busy_queue.enqueue_json_ok_response(
+            WirePriority::P1,
+            &RequestId::Number(2),
+            &json!({ "data": "y".repeat(40) }),
+        );
+        let (QueuedOutboundAction::Wire(p0_busy), _, _) =
+            busy_queue.pop_next_action().expect("p0 busy")
+        else {
+            panic!("expected wire frame");
+        };
+        let busy_resp: JsonRpcResponse =
+            serde_json::from_slice(&p0_busy.payload).expect("valid busy json");
+        let busy_err = busy_resp.error.expect("busy error");
+        assert_eq!(busy_resp.id, RequestId::Number(2));
+        assert_eq!(busy_err.code, error_codes::BUSY);
+        let busy_data = busy_err.data.expect("busy data");
+        assert_eq!(busy_data["code"], "busy");
+        assert!(busy_data.get("queuedBytes").is_some());
+        assert!(busy_data.get("maxBytes").is_some());
+        assert!(busy_data.get("retryable").is_none());
+
+        let large_queue = OutboundQueue::new(OutboundQueueConfig {
+            max_bytes: 128,
+            emergency_p0_reserve_bytes: 4096,
+            ..OutboundQueueConfig::default()
+        });
+        large_queue.enqueue_json_ok_response(
+            WirePriority::P1,
+            &RequestId::Number(3),
+            &json!({ "data": "z".repeat(256) }),
+        );
+        let (QueuedOutboundAction::Wire(p0_large), _, _) =
+            large_queue.pop_next_action().expect("p0 payload too large")
+        else {
+            panic!("expected wire frame");
+        };
+        let large_resp: JsonRpcResponse =
+            serde_json::from_slice(&p0_large.payload).expect("valid too-large json");
+        let large_err = large_resp.error.expect("too-large error");
+        assert_eq!(large_resp.id, RequestId::Number(3));
+        assert_eq!(large_err.code, error_codes::PAYLOAD_TOO_LARGE);
+
+        let err_queue = OutboundQueue::new(OutboundQueueConfig::default());
+        err_queue.enqueue_json_ok_response(
+            WirePriority::P1,
+            &RequestId::Number(4),
+            &FailingSerialize,
+        );
+        let (QueuedOutboundAction::Wire(ser_err_frame), _, _) =
+            err_queue.pop_next_action().expect("serialize error frame")
+        else {
+            panic!("expected wire frame");
+        };
+        let ser_resp: JsonRpcResponse =
+            serde_json::from_slice(&ser_err_frame.payload).expect("valid internal error json");
+        let ser_err = ser_resp.error.expect("internal error");
+        assert_eq!(ser_resp.id, RequestId::Number(4));
+        assert_eq!(ser_err.code, error_codes::INTERNAL_ERROR);
+    }
 }

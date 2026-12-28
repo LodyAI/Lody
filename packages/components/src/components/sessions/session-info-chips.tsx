@@ -424,7 +424,7 @@ const styles = stylex.create({
     paddingInline: themeSpace[1.5],
     paddingBlock: '1px',
     borderRadius: themeRadius.full,
-    fontSize: '10.5px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.medium,
     backgroundColor: 'color-mix(in oklab, var(--color-emerald-500, #10b981) 12%, transparent)',
     color: {
@@ -440,7 +440,7 @@ const styles = stylex.create({
     backgroundColor: themeColors.statusSuccess,
   },
   autoDeliveryHint: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: themeColors.mutedForeground,
   },
 
@@ -610,7 +610,7 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
   },
   ciOverall: { fontWeight: themeFontWeight.medium },
-  ciCount: { color: themeColors.mutedForeground },
+  ciCount: { color: themeColors.mutedForeground, fontVariantNumeric: 'tabular-nums' },
   ciList: {
     display: 'flex',
     maxHeight: '14rem',

@@ -114,10 +114,10 @@ lody session history <sessionId> --json
 </Steps>
 
 <Callout type="idea" title="Use Agent Roles for one-flag dispatching">
-Define reusable [Agent Roles](/docs/agent-roles) (for example `Reviewer`, `Frontend`, or `Release`) so external agents only need `--agent-role <name>` instead of juggling separate `--machine`, `--agent-config`, `--model`, and `--mode` flags on every dispatch.
+Define reusable [Agent Roles](/docs/agent-roles) (for example `Reviewer`, `Frontend`, or `Release`) so external agents only need `--agent-role <name>` instead of passing separate `--machine`, `--agent-config`, `--model`, and `--mode` flags on every dispatch.
 </Callout>
 
-## Built-in Safety & Reliability Guardrails
+## Safety defaults
 
 Installing `lody-cli` avoids the most common failure modes when an external agent tries to guess CLI flags on its own:
 

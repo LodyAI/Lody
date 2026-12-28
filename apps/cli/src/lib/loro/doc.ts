@@ -98,6 +98,7 @@ import {
   type SessionExternalHistoryCursorDocState,
   ACP_CAPABILITY_CACHE_VERSION,
   MessageQueueItem,
+  readMessageAuthor,
   type MessageQueueItemInput,
   SessionTitleSource,
   getAcpCapabilityCacheKey,
@@ -111,8 +112,8 @@ import {
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  classifyAcpCapabilityRegression,
   hasEmptyModelSelectOption,
-  isEmptyAcpCapabilityCatalog,
   getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
@@ -7184,6 +7185,34 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
+  /** Match the live row and delete it in one control-document mutation. */
+  withdrawUserDraft(input: {
+    queueItemId: string;
+    userTurnId: string;
+    userId: string;
+  }): 'withdrawn' | 'not_owner' | 'not_found' {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    let outcome: 'withdrawn' | 'not_owner' | 'not_found' = 'not_found';
+    this.mirror.setState((draft) => {
+      const queue = draft.mq;
+      if (!queue) return;
+      const index = queue.findIndex((item) => item.$cid === input.queueItemId);
+      const item = queue[index];
+      if (!item || item.userTurnId !== input.userTurnId) return;
+      const author = readMessageAuthor(item.author);
+      if (
+        item.userId !== input.userId ||
+        (item.author !== undefined && (author?.kind !== 'human' || author.userId !== input.userId))
+      ) {
+        outcome = 'not_owner';
+        return;
+      }
+      queue.splice(index, 1);
+      outcome = 'withdrawn';
+    });
+    return outcome;
+  }
+
   async removeMessageQueueItem(cid: string): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
@@ -7368,6 +7397,12 @@ export type AcpCapabilityWriteOptions = {
    * the reader stops waiting for a list that will never arrive.
    */
   authMethods?: AcpAuthMethodSummary[];
+  /**
+   * Explicit probe refresh: allow updated default `currentValue`s (for example
+   * after Provider `sessionDefaults` changed, or when replacing a row first
+   * seeded by a live session) even when the option structure is unchanged.
+   */
+  refreshConfigOptionDefaults?: boolean;
 };
 
 const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry): string =>
@@ -7576,12 +7611,12 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[capabilityKey];
-    // An empty catalog from the same launch is a failed read (network blip, auth lag),
-    // not the agent's real catalog. Keep the usable entry and write nothing.
+    // An empty or model-less degraded catalog from the same launch is a failed read
+    // (network blip, auth lag), not the agent's real catalog. Keep the usable entry
+    // and write nothing.
     if (
       existing?.sourceVersion === sourceVersion &&
-      isEmptyAcpCapabilityCatalog(entry) &&
-      !isEmptyAcpCapabilityCatalog(existing)
+      classifyAcpCapabilityRegression(entry, existing) !== null
     ) {
       return existing;
     }
@@ -7620,9 +7655,13 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       sourceVersion,
       modelAnswers
     );
-    // Keep the probe/default selection when only a session's model, mode or
-    // effort changed. Capture the session's own per-model answer above first.
+    // Keep the probe/default selection when a created live session updates the
+    // capability row and only the session's model, mode or effort changed.
+    // Explicit probes (`refreshConfigOptionDefaults: true`) remain authoritative
+    // so updated Provider `sessionDefaults` or a clean probe after a
+    // session-seeded row refreshes `currentValue`.
     if (
+      !options.refreshConfigOptionDefaults &&
       existing?.sourceVersion === sourceVersion &&
       existing.configOptions &&
       entry.configOptions &&

@@ -385,33 +385,39 @@ macro_rules! open_standard_daemon_host {
                     base_env.clone(),
                     ::std::sync::Arc::clone(&ctx.clock),
                 );
-                if let ::std::option::Option::Some(ver) =
-                    lody_agent::detect_node_version_for_env(&base_env, ::std::option::Option::None)
-                {
-                    engine_hub.set_host_node_version(::std::option::Option::Some(ver));
-                } else {
-                    let hub_weak = ::std::sync::Arc::downgrade(&engine_hub);
-                    if let ::std::result::Result::Err(err) = ::std::thread::Builder::new()
-                        .name("lody-node-version-probe".to_string())
-                        .spawn(move || {
-                            let shell_env =
-                                lody_agent::login_shell_env::get_cached_login_shell_env();
-                            if let ::std::option::Option::Some(ver) =
-                                lody_agent::detect_node_version_for_env(
-                                    &base_env,
-                                    shell_env.as_ref(),
-                                )
-                                && let ::std::option::Option::Some(hub) = hub_weak.upgrade()
-                            {
-                                hub.set_host_node_version(::std::option::Option::Some(ver));
-                            }
-                        })
-                    {
-                        lody_telemetry::tracing::debug!(
-                            error = %err,
-                            "host.node_version_probe_spawn_failed"
+                let hub_weak = ::std::sync::Arc::downgrade(&engine_hub);
+                if let ::std::result::Result::Err(err) = ::std::thread::Builder::new()
+                    .name("lody-node-version-probe".to_string())
+                    .spawn(move || {
+                        let initial = lody_agent::detect_node_version_for_env(
+                            &base_env,
+                            ::std::option::Option::None,
                         );
-                    }
+                        let detected = if let ::std::option::Option::Some(ver) = initial {
+                            ::std::option::Option::Some(ver)
+                        } else if hub_weak.strong_count() == 0 {
+                            ::std::option::Option::None
+                        } else {
+                            lody_agent::login_shell_env::get_cached_login_shell_env()
+                                .filter(|_| hub_weak.strong_count() > 0)
+                                .and_then(|shell_env| {
+                                    lody_agent::detect_node_version_for_env(
+                                        &base_env,
+                                        ::std::option::Option::Some(&shell_env),
+                                    )
+                                })
+                        };
+                        if let ::std::option::Option::Some(ver) = detected
+                            && let ::std::option::Option::Some(hub) = hub_weak.upgrade()
+                        {
+                            hub.set_host_node_version(::std::option::Option::Some(ver));
+                        }
+                    })
+                {
+                    lody_telemetry::tracing::debug!(
+                        error = %err,
+                        "host.node_version_probe_spawn_failed"
+                    );
                 }
             }
 

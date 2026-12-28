@@ -42,7 +42,10 @@ import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { MemoryBindingPicker } from '@/components/memory/memory-binding-picker';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  useEffectiveOnlineMachineIds,
+  useMachineOnlineStatus,
+} from '@/hooks/use-machine-online-status';
 import {
   createBotMemoryRepo,
   resolveMemoryRepoTargetMachineId,
@@ -62,10 +65,7 @@ import {
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
-import {
-  deleteWorkspaceBotAvatar,
-  writeWorkspaceBotAvatar,
-} from '@/lib/workspace-catalog-write';
+import { deleteWorkspaceBotAvatar, writeWorkspaceBotAvatar } from '@/lib/workspace-catalog-write';
 import {
   BotAvatarPicker,
   BotMachineAgentPicker,
@@ -82,6 +82,7 @@ import {
   syncBotAvatarMutation,
 } from './bot-session-lifecycle';
 import { useBotRunConfigSummary } from './bot-run-config';
+import { SwitchBotMachineDialog } from './switch-bot-machine-dialog';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 11%)`;
 const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 42%)`;
@@ -107,9 +108,6 @@ const styles = stylex.create({
     paddingBottom: space[3],
     paddingLeft: space[4],
     paddingRight: 48,
-    borderBottomWidth: 1,
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
     backgroundColor: colors.elevatedBackground,
     flexShrink: 0,
   },
@@ -131,7 +129,7 @@ const styles = stylex.create({
     borderColor: 'transparent',
     backgroundColor: { default: SUBTLE_FILL, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
@@ -154,7 +152,7 @@ const styles = stylex.create({
     height: 15,
     borderRadius: radius.full,
     backgroundColor: SUBTLE_HOVER,
-    fontSize: 10,
+    fontSize: text.captionSize,
     fontWeight: 600,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -218,7 +216,7 @@ const styles = stylex.create({
     borderRadius: radius.full,
     backgroundColor: ACCENT_SOFT,
     color: colors.accent,
-    fontSize: 10,
+    fontSize: text.captionSize,
     fontWeight: 600,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -244,7 +242,7 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: colors.separator,
     color: colors.secondaryLabel,
-    fontSize: 11,
+    fontSize: text.captionSize,
     fontWeight: 500,
     flexShrink: 0,
   },
@@ -260,11 +258,9 @@ const styles = stylex.create({
     gap: 6,
   },
   presetLabel: {
-    fontSize: 11,
+    fontSize: text.captionSize,
     fontWeight: 600,
     color: colors.tertiaryLabel,
-    textTransform: 'uppercase',
-    letterSpacing: '0.03em',
   },
   presetChipRow: {
     display: 'flex',
@@ -283,7 +279,7 @@ const styles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     cursor: 'pointer',
   },
@@ -317,7 +313,7 @@ const styles = stylex.create({
     color: colors.label,
   },
   sectionHint: {
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     lineHeight: '1.45',
     color: colors.secondaryLabel,
   },
@@ -439,7 +435,7 @@ const styles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: { default: colors.background, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     cursor: 'pointer',
   },
   choiceChipActive: {
@@ -466,7 +462,7 @@ const styles = stylex.create({
     borderColor: ACCENT_BORDER,
     backgroundColor: ACCENT_SOFT,
     color: colors.accent,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
   },
   chipRemoveBtn: {
@@ -492,6 +488,13 @@ const styles = stylex.create({
     gap: 6,
     fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
+  },
+  machineReadonlyRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    flexWrap: 'wrap',
   },
   footerBar: {
     display: 'flex',
@@ -631,7 +634,7 @@ export function SpecialistBotDialog({
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
-  const onlineMachineIds = useOnlineMachineIds();
+  const effectiveOnlineMachineIds = useEffectiveOnlineMachineIds();
   const userId = useWorkspaceLocalAccountId();
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
@@ -691,16 +694,10 @@ export function SpecialistBotDialog({
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
   const [skillNames, setSkillNames] = useState<string[]>([]);
   const [customSkillInput, setCustomSkillInput] = useState('');
+  const [switchMachineOpen, setSwitchMachineOpen] = useState(false);
   const initializedKeyRef = useRef<string | null>(null);
   const soulLoadGenRef = useRef(0);
   const loadedMemoryIdRef = useRef<string | null>(null);
-
-  const effectiveOnlineMachineIds = useMemo(() => {
-    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
-    const next = new Set(onlineMachineIds);
-    next.add(localMachineId);
-    return next;
-  }, [localMachineId, onlineMachineIds]);
 
   const preferredBotMachineId =
     mode === 'edit'
@@ -880,7 +877,7 @@ export function SpecialistBotDialog({
           setInitialLoadedSoul(response.file.content);
           setSoulLoaded(true);
           setSoulUnavailable(false);
-        } else if (response.errorCode === 'not_found') {
+        } else if (!response.ok && response.errorCode === 'not_found') {
           loadedMemoryIdRef.current = selectedMemoryId;
           setSoul('');
           setInitialLoadedSoul('');
@@ -1600,7 +1597,8 @@ export function SpecialistBotDialog({
   ];
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <>
+      <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content
         width="min(620px, 94vw)"
         padding="none"
@@ -1810,12 +1808,25 @@ export function SpecialistBotDialog({
                       )}
                     </span>
                   </div>
-                  <span {...stylex.props(styles.machineReadonly)}>
-                    <Laptop size={14} />
-                    {editMachineName ?? t('common.unknown', 'Unknown')}
-                    {editAgentLabel ? ` · ${editAgentLabel}` : ''}
-                    {editModelSummary ? ` · ${editModelSummary}` : ''}
-                  </span>
+                  <div {...stylex.props(styles.machineReadonlyRow)}>
+                    <span {...stylex.props(styles.machineReadonly)}>
+                      <Laptop size={14} />
+                      {editMachineName ?? t('common.unknown', 'Unknown')}
+                      {editAgentLabel ? ` · ${editAgentLabel}` : ''}
+                      {editModelSummary ? ` · ${editModelSummary}` : ''}
+                    </span>
+                    {editBot ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="small"
+                        data-specialist-switch-machine-btn=""
+                        onClick={() => setSwitchMachineOpen(true)}
+                      >
+                        {t('bot.switchMachine.action', 'Change machine')}
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
               </>
             ) : (
@@ -1877,6 +1888,17 @@ export function SpecialistBotDialog({
           </div>
         </div>
       </Dialog.Content>
-    </Dialog.Root>
+      </Dialog.Root>
+      {mode === 'edit' && editBot ? (
+        <SwitchBotMachineDialog
+          open={switchMachineOpen}
+          onOpenChange={setSwitchMachineOpen}
+          bot={editBot}
+          onSwitched={() => {
+            onOpenChange(false);
+          }}
+        />
+      ) : null}
+    </>
   );
 }

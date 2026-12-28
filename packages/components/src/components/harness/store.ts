@@ -19,6 +19,8 @@ export interface Credential {
 
 /** The wire protocols a user-defined endpoint can speak. */
 export type EndpointProtocol = 'anthropic-messages' | 'openai-responses' | 'openai-completions';
+export type EndpointAuthMode = 'api_key' | 'optional' | 'none';
+export type EndpointKind = 'custom' | 'local';
 
 export interface EndpointModel {
   id: string;
@@ -38,8 +40,33 @@ export interface CustomProvider {
   name: string;
   protocol: EndpointProtocol;
   baseUrl: string;
+  authMode?: EndpointAuthMode;
+  kind?: EndpointKind;
+  presetId?: string;
   /** What the endpoint reported it serves; the agent discovers, Lody shows. */
   models: EndpointModel[];
+}
+
+export interface ConfigurableEndpoint {
+  providerId: string;
+  supported: string[];
+  required: boolean;
+  current: { apiType: string; baseUrl: string } | null;
+  defaultConfiguration?: { apiType: string; baseUrl: string };
+  overridden?: boolean;
+}
+
+export interface LocalGatewayProbeResult {
+  presetId: string;
+  name: string;
+  category: 'runtime' | 'gateway';
+  defaultProtocol: EndpointProtocol;
+  defaultBaseUrl: string;
+  protocolOptions: { protocol: EndpointProtocol; baseUrl: string }[];
+  defaultAuthMode: EndpointAuthMode;
+  status: 'online' | 'requires_auth' | 'offline';
+  discoveredModelCount?: number;
+  sampleModels?: string[];
 }
 
 /** Lifecycle of the machine-wide `sorbet/host-settings-get` read. */

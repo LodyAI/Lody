@@ -1,6 +1,7 @@
 //! Projection of `_lody/subagents/event` payloads into durable `subagent_task`
 //! items on session history entries, matching `packages/shared/src/acp/history-apply.ts`.
 
+use super::{command_history, merge_json_objects};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -161,23 +162,6 @@ fn parse_lody_message_phase(meta: Option<&Value>) -> Option<String> {
     Some(raw.to_string())
 }
 
-fn merge_json_objects(existing: &mut Value, incoming: &Value) {
-    if let (Some(dst), Some(src)) = (existing.as_object_mut(), incoming.as_object()) {
-        for (k, v) in src {
-            if let Some(existing_child) = dst.get_mut(k)
-                && existing_child.is_object()
-                && v.is_object()
-            {
-                merge_json_objects(existing_child, v);
-            } else {
-                dst.insert(k.clone(), v.clone());
-            }
-        }
-    } else {
-        *existing = incoming.clone();
-    }
-}
-
 fn apply_output_update(run: &mut Map<String, Value>, event: &Value, now_ms: u64) -> bool {
     let Some(update) = event.get("update").and_then(Value::as_object) else {
         return false;
@@ -301,6 +285,14 @@ fn apply_output_update(run: &mut Map<String, Value>, event: &Value, now_ms: u64)
                     }
                     m
                 });
+            let previous = command_history::Previous::of(&item);
+            if let Some(name) = update
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+            {
+                item.insert("toolName".to_string(), json!(name));
+            }
             for (src_key, dst_key) in [
                 ("title", "title"),
                 ("status", "status"),
@@ -351,6 +343,7 @@ fn apply_output_update(run: &mut Map<String, Value>, event: &Value, now_ms: u64)
             if let Some(id) = message_id {
                 item.insert("messageId".to_string(), json!(id));
             }
+            command_history::compact(&mut item, previous);
             if let Some(idx) = existing_idx {
                 items_vec[idx] = Value::Object(item);
             } else {
@@ -512,6 +505,38 @@ pub(crate) fn apply_subagent_event_to_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_shell_success_keeps_a_utf8_preview_and_does_not_change_the_parent_tool() {
+        let mut entries = vec![json!({
+            "id":"a1","role":"assistant",
+            "items":[{"type":"tool_call","toolCallId":"call","title":"parent"}]
+        })];
+        let snapshot = json!({"sessionId":"root","runId":"child","type":"snapshot",
+            "snapshot":{"state":"running","parentToolCallId":"call"}});
+        apply_subagent_event_to_entries(&mut entries, Some("a1"), &snapshot, 1).unwrap();
+        let command = format!("export TEST=1 && rg {} src/目录", "🍊中文".repeat(60));
+        for update in [
+            json!({"name":"exec_command","kind":"execute","status":"in_progress",
+                "title":command,"rawInput":{"command":command}}),
+            json!({"status":"completed","rawOutput":{"exitCode":0,"output":"discard"}}),
+        ] {
+            let mut event = json!({"sessionId":"root","runId":"child","type":"output",
+                "nativeTurnId":"child-turn","update":update});
+            event["update"]["sessionUpdate"] = json!("tool_call_update");
+            event["update"]["toolCallId"] = json!("call");
+            apply_subagent_event_to_entries(&mut entries, Some("a1"), &event, 2).unwrap();
+        }
+        let items = &entries[0]["items"];
+        assert_eq!(items[0]["title"], "parent");
+        let tool = &items[1]["run"]["items"][0];
+        let preview = tool["title"].as_str().unwrap();
+        assert!(
+            preview.len() <= 128 && preview.starts_with("… rg 🍊") && preview.ends_with("src/目录")
+        );
+        assert_eq!(tool["nativeTurnId"], "child-turn");
+        assert!(tool.get("rawInput").is_none() && tool.get("rawOutput").is_none());
+    }
 
     #[test]
     fn projects_subagent_snapshot_output_progress_and_cancelled_state() {

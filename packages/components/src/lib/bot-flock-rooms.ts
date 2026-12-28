@@ -44,10 +44,7 @@ interface SharedFlockRoomSpec<TSnapshot> {
  * remote sync, and tears down completely when its last subscriber unmounts.
  */
 function createKeyedSharedFlockRoomRegistry<TSnapshot>(spec: SharedFlockRoomSpec<TSnapshot>) {
-  const byRuntime = new WeakMap<
-    WorkspaceRuntime,
-    Map<string, SharedFlockRoomEntry<TSnapshot>>
-  >();
+  const byRuntime = new WeakMap<WorkspaceRuntime, Map<string, SharedFlockRoomEntry<TSnapshot>>>();
 
   const getRuntimeMap = (runtime: WorkspaceRuntime) => {
     let map = byRuntime.get(runtime);

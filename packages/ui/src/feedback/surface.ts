@@ -173,6 +173,7 @@ export const feedbackSurface = stylex.create({
     lineHeight: feedback.titleLeading,
     fontWeight: 600,
     letterSpacing: text.controlTracking,
+    textWrap: 'balance',
   },
   description: {
     margin: 0,
@@ -180,6 +181,7 @@ export const feedbackSurface = stylex.create({
     fontSize: feedback.descriptionSize,
     lineHeight: feedback.descriptionLeading,
     fontWeight: 400,
+    textWrap: 'pretty',
   },
   actions: {
     display: 'flex',

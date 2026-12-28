@@ -1,123 +1,35 @@
 //! Tests for `desktop_workspace::meta` and `desktop_workspace::flock`.
 
-use super::test_support::TestAccess;
+use super::test_support::{
+    StubControlBackend, StubHostBridge, TestAccess, spawn_duplex_repo_server, test_server_profile,
+};
 use super::{
     DesktopChannel, DesktopEvent, DesktopEventSink, DesktopWindow, encode_bytes, flock, meta,
 };
 use crate::e2ee::PlaintextStubE2eeEngine;
-use crate::host_bridge::ClientHostBridge;
 use crate::port::{ClientStartConfig, LodyClientPort};
 use crate::rooms::{json_from_wire_value, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
-use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-};
-use lody_ports::{
-    MachineAccessCheck, MachineAccessDecision, PortError, PortErrorKind, PortResult,
-    StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
-};
+use lody_ports::{PortErrorKind, VirtualClock, WorkspaceId, WorkspaceSecurityMode};
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, EngineIdentity, FlockOp, FlockReadPage, FlockReadSelector,
     FlockRegisterClock, FlockRegisterEntry, FlockStateEntry, RemoteHealthState, RemoteStatus,
-    RepoError, RoomKey, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, decode_json_body,
-    encode_length_prefixed,
+    RepoError, RoomKey, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue,
 };
-use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const OBS_1: &str = "11111111-1111-4111-8111-111111111111";
 const OBS_2: &str = "22222222-2222-4222-8222-222222222222";
 const OBS_3: &str = "33333333-3333-4333-8333-333333333333";
-
-// ---------------------------------------------------------------------------
-// Minimal runtime stubs
-// ---------------------------------------------------------------------------
-
-struct StubBackend {
-    profile: ServerProfile,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for StubBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &lody_ports::MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("u-test".to_owned())))
-    }
-}
-
-#[async_trait]
-impl StreamsTokenPort for StubBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("offline"))
-    }
-
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("offline"))
-    }
-}
-
-impl LodyControlBackend for StubBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
-}
-
-struct StubBridge;
-
-#[async_trait]
-impl ClientHostBridge for StubBridge {
-    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-        Ok(None)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // In-memory loro-repo protocol engine
@@ -382,80 +294,23 @@ impl TestHarness {
         drop(std::fs::create_dir_all(&dir));
 
         let engine = Arc::new(Mutex::new(EngineState::new()));
-        let (push_tx, mut push_rx) = mpsc::unbounded_channel::<ServerMessage>();
-        let (client_io, server_io) = duplex(512 * 1024);
-
         let eng_srv = Arc::clone(&engine);
-        let server = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let mut next_sub = 1_u64;
-            let mut len_buf = [0_u8; 4];
-            loop {
-                tokio::select! {
-                    biased;
-                    Some(msg) = push_rx.recv() => {
-                        if let Ok(frame) = encode_length_prefixed(&msg) {
-                            drop(writer.write_all(&frame).await);
-                        }
-                    }
-                    res = reader.read_exact(&mut len_buf) => {
-                        if res.is_err() {
-                            break;
-                        }
-                        let len = u32::from_be_bytes(len_buf) as usize;
-                        let mut body = vec![0_u8; len];
-                        if reader.read_exact(&mut body).await.is_err() {
-                            break;
-                        }
-                        let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                            continue;
-                        };
-                        let (reply, extras) = handle_request(&eng_srv, &mut next_sub, env);
-                        if let Ok(frame) = encode_length_prefixed(&reply) {
-                            drop(writer.write_all(&frame).await);
-                        }
-                        for extra in extras {
-                            if let Ok(frame) = encode_length_prefixed(&extra) {
-                                drop(writer.write_all(&frame).await);
-                            }
-                        }
-                    }
-                }
+        let mut next_sub = 1_u64;
+        let duplex_srv = spawn_duplex_repo_server(512 * 1024, move |env, out_tx| {
+            let (reply, extras) = handle_request(&eng_srv, &mut next_sub, env);
+            drop(out_tx.send(reply));
+            for extra in extras {
+                drop(out_tx.send(extra));
             }
         });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        let profile = ServerProfile {
-            server_id: ServerId::official_cloud(),
-            server_origin: "https://api.lody.ai".to_owned(),
-            discovery: WellKnownDiscoveryDoc {
-                schema_version: 1,
-                instance_id: "inst-desktop-ws-tests".to_owned(),
-                control_api_url: "https://api.lody.ai/api".to_owned(),
-                auth_issuer_url: "https://api.lody.ai".to_owned(),
-                site_origin: None,
-                auth_methods: Vec::new(),
-                streams_sync_url: None,
-                blob_service_url: None,
-                artifact_mirror_url: None,
-                preview_tunnel_url: None,
-                iroh_relays: None,
-                capabilities: BackendCapabilities::local_only(),
-            },
-            network: BackendNetworkPolicy::default(),
-        };
+        let profile = test_server_profile("inst-desktop-ws-tests", None);
         let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
         let ws = WorkspaceId(ws_id.to_owned());
 
         let runtime = Arc::new(LodyClientRuntime::new(
-            repo_client,
-            Arc::new(StubBackend {
-                profile: profile.clone(),
-            }),
-            Arc::new(StubBridge),
+            duplex_srv.repo_client,
+            Arc::new(StubControlBackend::new(profile.clone(), "u-test")),
+            Arc::new(StubHostBridge),
             e2ee,
             Arc::new(VirtualClock::new(
                 1_700_000_000_000 + STARTS.fetch_add(1, Ordering::Relaxed),
@@ -477,10 +332,10 @@ impl TestHarness {
 
         Self {
             engine,
-            push_tx,
+            push_tx: duplex_srv.push_tx,
             runtime,
             ws,
-            _server: server,
+            _server: duplex_srv.server_task,
         }
     }
 
@@ -1562,6 +1417,12 @@ fn room_id_classifiers_match_typescript_contract() {
     assert!(flock::is_native_flock_doc_id("ws1", "ws1:mf:m1"));
     assert!(!flock::is_native_flock_doc_id("ws1", "ws1:mf:"));
     assert!(flock::is_native_flock_doc_id("ws1", "ws1:dn"));
+    assert!(flock::is_native_flock_doc_id("ws1", "ws1:br"));
+    assert!(flock::is_native_flock_doc_id("ws1", "ws1:ba"));
+    assert!(flock::is_native_flock_doc_id("ws1", "ws1:bot:Ym90LTE"));
+    assert!(!flock::is_native_flock_doc_id("ws1", "ws1:bot:"));
+    assert!(!flock::is_native_flock_doc_id("ws1", "ws1:bot:a:b"));
+    assert!(!flock::is_native_flock_doc_id("ws1", "ws2:br"));
     assert!(flock::is_native_flock_doc_id("ws1", "ws1:shortcut-index"));
     assert!(flock::is_native_flock_doc_id(
         "ws1",

@@ -74,6 +74,7 @@ const styles = stylex.create({
     lineHeight: text.titleLeading,
     fontWeight: 600,
     color: colors.label,
+    textWrap: 'balance',
   },
   metaRow: {
     display: 'flex',

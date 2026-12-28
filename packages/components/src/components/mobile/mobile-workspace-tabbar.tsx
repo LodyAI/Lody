@@ -1,3 +1,4 @@
+import { useTranslation } from 'react-i18next';
 import {
   useCallback,
   useEffect,
@@ -74,7 +75,7 @@ export type MobileWorkspaceTabBarProps<TabKey extends string = string> = {
      native DOM scroll event on a stable element, e.g. Monaco. */
   scrollSignal?: MobileWorkspaceTabBarScrollSignal | null;
   /** Aria label for the "tap to expand" affordance on the collapsed
-     state's single visible chip. Defaults to a Chinese fallback. */
+     state's single visible chip. */
   expandAriaLabel?: string;
 };
 
@@ -96,6 +97,8 @@ const styles = stylex.create({
     position: 'fixed',
     left: 0,
     right: 0,
+    maxWidth: 520,
+    marginInline: 'auto',
     bottom: 0,
     zIndex: 30,
     display: 'flex',
@@ -161,7 +164,7 @@ const styles = stylex.create({
     right: 0,
     textAlign: 'center',
     fontSize: '0.72rem',
-    lineHeight: 1,
+    lineHeight: 1.25,
     whiteSpace: 'nowrap',
   },
   fabSlot: {
@@ -284,6 +287,9 @@ export function MobileWorkspaceTabBar<TabKey extends string = string>({
   scrollSignal,
   expandAriaLabel,
 }: MobileWorkspaceTabBarProps<TabKey>) {
+  const { t } = useTranslation();
+  const newChatLabel = newChatAriaLabel ?? t('chat.mobileHome.newChatAriaLabel', 'New chat');
+  const expandLabel = expandAriaLabel ?? t('today.expand', 'Expand');
   const symbols: Record<string, string> = {
     inbox: 'bell',
     chat: 'bubble.left',
@@ -307,7 +313,7 @@ export function MobileWorkspaceTabBar<TabKey extends string = string>({
         ? [
             {
               id: 'new',
-              label: newChatAriaLabel ?? '新建对话',
+              label: newChatLabel,
               symbol: 'square.and.pencil',
               onPress: onNewChat,
             },
@@ -403,7 +409,7 @@ export function MobileWorkspaceTabBar<TabKey extends string = string>({
         <motion.div
           ref={shell}
           role="tablist"
-          aria-label={ariaLabel ?? '导航'}
+          aria-label={ariaLabel ?? t('mobileNavigation.label', 'Primary navigation')}
           {...stylex.props(styles.shell)}
           style={{ width: shellWidth, height, borderRadius: cornerRadius }}
         >
@@ -421,7 +427,7 @@ export function MobileWorkspaceTabBar<TabKey extends string = string>({
               hidden={tab.key !== selectedTab && othersHidden}
               collapsed={collapsed}
               theme={resolvedTheme}
-              expandAriaLabel={expandAriaLabel ?? '展开导航'}
+              expandAriaLabel={expandLabel}
               onClick={() => (collapsed ? expand() : onTabSelect(tab.key))}
             />
           ))}
@@ -432,7 +438,7 @@ export function MobileWorkspaceTabBar<TabKey extends string = string>({
           <Button
             shape="pill"
             type="button"
-            aria-label={newChatAriaLabel ?? '新建对话'}
+            aria-label={newChatLabel}
             onClick={onNewChat}
             render={
               <motion.button

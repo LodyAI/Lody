@@ -114,7 +114,7 @@ void describe('ACP launch single source of truth (--check)', () => {
     );
     assert.equal(registryRaw.hardcodedAgents.length, 1);
     assert.equal(registryRaw.remoteAgents.length, 38);
-    assert.equal(registryRaw.compatAgents.length, 7);
+    assert.equal(registryRaw.compatAgents.length, 6);
     const builtinRaw = JSON.parse(
       await readFile('packages/shared/src/acp/builtin-acp-launch.json', 'utf8')
     );

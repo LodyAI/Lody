@@ -92,6 +92,8 @@ mod tests {
         agent_config_rpc_calls: AtomicUsize,
         execute_write_calls: AtomicUsize,
         content_grant_calls: AtomicUsize,
+        refresh_calls: AtomicUsize,
+        refresh_handler: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl RecordingE2eeEngine {
@@ -105,6 +107,8 @@ mod tests {
                 agent_config_rpc_calls: AtomicUsize::new(0),
                 execute_write_calls: AtomicUsize::new(0),
                 content_grant_calls: AtomicUsize::new(0),
+                refresh_calls: AtomicUsize::new(0),
+                refresh_handler: Mutex::new(None),
             }
         }
 
@@ -302,6 +306,17 @@ mod tests {
                 schema_version: 1,
                 data: json!({ "workspaceId": workspace_id.0, "action": action }),
             })
+        }
+
+        async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
+            if method == "e2eeRefresh" {
+                self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(ref handler) = *self.refresh_handler.lock().expect("lock refresh") {
+                    handler();
+                }
+                return Ok(json!({ "ok": true }));
+            }
+            Err(PortError::capability_unavailable("e2ee_engine"))
         }
     }
 
@@ -1517,6 +1532,386 @@ mod tests {
             ),
             "plaintext e2ee_attachment_token expected invalid_input, got {plain_err:?}"
         );
+
+        server_task.abort();
+        client.stop().expect("stop client");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn today_open_page_auto_advances_epoch_without_manual_e2ee_refresh() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64_STD;
+        use lody_client::today::{TodayCommand, TodayManager, get_today_doc_id, parse_today_date};
+        use loro_repo_client::loro_repo_types::{
+            BlockedDirection, BlockedRoomStatus, ClientEnvelope, ClientRequest, ProtectFailureKind,
+            RemoteHealthState, RemoteStatus, RoomKey, RpcResult, ServerMessage, TxId, UpdateOrigin,
+            decode_json_body, encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let dir = make_temp_dir("k2b-today-auto-epoch");
+        let ws = WorkspaceId("ws-k2b-mob".to_string());
+        let genesis = "b".repeat(64);
+        let (uid, date) = ("u-dave", "2026-12-26");
+        let doc_id = get_today_doc_id(uid, &parse_today_date(date).expect("date")).expect("doc");
+
+        let (ep0, ep1) = {
+            let mgr = TodayManager::new(Arc::new(VirtualClock::new(1_760_000_000_000)));
+            mgr.open_page(&ws.0, uid, date, None).expect("seed open");
+            let first = mgr
+                .run_command(
+                    &ws.0,
+                    uid,
+                    date,
+                    TodayCommand::InsertFirst {
+                        text: Some("CANARY_K2B_EP0".to_string()),
+                        parent_id: None,
+                    },
+                )
+                .expect("seed ep0");
+            let ep0 = mgr
+                .export_all_updates_bytes(&ws.0, uid, date)
+                .expect("export ep0");
+            let row0 = first.page.visible.last().expect("row0");
+            let split = mgr
+                .run_command(
+                    &ws.0,
+                    uid,
+                    date,
+                    TodayCommand::Split {
+                        node_id: row0.id.clone(),
+                        offset: row0.text.len(),
+                        into_children: Some(false),
+                    },
+                )
+                .expect("split ep1");
+            let row1_id = split.page.visible.last().expect("row1").id.clone();
+            mgr.run_command(
+                &ws.0,
+                uid,
+                date,
+                TodayCommand::EditText {
+                    node_id: row1_id,
+                    text: "CANARY_K2B_EP1".to_string(),
+                    mentions: Vec::new(),
+                    caret_offset: None,
+                },
+            )
+            .expect("edit ep1");
+            let ep1 = mgr
+                .export_all_updates_bytes(&ws.0, uid, date)
+                .expect("export ep1");
+            (ep0, ep1)
+        };
+
+        let e2ee = Arc::new(RecordingE2eeEngine::new());
+        e2ee.set_mode(
+            &ws,
+            WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis.clone(),
+            },
+        );
+        e2ee.set_state(
+            &ws,
+            E2eeStateV2::Unlocked {
+                workspace_id: ws.clone(),
+                genesis_hash: genesis.clone(),
+                epoch: Some(0),
+                can_seal_writes: true,
+                installed_epochs: vec![0],
+                write_grace_deadline_ms: None,
+            },
+        );
+        let unblocked = Arc::new(AtomicBool::new(false));
+        let unblocked_cb = Arc::clone(&unblocked);
+        let e2ee_cb = Arc::clone(&e2ee);
+        let ws_cb = ws.clone();
+        let genesis_cb = genesis.clone();
+        *e2ee.refresh_handler.lock().expect("lock refresh handler") = Some(Box::new(move || {
+            unblocked_cb.store(true, Ordering::SeqCst);
+            e2ee_cb.set_state(
+                &ws_cb,
+                E2eeStateV2::Unlocked {
+                    workspace_id: ws_cb.clone(),
+                    genesis_hash: genesis_cb.clone(),
+                    epoch: Some(1),
+                    can_seal_writes: true,
+                    installed_epochs: vec![0, 1],
+                    write_grace_deadline_ms: None,
+                },
+            );
+        }));
+
+        let client = open_mobile_lody_client_production(MobileProductionConfig {
+            server_id: "selfhost-gates".to_string(),
+            base_data_dir: dir.to_string_lossy().into_owned(),
+            instance_id: "inst-gates".to_string(),
+            control_api_url: "http://127.0.0.1:9/api".to_string(),
+            auth_issuer_url: "http://127.0.0.1:9/auth".to_string(),
+            streams_sync_url: Some("http://127.0.0.1:9/streams".to_string()),
+            user_id: Some(uid.to_string()),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .expect("open production client");
+        client
+            .start(
+                Box::new(MockAuthBridge),
+                Some(Box::new(MockKekCustody)),
+                None,
+                Box::new(NoopEventListener),
+            )
+            .expect("start client");
+
+        let (client_io, server_io) = duplex(256 * 1024);
+        let unblocked_srv = Arc::clone(&unblocked);
+        let ws_srv = ws.0.clone();
+        let doc_srv = doc_id.clone();
+        let server_task = client.tokio_runtime.spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let (mut tx_seq, mut rtx, mut pushed_ep1) = (2u64, 1u64, false);
+            let mut next_sub = 1u64;
+            let mut today_sub_id: Option<u64> = None;
+            let mut len_buf = [0u8; 4];
+            let status_for = |blocked: bool| RemoteStatus {
+                namespace: ws_srv.clone(),
+                remote_id: "default".to_string(),
+                health: if blocked {
+                    RemoteHealthState::ProtectionBlocked
+                } else {
+                    RemoteHealthState::Current
+                },
+                paused: false,
+                pending_outbox: 0,
+                unsealed_outbox: 0,
+                sealed_outbox: 0,
+                blocked_rooms: if blocked {
+                    vec![BlockedRoomStatus {
+                        room: RoomKey::doc(&doc_srv),
+                        direction: BlockedDirection::Open,
+                        writer: None,
+                        kind: ProtectFailureKind::UnknownKey,
+                        message: "missing epoch 1".to_string(),
+                        open_failures: 1,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                last_error: None,
+                upload_failures: Vec::new(),
+            };
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+                if reader.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                    continue;
+                };
+                let data = match env.request {
+                    ClientRequest::DocSubscribeUpdates { room, .. } => {
+                        let sub_id = next_sub;
+                        next_sub += 1;
+                        if room == RoomKey::doc(&doc_srv) {
+                            today_sub_id = Some(sub_id);
+                        }
+                        RpcResult::Subscribed {
+                            sub_id,
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(rtx),
+                            snapshot: serde_json::from_value(json!(null)).expect("null"),
+                        }
+                    }
+                    ClientRequest::FlockSubscribeChanges { .. }
+                    | ClientRequest::DocSubscribe { .. } => {
+                        let sub_id = next_sub;
+                        next_sub += 1;
+                        RpcResult::Subscribed {
+                            sub_id,
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            snapshot: serde_json::from_value(json!(null)).expect("null"),
+                        }
+                    }
+                    ClientRequest::EphemeralSubscribe { .. } => {
+                        let sub_id = next_sub;
+                        next_sub += 1;
+                        RpcResult::EphemeralSubscribed {
+                            sub_id,
+                            entries: Vec::new(),
+                        }
+                    }
+                    ClientRequest::EphemeralRead { .. } => RpcResult::EphemeralSnapshot {
+                        entries: Vec::new(),
+                    },
+                    ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        entries: Vec::new(),
+                    },
+                    ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        page: loro_repo_client::loro_repo_types::FlockReadPage {
+                            examined_rows: 0,
+                            examined_bytes: 0,
+                            entries: Vec::new(),
+                            cursor: None,
+                            eof: true,
+                        },
+                    },
+                    ClientRequest::DocRead { .. } | ClientRequest::RoostRead { .. } => {
+                        RpcResult::DocSnapshot {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            value: serde_json::from_value(json!(null)).expect("null"),
+                        }
+                    }
+                    ClientRequest::LoroExportRaw { room, .. } => RpcResult::RawBytes {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(rtx),
+                        bytes_b64: if room == RoomKey::doc(&doc_srv) {
+                            B64_STD.encode(&ep0)
+                        } else {
+                            String::new()
+                        },
+                    },
+                    ClientRequest::SubscribeRemoteStatus { .. } => {
+                        let sub_id = next_sub;
+                        next_sub += 1;
+                        RpcResult::RemoteStatusSubscribed {
+                            sub_id,
+                            statuses: vec![status_for(!unblocked_srv.load(Ordering::SeqCst))],
+                        }
+                    }
+                    ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
+                        statuses: vec![status_for(!unblocked_srv.load(Ordering::SeqCst))],
+                    },
+                    ClientRequest::SyncRooms { rooms, .. } => {
+                        let targets_today =
+                            rooms.is_empty() || rooms.contains(&RoomKey::doc(&doc_srv));
+                        if !targets_today {
+                            RpcResult::SyncReport {
+                                tx_id: TxId(tx_seq),
+                                pushed_frames: 0,
+                                pulled_frames: 0,
+                                blocked_rooms: 0,
+                                receiving_held: false,
+                            }
+                        } else if !unblocked_srv.load(Ordering::SeqCst) {
+                            RpcResult::SyncReport {
+                                tx_id: TxId(tx_seq),
+                                pushed_frames: 0,
+                                pulled_frames: 0,
+                                blocked_rooms: 1,
+                                receiving_held: false,
+                            }
+                        } else if !pushed_ep1 && let Some(sub_id) = today_sub_id {
+                            pushed_ep1 = true;
+                            let from = rtx;
+                            rtx += 1;
+                            tx_seq += 1;
+                            let patch = ServerMessage::FlockChanges {
+                                sub_id,
+                                from_room_tx_id: TxId(from),
+                                tx_id: TxId(tx_seq),
+                                room_tx_id: TxId(rtx),
+                                changes: serde_json::from_value(
+                                    json!([{ "update": B64_STD.encode(&ep1) }]),
+                                )
+                                .expect("changes"),
+                                gap: false,
+                                origin: UpdateOrigin::Remote,
+                            };
+                            if let Ok(frame) = encode_length_prefixed(&patch) {
+                                drop(writer.write_all(&frame).await);
+                            }
+                            RpcResult::SyncReport {
+                                tx_id: TxId(tx_seq),
+                                pushed_frames: 0,
+                                pulled_frames: 1,
+                                blocked_rooms: 0,
+                                receiving_held: false,
+                            }
+                        } else {
+                            RpcResult::SyncReport {
+                                tx_id: TxId(tx_seq),
+                                pushed_frames: 0,
+                                pulled_frames: 0,
+                                blocked_rooms: 0,
+                                receiving_held: false,
+                            }
+                        }
+                    }
+                    _ => RpcResult::ack(TxId(tx_seq), TxId(rtx)),
+                };
+                tx_seq += 1;
+                if let Ok(frame) = encode_length_prefixed(&ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data,
+                }) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let backend = client
+            .mobile_backend
+            .read()
+            .expect("mobile backend lock")
+            .as_ref()
+            .expect("started production client has mobile_backend")
+            .clone();
+        let host_bridge = client
+            .host_bridge_adapter()
+            .expect("host bridge lock")
+            .expect("started production client has host bridge");
+        let e2ee_dyn: Arc<dyn ClientE2eeEngine> = e2ee.clone();
+        let runtime = Arc::new(LodyClientRuntime::new(
+            Arc::clone(&repo_client),
+            backend as Arc<dyn LodyControlBackend>,
+            host_bridge,
+            Arc::clone(&e2ee_dyn),
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        client
+            .tokio_runtime
+            .block_on(runtime.start(ClientStartConfig {
+                server_profile: client.production_plan.profile.clone(),
+                base_data_dir: client.base_data_dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            }))
+            .expect("start recording runtime");
+        client.today.attach_runtime(
+            Arc::clone(&repo_client),
+            Some(e2ee_dyn),
+            Some("default".to_string()),
+            &runtime,
+        );
+        *client.client_runtime.write().expect("rt lock") = Some(Arc::clone(&runtime));
+
+        let page = client
+            .today_open_page(ws.0.clone(), uid.to_string(), date.to_string(), None)
+            .expect("today_open_page must auto-advance epoch and decrypt ep1");
+        let texts: Vec<&str> = page.visible.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, vec!["CANARY_K2B_EP0", "CANARY_K2B_EP1"]);
+        assert_eq!(page.sync_state, MobileTodaySyncState::Live);
+        assert_eq!(e2ee.refresh_calls.load(Ordering::SeqCst), 1);
+        let state_after = client
+            .tokio_runtime
+            .block_on(e2ee.state_v2(&ws))
+            .expect("state_v2 ok");
+        assert!(matches!(
+            state_after,
+            Some(E2eeStateV2::Unlocked { epoch: Some(1), .. })
+        ));
 
         server_task.abort();
         client.stop().expect("stop client");

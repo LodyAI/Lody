@@ -55,6 +55,9 @@ impl LoroSessionRunner {
                 guard.turn_cancel.cancel();
                 guard.resolve_cancel_waiters();
                 guard.drain_wake.notify_one();
+                guard
+                    .history_sync_tx
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
                 guard.resolved_workdir = None;
                 (
                     guard.is_roost,
@@ -179,6 +182,9 @@ impl LoroSessionRunner {
                 guard.turn_cancel.cancel();
                 guard.resolve_cancel_waiters();
                 guard.drain_wake.notify_one();
+                guard
+                    .history_sync_tx
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
                 guard.resolved_workdir = None;
                 Arc::clone(&guard.retire_lock)
             };

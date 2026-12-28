@@ -19,6 +19,7 @@ const typography = stylex.create({
   table: {
     fontSize: `var(--markdown-code-font-size, ${textScale.subheadlineSize})`,
     lineHeight: `var(--markdown-code-line-height, ${textScale.subheadlineLeading})`,
+    fontVariantNumeric: 'tabular-nums',
   },
   frame: {
     position: 'relative',

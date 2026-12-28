@@ -242,7 +242,7 @@ pub(crate) enum CustodyVerdict {
     },
 }
 
-fn refused_sync_state(http_status: Option<u16>) -> RoostHistorySyncState {
+pub(crate) fn refused_sync_state(http_status: Option<u16>) -> RoostHistorySyncState {
     RoostHistorySyncState {
         source: "streams".to_string(),
         phase: "refused".to_string(),
@@ -251,11 +251,63 @@ fn refused_sync_state(http_status: Option<u16>) -> RoostHistorySyncState {
     }
 }
 
+/// Classifies a terminal [`E2eeStateV2`] into `(canonical_reason, http_status, purge_cache)`.
+///
+/// Returns `None` for non-terminal states (`Plaintext`, `Unlocked`, `AwaitingKeys`,
+/// `SealingHeld`). Callers in an encrypted workspace that treat `Plaintext` as a mode
+/// mismatch map it via [`classify_encrypted_e2ee_state_v2`].
+pub(crate) fn classify_terminal_e2ee_state_v2(
+    state: &E2eeStateV2,
+) -> Option<(&'static str, Option<u16>, bool)> {
+    match state {
+        E2eeStateV2::UpgradeRequired { .. } => Some(("e2ee_upgrade_required", None, false)),
+        E2eeStateV2::PendingWipe { .. } | E2eeStateV2::Wiped { .. } => {
+            Some(("e2ee_device_revoked", Some(403), true))
+        }
+        E2eeStateV2::Locked { .. }
+        | E2eeStateV2::AwaitingApproval { .. }
+        | E2eeStateV2::LocalDataIncompatible { .. } => Some(("e2ee_workspace_locked", None, true)),
+        E2eeStateV2::Plaintext { .. }
+        | E2eeStateV2::Unlocked { .. }
+        | E2eeStateV2::AwaitingKeys { .. }
+        | E2eeStateV2::SealingHeld { .. } => None,
+    }
+}
+
+/// Classifies an [`E2eeStateV2`] observed inside an encrypted workspace into a [`CustodyVerdict`].
+pub(crate) fn classify_encrypted_e2ee_state_v2(state: E2eeStateV2) -> CustodyVerdict {
+    if let Some((reason, http_status, purge_cache)) = classify_terminal_e2ee_state_v2(&state) {
+        return CustodyVerdict::Terminal {
+            reason: reason.to_string(),
+            sync_state: refused_sync_state(http_status),
+            purge_cache,
+        };
+    }
+    match state {
+        E2eeStateV2::Plaintext { .. } => CustodyVerdict::Terminal {
+            reason: "e2ee_workspace_locked".to_string(),
+            sync_state: refused_sync_state(None),
+            purge_cache: true,
+        },
+        state @ (E2eeStateV2::Unlocked { .. }
+        | E2eeStateV2::SealingHeld { .. }
+        | E2eeStateV2::AwaitingKeys { .. }) => CustodyVerdict::Active(state),
+        _ => CustodyVerdict::Terminal {
+            reason: "e2ee_workspace_locked".to_string(),
+            sync_state: refused_sync_state(None),
+            purge_cache: true,
+        },
+    }
+}
+
 /// Recognizes explicit canonical E2EE custody codes and `E2EE_REASON_*` prefixes without
 /// touching `PortError.message` directly (preserving `I-6 = 0`).
 pub(crate) fn canonical_e2ee_prefix_reason(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
-    if trimmed == "e2ee_upgrade_required" || trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED) {
+    if trimmed == "e2ee_upgrade_required"
+        || trimmed == "e2ee_upgrade-required"
+        || trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED)
+    {
         return Some("e2ee_upgrade_required");
     }
     if trimmed == "e2ee_device_revoked"
@@ -291,7 +343,10 @@ pub(crate) fn classify_e2ee_reason_str(raw: &str) -> (&'static str, Option<u16>,
         };
     }
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.contains("upgrade_required") || lower.contains("upgrade required") {
+    if lower.contains("upgrade_required")
+        || lower.contains("upgrade-required")
+        || lower.contains("upgrade required")
+    {
         ("e2ee_upgrade_required", None, false)
     } else if lower.contains("pending_wipe") || lower.contains("revoked") || lower.contains("wiped")
     {
@@ -339,33 +394,7 @@ pub(crate) async fn resolve_e2ee_custody_state(
             purge_cache: true,
         },
         WorkspaceSecurityMode::Encrypted { .. } => match e2ee.state_v2(ws).await {
-            Ok(Some(E2eeStateV2::UpgradeRequired { .. })) => CustodyVerdict::Terminal {
-                reason: "e2ee_upgrade_required".to_string(),
-                sync_state: refused_sync_state(None),
-                purge_cache: false,
-            },
-            Ok(Some(E2eeStateV2::PendingWipe { .. } | E2eeStateV2::Wiped { .. })) => {
-                CustodyVerdict::Terminal {
-                    reason: "e2ee_device_revoked".to_string(),
-                    sync_state: refused_sync_state(Some(403)),
-                    purge_cache: true,
-                }
-            }
-            Ok(Some(
-                E2eeStateV2::Locked { .. }
-                | E2eeStateV2::AwaitingApproval { .. }
-                | E2eeStateV2::LocalDataIncompatible { .. }
-                | E2eeStateV2::Plaintext { .. },
-            )) => CustodyVerdict::Terminal {
-                reason: "e2ee_workspace_locked".to_string(),
-                sync_state: refused_sync_state(None),
-                purge_cache: true,
-            },
-            Ok(Some(
-                state @ (E2eeStateV2::Unlocked { .. }
-                | E2eeStateV2::SealingHeld { .. }
-                | E2eeStateV2::AwaitingKeys { .. }),
-            )) => CustodyVerdict::Active(state),
+            Ok(Some(state)) => classify_encrypted_e2ee_state_v2(state),
             Ok(None) => {
                 if let Err(err) = e2ee.open_inbound_bytes(ws, &[]).await
                     && err.kind != PortErrorKind::InvalidInput
@@ -640,24 +669,11 @@ pub(crate) fn evaluate_roost_write_admission(
     };
 
     if encrypted && let Some(state) = e2ee_state {
-        match state {
-            E2eeStateV2::UpgradeRequired { .. } => {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "e2ee_upgrade_required",
-                ));
+        match classify_encrypted_e2ee_state_v2(state.clone()) {
+            CustodyVerdict::Terminal { reason, .. } => {
+                return Err(PortError::new(PortErrorKind::Forbidden, reason));
             }
-            E2eeStateV2::PendingWipe { .. } | E2eeStateV2::Wiped { .. } => {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "e2ee_device_revoked",
-                ));
-            }
-            E2eeStateV2::Locked { .. }
-            | E2eeStateV2::AwaitingApproval { .. }
-            | E2eeStateV2::AwaitingKeys { .. }
-            | E2eeStateV2::LocalDataIncompatible { .. }
-            | E2eeStateV2::Plaintext { .. } => {
+            CustodyVerdict::Active(E2eeStateV2::AwaitingKeys { .. }) => {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "e2ee_workspace_locked",
@@ -666,15 +682,7 @@ pub(crate) fn evaluate_roost_write_admission(
             // Unlocked encrypted guests report `SealingHeld` / `can_seal_writes: false` because
             // `Role::Guest` has `may_seal = false` in `loro-e2ee-core`. Let `ReadOnlyRole` report
             // `workspace_read_only` before enforcing writer-only sealing holds.
-            E2eeStateV2::SealingHeld { .. }
-            | E2eeStateV2::Unlocked {
-                can_seal_writes: false,
-                ..
-            }
-            | E2eeStateV2::Unlocked {
-                can_seal_writes: true,
-                ..
-            } => {}
+            CustodyVerdict::Active(_) | CustodyVerdict::Plaintext => {}
         }
     }
 

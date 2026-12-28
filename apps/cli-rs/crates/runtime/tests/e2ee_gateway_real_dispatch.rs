@@ -1,3 +1,5 @@
+mod support;
+
 use lody_app::{
     AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
@@ -8,9 +10,9 @@ use lody_app::{
     SessionGoalOutcome, SessionGoalRequest, SessionTitleGoalPort,
 };
 use lody_core::e2ee::rpc_secret::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, agent_config_exchange_context, e2ee_acp_interaction_input_context,
-    e2ee_acp_interaction_response_context, encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, agent_config_exchange_context,
+    e2ee_acp_interaction_input_context, e2ee_acp_interaction_response_context,
+    encrypt_rpc_secret_v2,
 };
 use lody_ports::{
     MachineDiskInfo, MachineId, MachineLifecycleCapability, MachineMonitorSampler,
@@ -29,7 +31,6 @@ struct RecordedCalls {
     cancel: Option<(VerifiedPrincipal, String, String, Option<String>)>,
     pi_config_id: Option<Option<String>>,
     goal: Option<SessionGoalRequest>,
-    agent_config_ops: Vec<(WorkspaceId, serde_json::Value)>,
     installed_agent_types: Vec<String>,
     rate_limit_refreshes: Vec<(WorkspaceId, String)>,
     auth_submitted_inputs: Vec<(String, String)>,
@@ -424,19 +425,6 @@ impl ApplicationService for RecordingService {
             error: None,
         })
     }
-
-    fn control_machine_agent_config(
-        &self,
-        _caller: &VerifiedPrincipal,
-        workspace_id: &WorkspaceId,
-        params: serde_json::Value,
-    ) -> PortResult<serde_json::Value> {
-        self.calls
-            .lock()
-            .agent_config_ops
-            .push((workspace_id.clone(), params));
-        Ok(json!({ "ok": true, "revision": 1, "configs": [] }))
-    }
 }
 
 struct RecordingCodeCollab {
@@ -646,7 +634,7 @@ async fn wired_executor_dispatches_code_collab_machine_status_and_session_cancel
 }
 
 #[tokio::test]
-async fn wired_executor_dispatches_a2_encrypted_methods_with_parity_and_sealed_agent_config() {
+async fn wired_executor_dispatches_a2_encrypted_methods_with_parity() {
     let calls = Arc::new(Mutex::new(RecordedCalls::default()));
     let service = Arc::new(RecordingService {
         calls: Arc::clone(&calls),
@@ -794,101 +782,77 @@ async fn wired_executor_dispatches_a2_encrypted_methods_with_parity_and_sealed_a
     assert_eq!(bin_install["success"], true);
     assert_eq!(calls.lock().installed_agent_types, vec!["claude"]);
 
-    // 6. machine/agent-config sealed prepare + execute round-trip
-    let exchange_id = "11111111-1111-4111-8111-111111111111";
-    let prepared = executor
+    let err = executor
         .execute(
             &principal,
             &workspace,
             "machine/agent-config",
-            &json!({ "action": "prepare", "exchangeId": exchange_id }),
+            &json!({ "action": "prepare", "exchangeId": "11111111-1111-4111-8111-111111111111" }),
         )
         .await
-        .expect("agent-config prepare");
-    assert_eq!(prepared["type"], "machine/agent-config");
-    assert_eq!(prepared["action"], "prepare");
-    assert_eq!(prepared["exchangeId"], exchange_id);
-    let op_key: RpcSecretPublicKeyV2 =
-        serde_json::from_value(prepared["operationKey"].clone()).expect("operationKey v2");
+        .expect_err("a principal alone cannot supply the verified transport key");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+}
 
-    let requester_device = "ab".repeat(32);
-    let op_ctx = agent_config_exchange_context(
-        "operation",
-        &workspace.0,
-        "machine-auth",
-        &requester_device,
-        exchange_id,
-    )
-    .expect("op ctx");
-    let op_env = encrypt_rpc_secret_v2_with_max_chars(
-        &op_key,
-        &json!({ "action": "list" }).to_string(),
-        &op_ctx,
-        RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-    )
-    .expect("seal operation");
-    let resp_recipient = RpcSecretRecipientV2::generate().expect("client recipient");
-    let executed = executor
-        .execute(
-            &principal,
-            &workspace,
-            "machine/agent-config",
-            &json!({
-                "action": "execute",
-                "exchangeId": exchange_id,
-                "operationEnvelope": op_env,
-                "responseKey": resp_recipient.public_key(),
-            }),
-        )
-        .await
-        .expect("agent-config execute");
-    assert_eq!(executed["type"], "machine/agent-config");
-    assert_eq!(executed["action"], "execute");
-    assert_eq!(executed["exchangeId"], exchange_id);
-    let outcome_env: RpcSecretEnvelopeV2 =
-        serde_json::from_value(executed["outcomeEnvelope"].clone()).expect("outcomeEnvelope");
-    let out_ctx = agent_config_exchange_context(
-        "outcome",
-        &workspace.0,
-        "machine-auth",
-        &requester_device,
-        exchange_id,
-    )
-    .expect("out ctx");
-    let outcome_raw = resp_recipient
-        .decrypt_with_max_chars(
-            &outcome_env,
-            &out_ctx,
-            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-        )
-        .expect("decrypt outcome");
-    let outcome: serde_json::Value = serde_json::from_str(&outcome_raw).expect("outcome json");
-    assert_eq!(outcome["ok"], true);
-    assert_eq!(calls.lock().agent_config_ops.len(), 1);
-
-    // Unencrypted agent-config operation must be refused on E2EE route.
-    let plain_err = executor
-        .execute(
-            &principal,
-            &workspace,
-            "machine/agent-config",
-            &json!({ "action": "list" }),
-        )
-        .await
-        .expect_err("unencrypted agent-config op must be rejected");
-    assert_eq!(plain_err.kind, PortErrorKind::InvalidInput);
+fn journaled_feature<'a>(
+    gateway: &'a lody_runtime::E2eeRemoteRpcGateway,
+    ws: &'a WorkspaceId,
+    machine_id: &'a MachineId,
+    genesis: [u8; 32],
+    method: &'static str,
+) -> impl AsyncFnMut(serde_json::Value, [u8; 32]) -> PortResult<(String, serde_json::Value)> + 'a {
+    use lody_app::RemoteE2eeRpcEnvelope;
+    use lody_runtime::e2ee_gateway::{
+        InMemoryRealtimeJournalStore, JournaledRpc, RealtimeJournal, RealtimeJournalRequest,
+        RealtimeRequestKey,
+    };
+    let journal = RealtimeJournal::new(Arc::new(InMemoryRealtimeJournalStore::default()));
+    let mut seq = 0u64;
+    async move |params, device_id| {
+        seq += 1;
+        let request_id = format!("{seq:032x}");
+        let env = RemoteE2eeRpcEnvelope {
+            workspace_id: ws.clone(),
+            machine_id: machine_id.clone(),
+            request_id: request_id.clone(),
+            method: method.into(),
+            params,
+            requester_device_id_hex: hex::encode(device_id),
+            e2ee_intent: None,
+        };
+        let original = RealtimeJournalRequest {
+            key: RealtimeRequestKey {
+                genesis,
+                workspace_id: ws.clone(),
+                target_machine_id: machine_id.0.clone(),
+                request_id: request_id.clone(),
+            },
+            requester_device_id: device_id,
+            expires_at_ms: 1_760_000_900_000,
+            encrypted_frame: seq.to_be_bytes().to_vec(),
+        };
+        let reply = gateway
+            .authorize_and_execute_idempotent_async(
+                JournaledRpc::Feature(env),
+                &journal,
+                original,
+                1_760_000_000_000,
+                Some(1_760_000_000_000),
+                |auth, req| async move {
+                    let result = gateway.execute_authorized_async(&auth, req).await?;
+                    Ok(serde_json::to_vec(&result).unwrap())
+                },
+            )
+            .await?;
+        Ok((request_id, serde_json::from_slice(&reply).unwrap()))
+    }
 }
 
 #[tokio::test]
 async fn encrypted_acp_interaction_and_rate_limits_refresh_dispatch() {
     use lody_agent::UnavailableSorbetControl;
-    use lody_app::RemoteE2eeRpcEnvelope;
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{ClockPort, DataPlaneSyncPort, EnginePort, VirtualClock};
-    use lody_runtime::e2ee_gateway::{
-        InMemoryRealtimeJournalStore, JournaledRpc, RealtimeJournal, RealtimeJournalRequest,
-        RealtimeRequestKey,
-    };
     use lody_runtime::{
         DaemonStoreMirrorSink, E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway,
         E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
@@ -1007,54 +971,13 @@ async fn encrypted_acp_interaction_and_rate_limits_refresh_dispatch() {
     );
     gateway.set_business_rpc_executor(Arc::clone(&executor) as Arc<dyn E2eeBusinessRpcExecutor>);
 
-    let journal = RealtimeJournal::new(Arc::new(InMemoryRealtimeJournalStore::default()));
-    let next_req = std::sync::atomic::AtomicU64::new(1);
-    let call_acp = |params: serde_json::Value, device_id: [u8; 32]| {
-        let gw = &gateway;
-        let journal = &journal;
-        let ws = workspace.clone();
-        let mid = machine_id.clone();
-        let seq = next_req.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let req_id = format!("{seq:032x}");
-        async move {
-            let env = RemoteE2eeRpcEnvelope {
-                workspace_id: ws.clone(),
-                machine_id: mid.clone(),
-                request_id: req_id.clone(),
-                method: "machine/acp-interaction".to_string(),
-                params,
-                requester_device_id_hex: hex::encode(device_id),
-                e2ee_intent: None,
-            };
-            let request = RealtimeJournalRequest {
-                key: RealtimeRequestKey {
-                    genesis,
-                    workspace_id: ws,
-                    target_machine_id: mid.0,
-                    request_id: req_id.clone(),
-                },
-                requester_device_id: device_id,
-                expires_at_ms: 1_760_000_900_000,
-                encrypted_frame: seq.to_be_bytes().to_vec(),
-            };
-            let reply = gw
-                .authorize_and_execute_idempotent_async(
-                    JournaledRpc::Feature(env),
-                    journal,
-                    request,
-                    1_760_000_000_000,
-                    Some(1_760_000_000_000),
-                    |auth, req| async move {
-                        let resp = gw.execute_authorized_async(&auth, req).await?;
-                        Ok(serde_json::to_vec(&resp).expect("serialize reply"))
-                    },
-                )
-                .await?;
-            let resp: serde_json::Value =
-                serde_json::from_slice(&reply).expect("deserialize reply");
-            Ok::<(String, serde_json::Value), PortError>((req_id, resp))
-        }
-    };
+    let mut call_acp = journaled_feature(
+        &gateway,
+        &workspace,
+        &machine_id,
+        genesis,
+        "machine/acp-interaction",
+    );
 
     // Start + wrong-device rejection + cancel.
     let (_start_rid, started) = call_acp(
@@ -1184,7 +1107,7 @@ async fn encrypted_acp_interaction_and_rate_limits_refresh_dispatch() {
         "prompt-1",
     )
     .expect("input ctx");
-    let input_env = encrypt_rpc_secret_v2_with_max_chars(
+    let input_env = encrypt_rpc_secret_v2(
         &input_pk,
         &json!({
             "action": "submit-input",
@@ -1192,7 +1115,6 @@ async fn encrypted_acp_interaction_and_rate_limits_refresh_dispatch() {
         })
         .to_string(),
         &input_ctx,
-        128 * 1024,
     )
     .expect("seal input");
     let (_sub_rid, _submitted) = call_acp(
@@ -1452,8 +1374,7 @@ async fn fork_conflict_rpcs_return_empty_list_owner_code_and_not_found() {
 }
 
 #[tokio::test]
-async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_execution_approvals()
-{
+async fn encrypted_machine_agent_config_binds_transport_key_and_preserves_owner_approvals() {
     use lody_agent::UnavailableSorbetControl;
     use lody_app::RemoteE2eeRpcEnvelope;
     use lody_core::execution_approval::{
@@ -1469,29 +1390,6 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
     use parking_lot::RwLock;
     use std::collections::BTreeMap;
 
-    struct HubAgentConfigService {
-        hub: Arc<LoroEngineHub>,
-        clock: Arc<dyn ClockPort>,
-    }
-
-    impl ApplicationService for HubAgentConfigService {
-        fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
-            unreachable!()
-        }
-        fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
-            unreachable!()
-        }
-        fn control_machine_agent_config(
-            &self,
-            _: &VerifiedPrincipal,
-            workspace_id: &WorkspaceId,
-            mut operation: serde_json::Value,
-        ) -> PortResult<serde_json::Value> {
-            operation["_now"] = json!(self.clock.now_epoch_ms().as_u64());
-            self.hub.control_machine_agents(workspace_id, operation)
-        }
-    }
-
     let temp = tempfile::tempdir().expect("tempdir");
     let machine_id = MachineId("machine-approval-rpc".to_string());
     let ws = WorkspaceId("workspace-approval-rpc".to_string());
@@ -1500,6 +1398,8 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
     let owner_mem = hex::encode([0x93u8; 16]);
     let member_mem = hex::encode([0x94u8; 16]);
     let owner_device_id = [0x31u8; 32];
+    let other_owner_device_id = [0x33u8; 32];
+    let transport_key = hex::encode([0x41u8; 32]);
     let member_device_id = [0x32u8; 32];
 
     let hub = LoroEngineHub::open_dir(temp.path(), machine_id.clone()).expect("open hub");
@@ -1518,6 +1418,7 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
     trust.set_local_machine_device_id(ws.clone(), machine_device_id);
     for (device_id, membership_id, user_id, is_owner) in [
         (owner_device_id, &owner_mem, "u-owner", true),
+        (other_owner_device_id, &owner_mem, "u-owner", true),
         (member_device_id, &member_mem, "u-member", false),
     ] {
         trust.upsert_device(
@@ -1534,11 +1435,18 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
         );
     }
 
+    trust.set_device_transport_key_hex(ws.clone(), owner_device_id, transport_key.clone());
+
     let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
-    let service = Arc::new(HubAgentConfigService {
-        hub: Arc::clone(&hub),
-        clock: Arc::clone(&clock),
-    });
+    let service = Arc::new(
+        lody_runtime::DaemonRuntime::new(lody_runtime::DaemonDependencies {
+            engine: Arc::clone(&engine),
+            clock: Arc::clone(&clock),
+            ..support::noop_deps(machine_id.clone())
+        })
+        .with_data_dir(temp.path().to_path_buf())
+        .with_data_plane(hub.clone()),
+    );
     let executor = Arc::new(DaemonE2eeBusinessRpcExecutor::new(
         service,
         None,
@@ -1589,13 +1497,6 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
             .expect("script check")
     );
 
-    let owner_principal = VerifiedPrincipal::EncryptedMember {
-        profile_id: ProfileId("official".to_string()),
-        account_id: UserId("u-owner".to_string()),
-        execution_user_id: UserId("u-owner".to_string()),
-        device_pubkey_hex: hex::encode(owner_device_id),
-    };
-
     // Shared non-owner member cannot query or approve via the E2EE gateway.
     let member_prep_env = RemoteE2eeRpcEnvelope {
         workspace_id: ws.clone(),
@@ -1615,75 +1516,110 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
         .expect_err("non-owner must be rejected");
     assert_eq!(member_err.kind, PortErrorKind::Unauthorized);
 
-    let sealed_call = |exchange_id: &str, op: serde_json::Value| {
-        let ex = Arc::clone(&executor);
-        let principal = owner_principal.clone();
-        let ws_id = ws.clone();
-        let mid = machine_id.clone();
-        let ex_id = exchange_id.to_owned();
-        let requester_hex = hex::encode(owner_device_id);
-        async move {
-            let prep = ex
-                .execute(
-                    &principal,
-                    &ws_id,
-                    "machine/agent-config",
-                    &json!({ "action": "prepare", "exchangeId": ex_id }),
-                )
-                .await?;
-            let op_key: RpcSecretPublicKeyV2 =
-                serde_json::from_value(prep["operationKey"].clone()).expect("op key");
-            let op_ctx = agent_config_exchange_context(
-                "operation",
-                &ws_id.0,
-                &mid.0,
-                &requester_hex,
-                &ex_id,
-            )
-            .expect("op ctx");
-            let op_env = encrypt_rpc_secret_v2_with_max_chars(
-                &op_key,
-                &op.to_string(),
-                &op_ctx,
-                RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-            )
-            .expect("seal op");
-            let resp_recipient = RpcSecretRecipientV2::generate().expect("resp recipient");
-            let exec = ex
-                .execute(
-                    &principal,
-                    &ws_id,
-                    "machine/agent-config",
-                    &json!({
-                        "action": "execute",
-                        "exchangeId": ex_id,
-                        "operationEnvelope": op_env,
-                        "responseKey": resp_recipient.public_key(),
-                    }),
-                )
-                .await?;
-            let out_env: RpcSecretEnvelopeV2 =
-                serde_json::from_value(exec["outcomeEnvelope"].clone()).expect("out env");
-            let out_ctx =
-                agent_config_exchange_context("outcome", &ws_id.0, &mid.0, &requester_hex, &ex_id)
-                    .expect("out ctx");
-            let raw = resp_recipient
-                .decrypt_with_max_chars(
-                    &out_env,
-                    &out_ctx,
-                    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-                )
-                .expect("decrypt outcome");
-            Ok::<serde_json::Value, lody_ports::PortError>(
-                serde_json::from_str(&raw).expect("outcome json"),
-            )
-        }
+    let mut feature =
+        journaled_feature(&gateway, &ws, &machine_id, genesis, "machine/agent-config");
+    let mut call =
+        async |device_id, params| feature(params, device_id).await.map(|(_, reply)| reply);
+    let prepare = |id: &str| json!({"action": "prepare", "exchangeId": id});
+    let plain = call(owner_device_id, json!({ "action": "list" }))
+        .await
+        .unwrap_err();
+    assert_eq!(plain.kind, PortErrorKind::InvalidInput);
+    let missing = call(
+        other_owner_device_id,
+        prepare("11111111-1111-4111-8111-111111111113"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing.kind, PortErrorKind::Forbidden);
+    // Even the same transport key cannot transfer an exchange to another signer.
+    trust.set_device_transport_key_hex(ws.clone(), other_owner_device_id, transport_key.clone());
+    let mut sealed_call = async |ex_id: &str, op: serde_json::Value, requester: &str| {
+        let prep = call(owner_device_id, prepare(ex_id)).await?;
+        assert_eq!(prep["type"], "machine/agent-config");
+        assert_eq!(prep["action"], "prepare");
+        assert_eq!(prep["exchangeId"], ex_id);
+        let key: RpcSecretPublicKeyV2 =
+            serde_json::from_value(prep["operationKey"].clone()).unwrap();
+        let context = |direction| {
+            agent_config_exchange_context(direction, &ws.0, &machine_id.0, requester, ex_id)
+                .unwrap()
+        };
+        let envelope = encrypt_rpc_secret_v2(&key, &op.to_string(), &context("operation")).unwrap();
+        let recipient = RpcSecretRecipientV2::generate().unwrap();
+        let execute = json!({
+            "action": "execute",
+            "exchangeId": ex_id,
+            "operationEnvelope": envelope,
+            "responseKey": recipient.public_key(),
+        });
+        let other = call(other_owner_device_id, execute.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(other.message, "This Agent request is not open");
+        let reply = call(owner_device_id, execute).await?;
+        assert_eq!(reply["type"], "machine/agent-config");
+        assert_eq!(reply["action"], "execute");
+        assert_eq!(reply["exchangeId"], ex_id);
+        let outcome: RpcSecretEnvelopeV2 =
+            serde_json::from_value(reply["outcomeEnvelope"].clone()).unwrap();
+        let raw = recipient.decrypt(&outcome, &context("outcome")).unwrap();
+        Ok::<serde_json::Value, PortError>(serde_json::from_str(&raw).unwrap())
     };
+
+    // TS requesterDevice is the transport key, distinct from requesterDeviceId (signer).
+    let saved = sealed_call(
+        "11111111-1111-4111-8111-111111111110",
+        json!({
+            "action": "save",
+            "operationId": "20000000-0000-4000-8000-000000000003",
+            "expectedRevision": null,
+            "config": {
+                "id": "test-agent",
+                "machineId": machine_id.0,
+                "name": "Test Agent",
+                "cliType": "custom",
+                "agentType": "custom",
+                "customAcp": {"command": "synthetic-acp"},
+                "env": {"SYNTHETIC": "fixture-value"}
+            }
+        }),
+        &transport_key,
+    )
+    .await
+    .expect("sealed custom Agent save");
+    assert_eq!(saved["revision"], 1);
+    let listed = sealed_call(
+        "11111111-1111-4111-8111-111111111111",
+        json!({ "action": "list" }),
+        &transport_key,
+    )
+    .await
+    .expect("sealed Agent list");
+    assert_eq!(listed["ok"], true);
+    let config = listed["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "test-agent")
+        .unwrap();
+    assert_eq!(config["customAcp"]["command"], "synthetic-acp");
+    assert_eq!(config["env"]["SYNTHETIC"], json!({"set": true}));
+    let wrong = sealed_call(
+        "11111111-1111-4111-8111-111111111112",
+        json!({ "action": "list" }),
+        &hex::encode(owner_device_id),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wrong.kind, PortErrorKind::InvalidInput);
+    assert_eq!(wrong.message, "Agent configuration request failed.");
 
     // Owner lists awaiting approvals over sealed RPC.
     let listed = sealed_call(
         "10000000-0000-4000-8000-000000000002",
         json!({ "action": "approvals" }),
+        &transport_key,
     )
     .await
     .expect("owner approvals list");
@@ -1698,6 +1634,7 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
             "operationId": "20000000-0000-4000-8000-000000000001",
             "hash": stdio_item.hash,
         }),
+        &transport_key,
     )
     .await
     .expect("owner approve");
@@ -1719,6 +1656,7 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
             "operationId": "20000000-0000-4000-8000-000000000002",
             "hash": stdio_item.hash,
         }),
+        &transport_key,
     )
     .await
     .expect("owner revoke");

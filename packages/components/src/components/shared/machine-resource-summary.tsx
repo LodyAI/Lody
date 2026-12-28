@@ -5,7 +5,7 @@ import { Cpu, HardDrive, MemoryStick, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 
 type MetricTone = 'normal' | 'warning' | 'critical';
 
@@ -19,7 +19,7 @@ const styles = stylex.create({
     alignItems: 'center',
     columnGap: space[3],
     rowGap: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: '15px',
     fontWeight: 400,
     fontVariantNumeric: 'tabular-nums',

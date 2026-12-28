@@ -14,6 +14,7 @@
 
 use crate::DaemonDependencies;
 use crate::McpStdioMountBuilder;
+use crate::acp_helpers::read_cached_acp_capability;
 use crate::agent_switch_handover::{
     AgentSwitchReplayResult, DEFAULT_AGENT_SWITCH_MAX_CHARS,
     DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES, DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -27,10 +28,11 @@ use crate::mcp_mounts::build_session_mcp_mounts;
 use crate::session_history_sink::{LoroHistorySink, SessionHistorySink};
 use crate::text::non_empty_trimmed;
 use lody_app::McpHttpEndpointConfig;
-use lody_kernel::{Generation, WarmAgentHandle};
+use lody_kernel::{Generation, WarmAgentHandle, WarmAgentReusePolicy};
 use lody_ports::{
     AcpFailure, AcpObservedSessionCapabilities, AcpOp, DataPlanePushSink, DataPlaneRoom,
-    LoroMetaSessionInfo, McpServerMount, PortError, PortResult, SessionId, WorkspaceId,
+    DegradedAcpStartupReason, LoroMetaSessionInfo, McpServerMount, PortError, PortResult,
+    SessionId, WorkspaceId, classify_degraded_acp_startup,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -52,10 +54,174 @@ pub(crate) struct ResumeHandoverPlan {
     pub notice_entry: Value,
 }
 
+/// Startup health outcome for a prepared ACP session. Observed capabilities are
+/// discarded on `Degraded` so callers cannot publish them to Machine Flock.
+pub(crate) enum AcpStartupHealth {
+    Healthy(Option<AcpObservedSessionCapabilities>),
+    Degraded(DegradedAcpStartupReason),
+}
+
+impl AcpStartupHealth {
+    pub(crate) fn reuse_policy(&self) -> WarmAgentReusePolicy {
+        match self {
+            Self::Healthy(_) => WarmAgentReusePolicy::Reusable,
+            Self::Degraded(_) => WarmAgentReusePolicy::RetireAfterTurn,
+        }
+    }
+
+    pub(crate) fn publishable_capabilities(&self) -> Option<&AcpObservedSessionCapabilities> {
+        match self {
+            Self::Healthy(caps) => caps.as_ref(),
+            Self::Degraded(_) => None,
+        }
+    }
+}
+
 pub(crate) struct PreparedResumeAgentOutcome {
     pub handle: WarmAgentHandle,
     pub resume_handover: Option<ResumeHandoverPlan>,
-    pub observed_capabilities: Option<AcpObservedSessionCapabilities>,
+    pub startup_health: AcpStartupHealth,
+}
+
+struct LaunchedAcpPort {
+    port: Arc<dyn lody_ports::AcpSessionPort>,
+    active_generation: Arc<AtomicU64>,
+    ev_rx: tokio::sync::mpsc::UnboundedReceiver<crate::kernel_action_exec::TaggedAcpEvent>,
+}
+
+struct EvaluatedAcpPort {
+    launched: LaunchedAcpPort,
+    health: AcpStartupHealth,
+}
+
+fn evaluate_port_health(
+    req: &WarmAgentSpawnRequest<'_>,
+    data_plane: &Arc<dyn lody_ports::DataPlaneSyncPort>,
+    observed: Option<AcpObservedSessionCapabilities>,
+) -> AcpStartupHealth {
+    let Some(observed) = observed else {
+        return AcpStartupHealth::Healthy(None);
+    };
+    let requested_model_id = req
+        .session_config
+        .as_ref()
+        .and_then(lody_ports::AcpSessionStartupConfig::requested_model_id);
+    let degraded = classify_degraded_acp_startup(&observed, req.cfg, requested_model_id, || {
+        read_cached_acp_capability(
+            data_plane.as_ref(),
+            &req.deps.machine_id.0,
+            req.workspace_id,
+            &req.cfg.id,
+        )
+    });
+    match degraded {
+        Some(reason) => AcpStartupHealth::Degraded(reason),
+        None => AcpStartupHealth::Healthy(Some(observed)),
+    }
+}
+
+async fn terminate_port_checked(port: Arc<dyn lody_ports::AcpSessionPort>) -> Result<(), String> {
+    match tokio::task::spawn_blocking(move || port.terminate()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(join_err) => Err(join_err.to_string()),
+    }
+}
+
+async fn record_auth_failure_if_needed(
+    sink: &LoroHistorySink,
+    trigger_turn_id: &str,
+    err: &PortError,
+) {
+    if is_auth_failure(err) {
+        let assistant_id = format!("assistant-{trigger_turn_id}");
+        sink.record_chat_failed_notice(
+            trigger_turn_id,
+            &assistant_id,
+            &format!("acp-auth-required-{trigger_turn_id}"),
+            "acp_auth_required",
+            err.message(),
+            err.acp_failure(),
+        )
+        .await;
+    }
+}
+
+/// Retires a degraded first ACP startup attempt before sleeping and retrying once.
+/// Keeps attempt 1 quarantined without spawning an overlapping replacement if retiring fails.
+async fn recover_degraded_acp_port<Classify, Spawn, SpawnFut>(
+    first: LaunchedAcpPort,
+    first_reason: DegradedAcpStartupReason,
+    retry_delay: Duration,
+    turn_cancel: &CancellationToken,
+    shutdown_token: &CancellationToken,
+    classify: Classify,
+    spawn_retry: Spawn,
+) -> PortResult<EvaluatedAcpPort>
+where
+    Classify: Fn(Option<AcpObservedSessionCapabilities>) -> AcpStartupHealth,
+    Spawn: FnOnce() -> SpawnFut,
+    SpawnFut: std::future::Future<Output = PortResult<LaunchedAcpPort>>,
+{
+    if let Err(err) = terminate_port_checked(Arc::clone(&first.port)).await {
+        lody_telemetry::tracing::warn!(
+            reason = first_reason.as_str(),
+            error = %err,
+            "failed to retire degraded ACP startup attempt 1; keeping it quarantined without spawning an overlapping replacement"
+        );
+        return Ok(EvaluatedAcpPort {
+            launched: first,
+            health: AcpStartupHealth::Degraded(first_reason),
+        });
+    }
+    first
+        .active_generation
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+
+    if turn_cancel.is_cancelled() || shutdown_token.is_cancelled() {
+        return Err(PortError::new(
+            lody_ports::PortErrorKind::Unavailable,
+            "agent preparation cancelled during degraded startup retry",
+        ));
+    }
+
+    tokio::select! {
+        biased;
+        _ = turn_cancel.cancelled() => {
+            return Err(PortError::new(
+                lody_ports::PortErrorKind::Unavailable,
+                "agent preparation cancelled during degraded startup retry",
+            ));
+        }
+        _ = shutdown_token.cancelled() => {
+            return Err(PortError::new(
+                lody_ports::PortErrorKind::Unavailable,
+                "runner is shutting down during degraded startup retry",
+            ));
+        }
+        _ = tokio::time::sleep(retry_delay) => {}
+    }
+
+    let retry = spawn_retry().await?;
+    let health = classify(retry.port.observed_capabilities());
+    match &health {
+        AcpStartupHealth::Degraded(reason) => {
+            lody_telemetry::tracing::warn!(
+                reason = reason.as_str(),
+                "ACP startup retry still returned degraded capabilities; quarantining warm agent for post-turn retirement"
+            );
+        }
+        AcpStartupHealth::Healthy(_) => {
+            lody_telemetry::tracing::info!(
+                first_reason = first_reason.as_str(),
+                "ACP startup recovered healthy capabilities after retrying degraded attempt 1"
+            );
+        }
+    }
+    Ok(EvaluatedAcpPort {
+        launched: retry,
+        health,
+    })
 }
 
 fn is_ascii_word_byte(byte: u8) -> bool {
@@ -544,25 +710,23 @@ pub(crate) async fn spawn_or_resume_acp_agent(
     now_iso: &str,
     switching_agent: bool,
     history_sync_timeout: Duration,
+    degraded_retry_delay: Duration,
     turn_cancel: &CancellationToken,
 ) -> Result<PreparedResumeAgentOutcome, String> {
     if req.shutdown_token.is_cancelled() {
         return Err("runner is shutting down".to_string());
     }
+    let session_id = req.identity.session_id.as_str();
     let mcp_mounts = build_session_mcp_mounts(
         req.mcp_endpoint,
         req.mcp_stdio_mount_builder,
         &req.deps.machine_id,
         req.workspace_id,
-        &SessionId(req.session_id.to_owned()),
+        &SessionId(session_id.to_owned()),
         req.cwd,
         req.external_mcp_mounts,
     );
     let resume_owned = non_empty_trimmed(req.resume_session_id).map(ToOwned::to_owned);
-    let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-    let active_generation = Arc::new(std::sync::atomic::AtomicU64::new(req.generation.0));
-    let acp_sink = PersistentAcpSink::new(ev_tx, Arc::clone(&active_generation))
-        as Arc<dyn lody_ports::AcpEventSink>;
 
     let (is_roost, history_sync_tx) = {
         let guard = req.slot.lock();
@@ -575,7 +739,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             crate::session_fork::read_pending_acp_fork(
                 data_plane.as_ref(),
                 req.workspace_id,
-                req.session_id,
+                session_id,
             )
         })
         .flatten();
@@ -583,7 +747,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
         && crate::session_fork::pending_fork_replays_on_failure(
             data_plane.as_ref(),
             req.workspace_id,
-            req.session_id,
+            session_id,
         );
     let create_replay_plan = if !switching_agent && resume_owned.is_none() && pending_fork.is_none()
     {
@@ -591,7 +755,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             req.deps,
             data_plane,
             req.workspace_id,
-            req.session_id,
+            session_id,
             is_roost,
             meta,
             trigger_turn_id,
@@ -610,7 +774,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             req.deps,
             &sink.data_plane,
             req.workspace_id,
-            req.session_id,
+            session_id,
             req.cwd,
         );
         match (req.session_config.clone(), resolver) {
@@ -626,8 +790,80 @@ pub(crate) async fn spawn_or_resume_acp_agent(
         }
     };
 
+    let make_port_channel = || {
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let active_generation = Arc::new(AtomicU64::new(req.generation.0));
+        let acp_sink = PersistentAcpSink::new(ev_tx, Arc::clone(&active_generation))
+            as Arc<dyn lody_ports::AcpEventSink>;
+        (active_generation, ev_rx, acp_sink)
+    };
+    let launch_port = |resume_id: Option<String>, strict_resume: bool, retry_transient: bool| {
+        let deps = Arc::clone(req.deps);
+        let cfg = req.cfg.clone();
+        let managed_profile = req.managed_profile.cloned();
+        let cwd = req.cwd.to_path_buf();
+        let mcp_mounts = mcp_mounts.clone();
+        let session_config = session_config.clone();
+        let gitlab_config_entries = req.gitlab_config_entries.to_vec();
+        let git_identity_patch = req.git_identity_patch.clone();
+        let github_cred_launch = req.github_cred_launch.cloned();
+        let identity = req.identity;
+        let (active_generation, ev_rx, acp_sink) = make_port_channel();
+        async move {
+            let port = if retry_transient {
+                crate::turn_robustness::retry_transient_start(
+                    turn_cancel,
+                    req.shutdown_token,
+                    || {
+                        launch_loro_acp_session_port_with_policy(
+                            Arc::clone(&deps),
+                            cfg.clone(),
+                            managed_profile.clone(),
+                            cwd.clone(),
+                            mcp_mounts.clone(),
+                            resume_id.clone(),
+                            session_config.clone(),
+                            Arc::clone(&acp_sink),
+                            strict_resume,
+                            gitlab_config_entries.clone(),
+                            git_identity_patch.clone(),
+                            github_cred_launch.clone(),
+                            identity.clone(),
+                        )
+                    },
+                )
+                .await?
+            } else {
+                launch_loro_acp_session_port_with_policy(
+                    deps,
+                    cfg,
+                    managed_profile,
+                    cwd,
+                    mcp_mounts,
+                    resume_id,
+                    session_config,
+                    acp_sink,
+                    strict_resume,
+                    gitlab_config_entries,
+                    git_identity_patch,
+                    github_cred_launch,
+                    identity.clone(),
+                )
+                .await?
+            };
+            Ok::<_, PortError>(LaunchedAcpPort {
+                port,
+                active_generation,
+                ev_rx,
+            })
+        }
+    };
+
+    let is_pending_fork = pending_fork.is_some();
+    let strict_resume = !switching_agent && resume_owned.is_some();
     let first_attempt = match pending_fork {
         Some(fork) => {
+            let (active_generation, ev_rx, acp_sink) = make_port_channel();
             crate::session_fork::launch_pending_fork_port(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
@@ -640,38 +876,78 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.gitlab_config_entries.to_vec(),
                 req.git_identity_patch.clone(),
                 req.github_cred_launch.cloned(),
+                req.identity.clone(),
             )
             .await
-        }
-        None => {
-            crate::turn_robustness::retry_transient_start(turn_cancel, req.shutdown_token, || {
-                launch_loro_acp_session_port_with_policy(
-                    Arc::clone(req.deps),
-                    req.cfg.clone(),
-                    req.managed_profile.cloned(),
-                    req.cwd.to_path_buf(),
-                    mcp_mounts.clone(),
-                    resume_owned.clone(),
-                    session_config.clone(),
-                    Arc::clone(&acp_sink),
-                    !switching_agent && resume_owned.is_some(),
-                    req.gitlab_config_entries.to_vec(),
-                    req.git_identity_patch.clone(),
-                    req.github_cred_launch.cloned(),
-                )
+            .map(|port| LaunchedAcpPort {
+                port,
+                active_generation,
+                ev_rx,
             })
-            .await
         }
+        None => launch_port(resume_owned.clone(), strict_resume, true).await,
     };
 
     match first_attempt {
-        Ok(port) => {
-            let observed_capabilities = port.observed_capabilities();
-            let handle = install_warm_acp_port(&req, port, active_generation, ev_rx).await?;
+        Ok(first_launched) => {
+            let first_health = evaluate_port_health(
+                &req,
+                data_plane,
+                first_launched.port.observed_capabilities(),
+            );
+            let evaluated = match first_health {
+                AcpStartupHealth::Degraded(first_reason) if !is_pending_fork => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %req.workspace_id.0,
+                        session_id,
+                        reason = first_reason.as_str(),
+                        "ACP startup returned degraded capabilities; retiring attempt 1 and retrying once"
+                    );
+                    match recover_degraded_acp_port(
+                        first_launched,
+                        first_reason,
+                        degraded_retry_delay,
+                        turn_cancel,
+                        req.shutdown_token,
+                        |obs| evaluate_port_health(&req, data_plane, obs),
+                        || launch_port(resume_owned.clone(), strict_resume, true),
+                    )
+                    .await
+                    {
+                        Ok(evaluated) => evaluated,
+                        Err(err) => {
+                            record_auth_failure_if_needed(sink, trigger_turn_id, &err).await;
+                            return Err(err.message().to_string());
+                        }
+                    }
+                }
+                health => {
+                    if let AcpStartupHealth::Degraded(reason) = &health {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %req.workspace_id.0,
+                            session_id,
+                            reason = reason.as_str(),
+                            "ACP fork startup returned degraded capabilities; quarantining warm agent without retry"
+                        );
+                    }
+                    EvaluatedAcpPort {
+                        launched: first_launched,
+                        health,
+                    }
+                }
+            };
+            let handle = install_warm_acp_port(
+                &req,
+                evaluated.launched.port,
+                evaluated.launched.active_generation,
+                evaluated.launched.ev_rx,
+                evaluated.health.reuse_policy(),
+            )
+            .await?;
             Ok(PreparedResumeAgentOutcome {
                 handle,
                 resume_handover: create_replay_plan,
-                observed_capabilities,
+                startup_health: evaluated.health,
             })
         }
         Err(err)
@@ -686,7 +962,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.deps,
                 data_plane,
                 req.workspace_id,
-                req.session_id,
+                session_id,
                 is_roost,
                 trigger_turn_id,
                 &history_sync_tx,
@@ -717,31 +993,27 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 }
             };
 
-            let (fresh_tx, fresh_rx) = tokio::sync::mpsc::unbounded_channel();
-            let fresh_generation = Arc::new(std::sync::atomic::AtomicU64::new(req.generation.0));
-            let fresh_sink = PersistentAcpSink::new(fresh_tx, Arc::clone(&fresh_generation))
-                as Arc<dyn lody_ports::AcpEventSink>;
-
-            let fresh_port = launch_loro_acp_session_port_with_policy(
-                Arc::clone(req.deps),
-                req.cfg.clone(),
-                req.managed_profile.cloned(),
-                req.cwd.to_path_buf(),
-                mcp_mounts,
-                None,
-                session_config,
-                fresh_sink,
-                false,
-                req.gitlab_config_entries.to_vec(),
-                req.git_identity_patch.clone(),
-                req.github_cred_launch.cloned(),
+            let fresh = launch_port(None, false, false)
+                .await
+                .map_err(|fallback_err| fallback_err.message().to_string())?;
+            let startup_health =
+                evaluate_port_health(&req, data_plane, fresh.port.observed_capabilities());
+            if let AcpStartupHealth::Degraded(reason) = &startup_health {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %req.workspace_id.0,
+                    session_id,
+                    reason = reason.as_str(),
+                    "ACP fallback startup returned degraded capabilities; quarantining warm agent without retry"
+                );
+            }
+            let handle = install_warm_acp_port(
+                &req,
+                fresh.port,
+                fresh.active_generation,
+                fresh.ev_rx,
+                startup_health.reuse_policy(),
             )
-            .await
-            .map_err(|fallback_err| fallback_err.message().to_string())?;
-
-            let observed_capabilities = fresh_port.observed_capabilities();
-            let handle =
-                install_warm_acp_port(&req, fresh_port, fresh_generation, fresh_rx).await?;
+            .await?;
             let notice_id = format!("resume-history:{trigger_turn_id}");
             let notice_entry = build_resume_notice_entry(trigger_turn_id, now_iso, &replay);
             let already_has_notice = has_recent_resume_notice(&entries, trigger_turn_id);
@@ -757,22 +1029,11 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             Ok(PreparedResumeAgentOutcome {
                 handle,
                 resume_handover: Some(plan),
-                observed_capabilities,
+                startup_health,
             })
         }
         Err(err) => {
-            if is_auth_failure(&err) {
-                let assistant_id = format!("assistant-{trigger_turn_id}");
-                sink.record_chat_failed_notice(
-                    trigger_turn_id,
-                    &assistant_id,
-                    &format!("acp-auth-required-{trigger_turn_id}"),
-                    "acp_auth_required",
-                    err.message(),
-                    err.acp_failure(),
-                )
-                .await;
-            }
+            record_auth_failure_if_needed(sink, trigger_turn_id, &err).await;
             Err(err.message().to_string())
         }
     }
@@ -786,8 +1047,9 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub warm_agent_seq: Arc<AtomicU64>,
     pub shutdown_token: CancellationToken,
     pub history_sync_timeout: Duration,
+    pub degraded_retry_delay: Duration,
     pub workspace_id: WorkspaceId,
-    pub session_id: String,
+    pub identity: lody_env::AgentSessionIdentity,
     pub cfg: lody_ports::AgentConfigRecord,
     pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     pub meta: LoroMetaSessionInfo,
@@ -830,7 +1092,7 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                 warm_agent_seq: &args.warm_agent_seq,
                 shutdown_token: &args.shutdown_token,
                 workspace_id: &args.workspace_id,
-                session_id: &args.session_id,
+                identity: &args.identity,
                 cfg: &args.cfg,
                 managed_profile: args.managed_profile.as_ref(),
                 cwd: &args.cwd,
@@ -857,11 +1119,12 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
             &now_iso,
             args.switching_agent,
             args.history_sync_timeout,
+            args.degraded_retry_delay,
             &turn_cancel_child,
         )
         .await;
         if let Ok(ref outcome) = spawn_res
-            && let Some(observed) = outcome.observed_capabilities.clone()
+            && let Some(observed) = outcome.startup_health.publishable_capabilities().cloned()
         {
             let write_deps = Arc::clone(&args.deps);
             let write_dp = Arc::clone(&args.data_plane);
@@ -1303,5 +1566,117 @@ mod tests {
         assert!(stub_replay.prompt_text.contains("prior answer t1"));
         assert!(!stub_replay.prompt_text.contains("current prompt t2"));
         assert!(!stub_replay.prompt_text.contains("trailing input t3"));
+    }
+
+    struct StubObservedPort {
+        id: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+        terminate_err: Option<&'static str>,
+        terminated: Option<CancellationToken>,
+    }
+
+    impl lody_ports::AcpSessionPort for StubObservedPort {
+        fn acp_session_id(&self) -> &str {
+            self.id
+        }
+        fn send_prompt(&self, _: &str) -> PortResult<()> {
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<lody_ports::SteerVerdict> {
+            Ok(lody_ports::SteerVerdict::NotApplied)
+        }
+        fn reply_permission(&self, _: &lody_ports::PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            self.events.lock().push(format!("terminate-{}", self.id));
+            if let Some(token) = &self.terminated {
+                token.cancel();
+            }
+            if let Some(msg) = self.terminate_err {
+                return Err(PortError::new(lody_ports::PortErrorKind::Internal, msg));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recover_degraded_acp_port_skips_spawn_when_terminate_fails_or_cancelled() {
+        let make_launched = |port: Arc<dyn lody_ports::AcpSessionPort>| {
+            let (_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            super::LaunchedAcpPort {
+                port,
+                active_generation: Arc::new(AtomicU64::new(1)),
+                ev_rx,
+            }
+        };
+
+        // Failed terminate must keep attempt 1 quarantined without spawning an overlapping replacement.
+        let failing_port = Arc::new(StubObservedPort {
+            id: "p1",
+            events: Arc::new(Mutex::new(Vec::new())),
+            terminate_err: Some("kill failed"),
+            terminated: None,
+        }) as Arc<dyn lody_ports::AcpSessionPort>;
+        let spawned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawned_cb = Arc::clone(&spawned);
+        let kept = super::recover_degraded_acp_port(
+            make_launched(failing_port),
+            DegradedAcpStartupReason::EmptyModelSelectOption,
+            Duration::from_millis(1_500),
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            super::AcpStartupHealth::Healthy,
+            move || {
+                spawned_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                async { unreachable!("must not spawn overlapping replacement") }
+            },
+        )
+        .await
+        .expect("kept quarantined port");
+        assert_eq!(kept.launched.port.acp_session_id(), "p1");
+        assert_eq!(
+            kept.health.reuse_policy(),
+            WarmAgentReusePolicy::RetireAfterTurn
+        );
+        assert!(!spawned.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Cancel after attempt 1 terminates must abort before spawning attempt 2.
+        let events_cancel = Arc::new(Mutex::new(Vec::new()));
+        let terminated = CancellationToken::new();
+        let cancel_port = Arc::new(StubObservedPort {
+            id: "p1",
+            events: Arc::clone(&events_cancel),
+            terminate_err: None,
+            terminated: Some(terminated.clone()),
+        }) as Arc<dyn lody_ports::AcpSessionPort>;
+        let turn_cancel = CancellationToken::new();
+        let cancel_trigger = turn_cancel.clone();
+        let spawned_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawned_cancel_cb = Arc::clone(&spawned_cancel);
+        let task = tokio::spawn(async move {
+            super::recover_degraded_acp_port(
+                make_launched(cancel_port),
+                DegradedAcpStartupReason::EmptyModelSelectOption,
+                Duration::from_millis(1_500),
+                &turn_cancel,
+                &CancellationToken::new(),
+                super::AcpStartupHealth::Healthy,
+                move || {
+                    spawned_cancel_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                    async { unreachable!("must not spawn after cancel") }
+                },
+            )
+            .await
+        });
+        terminated.cancelled().await;
+        cancel_trigger.cancel();
+        let res = task.await.expect("join");
+        assert!(res.is_err());
+        assert_eq!(*events_cancel.lock(), vec!["terminate-p1"]);
+        assert!(!spawned_cancel.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

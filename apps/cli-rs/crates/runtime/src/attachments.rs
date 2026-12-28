@@ -1464,7 +1464,7 @@ mod upload_attachment_tests {
                     "mimeType": "text/plain",
                     "sizeBytes": file_bytes.len(),
                     "sha256": file_sha,
-                    "transport": "e2ee",
+                    "transport": "r2",
                     "encryption": { "resourceId": "res-file", "parts": ["f-e2ee-1"] }
                 }),
                 json!({
@@ -1473,7 +1473,7 @@ mod upload_attachment_tests {
                     "fileName": "pic.png",
                     "mimeType": "image/png",
                     "sizeBytes": img_bytes.len(),
-                    "transport": "e2ee",
+                    "transport": "r2",
                     "encryption": { "resourceId": "res-img", "parts": ["img-e2ee-1"] }
                 }),
             ],

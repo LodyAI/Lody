@@ -1246,7 +1246,7 @@ pub(super) async fn handle_item_detail(
     let parsed: ItemDetailParams = decode_params("itemDetail", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
     let coord = resolve_session_coord(runtime, effective_workspace).await?;
-    let detail = coord.item_detail(&parsed)?;
+    let detail = coord.item_detail(&parsed).await?;
     encode_result("itemDetail", detail)
 }
 
@@ -1650,13 +1650,16 @@ fn schedule_rule_of(trigger: &Value) -> Value {
 
 /// Backing storage for a located proposal notice (Loro `:s:<sid>` vs Roost `{ws}:sh:{sid}`).
 enum ProposalNoticeStorage {
-    Loro(loro_repo_client::DocHandle),
+    Loro {
+        ns: loro_repo_client::Namespace,
+        sid: SessionId,
+    },
     Roost {
         ns: loro_repo_client::Namespace,
         sid: SessionId,
         session_coord: Arc<WorkspaceSessionCoordinator>,
         item_id: String,
-        found: FoundRoostNotice,
+        found: Box<FoundRoostNotice>,
         encrypted: bool,
     },
 }
@@ -1714,7 +1717,7 @@ async fn proposal_notice(
                 sid,
                 session_coord,
                 item_id: item_id.to_string(),
-                found,
+                found: Box::new(found),
                 encrypted,
             },
             notice,
@@ -1722,7 +1725,6 @@ async fn proposal_notice(
     }
 
     let ns = runtime.open_namespace(ws).await?;
-    let doc = crate::rooms::session_doc(&ns, &sid);
     let (_, root) = match read_session_doc_root_strict(runtime, &ns, ws, &sid).await {
         Ok(pair) => pair,
         Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
@@ -1754,8 +1756,78 @@ async fn proposal_notice(
         })
     });
     found
-        .map(|notice| (ProposalNoticeStorage::Loro(doc), notice))
+        .map(|notice| (ProposalNoticeStorage::Loro { ns, sid }, notice))
         .ok_or_else(|| proposal_error("proposal_unavailable"))
+}
+
+/// A follow-up turn can reach the daemon before the engine's background upload.
+/// Publish a connected Loro creation only once both schedule rooms are available to pull.
+async fn confirm_proposal_write(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    storage: &ProposalNoticeStorage,
+    notice: &ProposalNotice,
+    patch: &Value,
+) -> PortResult<()> {
+    let (ns, sid, remote_configured) = match storage {
+        ProposalNoticeStorage::Loro { ns, sid } => {
+            if patch["outcome"] != "created"
+                || lody_ports::names_local_workspace(&ws.0)
+                || !runtime.remote_streams_configured()
+            {
+                return Ok(());
+            }
+            (ns, sid, runtime.workspace_remote_attached(ws))
+        }
+        ProposalNoticeStorage::Roost {
+            ns,
+            sid,
+            session_coord,
+            ..
+        } => (ns, sid, session_coord.is_remote_configured()),
+    };
+    let rooms = match patch["outcome"].as_str() {
+        Some("saved") => vec![RoomKey::flock(workspace_flock_id(ws))],
+        Some("created" | "applied") => {
+            let schedule_id = patch
+                .get("scheduleId")
+                .unwrap_or(&notice.meta["scheduleId"]);
+            vec![
+                RoomKey::flock(schedule_registry_flock_id(ws)),
+                RoomKey::doc(schedule_doc_id(text_of(schedule_id))),
+            ]
+        }
+        _ => Vec::new(),
+    };
+    if !rooms.is_empty() {
+        match confirm_room_upload_bounded(
+            runtime,
+            ns,
+            ws,
+            sid,
+            &rooms,
+            remote_configured,
+            ROOST_UPLOAD_ACK_TIMEOUT_MS,
+        )
+        .await
+        {
+            RoostUploadOutcome::Confirmed => {}
+            RoostUploadOutcome::Terminal { reason }
+            | RoostUploadOutcome::WriteBlocked { reason, .. } => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    super::roost_ops::normalize_proposal_forbidden_reason(reason),
+                ));
+            }
+            RoostUploadOutcome::OfflineOrTimeout { .. } => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "proposal_write_unknown",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `writeNoticeMeta`: records the decision in the notice's meta (Loro doc or Roost `state:` patch).
@@ -1766,8 +1838,10 @@ async fn write_notice_meta(
     notice: &ProposalNotice,
     patch: Value,
 ) -> PortResult<()> {
+    confirm_proposal_write(runtime, ws, storage, notice, &patch).await?;
     match storage {
-        ProposalNoticeStorage::Loro(doc) => {
+        ProposalNoticeStorage::Loro { ns, sid } => {
+            let doc = crate::rooms::session_doc(ns, sid);
             let mut meta = notice.meta.clone();
             for (key, value) in patch.as_object().into_iter().flatten() {
                 meta[key] = value.clone();
@@ -1790,49 +1864,6 @@ async fn write_notice_meta(
             found,
             encrypted,
         } => {
-            // Confirm the dependent product write before publishing its decision.
-            // A retry can find the role/schedule locally even if the first push failed.
-            let rooms = match patch["outcome"].as_str() {
-                Some("saved") => vec![RoomKey::flock(workspace_flock_id(ws))],
-                Some("created" | "applied") => {
-                    let schedule_id = patch
-                        .get("scheduleId")
-                        .unwrap_or(&notice.meta["scheduleId"]);
-                    vec![
-                        RoomKey::flock(schedule_registry_flock_id(ws)),
-                        RoomKey::doc(schedule_doc_id(text_of(schedule_id))),
-                    ]
-                }
-                _ => Vec::new(),
-            };
-            if !rooms.is_empty() {
-                match confirm_room_upload_bounded(
-                    runtime,
-                    ns,
-                    ws,
-                    sid,
-                    &rooms,
-                    session_coord.is_remote_configured(),
-                    ROOST_UPLOAD_ACK_TIMEOUT_MS,
-                )
-                .await
-                {
-                    RoostUploadOutcome::Confirmed => {}
-                    RoostUploadOutcome::Terminal { reason }
-                    | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-                        return Err(PortError::new(
-                            PortErrorKind::Forbidden,
-                            super::roost_ops::normalize_proposal_forbidden_reason(reason),
-                        ));
-                    }
-                    RoostUploadOutcome::OfflineOrTimeout { .. } => {
-                        return Err(PortError::new(
-                            PortErrorKind::Unavailable,
-                            "proposal_write_unknown",
-                        ));
-                    }
-                }
-            }
             write_roost_notice_meta(
                 runtime,
                 ns,

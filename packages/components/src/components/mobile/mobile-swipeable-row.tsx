@@ -11,7 +11,16 @@ import {
 import { animate, motion, useMotionValue, useTransform } from 'framer-motion';
 import { useDrag } from '@use-gesture/react';
 import { useTranslation } from 'react-i18next';
-import { Archive, ArchiveRestore, CircleCheck, Clock, Pin, PinOff, Trash2 } from 'lucide-react';
+import {
+  Archive,
+  ArchiveRestore,
+  CircleCheck,
+  Clock,
+  Focus,
+  Pin,
+  PinOff,
+  Trash2,
+} from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -105,6 +114,7 @@ const styles = stylex.create({
   chipClipped: { overflow: 'hidden' },
   chipLater: { backgroundColor: 'var(--color-amber-500)', color: 'var(--color-white, #fff)' },
   chipSettle: { backgroundColor: 'var(--color-emerald-600)', color: 'var(--color-white, #fff)' },
+  chipFocus: { backgroundColor: themeColors.primary, color: themeColors.primaryForeground },
   leadingFullSwipe: { alignItems: 'flex-end', paddingInlineEnd: themeSpace[5] },
   trailingFullSwipe: { alignItems: 'flex-start', paddingInlineStart: themeSpace[5] },
   /** The row's shell: the drawer slides out under the face. */
@@ -148,7 +158,7 @@ const styles = stylex.create({
   chipLabel: {
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1,
+    lineHeight: 1.25,
   },
   /** The chip that restores a closed conversation. */
   chipRestore: {
@@ -563,7 +573,7 @@ export function MobileSwipeableRow({
 }
 
 /** Status view rows: leading pin, trailing status actions (README#status-grouping). */
-export type MobileStatusSwipeActionId = 'settle' | 'later' | 'archive';
+export type MobileStatusSwipeActionId = 'settle' | 'later' | 'focus' | 'archive';
 
 export type MobileStatusSwipeRowProps = {
   children: ReactNode;
@@ -640,7 +650,8 @@ export function MobileStatusSwipeRow({
         return;
       }
       if (!last) return;
-      if (next <= -STATUS_FULL_SWIPE_AT && edgeTrailing) return run(edgeTrailing.onSelect);
+      if (next <= -STATUS_FULL_SWIPE_AT && edgeTrailing && edgeTrailing.id !== 'archive')
+        return run(edgeTrailing.onSelect);
       if (next >= STATUS_FULL_SWIPE_AT && onTogglePin) return run(onTogglePin);
       if (next <= -trailingWidth * 0.4 && trailingWidth > 0) {
         setSide('trailing');
@@ -658,11 +669,19 @@ export function MobileStatusSwipeRow({
       ? t('chat.mobileHome.swipeActions.settle', 'Settle')
       : id === 'later'
         ? t('chat.mobileHome.swipeActions.later', 'Later')
-        : t('chat.mobileHome.swipeActions.archive', 'Archive');
+        : id === 'focus'
+          ? t('chat.mobileHome.swipeActions.focus', 'Focus')
+          : t('chat.mobileHome.swipeActions.archive', 'Archive');
   const iconOf = (id: MobileStatusSwipeActionId) =>
-    id === 'settle' ? CircleCheck : id === 'later' ? Clock : Archive;
+    id === 'settle' ? CircleCheck : id === 'later' ? Clock : id === 'focus' ? Focus : Archive;
   const toneOf = (id: MobileStatusSwipeActionId) =>
-    id === 'archive' ? styles.chipArchive : id === 'later' ? styles.chipLater : styles.chipSettle;
+    id === 'archive'
+      ? styles.chipArchive
+      : id === 'later'
+        ? styles.chipLater
+        : id === 'focus'
+          ? styles.chipFocus
+          : styles.chipSettle;
   const pinLabel = isPinned
     ? t('chat.mobileHome.swipeActions.unpin', 'Unpin')
     : t('chat.mobileHome.swipeActions.pin', 'Pin');

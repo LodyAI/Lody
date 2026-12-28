@@ -553,6 +553,10 @@ export async function boot(
           genesis: genesis.genesis,
         },
         protection: 'web-crypto',
+        confirmsMemberRemoval: (binding) =>
+          Effect.sync(
+            () => view().classifyDevice?.(deviceIdHex(binding.deviceId)) === 'member-removed'
+          ),
         members: {
           createInvitation: (access, input) =>
             Effect.gen(function* () {
@@ -2407,6 +2411,20 @@ export async function joinInvoke(action: string, accountId: string) {
         joinInvite = { ...joinInvite, checkpointHash: 'ab'.repeat(32) };
         value = true;
         break;
+      case 'ownerRemoves': {
+        const { request } = decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!);
+        const proposal = Result.getOrThrow(
+          prepareLedgerCommand(view(), ownerDeviceId(), {
+            _tag: 'RemoveMember',
+            membershipId: Result.getOrThrow(Bytes.membershipId(request.requestId.toBytes())),
+          })
+        );
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
+        retain();
+        await joiner.close(offer.workspaceId, accountId);
+        value = true;
+        break;
+      }
       case 'ownerAdmits': {
         // The genesis owner signs the real AdmitMember for exactly the submitted package.
         const { request } = decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!);
@@ -2443,6 +2461,59 @@ export async function joinInvoke(action: string, accountId: string) {
     return { ok: false as const, reason: e.code ?? e.reason ?? e.message };
   }
 }
+/** Hold follow-up work until removal returns. The open round stays asleep throughout. */
+export async function removeAndInspectMailbox(
+  membership: string,
+  scenario: 'deliver' | 'refuse' | 'reopen'
+) {
+  const before = view().inspectState();
+  const start = putAttempts.length;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const work: Promise<unknown>[] = [];
+  executorOverride = (program) => {
+    const ready = work.length ? gate : Promise.resolve();
+    const task = ready.then(() =>
+      Effect.runPromise(program.pipe(Effect.provideService(Clock.Clock, fixedClock)))
+    );
+    work.push(task);
+    return task;
+  };
+  try {
+    await runtime.removeMember!(offer.workspaceId, membership);
+  } finally {
+    executorOverride = undefined;
+  }
+  if (scenario === 'reopen') {
+    await runtime.close(offer.workspaceId, 'account', runtimeLease);
+    runtimeLease = (await runtime.open(offer.workspaceId, undefined, 'account')).readerOwner;
+  }
+  refusePuts = scenario === 'refuse';
+  release();
+  await Promise.all(work);
+  refusePuts = false;
+  const attempts = putAttempts.slice(start);
+  const deliveries = attempts.map(({ frame, stored }) => {
+    const { recipient, epoch } = Result.getOrThrow(envelopeRouting(fromHex(frame)));
+    const device = before.devices.get(recipient as ReturnType<typeof deviceIdHex>)!;
+    return { epoch, stored, member: toHex(device.membershipId.toBytes()), kind: device.kind };
+  });
+  if (scenario !== 'refuse') return { deliveries };
+  const retry = () => runtime.refresh(offer.workspaceId, { keyMode: 'distribute' });
+  await Promise.all([retry(), retry()]);
+  const stored = putAttempts.slice(start + attempts.length);
+  return {
+    deliveries,
+    retriedOriginals:
+      stored.length === attempts.length &&
+      attempts.every(({ id, frame }) =>
+        stored.some((item) => item.stored && item.id === id && item.frame === frame)
+      ),
+  };
+}
+
 export async function runtimeInvoke(action: string) {
   try {
     let value: unknown;
@@ -3199,13 +3270,6 @@ export async function runtimeInvoke(action: string) {
         value = true;
         break;
       default:
-        if (action.startsWith('memberRemove:')) {
-          value = await runtime.removeMember!(
-            offer.workspaceId,
-            action.slice('memberRemove:'.length)
-          );
-          break;
-        }
         throw new Error('unknown runtime action');
     }
     return { ok: true, value };

@@ -5,7 +5,7 @@ import {
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   githubCreatePRReviewComment,
   githubFetchPullRequestHeadSha,
@@ -121,8 +121,8 @@ const styles = stylex.create({
     color: 'hsl(var(--foreground) / 0.9)',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
   },
   diffCardHeaderOnly: { borderBottomWidth: 0 },
   skeletonBody: {
@@ -132,12 +132,16 @@ const styles = stylex.create({
     paddingBlock: space[3],
     paddingInline: space[4],
   },
-  errorMessage: { color: 'hsl(var(--muted-foreground))', fontSize: '12px', lineHeight: '16px' },
+  errorMessage: {
+    color: 'hsl(var(--muted-foreground))',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+  },
   emptyMessage: {
     padding: space[3],
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
   },
   root: { display: 'flex', height: '100%', minHeight: 0, flexDirection: 'column' },
   baseHeader: {
@@ -168,8 +172,8 @@ const styles = stylex.create({
   baseHeaderLabel: {
     flexShrink: 0,
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
   },
   baseHeaderLabelCompactable: {
     display: {
@@ -183,9 +187,9 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     color: 'hsl(var(--foreground))',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontVariantNumeric: 'tabular-nums',
-    lineHeight: '16px',
+    lineHeight: text.footnoteLeading,
   },
   baseHeaderScope: {
     marginInlineStart: 'auto',

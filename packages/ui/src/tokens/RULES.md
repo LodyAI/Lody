@@ -866,10 +866,28 @@ under the finger.
 
 ## Type
 
-- Controls at 13 (`subheadline`), weight 500, `text.controlTracking`.
+Every step derives size and leading from document `--ui-font-size` (14px
+fallback). The high-density band from 11px to 16px steps by 1px so dense
+desktop and mobile surfaces never need raw pixel literals or half-pixel hacks;
+above `body`, leading tightens monotonically as type grows.
+
+| role          | default size / leading | ratio | use                                                           |
+| ------------- | ---------------------- | ----- | ------------------------------------------------------------- |
+| `caption`     | 11 / 16                | 1.45× | metadata, badges, kbd, row shortcuts                          |
+| `footnote`    | 12 / 16                | 1.33× | field labels, helper/error text, tooltips, table heads        |
+| `subheadline` | 13 / 18                | 1.38× | controls, menu rows, tool output, code                        |
+| `body`        | 14 / 20                | 1.43× | interface prose, sidebar rows, composer prompt                |
+| `callout`     | 15 / 21                | 1.40× | prominent inputs/rows, compact card titles, mobile list items |
+| `headline`    | 16 / 22                | 1.38× | dialog, drawer, alert-dialog and card titles                  |
+| `title`       | 18 / 24                | 1.33× | full-page titles                                              |
+
+- Controls at 13 (`subheadline`), weight 500, `text.controlTracking` (`-0.01em`).
 - Menu labels use the same size and tracking at weight 400; see [Menus](#menus).
-- Prose at 14 (`body`), weight 400. Field labels and help at 12 (`footnote`).
-- Dialog title is `headline`; `title` is for a full page.
+- Prose at 14 (`body`), weight 400. Prominent rows, search inputs, mobile list
+  items and compact headings at 15 (`callout`). Field labels and help at 12 (`footnote`).
+- Dialog, drawer and card titles share `headline` (16/22), weight 600 and
+  `text.headingTracking` (`-0.015em`); `title` (18/24) takes `text.headingTracking`
+  for a full page.
 - Sizes: 28 / 32 / 36. Default 32. 36 only for empty states and onboarding.
 
 ## Motion

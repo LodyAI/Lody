@@ -73,7 +73,7 @@ await test('pageHead falls back to the product description', () => {
   const description = head.meta.find((entry) => entry.name === 'description');
   assert.equal(
     description?.content,
-    'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.'
+    'Lody is a workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.'
   );
 });
 
@@ -95,11 +95,17 @@ await test('versioned changelog metadata uses final directory URLs and og:locale
       { rel: 'canonical', href: canonical },
       ...SITE_LOCALES.map((altLocale) => ({
         rel: 'alternate',
-        hrefLang: localeCode(altLocale),
+        hrefLang: htmlLangForLocale(altLocale),
         href: `https://lody.ai${localizeSitePath(enPath, altLocale)}/`,
       })),
       { rel: 'alternate', hrefLang: 'x-default', href: `https://lody.ai${enPath}/` },
     ]);
+    assert.equal(
+      head.links.find(
+        (link) => link.href === `https://lody.ai${enPath}/` && link.rel === 'alternate'
+      )?.hrefLang,
+      'en'
+    );
     assert.equal(head.meta.find((entry) => entry.property === 'og:url')?.content, canonical);
     assert.equal(
       head.meta.find((entry) => entry.property === 'og:locale')?.content,

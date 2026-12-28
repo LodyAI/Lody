@@ -600,6 +600,34 @@ describe('SessionIosSimulatorPanel', () => {
     expect(copied).not.toContain('alice');
     expect(copied).not.toContain('relay.example');
   });
+
+  it('renders localized generic copy for failed and unknown simulator errors without leaking i18n keys', async () => {
+    const failedPreview = createFakeMachine({
+      devices: [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })],
+      preview: preview({ phase: 'failed', message: 'simctl io exited with status 1' }),
+    });
+    await renderPanel({ machine: failedPreview });
+    expect(text()).toContain('The preview stopped with an error');
+    expect(text()).toContain('Try again, or copy the diagnostics for a bug report.');
+    expect(text()).toContain('simctl io exited with status 1');
+    expect(text()).not.toContain('sessions.iosSimulator.error.');
+    unmountPanel();
+    clearAllDevicePreviewCaches();
+
+    const unknownCatalog = createFakeMachine({
+      devices: [],
+      list: answer({
+        success: false,
+        // Simulate an unrecognized runtime error code from a newer daemon.
+        error: 'unexpected-code' as NonNullable<IosSimulatorResponse['error']>,
+        message: 'Unexpected daemon failure',
+      }),
+    });
+    await renderPanel({ machine: unknownCatalog });
+    expect(text()).toContain('The preview stopped with an error');
+    expect(text()).toContain('Try again, or copy the diagnostics for a bug report.');
+    expect(text()).not.toContain('sessions.iosSimulator.error.');
+  });
 });
 
 describe('SessionIosSimulatorPanel controls', () => {

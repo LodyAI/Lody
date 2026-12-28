@@ -195,6 +195,7 @@ async fn prepare_settling_slot(
                         mcp_selection_digest: "mcp".to_string(),
                         owner_user_id: "u-host".to_string(),
                         advertises_session_activity: false,
+                        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                     },
                 },
             )

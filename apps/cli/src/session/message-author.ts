@@ -3,6 +3,7 @@ import {
   findAcpCapabilityModelName,
   getStaticBuiltinAcpCapabilities,
   resolveAgentBrandId,
+  resolveConfiguredModelId,
   getWorkspaceFlockDocId,
   readWorkspaceAgentRolesFromFlock,
   snapshotAgentRole,
@@ -81,12 +82,8 @@ export async function resolveSessionMessageAuthor(
     );
     role = matchedRole ? snapshotAgentRole(matchedRole) : undefined;
   }
-  const configuredModelId =
-    inputConfig?.modelId ??
-    (typeof inputConfig?.configOptionValues?.model === 'string'
-      ? inputConfig.configOptionValues.model
-      : undefined);
-  const targetModelId = modelInfo?.modelId?.trim() || configuredModelId?.trim();
+  const configuredModelId = resolveConfiguredModelId(inputConfig);
+  const targetModelId = modelInfo?.modelId?.trim() || configuredModelId;
   const needsModelNameLookup =
     Boolean(targetModelId) && (!modelInfo?.name?.trim() || modelInfo.name.trim() === targetModelId);
   const modelName = needsModelNameLookup

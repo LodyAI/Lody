@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { fn } from 'storybook/test';
 import {
   getServerNow,
@@ -166,16 +167,23 @@ function StoryShell({
   isAgentConfigTab,
   isNativeApp,
 }: {
-  title: string;
+  title?: string;
   isMachineDetail: boolean;
   isAgentConfigTab: boolean;
   isNativeApp: boolean;
 }) {
+  const { t } = useTranslation();
+  const resolvedTitle =
+    title ??
+    (isAgentConfigTab
+      ? t('settings.tabs.aiProviders', 'AI Providers')
+      : t('settings.title', 'Settings'));
+
   return (
     <div {...stylex.props(storyViewport.canvas)}>
       <div {...stylex.props(phoneFrame.frame)}>
         <MobileSettingsLayout
-          title={title}
+          title={resolvedTitle}
           isNativeApp={isNativeApp}
           isMachineDetail={isMachineDetail}
           isAgentConfigTab={isAgentConfigTab}
@@ -205,10 +213,34 @@ function StoryShell({
             </div>
           ) : (
             <div {...stylex.props(storyLayout.section)}>
-              <SettingsSection title="账号" rows={['个人资料', '邮箱与登录', '订阅与配额']} />
-              <SettingsSection title="工作空间" rows={['成员', '权限', '密钥', '集成']} />
-              <SettingsSection title="机器" rows={['zx-macbook', 'lab-m2', 'mini-offline']} />
-              <SettingsSection title="实验功能" rows={['Codex preview', 'Mobile redesign']} />
+              <SettingsSection
+                title={t('settings.tabs.account', 'Account')}
+                rows={[
+                  t('settings.profile.title', 'Profile'),
+                  t('settings.profile.bindings.label', 'Linked accounts'),
+                  t('settings.tabs.billing', 'Billing'),
+                ]}
+              />
+              <SettingsSection
+                title={t('settings.sections.workspace', 'Workspace')}
+                rows={[
+                  t('settings.tabs.people', 'Members'),
+                  t('settings.tabs.projects', 'Projects'),
+                  t('settings.account.cliAuth.title', 'CLI Token'),
+                  t('settings.subpages.gitIntegrations', 'Git integrations'),
+                ]}
+              />
+              <SettingsSection
+                title={t('settings.tabs.machines', 'Machines')}
+                rows={['zx-macbook', 'lab-m2', 'mini-offline']}
+              />
+              <SettingsSection
+                title={t('settings.beta.title', 'Beta features')}
+                rows={[
+                  t('settings.beta.lodyAgent', 'Lody Agent'),
+                  t('settings.beta.inbox', 'Inbox'),
+                ]}
+              />
             </div>
           )}
         </MobileSettingsLayout>
@@ -223,7 +255,6 @@ const meta = {
   parameters: { layout: 'fullscreen' },
   tags: ['autodocs'],
   args: {
-    title: '设置',
     isMachineDetail: false,
     isAgentConfigTab: false,
     isNativeApp: false,
@@ -244,18 +275,18 @@ export const MachineDetail: Story = {
 
 export const AgentConfigTab: Story = {
   args: {
-    title: 'Agent 配置',
     isAgentConfigTab: true,
   },
 };
 
 function AccountMachineNavigation() {
+  const { t } = useTranslation();
   const [selected, setSelected] = useState(false);
   return (
     <ForceMobileLayoutProvider force>
       <div style={{ height: '100dvh' }}>
         <MobileSettingsLayout
-          title="Account"
+          title={t('settings.tabs.account', 'Account')}
           isNativeApp
           isMachineDetail={selected}
           isAgentConfigTab={false}

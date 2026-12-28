@@ -35,6 +35,9 @@ export function toSorbetMirrorProvider(provider: CustomProviderDefinition): Sorb
     name: provider.name,
     protocol: provider.protocol,
     baseUrl: provider.baseUrl,
+    ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+    ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+    ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
     models: provider.models.map((model) => ({
       id: model.id,
       ...(model.name ? { name: model.name } : {}),

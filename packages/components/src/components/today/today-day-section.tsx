@@ -379,7 +379,7 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   mobileText: {
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     minHeight: todayOutline.mobileRow,
     boxSizing: 'border-box',
     lineHeight: todayOutline.mobileLineHeight,
@@ -1546,7 +1546,9 @@ function useNearViewportPage(
   docId: string,
   eager: boolean
 ): { store: TodayPageStore | undefined; failed: boolean; retry: () => void } {
-  const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined');
+  const [near, setNear] = useState(
+    () => typeof IntersectionObserver === 'undefined' || Boolean(cache.peek(docId))
+  );
   const shouldAcquire = eager || near;
   const [leased, setLeased] = useState<{
     cache: TodayPageStoreCache;

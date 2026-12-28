@@ -50,6 +50,7 @@ const BASE_STATIC_PATHS = [
 const STATIC_ROUTE_SOURCES = {
   '/': [
     'lib/landing-seo.ts',
+    'lib/stable-downloads.ts',
     'components/landing-copy.ts',
     'components/landing.tsx',
     'components/landing-hero-download.tsx',
@@ -61,7 +62,11 @@ const STATIC_ROUTE_SOURCES = {
     'components/pricing-copy.ts',
     'components/pricing-page.tsx',
   ],
-  '/download': ['src/site-pages/download.tsx', 'components/download-page.tsx'],
+  '/download': [
+    'lib/stable-downloads.ts',
+    'src/site-pages/download.tsx',
+    'components/download-page.tsx',
+  ],
   '/download/nightly': [
     'src/site-pages/download.tsx',
     'components/nightly-download-page.tsx',

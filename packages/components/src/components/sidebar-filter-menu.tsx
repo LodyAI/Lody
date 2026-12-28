@@ -17,7 +17,8 @@ import {
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { themeColors } from '../style/theme-colors.stylex';
 
 import { Button, type ButtonSize } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
@@ -26,7 +27,7 @@ import { UserAvatar } from '@/components/user-avatar';
 import type { LucideIcon } from 'lucide-react';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
 import type { SidebarChatScope } from '@/atoms/sidebar-state';
-import type { SidebarFilterMember } from '@/components/sidebar-owner-filter';
+import { summarizeOwners, type SidebarFilterMember } from '@/components/sidebar-owner-filter';
 import {
   MachineStatusDot,
   summarizeMachines,
@@ -161,11 +162,12 @@ const styles = stylex.create({
     height: 6,
     borderRadius: '50%',
     backgroundColor: colors.accent,
+    boxShadow: `0 0 0 1.5px ${themeColors.sidebar}`,
   },
   youHint: {
     flexShrink: 0,
     color: colors.tertiaryLabel,
-    fontSize: 'calc(var(--ui-font-size, 14px) * 11 / 14)',
+    fontSize: text.captionSize,
   },
   /** The visual-only switch, shifted onto the icons' ink line. */
   switchEnd: {
@@ -196,6 +198,11 @@ const ICON_SIZE = new Map<LucideIcon, number>([
 
 function menuIcon(Icon: LucideIcon) {
   return <Icon size={ICON_SIZE.get(Icon) ?? 14} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function formatFilterSummary(summary: { names: string[]; extra: number }) {
+  const joined = summary.names.join(', ');
+  return summary.extra > 0 ? `${joined} +${summary.extra}` : joined;
 }
 
 function useControllableOpen(open: boolean | undefined, onOpenChange?: (open: boolean) => void) {
@@ -409,13 +416,16 @@ export function SidebarFilterMenu({
         (a, b) => Number(b.isCurrentUser ?? false) - Number(a.isCurrentUser ?? false)
       )
     : null;
-  const machineValue = (() => {
-    if (!filterMachines || selectedMachineIds.length === 0) return merged.allMachines;
-    const summary = summarizeMachines(filterMachines, selectedMachineIds);
-    return summary.extra > 0
-      ? `${summary.names.join(', ')} +${summary.extra}`
-      : summary.names.join(', ');
-  })();
+  const tasksValue =
+    scope === 'my'
+      ? merged.showMyTasks
+      : filtersByMember
+        ? formatFilterSummary(summarizeOwners(members ?? [], selectedMemberIds))
+        : merged.showAllTasks;
+  const machineValue =
+    filterMachines && selectedMachineIds.length > 0
+      ? formatFilterSummary(summarizeMachines(filterMachines, selectedMachineIds))
+      : merged.allMachines;
   const organizeValue =
     organize === 'workspace'
       ? merged.organizeProject
@@ -484,7 +494,7 @@ export function SidebarFilterMenu({
           <ValueSubTrigger
             icon={menuIcon(ClipboardList)}
             label={merged.tasksLabel}
-            value={scope === 'my' ? merged.showMyTasks : merged.showAllTasks}
+            value={tasksValue}
           />
           <Menu.Content {...SUBMENU_PLACEMENT}>
             <PickRow

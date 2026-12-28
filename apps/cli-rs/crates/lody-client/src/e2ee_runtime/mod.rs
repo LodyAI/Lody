@@ -16,6 +16,7 @@ mod desktop_private;
 mod desktop_recovery;
 mod desktop_reset;
 mod intent;
+mod ledger_history;
 mod lifecycle;
 mod member_admission;
 mod open_key_round;
@@ -24,6 +25,8 @@ mod pairing;
 mod pins;
 mod projection;
 mod recovery;
+mod recovery_core;
+mod staged_receive;
 
 pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
@@ -46,7 +49,7 @@ use lifecycle::WorkspaceE2eeSlot;
 use lody_core::LodyControlBackend;
 use lody_mobile_projection::{E2eeAutoPairRecord, E2eeStateEvent};
 use lody_ports::{
-    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+    ClockPort, E2eeAction, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::GroupId;
 use loro_e2ee::loro_e2ee_core::protocol::vault::RecoveryVault;
@@ -62,7 +65,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Mutex as AsyncMutex;
-use zeroize::Zeroizing;
 
 pub(super) const REPLY_SCHEMA_VERSION: u32 = 1;
 pub(super) const DEFAULT_KEK_ID: &str = "e2ee-dek-v1";
@@ -142,7 +144,7 @@ pub(super) fn account_id_from_ledger_user_id(
 
 /// A content grant is a scoped Streams bearer: never empty, never the raw device
 /// credential (`token != credential`, invariant 3), and not already expired.
-fn is_usable_content_grant(
+pub(super) fn is_usable_content_grant(
     grant: &lody_ports::StreamsSyncToken,
     credential: &str,
     now_epoch_ms: u64,
@@ -163,13 +165,13 @@ pub type BlindE2eeBackendFactory =
 /// consuming `E2eeRuntime::status_snapshot()` as its single source of truth.
 pub struct LoroE2eeRuntimeEngine {
     pub(super) repo_client: Arc<RepoClient>,
-    pub(super) control_backend: Arc<dyn LodyControlBackend>,
+    control_backend: RwLock<Arc<dyn LodyControlBackend>>,
     pub(super) host_bridge: Arc<dyn ClientHostBridge>,
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) store: Arc<dyn E2eeStore>,
     pub(super) blind_backend: Option<Arc<dyn E2eeBackend>>,
-    pub(super) blind_backend_factory: Option<BlindE2eeBackendFactory>,
-    pub(super) cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
+    blind_backend_factory: RwLock<Option<BlindE2eeBackendFactory>>,
+    cloud_rpc: RwLock<Option<Arc<dyn E2eeCloudRpcPort>>>,
     pub(super) remote_rpc: Option<Arc<dyn RemoteMachineRpcPort>>,
     pub(super) keyring_sync: Arc<dyn loro_e2ee::KeyringSync>,
     pub(super) wiper: Arc<dyn loro_e2ee::NamespaceWiper>,
@@ -185,8 +187,7 @@ pub struct LoroE2eeRuntimeEngine {
         AsyncMutex<BTreeMap<String, pairing::PendingMachineOfferState>>,
     pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, ops::StoredLinkSecret>>,
     pub(super) pending_auto_pairs: AsyncMutex<BTreeMap<String, E2eeAutoPairRecord>>,
-    pending_pairing_codes: AsyncMutex<BTreeMap<String, Zeroizing<String>>>,
-    pending_pairing_workspaces: AsyncMutex<BTreeMap<String, WorkspaceId>>,
+    pairing_sessions: pairing::PairingSessionStore,
     pending_member_joins: AsyncMutex<BTreeMap<String, custody::PersistedPendingJoin>>,
     cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
@@ -218,11 +219,9 @@ pub struct LoroE2eeRuntimeEngine {
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let backend = self.control_backend();
         f.debug_struct("LoroE2eeRuntimeEngine")
-            .field(
-                "server_id",
-                &self.control_backend.profile().server_id.as_str(),
-            )
+            .field("server_id", &backend.profile().server_id.as_str())
             .field("pinned_workspaces", &self.pins.len())
             .finish()
     }
@@ -244,13 +243,13 @@ impl LoroE2eeRuntimeEngine {
             Arc::new(RepoClientNamespaceWiper::new(Arc::clone(&repo_client)));
         Self {
             repo_client,
-            control_backend,
+            control_backend: RwLock::new(control_backend),
             host_bridge,
             clock,
             store,
             blind_backend: None,
-            blind_backend_factory: None,
-            cloud_rpc: None,
+            blind_backend_factory: RwLock::new(None),
+            cloud_rpc: RwLock::new(None),
             remote_rpc: None,
             keyring_sync,
             wiper,
@@ -265,8 +264,7 @@ impl LoroE2eeRuntimeEngine {
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
             pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
             pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
-            pending_pairing_codes: AsyncMutex::new(BTreeMap::new()),
-            pending_pairing_workspaces: AsyncMutex::new(BTreeMap::new()),
+            pairing_sessions: pairing::PairingSessionStore::default(),
             pending_member_joins: AsyncMutex::new(BTreeMap::new()),
             cached_vault_state: AsyncMutex::new(None),
             cached_recovery_vault: AsyncMutex::new(None),
@@ -335,16 +333,28 @@ impl LoroE2eeRuntimeEngine {
     /// Attaches a workspace-scoped factory constructing a blind [`E2eeBackend`] when no
     /// explicit single-instance `blind_backend` was injected.
     #[must_use]
-    pub fn with_blind_backend_factory(mut self, factory: BlindE2eeBackendFactory) -> Self {
-        self.blind_backend_factory = Some(factory);
+    pub fn with_blind_backend_factory(self, factory: BlindE2eeBackendFactory) -> Self {
+        *self.blind_backend_factory.write() = Some(factory);
         self
     }
 
     /// Attaches a cloud RPC transport for E2EE onboarding, invitation, machine offer, and vault operations.
     #[must_use]
-    pub fn with_cloud_rpc(mut self, cloud_rpc: Arc<dyn E2eeCloudRpcPort>) -> Self {
-        self.cloud_rpc = Some(cloud_rpc);
+    pub fn with_cloud_rpc(self, cloud_rpc: Arc<dyn E2eeCloudRpcPort>) -> Self {
+        *self.cloud_rpc.write() = Some(cloud_rpc);
         self
+    }
+
+    pub(super) fn control_backend(&self) -> Arc<dyn LodyControlBackend> {
+        Arc::clone(&self.control_backend.read())
+    }
+
+    pub(super) fn cloud_rpc(&self) -> Option<Arc<dyn E2eeCloudRpcPort>> {
+        self.cloud_rpc.read().clone()
+    }
+
+    pub(super) fn blind_backend_factory(&self) -> Option<BlindE2eeBackendFactory> {
+        self.blind_backend_factory.read().clone()
     }
 
     /// Attaches an encrypted remote machine RPC transport for `rpc_secret_send` and
@@ -397,12 +407,12 @@ impl LoroE2eeRuntimeEngine {
 
     pub(super) fn control_adapter(&self, workspace_id: &WorkspaceId) -> ControlBackendE2eeAdapter {
         let mut backend_adapter =
-            ControlBackendE2eeAdapter::from_control_backend(Arc::clone(&self.control_backend));
-        let resolved_blind = self.blind_backend.as_ref().map(Arc::clone).or_else(|| {
-            self.blind_backend_factory
-                .as_ref()
-                .and_then(|f| f(workspace_id))
-        });
+            ControlBackendE2eeAdapter::from_control_backend(self.control_backend());
+        let resolved_blind = self
+            .blind_backend
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(|| self.blind_backend_factory().and_then(|f| f(workspace_id)));
         if let Some(blind) = resolved_blind {
             backend_adapter = backend_adapter.with_blind_backend(blind);
         }
@@ -424,8 +434,36 @@ impl LoroE2eeRuntimeEngine {
 
     /// Commits a verified workspace security-mode pin using a sealed [`VerifiedPinProof`] (`R33`).
     pub(super) fn commit_verified_pin(&self, proof: VerifiedPinProof) -> PortResult<()> {
+        let backend = self.control_backend.read();
         self.pins
-            .commit_verified_pin(self.control_backend.profile().server_id.as_str(), proof)
+            .commit_verified_pin(backend.profile().server_id.as_str(), proof)
+    }
+
+    pub(super) fn commit_verified_pin_for_server(
+        &self,
+        expected_server_id: &lody_core::ServerId,
+        proof: VerifiedPinProof,
+    ) -> PortResult<()> {
+        let backend = self.control_backend.read();
+        let current_server_id = &backend.profile().server_id;
+        if current_server_id != expected_server_id {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!(
+                    "server profile changed from '{}' to '{}' before workspace mode pin commit",
+                    expected_server_id.as_str(),
+                    current_server_id.as_str()
+                ),
+            ));
+        }
+        self.pins
+            .commit_verified_pin(current_server_id.as_str(), proof)
+    }
+
+    pub(super) fn remove_pin_for_reset(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let backend = self.control_backend.read();
+        self.pins
+            .remove_pin_for_reset(backend.profile().server_id.as_str(), workspace_id)
     }
 
     /// Returns `true` when `workspace_id` has an authenticated content remote ready.
@@ -471,9 +509,18 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.clear_slot_content_remotes();
     }
 
+    fn release_desktop_reader(&self, workspace_id: &WorkspaceId, reader_owner: &str) {
+        self.release_desktop_reader_lease(workspace_id, Some(reader_owner));
+    }
+
     async fn clear_runtime_secrets(&self) {
         // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
         //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.
+        //    Bump `logout_gen` before clearing `private_rings` so an in-flight `load_ring`
+        //    cannot insert a stale ring back after the clear.
+        self.logout_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.private_rings.lock().clear();
         let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
         let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
             .workspaces
@@ -492,6 +539,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.desktop_rpc_originals.write().clear();
         self.desktop_local_pairings.write().clear();
         self.desktop_account_pairing.write().clear();
+        self.pairing_sessions.clear();
         *self.last_bound_account_id.write() = None;
         self.clear_slot_content_remotes();
         if let Some(ring) = self.at_rest_keys.as_ref() {
@@ -541,8 +589,8 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         let credential = self
             .resolve_active_device_credential_hex(workspace, Some(genesis))
             .await?;
-        let port = self
-            .control_backend
+        let backend = self.control_backend();
+        let port = backend
             .e2ee_control()
             .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
         let grant = port
@@ -562,10 +610,9 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     }
 
     fn set_pin_store_dir(&self, scoped_data_dir: &Path) -> PortResult<()> {
-        self.pins.load_and_bind(
-            scoped_data_dir,
-            self.control_backend.profile().server_id.as_str(),
-        )
+        let backend = self.control_backend.read();
+        self.pins
+            .load_and_bind(scoped_data_dir, backend.profile().server_id.as_str())
     }
 
     fn mark_legacy_ts_e2ee_workspace(&self, workspace_id: WorkspaceId) -> PortResult<()> {
@@ -795,59 +842,164 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         action: &str,
         payload: Value,
     ) -> PortResult<ClientReply> {
-        let data = match action {
-            "status" | "get_state" => self.refresh_and_emit_status(workspace_id).await?,
-            "create_group" => Box::pin(self.handle_create_group(workspace_id, &payload)).await?,
-            "sync_ledger" => self.handle_sync_ledger(workspace_id, &payload).await?,
-            "sync_envelopes" => self.handle_sync_envelopes(workspace_id).await?,
-            "pair_initiate" => self.handle_pair_initiate(workspace_id, &payload).await?,
-            "pair_approve" => self.handle_pair_approve(workspace_id, &payload).await?,
-            "pair_complete" => Box::pin(self.handle_pair_complete(workspace_id, &payload)).await?,
-            "pair_list_pending" => self.handle_pair_list_pending(workspace_id).await?,
-            "pair_withdraw" => self.handle_pair_withdraw(workspace_id, &payload).await?,
-            "pair_decline" => self.handle_pair_decline(workspace_id, &payload).await?,
-            "invite_member" => self.handle_invite_member(workspace_id, &payload).await?,
-            "admit_member" => self.handle_admit_member(workspace_id, &payload).await?,
-            "rotate_epoch" => Box::pin(self.handle_rotate_epoch(workspace_id, &payload)).await?,
-            "resume_pending_rotations" => {
+        let Some(parsed) = E2eeAction::parse_wire(action) else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("unsupported e2ee action '{action}'"),
+            ));
+        };
+        let data = match parsed {
+            E2eeAction::Status | E2eeAction::GetState => {
+                self.refresh_and_emit_status(workspace_id).await?
+            }
+            E2eeAction::CreateGroup => {
+                Box::pin(self.handle_create_group(workspace_id, &payload)).await?
+            }
+            E2eeAction::SyncLedger => {
+                self.handle_sync_ledger(workspace_id, &payload, true)
+                    .await?
+            }
+            E2eeAction::SyncEnvelopes => self.handle_sync_envelopes(workspace_id).await?,
+            E2eeAction::PairInitiate => self.handle_pair_initiate(workspace_id, &payload).await?,
+            E2eeAction::PairApprove => self.handle_pair_approve(workspace_id, &payload).await?,
+            E2eeAction::PairComplete => {
+                Box::pin(self.handle_pair_complete(workspace_id, &payload)).await?
+            }
+            E2eeAction::PairListPending => self.handle_pair_list_pending(workspace_id).await?,
+            E2eeAction::PairWithdraw => self.handle_pair_withdraw(workspace_id, &payload).await?,
+            E2eeAction::PairDecline => self.handle_pair_decline(workspace_id, &payload).await?,
+            E2eeAction::InviteMember => self.handle_invite_member(workspace_id, &payload).await?,
+            E2eeAction::AdmitMember => self.handle_admit_member(workspace_id, &payload).await?,
+            E2eeAction::RotateEpoch => {
+                Box::pin(self.handle_rotate_epoch(workspace_id, &payload)).await?
+            }
+            E2eeAction::ResumePendingRotations => {
                 self.handle_resume_pending_rotations(workspace_id).await?
             }
-            "revoke_device" => Box::pin(self.handle_revoke_device(workspace_id, &payload)).await?,
-            "remove_member" => Box::pin(self.handle_remove_member(workspace_id, &payload)).await?,
-            "list_devices" => self.handle_list_devices(workspace_id).await?,
-            "write_device_note" => {
+            E2eeAction::RevokeDevice => {
+                Box::pin(self.handle_revoke_device(workspace_id, &payload)).await?
+            }
+            E2eeAction::RemoveMember => {
+                Box::pin(self.handle_remove_member(workspace_id, &payload)).await?
+            }
+            E2eeAction::ListDevices => self.handle_list_devices(workspace_id).await?,
+            E2eeAction::WriteDeviceNote => {
                 self.handle_write_device_note(workspace_id, &payload)
                     .await?
             }
-            "export_notification_keys" => {
+            E2eeAction::ExportNotificationKeys => {
                 self.handle_export_notification_keys(workspace_id, &payload)
                     .await?
             }
-            "rpc_secret_send" => self.handle_rpc_secret_send(workspace_id, &payload).await?,
-            "agent_config" => self.handle_agent_config(workspace_id, &payload).await?,
-            "vault_create" => self.handle_vault_create(workspace_id, &payload).await?,
-            "vault_unlock" => Box::pin(self.handle_vault_unlock(workspace_id, &payload)).await?,
-            "vault_add_slot" => {
+            E2eeAction::RpcSecretSend => {
+                self.handle_rpc_secret_send(workspace_id, &payload).await?
+            }
+            E2eeAction::AgentConfig => self.handle_agent_config(workspace_id, &payload).await?,
+            E2eeAction::VaultCreate => self.handle_vault_create(workspace_id, &payload).await?,
+            E2eeAction::VaultUnlock => {
+                Box::pin(self.handle_vault_unlock(workspace_id, &payload)).await?
+            }
+            E2eeAction::VaultAddSlot => {
                 Box::pin(self.handle_vault_add_slot(workspace_id, &payload)).await?
             }
-            "vault_remove_slot" => {
+            E2eeAction::VaultRemoveSlot => {
                 self.handle_vault_remove_slot(workspace_id, &payload)
                     .await?
             }
-            "rewrap_kek" => self.handle_rewrap_kek(workspace_id, &payload).await?,
-            "lock" => self.handle_lock(workspace_id, &payload).await?,
-            "unlock" => self.handle_unlock(workspace_id, &payload).await?,
-            "complete_pending_wipe" => self.handle_complete_pending_wipe(workspace_id).await?,
-            "security_code" => self.handle_security_code(workspace_id, &payload).await?,
-            other if other.starts_with("desktop_") => {
-                self.handle_desktop_e2ee_action(workspace_id, other, &payload)
+            E2eeAction::RewrapKek => self.handle_rewrap_kek(workspace_id, &payload).await?,
+            E2eeAction::Lock => self.handle_lock(workspace_id, &payload).await?,
+            E2eeAction::Unlock => self.handle_unlock(workspace_id, &payload).await?,
+            E2eeAction::CompletePendingWipe => {
+                self.handle_complete_pending_wipe(workspace_id).await?
+            }
+            E2eeAction::ResetRevokedIdentity => {
+                self.handle_reset_revoked_identity(workspace_id, &payload)
                     .await?
             }
-            other => {
+            E2eeAction::SecurityCode => self.handle_security_code(workspace_id, &payload).await?,
+            E2eeAction::PinSecurityMode => {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
-                    format!("unsupported e2ee action '{other}'"),
+                    format!("unsupported e2ee action '{}'", parsed.as_str()),
                 ));
+            }
+            E2eeAction::DesktopPrepareCreation
+            | E2eeAction::DesktopRecordCreated
+            | E2eeAction::DesktopOpen
+            | E2eeAction::DesktopClose
+            | E2eeAction::DesktopStatus
+            | E2eeAction::DesktopRefresh
+            | E2eeAction::DesktopReadIdentity
+            | E2eeAction::DesktopUpgradeHalt
+            | E2eeAction::DesktopIngestLedgerRecords
+            | E2eeAction::DesktopLedgerView
+            | E2eeAction::DesktopResetIdentity
+            | E2eeAction::DesktopContentStreamsToken
+            | E2eeAction::DesktopPrivate
+            | E2eeAction::DesktopSeal
+            | E2eeAction::DesktopOpenContent
+            | E2eeAction::DesktopPrepareDispatch
+            | E2eeAction::DesktopAcceptDispatchResponse
+            | E2eeAction::DesktopPrepareFeatureRpc
+            | E2eeAction::DesktopAcceptFeatureRpcResponse
+            | E2eeAction::DesktopSignPermissionResponse
+            | E2eeAction::DesktopSignScheduleDeclaration
+            | E2eeAction::DesktopSignForkClaimResolution
+            | E2eeAction::DesktopPrepareLocalAgent
+            | E2eeAction::DesktopAdmitLocalAgent
+            | E2eeAction::DesktopResetLocalAgent
+            | E2eeAction::DesktopRequestAccountPairing
+            | E2eeAction::DesktopAccountPairingRequest
+            | E2eeAction::DesktopCancelAccountPairing
+            | E2eeAction::DesktopAccountPairingCode
+            | E2eeAction::DesktopInspectAccountPairing
+            | E2eeAction::DesktopApproveAccountPairing
+            | E2eeAction::DesktopDeclineAccountPairing
+            | E2eeAction::DesktopManagementState
+            | E2eeAction::DesktopUpdateKeys
+            | E2eeAction::DesktopRevokeDevice
+            | E2eeAction::DesktopRevokeDeviceAndRotate
+            | E2eeAction::DesktopCreateMemberInvitation
+            | E2eeAction::DesktopRevokeMemberInvitation
+            | E2eeAction::DesktopPrepareMemberJoin
+            | E2eeAction::DesktopClaimMemberJoin
+            | E2eeAction::DesktopPendingMemberJoin
+            | E2eeAction::DesktopCancelPendingMemberJoin
+            | E2eeAction::DesktopMemberJoinRequests
+            | E2eeAction::DesktopApproveMemberJoin
+            | E2eeAction::DesktopRejectMemberJoin
+            | E2eeAction::DesktopMemberKeyDeliveries
+            | E2eeAction::DesktopRetryMemberKeyDelivery
+            | E2eeAction::DesktopRemoveMember
+            | E2eeAction::DesktopSetMemberRole
+            | E2eeAction::DesktopTransferOwnership
+            | E2eeAction::DesktopRecoveryReplacementPlan
+            | E2eeAction::DesktopRecentAccountSecurityEvents
+            | E2eeAction::DesktopRecoveryPasskeyAvailable
+            | E2eeAction::DesktopRecoveryPasskeyDefaultLabel
+            | E2eeAction::DesktopCreateRecoveryVault
+            | E2eeAction::DesktopSaveRecoveryVaultFile
+            | E2eeAction::DesktopSetRecoveryPassword
+            | E2eeAction::DesktopRemoveRecoveryPassword
+            | E2eeAction::DesktopSetupWorkspaceRecovery
+            | E2eeAction::DesktopSetupRecoveryForWorkspaces
+            | E2eeAction::DesktopListRecoveryPasskeys
+            | E2eeAction::DesktopAddRecoveryPasskey
+            | E2eeAction::DesktopRemoveRecoveryPasskey
+            | E2eeAction::DesktopBeginRecoveryReplacement
+            | E2eeAction::DesktopReplaceRecoveryVault
+            | E2eeAction::DesktopContinueRecoveryReplacement
+            | E2eeAction::DesktopAbandonRecoveryReplacement
+            | E2eeAction::DesktopInspectRecoveryFile
+            | E2eeAction::DesktopRestoreFromRecoveryFile
+            | E2eeAction::DesktopReadMachineSharing
+            | E2eeAction::DesktopUpdateMachineSharing
+            | E2eeAction::DesktopBeginRemoteMachinePairing
+            | E2eeAction::DesktopInspectRemoteMachinePairing
+            | E2eeAction::DesktopApproveRemoteMachinePairing
+            | E2eeAction::DesktopCancelRemoteMachinePairing => {
+                self.handle_desktop_e2ee_action(workspace_id, parsed, &payload)
+                    .await?
             }
         };
         Ok(ClientReply::Json {

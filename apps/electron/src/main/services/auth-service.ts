@@ -362,16 +362,39 @@ const SIGNED_OUT_RESPONSE = {
   error: { status: 401, code: 'UNAUTHORIZED', message: 'Not signed in' }
 }
 
+function readStoredSessionCookieState(): 'present' | 'absent' | 'unreadable' {
+  try {
+    return readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) !== null
+      ? 'present'
+      : 'absent'
+  } catch {
+    return 'unreadable'
+  }
+}
+
 /**
  * Nobody signed in, so there is nothing to ask the server. An app with local workspaces
  * promises no contact with it before that.
  */
 function signedOutLocally(options: unknown): boolean {
   if (!localWorkspacesAvailable() || readBearerTokenFromInput(options)) return false
+  // Unreadable storage is no proof of being signed out.
+  return readStoredSessionCookieState() === 'absent'
+}
+
+/**
+ * Whether Electron main holds a stored cloud auth session at window creation time.
+ * Shares `readStoredSessionCookieState()` with `signedOutLocally()` so a cleared cookie
+ * never contradicts main's signed-out short-circuit; falls back to `offlineAuthIdentity`
+ * only when reading the cookie store throws.
+ */
+export function hasStoredDesktopAuthSession(): boolean {
+  if (isLocalPlatform()) return false
+  const cookieState = readStoredSessionCookieState()
+  if (cookieState !== 'unreadable') return cookieState === 'present'
   try {
-    return readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) === null
+    return offlineAuthIdentity.exists()
   } catch {
-    // Unreadable storage is no proof of being signed out.
     return false
   }
 }
@@ -1277,7 +1300,10 @@ export class AuthService {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        const response = await authClient.crossDomain.oneTimeToken.verify({ token })
+        const response = await authClient.$fetch('/cross-domain/one-time-token/verify', {
+          method: 'POST',
+          body: { token }
+        })
         const sessionToken = readSessionTokenFromResponse(response)
         if (sessionToken) {
           console.info('[Auth] One-time token verified, hydrating session with bearer token')

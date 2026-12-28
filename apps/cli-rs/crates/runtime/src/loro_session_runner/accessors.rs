@@ -5,6 +5,7 @@ use super::{
 use crate::kernel_action_exec::{
     LoroActionStep, SessionSlot, TaggedAcpEvent, execute_or_classify_loro_action,
     forward_loro_permission_reply, is_turn_scoped_acp_event, map_idle_acp_event_to_kernel,
+    spawn_background_port_terminate,
 };
 use crate::loro_session_lifecycle::{
     SessionSlotMap, SupervisorWakeCallback, collect_active_session_ids,
@@ -12,7 +13,7 @@ use crate::loro_session_lifecycle::{
 };
 use crate::machine_monitor::ResidentAgent;
 use crate::session_history_sink::{
-    PermissionOwner, active_turn_id, publish_running_presence_for_slot,
+    LoroHistorySink, PermissionOwner, active_turn_id, publish_running_presence_for_slot,
 };
 use crate::tonbo_hold::TonboHoldManager;
 use futures_util::future::join_all;
@@ -140,6 +141,10 @@ impl LoroSessionRunner {
         *self.history_sync_timeout.write() = timeout;
     }
 
+    pub(crate) fn set_degraded_retry_delay(&self, delay: Duration) {
+        *self.degraded_retry_delay.write() = delay;
+    }
+
     pub(crate) fn set_offered_message_wait(&self, wait: Duration) {
         *self.offered_message_wait.write() = wait;
     }
@@ -164,8 +169,10 @@ impl LoroSessionRunner {
         crate::cloud_mounts::resolve_workspace_mode(self.deps.engine.as_ref(), workspace_id)
     }
 
-    pub(super) fn current_permission_timeout_ms(&self) -> u64 {
-        u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
+    pub(super) fn current_permission_timeout_ms(&self) -> Option<u64> {
+        self.permission_timeout
+            .read()
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// Restores the idle ACP pump after any exit path of `execute_turn` when a live warm agent
@@ -748,6 +755,51 @@ impl LoroSessionRunner {
         }
     }
 
+    async fn execute_idle_pump_actions(
+        &self,
+        slot: &Arc<Mutex<SessionSlot>>,
+        sink: &LoroHistorySink,
+        actions: &[KernelAction],
+    ) -> bool {
+        let mut retire_ids = Vec::new();
+        for action in actions {
+            if let KernelAction::RetireAgent { agent_instance_id } = action {
+                retire_ids.push(agent_instance_id.clone());
+            } else {
+                self.execute_background_or_config_action(slot, sink, action)
+                    .await;
+            }
+        }
+        let mut retired = false;
+        // Never call `retire_warm_from_slot` from inside `run_idle_pump_loop`:
+        // it awaits `idle_pump.join`, which would deadlock on this task.
+        for agent_instance_id in retire_ids {
+            let warm = {
+                let mut guard = slot.lock();
+                if guard
+                    .warm
+                    .as_ref()
+                    .is_some_and(|w| w.instance_id == agent_instance_id)
+                {
+                    guard.idle_pump = None;
+                    guard.warm.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = warm {
+                w.active_generation.store(0, Ordering::SeqCst);
+                spawn_background_port_terminate(
+                    Arc::clone(&w.port),
+                    "loro_runner.idle_retire_terminate_join",
+                    "loro_runner.idle_retire_terminate",
+                );
+                retired = true;
+            }
+        }
+        retired
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_idle_pump_loop(
         &self,
@@ -796,9 +848,12 @@ impl LoroSessionRunner {
                         KernelEvent::AdvanceClock { now_ms },
                         "idle_late_activity_expired",
                     );
-                    for action in &actions {
-                        self.execute_background_or_config_action(&slot, &sink, action)
-                            .await;
+                    if self.execute_idle_pump_actions(&slot, &sink, &actions).await {
+                        self.flush_subagent_batch(&workspace_id, &session_id);
+                        if let Some(ms) = unread_batcher.flush_final() {
+                            write_unread(ms);
+                        }
+                        break;
                     }
                     continue;
                 }
@@ -830,9 +885,12 @@ impl LoroSessionRunner {
                         KernelEvent::AdvanceClock { now_ms },
                         "idle_late_activity_tick",
                     );
-                    for action in &actions {
-                        self.execute_background_or_config_action(&slot, &sink, action)
-                            .await;
+                    if self.execute_idle_pump_actions(&slot, &sink, &actions).await {
+                        self.flush_subagent_batch(&workspace_id, &session_id);
+                        if let Some(ms) = unread_batcher.flush_final() {
+                            write_unread(ms);
+                        }
+                        break;
                     }
                 }
                 maybe_ev = rx.recv() => {
@@ -850,10 +908,7 @@ impl LoroSessionRunner {
                             },
                             "idle_acp_channel_closed",
                         );
-                        for action in &actions {
-                            self.execute_background_or_config_action(&slot, &sink, action)
-                                .await;
-                        }
+                        let _retired = self.execute_idle_pump_actions(&slot, &sink, &actions).await;
                         break;
                     };
                     if ev_gen != generation && is_turn_scoped_acp_event(&ev) {
@@ -886,11 +941,14 @@ impl LoroSessionRunner {
                         }
                     }
                     let actions = self.step_slot(&slot, &session_id, kernel_ev, "idle_acp_pump");
-                    for action in &actions {
-                        self.execute_background_or_config_action(&slot, &sink, action)
-                            .await;
+                    let retired = self.execute_idle_pump_actions(&slot, &sink, &actions).await;
+                    if retired && !should_break {
+                        self.flush_subagent_batch(&workspace_id, &session_id);
+                        if let Some(ms) = unread_batcher.flush_final() {
+                            write_unread(ms);
+                        }
                     }
-                    if should_break {
+                    if should_break || retired {
                         break;
                     }
                 }
@@ -956,9 +1014,9 @@ impl LoroSessionRunner {
             .is_some_and(|slot| slot.lock().state.is_archived())
     }
 
-    pub(crate) fn set_permission_timeout(&self, timeout: Duration) {
+    pub(crate) fn set_permission_timeout(&self, timeout: Option<Duration>) {
         *self.permission_timeout.write() = timeout;
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let timeout_ms = timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let map = self.slots.lock();
         for slot in map.values() {
             slot.lock().state.permission_timeout_ms = timeout_ms;

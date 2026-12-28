@@ -120,7 +120,7 @@ html.light .site-heading {
 }
 .site-frame:is([data-locale^='zh'], [data-locale='ja'], [data-locale='ko']) .site-heading h1 {
   font-size: clamp(38px, 4.5vw, 60px);
-  letter-spacing: -0.035em;
+  letter-spacing: 0;
   line-height: 1.18;
 }
 
@@ -260,11 +260,18 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   letter-spacing: -0.036em;
   text-wrap: balance;
 }
+.site-page :is(.blog-article-title, .cl-detail-title):is(:lang(zh), :lang(ja), :lang(ko)) {
+  letter-spacing: 0;
+}
+.site-page .cl-detail-title {
+  font-variant-numeric: tabular-nums;
+}
 .site-page :is(.blog-article-dek, .cl-detail-lead) {
   margin-top: 18px;
   color: hsl(var(--landing-ink-muted));
   font-size: clamp(16px, 1.5vw, 19px);
   line-height: 1.6;
+  text-wrap: pretty;
 }
 @media (max-width: 768px) {
   .site-page {
@@ -289,16 +296,26 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
 /* Release notes and posts share typesetting for Markdown and code. */
 .site-page :is(.blog-prose, .cl-prose) {
   font-size: clamp(16px, 1.24vw, 17px);
-  line-height: 1.78;
+  line-height: 1.65;
   color: hsl(var(--landing-ink) / 0.86);
   overflow-wrap: anywhere;
+}
+.site-page :is(.blog-prose, .cl-prose):is(:lang(zh), :lang(ja), :lang(ko)) {
+  line-height: 1.78;
 }
 :is(.blog-prose, .cl-prose) :is(h2, h3, h4) {
   color: hsl(var(--landing-ink));
   font-weight: 570;
   line-height: 1.35;
   letter-spacing: -0.02em;
+  text-wrap: balance;
   margin: 1.85em 0 0.64em;
+}
+:is(.blog-prose, .cl-prose) :is(h2, h3, h4):is(:lang(zh), :lang(ja), :lang(ko)) {
+  letter-spacing: 0;
+}
+:is(.blog-prose, .cl-prose) p {
+  text-wrap: pretty;
 }
 :is(.blog-prose, .cl-prose) h2 {
   font-size: 1.42em;
@@ -341,7 +358,7 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   border-radius: 5px;
   font-size: 0.89em;
 }
-:is(.blog-prose, .cl-prose) :not(figure) > pre {
+:is(.blog-prose, .cl-prose) pre:not(figure *) {
   overflow-x: auto;
   padding: 16px;
   border-radius: 12px;
@@ -373,6 +390,7 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   overflow: auto;
   text-align: start;
   font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
 }
 :is(.blog-prose, .cl-prose) :is(th, td) {
   padding: 8px 12px;
@@ -411,6 +429,9 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   color: hsl(var(--landing-ink-muted));
   align-items: center;
 }
+.cl-pager-version {
+  font-variant-numeric: tabular-nums;
+}
 :is(.blog-adjacent, .cl-pager) a:hover :is(.blog-adjacent__title, .cl-pager-label) {
   text-decoration: underline;
   text-underline-offset: 4px;
@@ -422,6 +443,7 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   line-height: 1.5;
   gap: 5px 10px;
   font-size: 14px;
+  font-variant-numeric: tabular-nums;
   color: hsl(var(--landing-ink-muted));
 }
 .download-meta {

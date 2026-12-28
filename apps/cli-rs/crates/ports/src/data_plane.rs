@@ -963,6 +963,8 @@ pub struct LoroPendingUserTurn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcTurnState {
     AwaitingHistory,
+    /// The queue owns this input. The drain must promote it before writing a reply.
+    Queued,
     InHistory,
     Retired,
 }
@@ -1172,6 +1174,9 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         #[serde(default)]
         now_ms: Option<u64>,
+        /// After Stop, promote only this exact unpaused, non-editing queue head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_user_turn_id: Option<String>,
     },
     AppendInterruptedContinuation {
         interrupted_turn_id: String,
@@ -1243,6 +1248,12 @@ pub enum LoroSessionDocMutation {
     WithdrawMqMessage {
         operation_id: String,
         turn_id: String,
+    },
+    /// Withdraw exactly one human-authored draft under the queue promotion lock.
+    WithdrawUserDraft {
+        queue_item_id: String,
+        turn_id: String,
+        user_id: String,
     },
     EnsurePreparedHistoryEntries {
         entries: Vec<Value>,
@@ -1477,31 +1488,11 @@ pub struct TsScheduleAuthSnapshot {
     pub selected_manual: Option<Value>,
 }
 
-/// Whether an `acpCapability` entry reports no usable catalog — no model, mode or config
-/// option at all, or a model select with no choices — as agents do when a network blip or
-/// an auth lag kept them from reading it. Mirrors the TS `isEmptyAcpCapabilityCatalog`.
-pub fn is_empty_acp_capability_catalog(entry: &Value) -> bool {
-    let non_empty = |key: &str| {
-        entry
-            .get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty())
-    };
-    let empty_model_select = entry
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .is_some_and(|options| {
-            options.iter().any(|option| {
-                option.get("category").and_then(Value::as_str) == Some("model")
-                    && option.get("type").and_then(Value::as_str) == Some("select")
-                    && option
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty)
-            })
-        });
-    empty_model_select || !(non_empty("modes") || non_empty("models") || non_empty("configOptions"))
-}
+pub use crate::acp_capabilities::{
+    AcpCapabilityRegressionKind, AcpCatalogSummary, AcpModelSelectState, DegradedAcpStartupReason,
+    classify_degraded_acp_startup, has_usable_acp_model_catalog,
+    is_degraded_acp_capability_regression, is_empty_acp_capability_catalog,
+};
 
 /// A writer owned by one active turn. Dropping it releases any private replica.
 pub type LoroSessionWriter =
@@ -1779,7 +1770,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
     }
 
     /// Writes a machine's `acpCapability` row. An entry for which
-    /// [`is_empty_acp_capability_catalog`] holds never replaces a usable row with the same
+    /// [`is_degraded_acp_capability_regression`] holds never replaces a usable row with the same
     /// `sourceVersion`: that row is kept and nothing is written.
     fn write_acp_capabilities(
         &self,

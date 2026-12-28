@@ -86,6 +86,63 @@ fn is_trusted_local_workspace_entry(
     Some(ws_id)
 }
 
+/// Classifies on-disk E2EE sidecar and `e2ee/<account>/<ws>/binding.json` evidence.
+///
+/// Workspace-specific evidence (unsafe `workspace_id`, `binding.json`, unreadable `e2ee/`
+/// dir/metadata, or `workspace_id` listed in a readable `.e2ee` file even when `.e2ee-invalid`
+/// also exists) takes precedence over machine-wide unavailability (`.e2ee-invalid` present or
+/// `.e2ee` unreadable/malformed).
+pub(crate) fn classify_disk_e2ee_catalog_or_binding(
+    data_dir: &Path,
+    workspace_id: &str,
+) -> lody_ports::CatalogE2eeEvidence {
+    use lody_ports::CatalogE2eeEvidence;
+    use std::io::ErrorKind;
+
+    if !(1..=128).contains(&workspace_id.len())
+        || !workspace_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return CatalogE2eeEvidence::WorkspaceSpecific;
+    }
+    match fs::read_dir(data_dir.join("e2ee")) {
+        Ok(accounts) => {
+            for acc in accounts {
+                let Ok(acc) = acc else {
+                    return CatalogE2eeEvidence::WorkspaceSpecific;
+                };
+                // Skip sibling files (e.g. controller-index.json) so ENOTDIR is not read as a binding.
+                if acc.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                match fs::symlink_metadata(acc.path().join(workspace_id).join("binding.json")) {
+                    Ok(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+    }
+    let sidecar_evidence = match fs::read_to_string(data_dir.join("workspace-catalog.json.e2ee")) {
+        Ok(raw) => lody_ports::classify_e2ee_sidecar_doc(&raw, workspace_id),
+        Err(err) if err.kind() == ErrorKind::NotFound => CatalogE2eeEvidence::None,
+        Err(_) => CatalogE2eeEvidence::MachineWideUnavailable,
+    };
+    let invalid_evidence = if data_dir
+        .join("workspace-catalog.json.e2ee-invalid")
+        .try_exists()
+        .unwrap_or(true)
+    {
+        CatalogE2eeEvidence::MachineWideUnavailable
+    } else {
+        CatalogE2eeEvidence::None
+    };
+    sidecar_evidence.merge(invalid_evidence)
+}
+
 pub(crate) fn select_trusted_cold_start_supervisor_candidates(
     catalog_path: &Path,
     machine_id: &str,

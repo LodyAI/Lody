@@ -290,6 +290,9 @@ function connectSocketOnce(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      removeSocketListener(socket, 'connect', onConnect);
+      removeSocketListener(socket, 'error', onError);
+      socket.on('error', () => {});
       socket.destroy();
       reject(
         new AppServerTransportError(
@@ -298,7 +301,6 @@ function connectSocketOnce(
         )
       );
     }, timeoutMs);
-    timer.unref?.();
 
     const onConnect = (): void => {
       if (settled) return;
@@ -360,6 +362,74 @@ export async function connectPipeSocket(args: {
     }
   }
   throw new AppServerTransportError('CONNECT_FAILED', 'Failed to connect to app-server endpoint');
+}
+
+export type AppServerEndpointProbeResult =
+  | { readonly status: 'reachable' }
+  | { readonly status: 'not_listening'; readonly code: 'ENOENT' | 'ECONNREFUSED' | 'ENOTSOCK' }
+  | { readonly status: 'inconclusive'; readonly reason: string };
+
+const DEFINITIVE_NOT_LISTENING_CODES = new Set(['ENOENT', 'ECONNREFUSED', 'ENOTSOCK']);
+
+/**
+ * Probe whether a local UDS or Windows Named Pipe endpoint is actively accepting
+ * connections, closing the probe socket immediately upon connect.
+ * Only definitive "nobody is listening" OS errors (`ENOENT`, `ECONNREFUSED`, `ENOTSOCK`)
+ * report `not_listening`; timeouts, pipe-busy, and other errors report `inconclusive`.
+ */
+export async function probeAppServerEndpoint(
+  ipcPath: string,
+  options: {
+    kind?: 'unix' | 'pipe';
+    timeoutMs?: number;
+    pipeBusyMaxRetries?: number;
+    pipeBusyInitialDelayMs?: number;
+    createSocket?: (ipcPath: string) => PipeSocketLike;
+  } = {}
+): Promise<AppServerEndpointProbeResult> {
+  if (!ipcPath.trim()) {
+    return { status: 'inconclusive', reason: 'empty_ipc_path' };
+  }
+  try {
+    const socket = await connectPipeSocket({
+      ipcPath,
+      kind: options.kind,
+      connectTimeoutMs: options.timeoutMs ?? 1_500,
+      pipeBusyMaxRetries: options.pipeBusyMaxRetries ?? 2,
+      pipeBusyInitialDelayMs: options.pipeBusyInitialDelayMs ?? 25,
+      createSocket: options.createSocket,
+    });
+    // `connectSocketOnce` removes its error listener on connect; guard against
+    // concurrent peer resets during immediate teardown.
+    socket.on('error', () => {});
+    socket.destroy();
+    return { status: 'reachable' };
+  } catch (error) {
+    if (error instanceof AppServerTransportError && error.code === 'TIMEOUT') {
+      return { status: 'inconclusive', reason: 'timeout' };
+    }
+    const cause =
+      error instanceof Error ? (error.cause as NodeJS.ErrnoException | undefined) : undefined;
+    if (isWindowsPipeBusyError(error) || isWindowsPipeBusyError(cause)) {
+      return { status: 'inconclusive', reason: 'pipe_busy' };
+    }
+    const errnoCode = typeof cause?.code === 'string' ? cause.code : undefined;
+    if (
+      error instanceof AppServerTransportError &&
+      error.code === 'CONNECT_FAILED' &&
+      errnoCode &&
+      DEFINITIVE_NOT_LISTENING_CODES.has(errnoCode)
+    ) {
+      return {
+        status: 'not_listening',
+        code: errnoCode as 'ENOENT' | 'ECONNREFUSED' | 'ENOTSOCK',
+      };
+    }
+    return {
+      status: 'inconclusive',
+      reason: errnoCode ?? (error instanceof AppServerTransportError ? error.code : 'unknown'),
+    };
+  }
 }
 
 export interface AppServerPipeConnectionOptions {

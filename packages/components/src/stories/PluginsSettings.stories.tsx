@@ -21,7 +21,11 @@ import {
   setBuiltinClientPluginEnabled,
   subscribeBuiltinClientPluginEnabled,
 } from '@/plugins/builtins/catalog';
-import { WorkspaceClientPlugins, WorkspaceClientPluginsContext, type ClientCatalogInstallation } from '@/plugins/client-host-provider';
+import {
+  WorkspaceClientPlugins,
+  WorkspaceClientPluginsContext,
+  type ClientCatalogInstallation,
+} from '@/plugins/client-host-provider';
 import { RoutedSurface } from '@/plugins/shell-surfaces';
 import { WorkspacePluginReads } from '@/plugins/workspace-client';
 import { createWorkspacePluginRegistry } from '@/plugins/workspace-plugin-registry';
@@ -137,7 +141,9 @@ function PluginsCatalogHarness() {
         const next = {
           lifecycle: sorbetRunning ? 'Running' : 'Disabled',
           phase: (sorbetRunning ? 'running' : 'disabled') as 'running' | 'disabled',
-          registrations: sorbetRunning ? ['workflow: reviewer', 'event: session.turn.completed'] : [],
+          registrations: sorbetRunning
+            ? ['workflow: reviewer', 'event: session.turn.completed']
+            : [],
           diagnostics: [],
           logs: ['2026-12-07T23:00:00.000Z [start] Sorbet workflow ready'],
           preferences: {},
@@ -306,9 +312,7 @@ function InlineAttachmentsComposerHarness() {
                   persistedMentions={initial.mentions}
                   draftKey="storybook-inline-demo"
                   imageItems={images}
-                  onImageRemove={(id) =>
-                    setImages((prev) => prev.filter((item) => item.id !== id))
-                  }
+                  onImageRemove={(id) => setImages((prev) => prev.filter((item) => item.id !== id))}
                   onAttachmentAddClick={() => {}}
                   primaryAction={
                     <Button variant="primary" size="small" shape="pill" icon aria-label="Send">

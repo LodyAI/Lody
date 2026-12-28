@@ -9,8 +9,8 @@ use lody_core::e2ee::machine_pairing::{
 };
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileE2eeState, MobileEventListener,
-    MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig,
-    open_mobile_lody_client_with_ca,
+    MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig, MobileTodayCommand,
+    MobileTodayEvent, MobileTodayEventListener, open_mobile_lody_client_with_ca,
 };
 use loro_e2ee::loro_e2ee_core::pq_sig::SignatureSeed;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
@@ -427,6 +427,65 @@ fn decode_crockford_account_id(user_id: &[u8; 32]) -> Option<String> {
     Some(out)
 }
 
+// A local echo or an unlocked status alone cannot prove that the new key
+// works for writing and reading. Observe the note on a separate device.
+fn verify_note_after_rotation(
+    owner: &MobileLodyClient,
+    phone: &MobileLodyClient,
+    ws: &str,
+    user: &str,
+) -> Result<(), String> {
+    const NOTE: &str = "paired phone after member removal";
+    struct Reader(std::sync::mpsc::Sender<String>);
+    impl MobileTodayEventListener for Reader {
+        fn on_today_event(&self, event: MobileTodayEvent) {
+            if let MobileTodayEvent::TodayPageUpdated { payload } = event
+                && let Some(note) = payload.visible.into_iter().find(|row| row.text == NOTE)
+            {
+                drop(self.0.send(note.id));
+            }
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    owner.set_today_event_listener(Some(Box::new(Reader(tx))));
+    let date = "2026-12-16";
+    for device in [owner, phone] {
+        device.set_active(true).expect("active");
+        call(
+            device,
+            "hello",
+            json!({"protocol":1, "generation":1, "workspaceId":ws}),
+        );
+        device
+            .today_open_page(ws.into(), user.into(), date.into(), None)
+            .map_err(|e| format!("open Today after rotation: {e:?}"))?;
+    }
+    let written = phone
+        .today_command(
+            ws.into(),
+            user.into(),
+            date.into(),
+            MobileTodayCommand::InsertFirst {
+                text: Some(NOTE.into()),
+                parent_id: None,
+            },
+        )
+        .map_err(|e| format!("write after rotation: {e:?}"))?;
+    let received_id = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .map_err(|e| format!("owner did not receive the new phone note: {e:?}"))?;
+    owner.set_today_event_listener(None);
+    if !written
+        .page
+        .visible
+        .iter()
+        .any(|row| row.id == received_id && row.text == NOTE)
+    {
+        return Err("owner received a different Today row".into());
+    }
+    Ok(())
+}
+
 fn run_gap(name: &str, failures: &mut Vec<String>, f: impl FnOnce() -> Result<(), String>) {
     match f() {
         Ok(()) => println!("[PASS] {name}"),
@@ -552,6 +611,39 @@ fn selfhost_gaps_journey() {
             .ok_or("missing requester safetyNumber")?
             .to_string();
 
+        // iOS opens a link in requester mode first. A rescan must leave the
+        // original request pending for an explicit review, even with a new attempt.
+        let qr = req_start["qrPayload"].as_str().ok_or("missing qrPayload")?;
+        for (attempt, code, workspace) in
+            [("link", qr, None), ("retry", req_code.as_str(), Some(&ews))]
+        {
+            match try_call(
+                &client_a,
+                "e2eePairStart",
+                json!({
+                    "mode": "requester",
+                    "workspaceId": workspace,
+                    "pairingCode": code,
+                    "attemptId": attempt
+                }),
+            ) {
+                Err(MobileClientError::Failed { code, .. })
+                    if code == "e2ee_pairing_shown_by_new_device" => {}
+                Err(MobileClientError::Failed { code, .. }) => {
+                    return Err(format!("wrong pairing direction error code: {code}"));
+                }
+                Ok(_) => return Err("scan started a competing request".into()),
+            }
+        }
+        let waiting = call(
+            &client_b,
+            "e2eePairPoll",
+            json!({ "pairingSessionId": req_sid, "workspaceId": ews }),
+        );
+        if waiting["status"] != "pending" {
+            return Err("scan changed the pending request before approval".into());
+        }
+
         let app_start = call(
             &client_a,
             "e2eePairStart",
@@ -567,11 +659,10 @@ fn selfhost_gaps_journey() {
                 app_start["status"]
             ));
         }
-        if app_start["safetyNumber"].as_str() != Some(req_safety.as_str()) {
-            return Err(format!(
-                "approver safetyNumber {:?} != requester safetyNumber {:?}",
-                app_start["safetyNumber"], req_safety
-            ));
+        if app_start["safetyNumber"].as_str() != Some(req_safety.as_str())
+            || app_start["deviceLabel"] != "Device B iPhone"
+        {
+            return Err("review did not identify the original requester".into());
         }
 
         let approved = call(
@@ -1093,6 +1184,30 @@ fn selfhost_gaps_journey() {
             if still_present {
                 return Err(format!("carol {carol_mid} still present after revocation"));
             }
+
+            // The paired phone was offline throughout the membership change.
+            // Match iOS activation, without a manual refresh or a second pairing.
+            let events = Arc::new(Events::default());
+            let phone = env.open("device-b", &token_a, &user_a_id, &events);
+            e2ee(&phone, &ews, "unlock");
+            e2ee(&phone, &ews, "sync_ledger");
+            let state = phone
+                .e2ee_state(ews.clone())
+                .map_err(|e| format!("reopened device B: {e:?}"))?;
+            if !matches!(
+                state,
+                Some(MobileE2eeState::Unlocked {
+                    epoch: Some(epoch),
+                    can_seal_writes: true,
+                    ref installed_epochs,
+                    ..
+                }) if epoch > 0 && revoke["epoch"] == epoch && installed_epochs.contains(&epoch)
+            ) {
+                return Err(format!("device B cannot write after rotation: {state:?}"));
+            }
+
+            verify_note_after_rotation(&client_a, &phone, &ews, &user_a_id)?;
+            phone.stop().map_err(|e| format!("stop device B: {e:?}"))?;
         }
         Ok(())
     });

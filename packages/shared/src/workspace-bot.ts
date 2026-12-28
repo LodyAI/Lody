@@ -17,11 +17,14 @@ import { isBotBackgroundContextSession, isBotSession, readSessionBotId } from '.
 
 export const WORKSPACE_BOT_VERSION = 1 as const;
 export const DEFAULT_BOT_NAME = 'Lody';
-const BOT_NAME_MAX_CHARS = 120;
+export const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
 export const BOT_AVATAR_REV_MAX_CHARS = 64;
-const BOT_LIST_MAX_ITEMS = 64;
+export const BOT_LIST_MAX_ITEMS = 64;
+export const BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS = 240;
+export const BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS = 120;
+export const BOT_RUN_CONFIG_MAX_OPTIONS = 16;
 
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
@@ -166,6 +169,7 @@ export const verifyWorkspaceBotOwnership = (
 
 declare const VERIFIED_WORKSPACE_BOT: unique symbol;
 export type VerifiedWorkspaceBot = WorkspaceBot & { readonly [VERIFIED_WORKSPACE_BOT]: true };
+export type VerifiedSpecialistBot = VerifiedWorkspaceBot & { readonly kind: 'specialist' };
 
 export function verifyWorkspaceBot(
   bot: WorkspaceBot | null | undefined,
@@ -175,6 +179,37 @@ export function verifyWorkspaceBot(
     ? (bot as VerifiedWorkspaceBot)
     : null;
 }
+
+export function isVerifiedSpecialistBot(
+  bot: VerifiedWorkspaceBot | null | undefined
+): bot is VerifiedSpecialistBot {
+  return Boolean(bot && bot.kind === 'specialist');
+}
+
+/**
+ * Resolves an active, ownership-verified Bot managed by `userId`.
+ * Fails closed when `workspaceId`, `userId`, or `botId` is absent, archived,
+ * unverified, or owned by another user.
+ */
+export function findManagedActiveWorkspaceBot(
+  bots: readonly WorkspaceBot[],
+  botId: string | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  userId: string | null | undefined
+): VerifiedWorkspaceBot | null {
+  const normalizedId = botId?.trim();
+  if (!normalizedId || !workspaceId || !userId) return null;
+  const found = bots.find((entry) => entry.id === normalizedId);
+  if (!found || found.isArchived) return null;
+  const verified = verifyWorkspaceBot(found, workspaceId);
+  if (!verified || !canManageWorkspaceBot(verified, userId)) return null;
+  return verified;
+}
+
+export const normalizeBotSkillNames = (
+  raw: unknown,
+  maxCount = BOT_LIST_MAX_ITEMS
+): string[] | undefined => normalizeStringList(raw, maxCount);
 
 const normalizeStringList = (raw: unknown, maxCount = BOT_LIST_MAX_ITEMS): string[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
@@ -210,7 +245,10 @@ export const isBotRunConfigOptionKey = (key: string): key is BotRunConfigOptionK
 export const normalizeBotRunConfig = (raw: unknown): BotRunConfig | undefined => {
   if (!isPlainRecord(raw)) return undefined;
   const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
-  const modelId = rawModelId.length > 0 && rawModelId.length <= 240 ? rawModelId : undefined;
+  const modelId =
+    rawModelId.length > 0 && rawModelId.length <= BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS
+      ? rawModelId
+      : undefined;
   let configOptionValues: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> | undefined;
   if (isPlainRecord(raw.configOptionValues)) {
     const normalized: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> = {};
@@ -221,7 +259,7 @@ export const normalizeBotRunConfig = (raw: unknown): BotRunConfig | undefined =>
         normalized[trimmedKey] = value;
       } else if (typeof value === 'string') {
         const trimmedVal = value.trim();
-        if (trimmedVal.length > 0 && trimmedVal.length <= 120) {
+        if (trimmedVal.length > 0 && trimmedVal.length <= BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS) {
           normalized[trimmedKey] = trimmedVal;
         }
       }
@@ -599,39 +637,74 @@ const sessionActivityTimestamp = (
   return Number.isFinite(created) ? created : 0;
 };
 
+type BotMemberChatLookupBot = Pick<
+  WorkspaceBot,
+  'id' | 'ownerUserId' | 'activeSessionId' | 'machineId'
+>;
+
+const isDedicatedBotMemberChatSession = (
+  session: SessionMeta,
+  bot: Pick<WorkspaceBot, 'id' | 'activeSessionId'>,
+  userId: string
+): boolean =>
+  !session.isArchived &&
+  session.id !== bot.activeSessionId &&
+  session.userId === userId &&
+  readSessionBotId(session) === bot.id &&
+  !isBotBackgroundContextSession(session);
+
+export interface BotMemberChatSessions<T extends SessionMeta> {
+  readonly active: T | null;
+  readonly stale: readonly T[];
+}
+
 /**
- * Resolves the active chat session for `userId` talking to `bot`:
- * - For the Bot's owner: returns `bot.activeSessionId` if present and active.
- * - For another workspace member: returns their newest active dedicated member chat
- *   session bound to `bot.id` (never the owner's `activeSessionId` or background trigger contexts).
+ * Single-pass resolution of a workspace member's chat sessions for `bot`:
+ * - For the Bot's owner: `active` is `bot.activeSessionId` (when unarchived) and `stale` is empty.
+ * - For another workspace member: `active` is the newest unarchived dedicated member chat on
+ *   `bot.machineId`, while `stale` lists unarchived dedicated member chats pinned to previous hosts.
  */
-export const findBotMemberChatSession = <T extends SessionMeta>(
+export const resolveBotMemberChatSessions = <T extends SessionMeta>(
   sessions: readonly T[],
-  bot: Pick<WorkspaceBot, 'id' | 'ownerUserId' | 'activeSessionId'>,
+  bot: BotMemberChatLookupBot,
   userId: string | null | undefined
-): T | null => {
-  if (!userId) return null;
+): BotMemberChatSessions<T> => {
+  if (!userId) return { active: null, stale: [] };
   if (bot.ownerUserId === userId) {
-    return (
-      sessions.find((session) => !session.isArchived && session.id === bot.activeSessionId) ?? null
-    );
+    return {
+      active:
+        sessions.find((session) => !session.isArchived && session.id === bot.activeSessionId) ??
+        null,
+      stale: [],
+    };
   }
   let best: T | null = null;
   let bestTs = -1;
+  const stale: T[] = [];
   for (const session of sessions) {
-    if (session.isArchived) continue;
-    if (session.id === bot.activeSessionId) continue;
-    if (session.userId !== userId) continue;
-    if (readSessionBotId(session) !== bot.id) continue;
-    if (isBotBackgroundContextSession(session)) continue;
+    if (!isDedicatedBotMemberChatSession(session, bot, userId)) continue;
+    if (session.machineId !== bot.machineId) {
+      stale.push(session);
+      continue;
+    }
     const ts = sessionActivityTimestamp(session);
     if (!best || ts > bestTs) {
       best = session;
       bestTs = ts;
     }
   }
-  return best;
+  return { active: best, stale };
 };
+
+/**
+ * Resolves the active chat session for `userId` talking to `bot` on `bot.machineId`.
+ * `machineId` is required so callers cannot silently omit host-machine filtering.
+ */
+export const findBotMemberChatSession = <T extends SessionMeta>(
+  sessions: readonly T[],
+  bot: BotMemberChatLookupBot,
+  userId: string | null | undefined
+): T | null => resolveBotMemberChatSessions(sessions, bot, userId).active;
 
 /** Finds the active Bot currently backed by `sessionId` (if any). */
 export const findWorkspaceBotBySessionId = (

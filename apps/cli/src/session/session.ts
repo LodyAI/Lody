@@ -54,7 +54,6 @@ import { resolveDeepSeekHarnessSpawn } from '@/agent/deepseek-harness-runtime';
 import {
   type AcpLauncher,
   captureAcpSpawnFailed,
-  captureAcpSpawnStarted,
   classifyCliSpawnReason,
   resolveAcpLauncher,
 } from '@/agent/acp-analytics';
@@ -688,7 +687,6 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           callbacks.command
         } args=${JSON.stringify(callbacks.args ?? [])})`
       );
-      captureAcpSpawnStarted(spawnAnalyticsProps);
       let agentProcessHandle: SessionProcessHandle;
       let preparedLaunch: PreparedProfileLaunch | undefined;
       try {

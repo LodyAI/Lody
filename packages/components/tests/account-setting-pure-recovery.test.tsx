@@ -8,6 +8,8 @@ import {
   AccountSettingsPure,
   type AccountSettingsPureProps,
 } from '../src/components/settings/account-setting-pure';
+import { WorkspaceOwnershipTransfer } from '../src/components/settings/workspace-ownership-transfer';
+import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
 vi.mock('@tanstack/react-router', () => ({
@@ -164,5 +166,72 @@ describe('AccountSettingsPure workspace General and Members', () => {
 
     await renderWorkspace('members', { encryptedMembersSlot: (accountList) => accountList });
     expect(container.textContent).toContain('Alice Example');
+  });
+
+  it('shows workspace placeholder, mismatch hint, and supports Enter to confirm workspace deletion', async () => {
+    await initI18n('en');
+    const onDeleteOrganization = vi.fn(async () => {});
+    await renderWorkspace('workspace', { onDeleteOrganization });
+
+    const trigger = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent === 'Delete Workspace'
+    )!;
+    await act(async () => trigger.click());
+
+    const input = document.querySelector<HTMLInputElement>('#confirmText')!;
+    expect(input.placeholder).toBe('Team');
+    expect(document.querySelector('#confirmText-hint')).toBeNull();
+
+    const setInputValue = (value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    await act(async () => setInputValue('team'));
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(onDeleteOrganization).not.toHaveBeenCalled();
+    expect(document.querySelector('#confirmText-hint')?.textContent).toContain('Team');
+
+    await act(async () => setInputValue('Team'));
+    expect(document.querySelector('#confirmText-hint')).toBeNull();
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(onDeleteOrganization).toHaveBeenCalledOnce();
+  });
+
+  it('shows workspace placeholder and mismatch hint in ownership transfer dialog', async () => {
+    await initI18n('en');
+    await act(async () =>
+      root.render(
+        <WorkspaceOwnershipTransfer
+          workspaceName="Acme Team"
+          currentUserId="owner-1"
+          members={[
+            { id: 'm1', userId: 'owner-1', role: 'owner', user: { name: 'Owner' } },
+            { id: 'm2', userId: 'user-2', role: 'member', user: { name: 'Bob' } },
+          ]}
+          onTransfer={async () => {}}
+        />
+      )
+    );
+    const trigger = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent === 'Transfer'
+    )!;
+    await act(async () => trigger.click());
+    const input = document.querySelector<HTMLInputElement>('input[placeholder="Acme Team"]')!;
+    expect(input).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(input, 'Acme ');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(document.body.textContent).toContain('Must match “Acme Team” exactly.');
   });
 });

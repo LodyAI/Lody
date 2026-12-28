@@ -121,9 +121,16 @@ impl Drop for MergedKeyringState {
 pub(crate) struct WorkspaceKeyringOwners {
     owners: BTreeMap<KeyringOwner, HubKeyringState>,
     last_merged: Option<MergedKeyringState>,
+    machine_room_encrypted: bool,
 }
 
 impl WorkspaceKeyringOwners {
+    /// The merged namespace may also contain a personal signer.
+    pub(crate) fn machine_device_id(&self) -> Option<[u8; 32]> {
+        let machine = self.owners.get(&KeyringOwner::Machine)?;
+        Some(machine.local_signer.as_ref()?.device_id)
+    }
+
     pub(crate) fn owners(&self) -> Vec<KeyringOwner> {
         self.owners.keys().copied().collect()
     }
@@ -234,19 +241,44 @@ impl HubKeyringAdapter {
             ));
         }
 
-        let (mut next_owners, prev_merged) = {
+        let (mut next_owners, prev_merged, mut machine_room_encrypted) = {
             let guard = self.hub.keyring_owners.lock();
             match guard.get(workspace_id) {
-                Some(entry) => (entry.owners.clone(), entry.last_merged.clone()),
-                None => (BTreeMap::new(), None),
+                Some(entry) => (
+                    entry.owners.clone(),
+                    entry.last_merged.clone(),
+                    entry.machine_room_encrypted,
+                ),
+                None => (BTreeMap::new(), None, false),
             }
         };
+        // Personal pairing can publish a held state before the first usable key.
+        // Only a verified writable epoch permits retiring a pre-pairing restore.
+        let ready = |s: &HubKeyringState| {
+            s.content_version == 1
+                && !s.receiving_held
+                && !s.sealing_held
+                && s.seal_epoch.is_some()
+                && s.local_signer.as_ref().is_some_and(|signer| {
+                    s.admitted_devices
+                        .iter()
+                        .any(|(id, _)| *id == signer.device_id)
+                })
+        };
+        let first_unlock = owner == KeyringOwner::Personal
+            && ready(state)
+            && !next_owners.contains_key(&KeyringOwner::Machine)
+            && !next_owners.get(&owner).is_some_and(ready);
         next_owners.insert(owner, state.clone());
         let merged = merge_owner_states(&next_owners)?;
 
-        self.install_merged_state(workspace_id, &merged, prev_merged.as_ref())?;
-        if prev_merged.is_none() {
+        self.install_merged_state(workspace_id, &merged, prev_merged.as_ref(), first_unlock)?;
+        // During an UpgradeRequired halt (`receiving_held == true`), defer opening the namespace
+        // database until receiving resumes so a sealed schema_version = 2 file is not mutated or
+        // rejected before the halt clears.
+        if !merged.receiving_held && !machine_room_encrypted {
             self.encrypt_machine_room(workspace_id)?;
+            machine_room_encrypted = true;
         }
 
         self.hub.keyring_owners.lock().insert(
@@ -254,6 +286,7 @@ impl HubKeyringAdapter {
             WorkspaceKeyringOwners {
                 owners: next_owners,
                 last_merged: Some(merged),
+                machine_room_encrypted,
             },
         );
         Ok(())
@@ -274,10 +307,14 @@ impl HubKeyringAdapter {
         workspace_id: &WorkspaceId,
     ) -> PortResult<()> {
         let _op = self.hub.keyring_op_lock.lock();
-        let (mut next_owners, prev_merged) = {
+        let (mut next_owners, prev_merged, machine_room_encrypted) = {
             let guard = self.hub.keyring_owners.lock();
             match guard.get(workspace_id) {
-                Some(entry) => (entry.owners.clone(), entry.last_merged.clone()),
+                Some(entry) => (
+                    entry.owners.clone(),
+                    entry.last_merged.clone(),
+                    entry.machine_room_encrypted,
+                ),
                 None => {
                     drop(guard);
                     self.hub.clear_workspace_keyring_memory(workspace_id);
@@ -294,13 +331,14 @@ impl HubKeyringAdapter {
         }
 
         let merged = merge_owner_states(&next_owners)?;
-        self.install_merged_state(workspace_id, &merged, prev_merged.as_ref())?;
+        self.install_merged_state(workspace_id, &merged, prev_merged.as_ref(), false)?;
 
         self.hub.keyring_owners.lock().insert(
             workspace_id.clone(),
             WorkspaceKeyringOwners {
                 owners: next_owners,
                 last_merged: Some(merged),
+                machine_room_encrypted,
             },
         );
         Ok(())
@@ -359,6 +397,7 @@ impl HubKeyringAdapter {
         workspace_id: &WorkspaceId,
         merged: &MergedKeyringState,
         prev_merged: Option<&MergedKeyringState>,
+        first_personal_unlock: bool,
     ) -> PortResult<()> {
         let keys_evicted = (merged.receiving_held && merged.epoch_keys.is_empty())
             || prev_merged.is_some_and(|prev| {
@@ -399,6 +438,7 @@ impl HubKeyringAdapter {
                 prev_merged,
                 keys_evicted,
                 &installed_epochs,
+                first_personal_unlock,
             )?,
             other => {
                 return Err(PortError::new(
@@ -533,6 +573,7 @@ impl HubKeyringAdapter {
         prev_merged: Option<&MergedKeyringState>,
         was_evicted: bool,
         installed_epochs: &BTreeSet<u32>,
+        first_personal_unlock: bool,
     ) -> PortResult<()> {
         let keyring = self.hub.keyring();
         keyring
@@ -577,6 +618,11 @@ impl HubKeyringAdapter {
             }
         }
 
+        // The signer now matches its admitted public key. Finish recovery before
+        // publishing the new workspace state or installing its epoch keys.
+        if first_personal_unlock {
+            self.hub.recover_pre_pairing_restore(workspace_id)?;
+        }
         self.hub.record_declarative_keyring_v1(
             workspace_id,
             merged.genesis,

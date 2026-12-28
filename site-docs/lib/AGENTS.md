@@ -23,6 +23,11 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   homepage promotion. Keep the hero screenshot in the initial HTML.
 - `module-preload.ts` is the HTML-only `modulepreload` allowlist. JS hosts keep
   extracted route CSS so client nav to `/price` or legal is not unstyled.
+- `stable-downloads.ts` shares Stable desktop and Android `version.json` parsing,
+  deduplicated short-lived client caches, and immutable-URL resolution between
+  `download-page.tsx`, `landing-hero-download.tsx`, `landing-platform-download.ts`,
+  and `landing.tsx`, keeping `Lody-latest-*` / `lody-android-latest.apk` as SSR
+  and offline fallbacks while rejecting off-origin or traversal mappings.
 - `nightly-downloads.ts` validates the complete Nightly installer manifest. The
   download page reads `VITE_NIGHTLY_UPDATE_URL` at build time and fetches its live
   manifest in the browser; missing/invalid metadata never falls back to Stable

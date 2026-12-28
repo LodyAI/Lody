@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { channel } from 'node:diagnostics_channel'
-import { appendFile, cp, mkdir, rename, stat, writeFile } from 'node:fs/promises'
+import { appendFile, cp, mkdir, realpath, rename, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -153,7 +153,7 @@ test('local workspaces: start without an account, use folders, then move to an e
       'true'
     )
     await shot('move')
-    await create.getByRole('button', { name: 'Create Workspace', exact: true }).click()
+    await create.getByRole('button', { name: 'Create workspace', exact: true }).click()
     // The question comes by itself; the daemon can only encrypt after the answer.
     const allow = d.page.getByRole('alertdialog')
     await expect(allow).toContainText('Allow Lody on this computer', { timeout: 40000 })
@@ -161,7 +161,7 @@ test('local workspaces: start without an account, use folders, then move to an e
     await shot('allow')
     await allow.getByRole('button', { name: 'Allow', exact: true }).click()
     const cloud = await ready((id) => id !== '' && !isLocal(id))
-    await expect(d.page.getByTestId('local-workspace-moved')).toContainText(moved, {
+    await expect(d.page.getByTestId('local-workspace-moved')).toContainText(await realpath(moved), {
       timeout: 60000
     })
     await shot('moved')

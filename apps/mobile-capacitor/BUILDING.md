@@ -153,7 +153,10 @@ Boot snapshots and streams emulator output so failures before Android starts are
   first boot prepares system caches and can take several minutes.
 - Install CocoaPods (`brew install cocoapods`) before the first Capacitor sync.
   `pnpm --filter @lody/mobile-capacitor exec cap sync ios --deployment` retains the locked
-  native dependencies.
+  native dependencies. For staged builds, install from this repository's frozen pnpm
+  lockfile in a standalone copy. Capacitor writes resolved paths relative to `ios/App`
+  into the Podfile. Using an outer workspace's `node_modules` changes those paths
+  and fails deployment validation even when package versions match.
 - Supply the existing staging client build variables before building. Mobile
   needs `VITE_CONVEX_SITE_URL`, `VITE_CONVEX_DEPLOY_URL`, and `VITE_SERVER_URL`; use
   matching site and direct push settings from the same environment. Set `VITE_SITE_URL`

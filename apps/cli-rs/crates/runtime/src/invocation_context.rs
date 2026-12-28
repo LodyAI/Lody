@@ -501,6 +501,7 @@ mod tests {
             mcp_selection_digest: "digest-0".to_string(),
             owner_user_id: "user-owner-1".to_string(),
             advertises_session_activity: true,
+            reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
         }
     }
 

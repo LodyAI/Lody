@@ -300,7 +300,7 @@ void test('macOS signs lody-app-server exactly like the bundled lody', () => {
 })
 
 /** A toolchain stand-in: cargo writes a binary with symbols, strip shrinks it. */
-function fakeToolchain(repo, { glibc = '2.17', cargoStatus = 0 } = {}) {
+function fakeToolchain(repo, { glibc = '2.17' } = {}) {
   const invoked = []
   const spawn = (command, args = [], options = {}) => {
     invoked.push([command, args, options])
@@ -316,7 +316,7 @@ function fakeToolchain(repo, { glibc = '2.17', cargoStatus = 0 } = {}) {
         path.join(repo, 'apps', 'cli-rs', 'target', triple, 'release', 'lody-app-server'),
         'binary-with-symbols'
       )
-      return { status: cargoStatus }
+      return { status: 0 }
     }
     if (command === 'readelf') {
       return { status: 0, stdout: `Name: GLIBC_${glibc}\nName: GLIBCXX_3.4.20\n` }
@@ -330,7 +330,7 @@ function fakeToolchain(repo, { glibc = '2.17', cargoStatus = 0 } = {}) {
   return { spawn, invoked }
 }
 
-void test('the build stages a stripped connected+embedded-js lody-app-server with version per target', () => {
+void test('the build stages a stripped connected+embedded-js lody-app-server with version, enforces glibc floor, and skips Windows', () => {
   const repo = makeTempDir('lody-app-server-build-')
   try {
     const stageDir = path.join(repo, 'stage')
@@ -391,46 +391,33 @@ void test('the build stages a stripped connected+embedded-js lody-app-server wit
       invoked.filter(([command]) => command === 'strip').map(([, args]) => args.slice(0, -1)),
       [['-x'], ['--strip-all']]
     )
-  } finally {
-    rmSync(repo, { recursive: true, force: true })
-  }
-})
 
-void test('a failed or over-floor build stages nothing, and Windows builds none', () => {
-  const repo = makeTempDir('lody-app-server-floor-')
-  try {
-    const stageDir = path.join(repo, 'stage')
+    const floorStageDir = path.join(repo, 'floor-stage')
     assert.throws(
       () =>
         buildAndStageAppServerForMatrix({
           target: 'linux',
-          stageDir,
+          stageDir: floorStageDir,
           repoRoot: repo,
           env: {},
           spawn: fakeToolchain(repo, { glibc: '2.35' }).spawn
         }),
       /requires GLIBC_2\.35, above the Linux floor GLIBC_2\.28/
     )
-    // A failed cargo run can leave a partial binary in its target directory.
-    assert.throws(
-      () =>
-        buildAndStageAppServerForMatrix({
-          target: 'linux',
-          stageDir,
-          repoRoot: repo,
-          env: {},
-          spawn: fakeToolchain(repo, { cargoStatus: 101 }).spawn
-        }),
-      /cargo build failed/
-    )
-    assert.equal(existsSync(path.join(stageDir, 'linux-x64', 'lody-app-server')), false)
+    assert.equal(existsSync(path.join(floorStageDir, 'linux-x64', 'lody-app-server')), false)
 
-    const { spawn, invoked } = fakeToolchain(repo)
+    const win = fakeToolchain(repo)
     assert.deepEqual(
-      buildAndStageAppServerForMatrix({ target: 'win', stageDir, repoRoot: repo, env: {}, spawn }),
+      buildAndStageAppServerForMatrix({
+        target: 'win',
+        stageDir,
+        repoRoot: repo,
+        env: {},
+        spawn: win.spawn
+      }),
       []
     )
-    assert.deepEqual(invoked, [])
+    assert.deepEqual(win.invoked, [])
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }

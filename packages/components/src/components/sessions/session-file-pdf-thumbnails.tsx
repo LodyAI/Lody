@@ -13,7 +13,7 @@ const OVERSCAN = 3;
 const styles = stylex.create({
   sidebar: {
     position: 'relative',
-    flex: '0 0 172px',
+    flex: { default: '0 0 172px', '@container pdf-reader (width < 480px)': '0 0 124px' },
     minWidth: 0,
     overflowY: 'auto',
     overflowX: 'hidden',
@@ -56,16 +56,24 @@ const styles = stylex.create({
   },
   page: {
     display: 'flex',
-    width: '120px',
-    height: '150px',
+    width: { default: '120px', '@container pdf-reader (width < 480px)': '92px' },
+    height: { default: '150px', '@container pdf-reader (width < 480px)': '116px' },
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
+    borderRadius: radius.small,
     backgroundColor: colors.background,
     boxShadow: shadow.card,
   },
-  canvas: (width: number, height: number) => ({ display: 'block', width, height }),
-  pageNumber: { fontSize: '0.75rem', lineHeight: '1rem' },
+  canvas: (width: number, height: number) => ({
+    display: 'block',
+    width,
+    height,
+    maxWidth: '100%',
+    maxHeight: '100%',
+    objectFit: 'contain',
+  }),
+  pageNumber: { fontSize: '0.75rem', lineHeight: '1rem', fontVariantNumeric: 'tabular-nums' },
 });
 
 function PdfThumbnail({

@@ -731,12 +731,9 @@ export function SessionHistoryReader({
   const tabChildSessions = useMemo(
     () =>
       isWorkspaceArchived
-        ? [
-            ...containedChildren,
-            ...containedArchivedChildren,
-            ...workspaceSideSessions,
-          ].sort((left, right) =>
-            left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+        ? [...containedChildren, ...containedArchivedChildren, ...workspaceSideSessions].sort(
+            (left, right) =>
+              left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
           )
         : containedChildren,
     [isWorkspaceArchived, containedChildren, containedArchivedChildren, workspaceSideSessions]
@@ -752,11 +749,7 @@ export function SessionHistoryReader({
     const closedMainAndTopTabs = mainAndTopTabs.filter((item) =>
       isSessionTabClosed(item, isWorkspaceArchived)
     );
-    if (
-      isWorkspaceArchived &&
-      rootMeta &&
-      closedMainAndTopTabs.length === mainAndTopTabs.length
-    ) {
+    if (isWorkspaceArchived && rootMeta && closedMainAndTopTabs.length === mainAndTopTabs.length) {
       return closed.filter((item) => item.id !== rootMeta.id);
     }
     return closed;

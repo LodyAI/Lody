@@ -5,7 +5,7 @@ import { encryptedRoostReplicaDbName } from '../lib/roost-replica/db-names';
 import { ClientPluginHostProvider } from '../plugins/client-host-provider';
 import { subscribeAttachmentWorkspaceMode } from '@/lib/attachment-workspace-access';
 import { subscribeE2eeLedgerChanges } from './e2ee-runtime-notifications';
-import { onIpcEvent } from '@/lib/electron-ipc-client';
+import { getElectronIpcBridgeOverride, onIpcEvent } from '@/lib/electron-ipc-client';
 import { desktopWindowId } from '@/lib/desktop-window';
 import {
   e2eeAccessLoss,
@@ -1451,8 +1451,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             // encrypted content opens. Never fall back to a workspace-only cache.
             retainEncryptedLocalIdentity(localIdentity);
             removalScope = { ...localIdentity, windowId: desktopWindowId() };
+            const appServerOwnsStreams = getElectronIpcBridgeOverride()?.appServerStreams === true;
             const prefetchedStreamsToken =
-              nativeHasUsableKey && typeof native.contentStreamsToken === 'function'
+              !appServerOwnsStreams &&
+              nativeHasUsableKey &&
+              typeof native.contentStreamsToken === 'function'
                 ? native.contentStreamsToken(effectiveWorkspaceId).catch((error: unknown) => {
                     const lost = e2eeAccessLoss(error);
                     if (lost) handleMemberRemoval(lost);

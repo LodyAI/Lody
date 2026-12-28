@@ -65,7 +65,10 @@ export function resolveSessionNativeSteerSupport(args: {
   readonly agentConfigId: AgentConfigId | null | undefined;
   readonly sessionMachine: ReturnType<typeof useSessionAcpSelectorContext>['sessionMachine'];
   readonly capabilityAuthority: Parameters<typeof resolveNativeSteerSupport>[0];
-  readonly runtime: Pick<WorkspaceRuntime, 'contentMode' | 'protectedRpcAvailable'> | null | undefined;
+  readonly runtime:
+    | Pick<WorkspaceRuntime, 'contentMode' | 'protectedRpcAvailable'>
+    | null
+    | undefined;
   readonly allowNativeSteer: boolean;
   readonly switchesCommittedAgent?: boolean;
 }) {
@@ -223,11 +226,9 @@ export function useSessionRunConfig({
   const {
     availableCommands,
     capabilityAuthority,
-    configOptionSelectors,
     defaultModeId,
     machineFlockRows,
     modeOptions,
-    modelOptions,
     selectorOptions,
     sessionMachine,
   } = useSessionAcpSelectorContext({
@@ -250,11 +251,16 @@ export function useSessionRunConfig({
     switchesCommittedAgent,
   });
 
-  const { selectedModeId, selectedModelId, configOptionValues } =
-    useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
-      cliType: effectiveCliType,
-      agentType: effectiveAgentType,
-    });
+  const {
+    selectedModeId,
+    selectedModelId,
+    modelOptions,
+    configOptionValues,
+    configOptionSelectors,
+  } = useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
+    cliType: effectiveCliType,
+    agentType: effectiveAgentType,
+  });
 
   return {
     agentSwitch,

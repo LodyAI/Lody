@@ -30,6 +30,9 @@ pub const E2EE_REASON_AWAITING_APPROVAL: &str = "awaiting_approval:";
 /// Canonical `E2eeState::PinRejected.reason` prefix for missing epoch keys (`awaiting_keys`).
 pub const E2EE_REASON_AWAITING_KEYS: &str = "awaiting_keys:";
 
+/// A scanned code identifies a verified incoming request. Review still requires explicit approval.
+pub const E2EE_PAIRING_SHOWN_BY_NEW_DEVICE: &str = "e2ee_pairing_shown_by_new_device";
+
 /// Typed V2 E2EE state projection carrying `epoch`, `wiped_reason`, and `upgrade_required`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
@@ -400,6 +403,12 @@ pub trait ClientE2eeEngine: Send + Sync {
     ) -> PortResult<ClientReply> {
         Err(PortError::capability_unavailable("e2ee_engine"))
     }
+
+    /// Releases a single desktop reader lease acquired via `desktop_open`.
+    ///
+    /// Other reader leases on the same workspace stay active; background
+    /// `open_key_round` work is cancelled only when no readers remain.
+    fn release_desktop_reader(&self, _workspace_id: &WorkspaceId, _reader_owner: &str) {}
 
     /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,
     /// `e2eeInviteJoin`, `e2eeMachineOffer`, etc.) on the unified E2EE runtime.

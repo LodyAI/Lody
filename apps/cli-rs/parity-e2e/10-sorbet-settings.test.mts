@@ -284,9 +284,8 @@ test('10.1 Sorbet provider saved in Settings signs in, lists its models and answ
       sandboxMode: 'workspace-read',
       defaultModel: model,
       locale: 'zh',
-      tools: { search: { backend: 'walk' } },
     };
-    const include = { includeLocale: true, includeTools: true };
+    const include = { includeLocale: true };
     await sorbetOk(daemon, 'host-settings-update', { patch, ...include });
     const { settings } = await sorbetOk(daemon, 'host-settings-get', include);
     for (const [key, value] of Object.entries(patch)) assert.deepEqual(settings[key], value, key);

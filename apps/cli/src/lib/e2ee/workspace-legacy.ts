@@ -89,7 +89,7 @@ import {
   verifyMachineBootstrapV2,
 } from '@lody/shared/e2ee-remote-pairing';
 import { constants, existsSync, mkdirSync } from 'node:fs';
-import { link, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Context, Effect, Exit, Fiber, Layer, Result, Schedule, Scope } from 'effect';
@@ -3700,6 +3700,32 @@ export async function loadCliE2eeMachineBootstrapLegacy(reference: string, machi
     loadMachineBootstrap(reference, machineId)
   );
 }
+
+function missingBootstrapFile(error: unknown): never {
+  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  throw new Error('e2ee_pairing_required');
+}
+
+async function readBootstrapActivation(directory: string, devicePath: string) {
+  try {
+    return Activation.parse(JSON.parse(await readFile(join(directory, 'activation.json'), 'utf8')));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // Rust shares the routing record, but not TS custody. Use file metadata only
+    // to explain an already failed open. It never authorizes a workspace.
+    const rustState = await lstat(join(directory, 'runtime-state.json')).catch(
+      missingBootstrapFile
+    );
+    if (rustState.isFile()) {
+      await lstat(devicePath).catch((cause: unknown) => {
+        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+        throw new Error('e2ee_incompatible_pairing');
+      });
+    }
+    throw new Error('e2ee_pairing_required');
+  }
+}
+
 async function loadMachineBootstrap(reference: string, machineId: string) {
   const [accountId, workspaceId, extra] = reference.split('/');
   if (!accountId || !workspaceId || extra !== undefined) throw new Error('e2ee_pairing_required');
@@ -3707,7 +3733,7 @@ async function loadMachineBootstrap(reference: string, machineId: string) {
   const file = await open(
     join(directory, 'remote-bootstrap.json'),
     constants.O_RDONLY | constants.O_NOFOLLOW
-  );
+  ).catch(missingBootstrapFile);
   let bootstrap: z.infer<typeof MachineBootstrapV2Schema>;
   try {
     const stat = await file.stat();
@@ -3726,15 +3752,13 @@ async function loadMachineBootstrap(reference: string, machineId: string) {
   )
     throw new Error('e2ee_binding_conflict');
   const pointer = await readRemoteActivationPointer(directory);
+  const devicePath = join(directory, 'custody', `${bootstrap.genesisHash}.machine.device`);
   // While a pairing is pending, an older identity's marker may remain; activation replaces it.
-  const marker = pointer
-    ? undefined
-    : Activation.parse(JSON.parse(await readFile(join(directory, 'activation.json'), 'utf8')));
+  const marker = pointer ? undefined : await readBootstrapActivation(directory, devicePath);
   if (marker && marker.genesisHash !== bootstrap.genesisHash)
     throw new Error('e2ee_pairing_required');
-  const original = await open(
-    join(directory, 'custody', `${bootstrap.genesisHash}.machine.device`),
-    constants.O_RDONLY | constants.O_NOFOLLOW
+  const original = await open(devicePath, constants.O_RDONLY | constants.O_NOFOLLOW).catch(
+    missingBootstrapFile
   );
   await original.close();
   const credential = await Effect.runPromise(

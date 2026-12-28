@@ -5,7 +5,14 @@
  * and is gated by `GenuiSurface` to run only inside user-triggered event
  * handlers — never passively during render.
  */
-import { parseTodayDate, parseTodayFocus, type SessionId, type TodayDate } from '@lody/shared';
+import {
+  GenuiConnectorSetupRequestSchema,
+  parseTodayDate,
+  parseTodayFocus,
+  type GenuiConnectorSetupRequest,
+  type SessionId,
+  type TodayDate,
+} from '@lody/shared';
 import { parseSessionLink, parseTodayLink, type TodayLink } from '@lody/shared/session-link';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 
@@ -31,6 +38,8 @@ export interface GenuiCapabilitiesHost {
   readonly openFile?: (filePath: string) => void;
   readonly openSession?: (target: SessionNavigationTarget & { workspaceId?: string }) => void;
   readonly openToday?: (target: TodayLink) => void;
+  /** Opens a trusted native connector setup/pairing dialog (never collects secrets in GenUI). */
+  readonly openConnectorSetup?: (request: GenuiConnectorSetupRequest) => void;
   readonly showToast?: (
     message: string,
     tone: 'neutral' | 'success' | 'warning' | 'danger'
@@ -43,16 +52,17 @@ export interface GenuiCapabilitiesHost {
   readonly downloadTooLargeLabel?: string;
 }
 
-export interface GenuiCapabilities {
+export type GenuiCapabilities = {
   readonly sendPrompt: (prompt: unknown) => void;
   readonly fillPrompt: (text: unknown) => void;
   readonly copy: (text: unknown) => void;
   readonly openFile: (path: unknown, options?: unknown) => void;
   readonly openSession: (target: unknown) => void;
   readonly openToday: (target?: unknown) => void;
+  readonly openConnectorSetup: (request: unknown) => void;
   readonly downloadText: (filename: unknown, content: unknown) => void;
   readonly toast: (message: unknown, tone?: unknown) => void;
-}
+};
 
 const BARE_SESSION_ID_PATTERN = /^[A-Za-z0-9_.:-]+$/u;
 const EXISTING_LINE_SUFFIX_PATTERN = /(?::\d+(?:-\d+)?|#L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?)$/iu;
@@ -286,6 +296,17 @@ export function createGenuiCapabilities(host: GenuiCapabilitiesHost): GenuiCapab
         date,
         ...(focus ? { focus } : {}),
       });
+    },
+
+    openConnectorSetup(request) {
+      if (!host.openConnectorSetup) return;
+      const raw =
+        typeof request === 'string'
+          ? { pluginId: request.trim(), mode: 'credentials' as const }
+          : request;
+      const parsed = GenuiConnectorSetupRequestSchema.safeParse(raw);
+      if (!parsed.success) return;
+      host.openConnectorSetup(parsed.data);
     },
 
     downloadText(filename, content) {

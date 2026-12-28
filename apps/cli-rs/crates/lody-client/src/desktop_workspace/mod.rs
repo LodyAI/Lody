@@ -10,17 +10,21 @@
 
 mod access;
 mod docs;
+mod ephemeral;
 mod flock;
 mod meta;
 #[cfg(test)]
 #[path = "meta_flock_tests.rs"]
 mod meta_flock_tests;
 mod roost;
+mod rpc;
 mod search;
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
 pub(crate) mod visibility;
+
+pub use visibility::is_session_scoped_doc_id;
 
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
@@ -33,7 +37,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -52,6 +56,9 @@ pub enum DesktopChannel {
     DocPaths,
     FileIndex,
     Roost,
+    Ephemeral,
+    Rpc,
+    E2ee,
 }
 
 impl DesktopChannel {
@@ -63,6 +70,9 @@ impl DesktopChannel {
             Self::DocPaths => "docPaths",
             Self::FileIndex => "fileIndex",
             Self::Roost => "roost",
+            Self::Ephemeral => "ephemeral",
+            Self::Rpc => "rpc",
+            Self::E2ee => "e2ee",
         }
     }
 
@@ -88,13 +98,91 @@ pub struct DesktopEvent {
 /// Delivers a window's events to its connection, in call order.
 pub type DesktopEventSink = Arc<dyn Fn(DesktopEvent) + Send + Sync>;
 
+/// Validated non-empty observation identifier from a desktop window.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct ObservationId(String);
+
+impl ObservationId {
+    pub(super) fn parse(raw: &str) -> PortResult<Self> {
+        if raw.trim().is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "missing observationId",
+            ));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub(super) fn parse_uuid(raw: &str) -> PortResult<Self> {
+        validate_uuid(raw)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ObservationId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+struct ActiveObservation {
+    instance_id: u64,
+    cancel: CancellationToken,
+}
+
+enum WindowLifecycle {
+    Open {
+        closed: CancellationToken,
+        next_instance_id: u64,
+        observations: HashMap<ObservationId, ActiveObservation>,
+        e2ee_readers: HashSet<(WorkspaceId, String)>,
+    },
+    Closed,
+}
+
+/// RAII handle for one registered observation; removes its entry from [`WindowLifecycle::Open`]
+/// on drop only if the map still holds this registration's `instance_id`.
+pub(super) struct ObservationGuard {
+    lifecycle: Arc<Mutex<WindowLifecycle>>,
+    id: ObservationId,
+    instance_id: u64,
+    cancel: CancellationToken,
+}
+
+impl ObservationGuard {
+    pub(super) fn id(&self) -> &ObservationId {
+        &self.id
+    }
+
+    pub(super) fn token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+}
+
+impl Drop for ObservationGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut lifecycle = self.lifecycle.lock();
+        if let WindowLifecycle::Open { observations, .. } = &mut *lifecycle
+            && observations
+                .get(&self.id)
+                .is_some_and(|entry| entry.instance_id == self.instance_id)
+        {
+            observations.remove(&self.id);
+        }
+    }
+}
+
 /// The state one desktop window holds in the app-server. Closing it, or dropping its
 /// connection, ends every observation it opened; the shared engine stays open.
 pub struct DesktopWindow {
     runtime: Arc<LodyClientRuntime>,
     sink: DesktopEventSink,
-    closed: CancellationToken,
-    observations: Mutex<HashMap<String, CancellationToken>>,
+    lifecycle: Arc<Mutex<WindowLifecycle>>,
     access: Arc<access::DesktopAccessState>,
     #[cfg(test)]
     test_access: Option<Arc<test_support::TestAccess>>,
@@ -109,13 +197,22 @@ struct ReleaseParams {
 impl DesktopWindow {
     pub fn new(runtime: Arc<LodyClientRuntime>, sink: DesktopEventSink) -> Self {
         let closed = CancellationToken::new();
-        let access = Arc::new(access::DesktopAccessState::new());
-        access::spawn_access_event_watcher(&runtime, Arc::clone(&access), closed.clone());
+        let access = Arc::new(access::DesktopAccessState::new(&runtime));
+        access::spawn_access_event_watcher(
+            &runtime,
+            Arc::clone(&access),
+            closed.clone(),
+            sink.clone(),
+        );
         Self {
             runtime,
             sink,
-            closed,
-            observations: Mutex::new(HashMap::new()),
+            lifecycle: Arc::new(Mutex::new(WindowLifecycle::Open {
+                closed,
+                next_instance_id: 0,
+                observations: HashMap::new(),
+                e2ee_readers: HashSet::new(),
+            })),
             access,
             #[cfg(test)]
             test_access: None,
@@ -133,12 +230,19 @@ impl DesktopWindow {
         window
     }
 
+    /// Records a workspace touched by `client/execute` so `Lagged` event resync covers it
+    /// even before `desktopWorkspace.available` attaches the workspace.
+    pub fn track_e2ee_workspace(&self, workspace_id: &WorkspaceId) {
+        self.access.track_e2ee_workspace(workspace_id);
+    }
+
     /// Runs one contract method for this window.
     pub async fn execute(self: &Arc<Self>, action: &str, payload: Value) -> PortResult<Value> {
         match action {
             "release" => {
                 let input: ReleaseParams = params(payload)?;
-                self.release(&input.observation_id);
+                let obs_id = ObservationId::parse(&input.observation_id)?;
+                self.release(&obs_id);
                 Ok(Value::Null)
             }
             "available" | "ownsTodayPages" | "roostSupported" | "open" | "commit" => {
@@ -151,6 +255,13 @@ impl DesktopWindow {
             | "waitForContentRemote" => flock::execute(self, action, payload).await,
             "openDoc" | "commitDoc" | "readDocPath" | "readDocListFields" | "observeDocPaths"
             | "applyDocPatch" | "sessionVersion" => docs::execute(self, action, payload).await,
+            "observeEphemeral" | "setEphemeral" => ephemeral::execute(self, action, payload).await,
+            "warmEncryptedRpc"
+            | "sendEncryptedDispatch"
+            | "sendEncryptedFeatureRpc"
+            | "ensurePlaintextRpcStream"
+            | "appendPlaintextRpcRequest"
+            | "observePlaintextRpcResponse" => rpc::execute(self, action, payload).await,
             "searchConversations"
             | "cancelConversationSearch"
             | "conversationSearchStatus"
@@ -166,56 +277,121 @@ impl DesktopWindow {
         self.runtime.note_local_edit(workspace_id, room);
     }
 
-    /// Ends every observation of this window. Later observations are refused.
-    pub fn close(&self) {
-        self.closed.cancel();
-        self.observations.lock().clear();
+    /// Records an E2EE `readerOwner` lease opened by this window. If the window
+    /// closed concurrently while `desktop_open` was in flight, releases it immediately.
+    pub fn record_e2ee_reader(&self, workspace_id: WorkspaceId, reader_owner: String) {
+        let mut lifecycle = self.lifecycle.lock();
+        if let WindowLifecycle::Open { e2ee_readers, .. } = &mut *lifecycle {
+            e2ee_readers.insert((workspace_id, reader_owner));
+            return;
+        }
+        drop(lifecycle);
+        self.runtime
+            .e2ee_engine()
+            .release_desktop_reader(&workspace_id, &reader_owner);
     }
 
-    /// Runs `task` until its observation is released or the window closes. A reused id
-    /// replaces the earlier observation.
-    fn observe<F>(self: &Arc<Self>, observation_id: &str, task: F) -> PortResult<()>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        if self.closed.is_cancelled() {
+    /// Removes E2EE `readerOwner` lease(s) closed explicitly by this window.
+    pub fn remove_e2ee_reader(&self, workspace_id: &WorkspaceId, reader_owner: Option<&str>) {
+        let mut lifecycle = self.lifecycle.lock();
+        if let WindowLifecycle::Open { e2ee_readers, .. } = &mut *lifecycle {
+            if let Some(owner) = reader_owner {
+                e2ee_readers.remove(&(workspace_id.clone(), owner.to_owned()));
+            } else {
+                e2ee_readers.retain(|(ws, _)| ws != workspace_id);
+            }
+        }
+    }
+
+    /// Ends every observation of this window and releases its E2EE reader leases.
+    /// Later observations are refused.
+    pub fn close(&self) {
+        let prev = std::mem::replace(&mut *self.lifecycle.lock(), WindowLifecycle::Closed);
+        if let WindowLifecycle::Open {
+            closed,
+            observations,
+            e2ee_readers,
+            ..
+        } = prev
+        {
+            closed.cancel();
+            for (_, obs) in observations {
+                obs.cancel.cancel();
+            }
+            let engine = self.runtime.e2ee_engine();
+            for (workspace_id, reader_owner) in e2ee_readers {
+                engine.release_desktop_reader(&workspace_id, &reader_owner);
+            }
+        }
+    }
+
+    /// Atomically registers an observation while the window is open, cancelling any earlier
+    /// observation under the same id.
+    fn register_observation(&self, id: ObservationId) -> PortResult<ObservationGuard> {
+        let mut lifecycle = self.lifecycle.lock();
+        let WindowLifecycle::Open {
+            closed,
+            next_instance_id,
+            observations,
+            ..
+        } = &mut *lifecycle
+        else {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "desktop window closed",
             ));
+        };
+        *next_instance_id = next_instance_id.wrapping_add(1);
+        let instance_id = *next_instance_id;
+        let cancel = closed.child_token();
+        let previous = observations.insert(
+            id.clone(),
+            ActiveObservation {
+                instance_id,
+                cancel: cancel.clone(),
+            },
+        );
+        drop(lifecycle);
+        if let Some(prev) = previous {
+            prev.cancel.cancel();
         }
-        let token = self.closed.child_token();
-        if let Some(previous) = self
-            .observations
-            .lock()
-            .insert(observation_id.to_owned(), token.clone())
-        {
-            previous.cancel();
-        }
-        drop(tokio::spawn(async move {
-            token.run_until_cancelled(task).await;
-        }));
-        Ok(())
+        Ok(ObservationGuard {
+            lifecycle: Arc::clone(&self.lifecycle),
+            id,
+            instance_id,
+            cancel,
+        })
     }
 
-    /// Like [`Self::observe`], but checks `allowed` again whenever workspace access changes.
-    /// Once access is refused, the page is told to reopen and the observation ends.
-    fn observe_while_allowed<F, A, Allowed>(
+    /// Runs `task` under `guard` until its observation is released or the window closes.
+    fn spawn_observation<F>(&self, guard: ObservationGuard, task: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let cancel = guard.token().clone();
+        drop(tokio::spawn(async move {
+            let _guard = guard;
+            cancel.run_until_cancelled(task).await;
+        }));
+    }
+
+    /// Like [`Self::spawn_observation`], but checks `allowed` again whenever workspace access
+    /// changes. Once access is refused, the page is told to reopen and the observation ends.
+    fn spawn_observation_while_allowed<F, A, Allowed>(
         self: &Arc<Self>,
+        guard: ObservationGuard,
         channel: DesktopChannel,
-        observation_id: &str,
         allowed: A,
         task: F,
-    ) -> PortResult<()>
-    where
+    ) where
         F: Future<Output = ()> + Send + 'static,
         A: Fn(Arc<Self>) -> Allowed + Send + 'static,
         Allowed: Future<Output = PortResult<()>> + Send,
     {
         let window = Arc::clone(self);
-        let id = observation_id.to_owned();
+        let id = guard.id().clone();
         let mut changes = self.subscribe_access_changes();
-        self.observe(observation_id, async move {
+        self.spawn_observation(guard, async move {
             tokio::pin!(task);
             loop {
                 tokio::select! {
@@ -228,18 +404,45 @@ impl DesktopWindow {
                             .await
                             .is_err_and(|err| err.kind == PortErrorKind::Forbidden);
                         if refused {
-                            window.push(channel, &id, channel.access_lost());
+                            window.push(channel, id.as_str(), channel.access_lost());
                             return;
                         }
                     }
                 }
             }
-        })
+        });
     }
 
-    fn release(&self, observation_id: &str) {
-        if let Some(token) = self.observations.lock().remove(observation_id) {
-            token.cancel();
+    /// Registers and runs `task` while `allowed` holds.
+    fn observe_while_allowed<F, A, Allowed>(
+        self: &Arc<Self>,
+        channel: DesktopChannel,
+        observation_id: &str,
+        allowed: A,
+        task: F,
+    ) -> PortResult<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+        A: Fn(Arc<Self>) -> Allowed + Send + 'static,
+        Allowed: Future<Output = PortResult<()>> + Send,
+    {
+        let id = ObservationId::parse(observation_id)?;
+        let guard = self.register_observation(id)?;
+        self.spawn_observation_while_allowed(guard, channel, allowed, task);
+        Ok(())
+    }
+
+    fn release(&self, id: &ObservationId) {
+        let removed = {
+            let mut lifecycle = self.lifecycle.lock();
+            if let WindowLifecycle::Open { observations, .. } = &mut *lifecycle {
+                observations.remove(id)
+            } else {
+                None
+            }
+        };
+        if let Some(obs) = removed {
+            obs.cancel.cancel();
         }
     }
 
@@ -256,12 +459,28 @@ impl DesktopWindow {
         &self.runtime
     }
 
+    #[cfg(test)]
     fn is_closed(&self) -> bool {
-        self.closed.is_cancelled()
+        matches!(*self.lifecycle.lock(), WindowLifecycle::Closed)
+    }
+
+    #[cfg(test)]
+    fn active_observation_count(&self) -> usize {
+        match &*self.lifecycle.lock() {
+            WindowLifecycle::Open { observations, .. } => observations.len(),
+            WindowLifecycle::Closed => 0,
+        }
     }
 
     fn closed_token(&self) -> CancellationToken {
-        self.closed.clone()
+        match &*self.lifecycle.lock() {
+            WindowLifecycle::Open { closed, .. } => closed.clone(),
+            WindowLifecycle::Closed => {
+                let token = CancellationToken::new();
+                token.cancel();
+                token
+            }
+        }
     }
 
     /// Fails unless `available` opened this workspace. The payload's id is routing input only;
@@ -294,7 +513,7 @@ impl DesktopWindow {
 
 impl Drop for DesktopWindow {
     fn drop(&mut self) {
-        self.closed.cancel();
+        self.close();
     }
 }
 
@@ -369,6 +588,9 @@ impl<'de> Deserialize<'de> for WireBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_workspace::test_support::{TestAccess, TestHarness};
+    use std::collections::HashSet;
+    use tokio::sync::oneshot;
 
     #[test]
     fn bytes_survive_the_json_wire() {
@@ -380,5 +602,143 @@ mod tests {
         let input: Input =
             params(json!({ "payloads": [encode_bytes(&bytes)] })).expect("decode payload");
         assert_eq!(input.payloads[0].0, bytes);
+    }
+
+    #[test]
+    fn observation_id_parse_rejects_empty_and_whitespace() {
+        for raw in ["", " ", "\t\n\r "] {
+            let err = ObservationId::parse(raw).expect_err("blank observationId must fail");
+            assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        }
+        let id = ObservationId::parse("obs-1").expect("valid observationId");
+        assert_eq!(id.as_str(), "obs-1");
+        assert_eq!(id.to_string(), "obs-1");
+        assert_eq!(id.clone(), id);
+    }
+
+    #[tokio::test]
+    async fn close_is_idempotent_and_subsequent_registration_fails_closed() {
+        let harness = TestHarness::new().await;
+        let window = harness.window_with_access(Arc::new(TestAccess::allowing(
+            "user-1",
+            HashSet::new(),
+            true,
+        )));
+
+        let obs_1 = ObservationId::parse("obs-1").expect("obs-1");
+        let guard_1 = window
+            .register_observation(obs_1)
+            .expect("register while open");
+        let token_1 = guard_1.token().clone();
+        assert_eq!(window.active_observation_count(), 1);
+        assert!(!token_1.is_cancelled());
+
+        let window_closed = window.closed_token();
+        assert!(!window_closed.is_cancelled());
+
+        // Closing is idempotent, cancels active observations and the window token, and drains the map.
+        window.close();
+        window.close();
+        assert!(window.is_closed());
+        assert!(window_closed.is_cancelled());
+        assert!(window.closed_token().is_cancelled());
+        assert!(token_1.is_cancelled());
+        assert_eq!(window.active_observation_count(), 0);
+
+        // Registering after close fails closed immediately with no entry retained.
+        let obs_2 = ObservationId::parse("obs-2").expect("obs-2");
+        let err = match window.register_observation(obs_2) {
+            Ok(_) => panic!("registration after close must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert_eq!(window.active_observation_count(), 0);
+
+        // Dropping the stale guard after close stays harmless.
+        drop(guard_1);
+        assert!(window.is_closed());
+        assert_eq!(window.active_observation_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn duplicate_observation_id_cancels_previous_and_dropping_old_guard_preserves_new() {
+        let harness = TestHarness::new().await;
+        let window = harness.window_with_access(Arc::new(TestAccess::allowing(
+            "user-1",
+            HashSet::new(),
+            true,
+        )));
+
+        let obs_id = ObservationId::parse("obs-shared").expect("obs-shared");
+        let guard_1 = window
+            .register_observation(obs_id.clone())
+            .expect("first register");
+        let token_1 = guard_1.token().clone();
+        assert_eq!(window.active_observation_count(), 1);
+
+        let guard_2 = window
+            .register_observation(obs_id.clone())
+            .expect("duplicate register");
+        let token_2 = guard_2.token().clone();
+        assert!(token_1.is_cancelled(), "previous observation must cancel");
+        assert!(
+            !token_2.is_cancelled(),
+            "new observation must remain active"
+        );
+        assert_eq!(window.active_observation_count(), 1);
+
+        // Dropping the replaced guard must NOT remove or cancel the newer registration.
+        drop(guard_1);
+        assert!(!token_2.is_cancelled());
+        assert_eq!(window.active_observation_count(), 1);
+
+        // Releasing by id still targets the active (second) instance.
+        window.release(&obs_id);
+        assert!(token_2.is_cancelled());
+        assert_eq!(window.active_observation_count(), 0);
+
+        drop(guard_2);
+        assert_eq!(window.active_observation_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn spawned_observation_guard_unregisters_on_exit_and_ignores_stale_instance() {
+        let harness = TestHarness::new().await;
+        let window = harness.window_with_access(Arc::new(TestAccess::allowing(
+            "user-1",
+            HashSet::new(),
+            true,
+        )));
+
+        let obs_id = ObservationId::parse("obs-task").expect("obs-task");
+        let guard_1 = window
+            .register_observation(obs_id.clone())
+            .expect("first register");
+        let (done_1_tx, done_1_rx) = oneshot::channel::<()>();
+        window.spawn_observation(guard_1, async move {
+            let _on_drop = done_1_tx;
+            std::future::pending::<()>().await;
+        });
+
+        let guard_2 = window
+            .register_observation(obs_id)
+            .expect("second register");
+        let token_2 = guard_2.token().clone();
+        // Wait deterministically for the first spawned task to be cancelled and drop its guard.
+        assert!(done_1_rx.await.is_err());
+        tokio::task::yield_now().await;
+        assert!(!token_2.is_cancelled());
+        assert_eq!(window.active_observation_count(), 1);
+
+        let (finish_2_tx, finish_2_rx) = oneshot::channel::<()>();
+        let (done_2_tx, done_2_rx) = oneshot::channel::<()>();
+        window.spawn_observation(guard_2, async move {
+            let _on_drop = done_2_tx;
+            finish_2_rx.await.expect("finish signal");
+        });
+        finish_2_tx.send(()).expect("send finish");
+        assert!(done_2_rx.await.is_err());
+        tokio::task::yield_now().await;
+        assert_eq!(window.active_observation_count(), 0);
     }
 }

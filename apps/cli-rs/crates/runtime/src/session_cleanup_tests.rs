@@ -316,6 +316,7 @@ async fn install_warm_slot(
             events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
             exited: Arc::new(AtomicBool::new(false)),
             is_builtin_grok: false,
+            reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
             github_credential_lease: None,
             _mcp_relay_leases: Vec::new(),
             credential_owner_user_id: None,
@@ -350,6 +351,7 @@ async fn install_warm_slot(
                             mcp_selection_digest: String::new(),
                             owner_user_id: "u1".to_string(),
                             advertises_session_activity: false,
+                            reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                         },
                     },
                 )

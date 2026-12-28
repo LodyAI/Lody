@@ -13,15 +13,23 @@ import { useOnboardingAnalytics } from '../onboarding-analytics';
 import { onboardingSurface as surface } from './surface';
 
 const styles = stylex.create({
-  retry: { marginTop: space[3] },
   // Layout only: the table owns each cell's type, padding and truncation.
-  labelColumn: { width: '96px' },
+  labelColumn: { width: '96px', whiteSpace: 'nowrap' },
   valueColumn: { maxWidth: '192px' },
-  value: { fontWeight: 500 },
+  value: {
+    display: 'block',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontWeight: 500,
+    color: colors.label,
+  },
   status: {
     display: 'inline-flex',
     alignItems: 'center',
+    justifyContent: 'flex-end',
     gap: space[1.5],
+    whiteSpace: 'nowrap',
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
@@ -105,77 +113,79 @@ export function SummaryScreen({
         />
       }
     >
-      <div {...stylex.props(surface.card)}>
-        <Table.Root size="large">
-          <Table.Body>
-            <SummaryRow
-              label={t('onboarding.summary.agent', 'Agent')}
-              value={resolvedAgentName}
-              status={agentState}
-            />
-            <SummaryRow
-              label={t('onboarding.summary.project', 'Project')}
-              value={resolvedProjectName}
-              status={projectName ? 'ready' : 'missing'}
-            />
-          </Table.Body>
-        </Table.Root>
-      </div>
-      {agentState === 'failed' && onRetryAgent ? (
-        <div {...stylex.props(surface.message, surface.messageDanger, styles.retry)}>
-          <div role="alert" {...stylex.props(surface.messageBody)}>
-            <p {...stylex.props(surface.messageText)}>
-              {agentFailureCode
-                ? agentFailureMessage(t, agentFailureCode)
-                : t('onboarding.summary.agentRetryHint', 'Agent setup can be retried here.')}
-            </p>
-            {retryError ? <p {...stylex.props(surface.messageDetail)}>{retryError}</p> : null}
-          </div>
-          <Button
-            type="button"
-            variant="secondary"
-            size="small"
-            disabled={retryingAgent}
-            onClick={() => {
-              if (retryingAgent) return;
-              const startedAtMs = analytics.now();
-              setRetryingAgent(true);
-              setRetryError(null);
-              analytics.capture('onboarding/operation_started', {
-                step: 'summary',
-                operation: 'agent_setup_retry_request',
-              });
-              void onRetryAgent()
-                .then(() => {
-                  analytics.capture('onboarding/operation_succeeded', {
-                    step: 'summary',
-                    operation: 'agent_setup_retry_request',
-                    duration_ms: analytics.durationSince(startedAtMs),
-                  });
-                })
-                .catch((error: unknown) => {
-                  console.error('[onboarding] Failed to retry Agent setup from Summary:', error);
-                  analytics.capture('onboarding/operation_failed', {
-                    step: 'summary',
-                    operation: 'agent_setup_retry_request',
-                    failure_code: 'agent_setup_retry_failed',
-                    duration_ms: analytics.durationSince(startedAtMs),
-                    retryable: true,
-                  });
-                  setRetryError(error instanceof Error ? error.message : String(error));
-                })
-                .finally(() => setRetryingAgent(false));
-            }}
-          >
-            {retryingAgent ? (
-              <Spinner size="small" />
-            ) : (
-              <RotateCcw {...stylex.props(surface.icon16)} />
-            )}
-            {t('common.retry', 'Retry')}
-          </Button>
+      <div {...stylex.props(surface.stack)}>
+        <div {...stylex.props(surface.card)}>
+          <Table.Root size="large">
+            <Table.Body>
+              <SummaryRow
+                label={t('onboarding.summary.agent', 'Agent')}
+                value={resolvedAgentName}
+                status={agentState}
+              />
+              <SummaryRow
+                label={t('onboarding.summary.project', 'Project')}
+                value={resolvedProjectName}
+                status={projectName ? 'ready' : 'missing'}
+              />
+            </Table.Body>
+          </Table.Root>
         </div>
-      ) : null}
+        {agentState === 'failed' && onRetryAgent ? (
+          <div {...stylex.props(surface.message, surface.messageDanger)}>
+            <div role="alert" {...stylex.props(surface.messageBody)}>
+              <p {...stylex.props(surface.messageText)}>
+                {agentFailureCode
+                  ? agentFailureMessage(t, agentFailureCode)
+                  : t('onboarding.summary.agentRetryHint', 'Agent setup can be retried here.')}
+              </p>
+              {retryError ? <p {...stylex.props(surface.messageDetail)}>{retryError}</p> : null}
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              disabled={retryingAgent}
+              onClick={() => {
+                if (retryingAgent) return;
+                const startedAtMs = analytics.now();
+                setRetryingAgent(true);
+                setRetryError(null);
+                analytics.capture('onboarding/operation_started', {
+                  step: 'summary',
+                  operation: 'agent_setup_retry_request',
+                });
+                void onRetryAgent()
+                  .then(() => {
+                    analytics.capture('onboarding/operation_succeeded', {
+                      step: 'summary',
+                      operation: 'agent_setup_retry_request',
+                      duration_ms: analytics.durationSince(startedAtMs),
+                    });
+                  })
+                  .catch((error: unknown) => {
+                    console.error('[onboarding] Failed to retry Agent setup from Summary:', error);
+                    analytics.capture('onboarding/operation_failed', {
+                      step: 'summary',
+                      operation: 'agent_setup_retry_request',
+                      failure_code: 'agent_setup_retry_failed',
+                      duration_ms: analytics.durationSince(startedAtMs),
+                      retryable: true,
+                    });
+                    setRetryError(error instanceof Error ? error.message : String(error));
+                  })
+                  .finally(() => setRetryingAgent(false));
+              }}
+            >
+              {retryingAgent ? (
+                <Spinner size="small" />
+              ) : (
+                <RotateCcw {...stylex.props(surface.icon16)} />
+              )}
+              {t('common.retry', 'Retry')}
+            </Button>
+          </div>
+        ) : null}
+      </div>
     </OnboardingShell>
   );
 }

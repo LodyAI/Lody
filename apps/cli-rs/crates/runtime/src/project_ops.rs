@@ -357,14 +357,17 @@ fn select_project_workspaces(
                     }
                     // The catalog represents the mounted plaintext data plane, including
                     // storage-only CLI runs. Encrypted workspaces require a runtime mount.
-                    let mode = row["contentMode"].as_str();
-                    let cached_plaintext = (mode == Some("plaintext") || (local && mode.is_none()))
-                        && row["genesisHash"]
-                            .as_str()
-                            .is_none_or(|hash| hash.trim().is_empty())
-                        && ["e2eeBinding", "e2ee", "encryption"]
-                            .iter()
-                            .all(|key| row[*key].is_null());
+                    let disk_evidence = if lody_ports::names_local_workspace(id) {
+                        lody_ports::CatalogE2eeEvidence::None
+                    } else {
+                        crate::cloud_mounts::classify_disk_e2ee_catalog_or_binding(dir, id)
+                    };
+                    let cached_plaintext = lody_ports::allows_cached_plaintext_catalog_workspace(
+                        &catalog,
+                        row,
+                        id,
+                        disk_evidence,
+                    );
                     if active.contains_key(&workspace) || cached_plaintext {
                         let name = row["name"].as_str().unwrap_or(id);
                         active.insert(workspace, (name.to_owned(), local));
@@ -775,5 +778,483 @@ mod tests {
         assert_eq!(synced.lock().len(), 1);
         assert_eq!(synced.lock()[0].0, valid_id_a);
         assert_eq!(push.notified.lock().len(), 1);
+    }
+
+    #[test]
+    fn resolves_ts_cloud_workspace_without_content_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_id = "js73gw0fg93wm54pytd0fpx9998mspgd";
+        std::fs::write(
+            dir.path().join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": "k178tzd4q5n37sf0n0a80er66s8mszzm" },
+                "machine": { "machineId": "m-ts-1", "machineName": "u5b-machine" },
+                "workspaces": [{
+                    "workspaceId": ws_id,
+                    "name": "U5b In-Place",
+                    "slug": "u5b-ip-16d2f03b",
+                    "role": "owner",
+                    "state": "active",
+                    "cachedAt": 1798226240000i64
+                }],
+                "sessions": []
+            }))
+            .expect("serialize catalog"),
+        )
+        .expect("write catalog");
+
+        let (resolved, name) =
+            resolve_project_workspace(Some(dir.path()), Vec::new(), None).expect("unscoped");
+        assert_eq!(resolved.0, ws_id);
+        assert_eq!(name, "U5b In-Place");
+
+        let (explicit, explicit_name) = resolve_project_workspace(
+            Some(dir.path()),
+            Vec::new(),
+            Some(&WorkspaceId(ws_id.to_string())),
+        )
+        .expect("explicit");
+        assert_eq!(explicit.0, ws_id);
+        assert_eq!(explicit_name, "U5b In-Place");
+    }
+
+    #[test]
+    fn resolves_multiple_ts_cloud_workspaces_while_excluding_e2ee_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_a = "js73gw0fg93wm54pytd0fpx9998mspgd";
+        let ws_b = "js77c9tv90gy1e2qsbznsaaks98msf66";
+        let ws_bound = "legacy-ws-probe";
+        let bound_dir = dir.path().join("e2ee").join("acc_hash_1").join(ws_bound);
+        std::fs::create_dir_all(&bound_dir).expect("mkdir bound");
+        std::fs::write(
+            bound_dir.join("binding.json"),
+            r#"{"version":1,"workspaceId":"legacy-ws-probe","genesisHash":"bbbb"}"#,
+        )
+        .expect("write binding");
+        // Sibling metadata file beside account dirs must not taint plaintext workspaces.
+        std::fs::write(dir.path().join("e2ee/controller-index.json"), "{}").expect("write index");
+
+        std::fs::write(
+            dir.path().join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": "user-cloud-1" },
+                "machine": { "machineId": "m-ts-1" },
+                "workspaces": [
+                    { "workspaceId": ws_a, "name": "Cloud A", "slug": "cloud-a", "role": "owner", "state": "active" },
+                    { "workspaceId": ws_b, "name": "Cloud B", "slug": "cloud-b", "role": "owner", "state": "active" },
+                    { "workspaceId": ws_bound, "name": "Bound E2EE", "slug": "bound", "role": "owner", "state": "active" }
+                ]
+            }))
+            .expect("serialize catalog"),
+        )
+        .expect("write catalog");
+
+        let multi_err = resolve_project_workspace(Some(dir.path()), Vec::new(), None)
+            .expect_err("multiple active cloud workspaces must require --workspace");
+        assert_eq!(multi_err.kind, PortErrorKind::InvalidInput);
+        assert!(multi_err.message.contains("Multiple cloud workspaces"));
+
+        assert_eq!(
+            resolve_project_workspace(
+                Some(dir.path()),
+                Vec::new(),
+                Some(&WorkspaceId(ws_a.into()))
+            )
+            .expect("explicit A")
+            .0
+            .0,
+            ws_a
+        );
+        assert_eq!(
+            resolve_project_workspace(
+                Some(dir.path()),
+                Vec::new(),
+                Some(&WorkspaceId(ws_b.into()))
+            )
+            .expect("explicit B")
+            .0
+            .0,
+            ws_b
+        );
+        let bound_err = resolve_project_workspace(
+            Some(dir.path()),
+            Vec::new(),
+            Some(&WorkspaceId(ws_bound.into())),
+        )
+        .expect_err("binding-backed cloud workspace must stay gated");
+        assert_eq!(bound_err.kind, PortErrorKind::NotFound);
+    }
+
+    #[test]
+    fn omitted_content_mode_cloud_rows_still_fail_closed_on_e2ee_signals() {
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "genesisHash",
+                json!({ "workspaceId": "ws-x", "state": "active", "genesisHash": "aa".repeat(32) }),
+            ),
+            (
+                "e2eeBinding",
+                json!({ "workspaceId": "ws-x", "state": "active", "e2eeBinding": { "v": 1 } }),
+            ),
+            (
+                "e2ee",
+                json!({ "workspaceId": "ws-x", "state": "active", "e2ee": true }),
+            ),
+            (
+                "encryption",
+                json!({ "workspaceId": "ws-x", "state": "active", "encryption": { "v": 1 } }),
+            ),
+            (
+                "cryptoOrgId",
+                json!({ "workspaceId": "ws-x", "state": "active", "cryptoOrgId": "org-1" }),
+            ),
+            (
+                "activation",
+                json!({ "workspaceId": "ws-x", "state": "active", "activation": "control-only" }),
+            ),
+            (
+                "encrypted",
+                json!({ "workspaceId": "ws-x", "state": "active", "encrypted": true }),
+            ),
+            (
+                "encrypted-string",
+                json!({ "workspaceId": "ws-x", "state": "active", "encrypted": "true" }),
+            ),
+            (
+                "encrypted-number",
+                json!({ "workspaceId": "ws-x", "state": "active", "encrypted": 1 }),
+            ),
+            (
+                "encrypted-object",
+                json!({ "workspaceId": "ws-x", "state": "active", "encrypted": {} }),
+            ),
+            (
+                "contentMode-e2ee",
+                json!({ "workspaceId": "ws-x", "state": "active", "contentMode": "e2ee" }),
+            ),
+            (
+                "contentMode-unknown",
+                json!({ "workspaceId": "ws-x", "state": "active", "contentMode": "future_v2" }),
+            ),
+            (
+                "contentMode-number",
+                json!({ "workspaceId": "ws-x", "state": "active", "contentMode": 123 }),
+            ),
+        ];
+
+        for (label, row) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "workspaces": [row]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write");
+
+            let err = resolve_project_workspace(Some(dir.path()), Vec::new(), None)
+                .expect_err(&format!("{label}: unscoped must fail closed"));
+            assert_eq!(err.kind, PortErrorKind::Unavailable, "{label}");
+            assert_eq!(err.message, "No cloud workspace is active", "{label}");
+
+            let err = resolve_project_workspace(
+                Some(dir.path()),
+                Vec::new(),
+                Some(&WorkspaceId("ws-x".into())),
+            )
+            .expect_err(&format!("{label}: explicit must fail closed"));
+            assert_eq!(err.kind, PortErrorKind::NotFound, "{label}");
+        }
+
+        // Top-level catalog["e2ee"][ws]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "e2ee": { "ws-x": { "genesisHash": "aa".repeat(32) } },
+                    "workspaces": [{ "workspaceId": "ws-x", "state": "active" }]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write");
+            let err = resolve_project_workspace(Some(dir.path()), Vec::new(), None)
+                .expect_err("top-level e2ee map must fail closed");
+            assert_eq!(err.kind, PortErrorKind::Unavailable);
+            assert_eq!(err.message, "No cloud workspace is active");
+            assert_eq!(
+                resolve_project_workspace(
+                    Some(dir.path()),
+                    Vec::new(),
+                    Some(&WorkspaceId("ws-x".into())),
+                )
+                .expect_err("explicit top-level e2ee map")
+                .kind,
+                PortErrorKind::NotFound
+            );
+        }
+
+        // Sibling workspace-catalog.json.e2ee
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "workspaces": [{ "workspaceId": "ws-x", "state": "active" }]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json.e2ee"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "workspaces": [{ "workspaceId": "ws-x", "contentMode": "e2ee" }]
+                }))
+                .expect("serialize e2ee"),
+            )
+            .expect("write e2ee");
+            let err = resolve_project_workspace(Some(dir.path()), Vec::new(), None)
+                .expect_err("sibling .e2ee catalog must fail closed");
+            assert_eq!(err.kind, PortErrorKind::Unavailable);
+            assert_eq!(err.message, "No cloud workspace is active");
+            assert_eq!(
+                resolve_project_workspace(
+                    Some(dir.path()),
+                    Vec::new(),
+                    Some(&WorkspaceId("ws-x".into())),
+                )
+                .expect_err("explicit sibling .e2ee")
+                .kind,
+                PortErrorKind::NotFound
+            );
+        }
+
+        // Sibling workspace-catalog.json.e2ee-invalid
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "workspaces": [{ "workspaceId": "ws-x", "state": "active" }]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write");
+            std::fs::write(dir.path().join("workspace-catalog.json.e2ee-invalid"), "{}")
+                .expect("write invalid marker");
+            let err = resolve_project_workspace(Some(dir.path()), Vec::new(), None)
+                .expect_err(".e2ee-invalid marker must fail closed");
+            assert_eq!(err.kind, PortErrorKind::Unavailable);
+            assert_eq!(err.message, "No cloud workspace is active");
+            assert_eq!(
+                resolve_project_workspace(
+                    Some(dir.path()),
+                    Vec::new(),
+                    Some(&WorkspaceId("ws-x".into())),
+                )
+                .expect_err("explicit .e2ee-invalid")
+                .kind,
+                PortErrorKind::NotFound
+            );
+        }
+    }
+
+    #[test]
+    fn machine_wide_unavailability_keeps_explicit_plaintext_while_workspace_evidence_blocks() {
+        // 1. .e2ee-invalid keeps explicit plaintext and legacy slug=local, blocks omitted cloud.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("workspace-catalog.json.e2ee-invalid"), "{}")
+                .expect("write invalid");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "workspaces": [
+                        { "workspaceId": "ws-explicit", "name": "Explicit", "contentMode": "plaintext", "state": "active" },
+                        { "workspaceId": "ws-omitted", "name": "Omitted", "state": "active" },
+                        { "workspaceId": "ws-legacy-local", "name": "Legacy", "slug": "local", "state": "active" }
+                    ]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write catalog");
+
+            let (resolved, _) =
+                resolve_project_workspace(Some(dir.path()), Vec::new(), None).expect("unscoped");
+            assert_eq!(resolved.0, "ws-explicit");
+            assert!(
+                resolve_project_workspace(
+                    Some(dir.path()),
+                    Vec::new(),
+                    Some(&WorkspaceId("ws-legacy-local".into())),
+                )
+                .is_ok()
+            );
+            assert_eq!(
+                resolve_project_workspace(
+                    Some(dir.path()),
+                    Vec::new(),
+                    Some(&WorkspaceId("ws-omitted".into())),
+                )
+                .expect_err("omitted must fail under .e2ee-invalid")
+                .kind,
+                PortErrorKind::NotFound
+            );
+
+            // Listed in .e2ee even alongside .e2ee-invalid still rejects explicit plaintext.
+            std::fs::write(
+                dir.path().join("workspace-catalog.json.e2ee"),
+                serde_json::to_vec(&json!({
+                    "workspaces": [{ "workspaceId": "ws-explicit" }]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write sidecar");
+            assert_eq!(
+                resolve_project_workspace(
+                    Some(dir.path()),
+                    Vec::new(),
+                    Some(&WorkspaceId("ws-explicit".into())),
+                )
+                .expect_err("explicit listed in .e2ee alongside .e2ee-invalid must fail closed")
+                .kind,
+                PortErrorKind::NotFound
+            );
+        }
+
+        // 2. Malformed .e2ee (corrupt JSON, and row with non-string workspaceId) keeps explicit
+        //    plaintext and blocks omitted cloud rows.
+        for bad_sidecar in [
+            "{not json".to_string(),
+            json!({ "workspaces": [{ "workspaceId": 42 }] }).to_string(),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("workspace-catalog.json.e2ee"), &bad_sidecar)
+                .expect("write sidecar");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "workspaces": [
+                        { "workspaceId": "ws-explicit", "name": "Explicit", "contentMode": "plaintext", "state": "active" },
+                        { "workspaceId": "ws-omitted", "name": "Omitted", "state": "active" }
+                    ]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write catalog");
+
+            let (resolved, _) =
+                resolve_project_workspace(Some(dir.path()), Vec::new(), None).expect("explicit");
+            assert_eq!(resolved.0, "ws-explicit", "bad_sidecar={bad_sidecar}");
+            assert_eq!(
+                resolve_project_workspace(
+                    Some(dir.path()),
+                    Vec::new(),
+                    Some(&WorkspaceId("ws-omitted".into())),
+                )
+                .expect_err("omitted must fail under malformed .e2ee")
+                .kind,
+                PortErrorKind::NotFound
+            );
+        }
+
+        // 3. Non-object top-level e2ee keeps explicit plaintext and rejects omitted cloud rows.
+        for corrupt_e2ee in [json!(true), json!([])] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "e2ee": corrupt_e2ee,
+                    "workspaces": [
+                        { "workspaceId": "ws-explicit", "name": "Explicit", "contentMode": "plaintext", "state": "active" },
+                        { "workspaceId": "ws-omitted", "name": "Omitted", "state": "active" }
+                    ]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write catalog");
+            assert_eq!(
+                resolve_project_workspace(Some(dir.path()), Vec::new(), None)
+                    .expect("explicit")
+                    .0
+                    .0,
+                "ws-explicit"
+            );
+            assert_eq!(
+                resolve_project_workspace(
+                    Some(dir.path()),
+                    Vec::new(),
+                    Some(&WorkspaceId("ws-omitted".into())),
+                )
+                .expect_err("omitted must fail under non-object e2ee")
+                .kind,
+                PortErrorKind::NotFound
+            );
+        }
+
+        // 4. Explicit plaintext or cloud ID with slug="local" cannot bypass binding.json or .e2ee.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let bound = dir.path().join("e2ee/acc/ws-spoof-local");
+            std::fs::create_dir_all(&bound).expect("mkdir");
+            std::fs::write(bound.join("binding.json"), "{}").expect("write binding");
+            let bound_explicit = dir.path().join("e2ee/acc/ws-explicit-bound");
+            std::fs::create_dir_all(&bound_explicit).expect("mkdir");
+            std::fs::write(bound_explicit.join("binding.json"), "{}").expect("write binding");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json.e2ee"),
+                serde_json::to_vec(&json!({
+                    "workspaces": [{ "workspaceId": "ws-spoof-sidecar" }]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write sidecar");
+            std::fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "workspaces": [
+                        { "workspaceId": "ws-spoof-local", "slug": "local", "state": "active" },
+                        { "workspaceId": "ws-spoof-sidecar", "slug": "local", "state": "active" },
+                        { "workspaceId": "ws-explicit-bound", "contentMode": "plaintext", "state": "active" }
+                    ]
+                }))
+                .expect("serialize"),
+            )
+            .expect("write catalog");
+
+            for ws in ["ws-spoof-local", "ws-spoof-sidecar", "ws-explicit-bound"] {
+                assert_eq!(
+                    resolve_project_workspace(
+                        Some(dir.path()),
+                        Vec::new(),
+                        Some(&WorkspaceId(ws.into())),
+                    )
+                    .expect_err(&format!("{ws} must fail closed"))
+                    .kind,
+                    PortErrorKind::NotFound,
+                    "{ws}"
+                );
+            }
+        }
     }
 }

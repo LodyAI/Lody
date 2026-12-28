@@ -1,4 +1,5 @@
 use crate::DaemonRuntime;
+use crate::acp_helpers::is_fast_mode_config_id;
 use crate::app_service::git_hosts::protocol::normalize_repo_path_segments;
 use crate::app_service::git_hosts::types::normalize_git_host_base_url;
 use lody_app::{UserId, WorkspaceId};
@@ -428,10 +429,51 @@ pub(crate) fn resolve_schedule_mcp_server_ids(
         .collect()
 }
 
-fn is_fast_mode_config_id(id: &str) -> bool {
-    matches!(id, "fast" | "fast-mode")
+fn is_thought_level_config_option(id: &str, category: &str) -> bool {
+    category == "thought_level"
+        || matches!(
+            id,
+            "reasoning_effort" | "effort" | "thinking" | "thought_level"
+        )
 }
 
+fn is_normal_speed_alias(value: &str) -> bool {
+    matches!(value, "off" | "standard" | "normal")
+}
+
+fn declared_effort_choices<'a>(capability: &'a Value, model_id: &str) -> Option<&'a [Value]> {
+    capability
+        .get("declaredModelControls")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(model_id))
+        .and_then(Value::as_object)
+        .and_then(|entry| entry.get("effortValues"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            capability
+                .get("modelReasoningEfforts")
+                .and_then(Value::as_object)
+                .and_then(|map| map.get(model_id))
+                .and_then(Value::as_array)
+        })
+        .map(Vec::as_slice)
+}
+
+fn declared_speed_tiers<'a>(capability: &'a Value, model_id: &str) -> Option<Vec<&'a str>> {
+    let entry = capability
+        .get("declaredModelControls")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(model_id))
+        .and_then(Value::as_object)?;
+    if let Some(tiers) = entry.get("speedTiers").and_then(Value::as_array) {
+        return Some(tiers.iter().filter_map(Value::as_str).collect());
+    }
+    entry.get("fastMode").and_then(Value::as_bool).map(
+        |fast| {
+            if fast { vec!["fast"] } else { Vec::new() }
+        },
+    )
+}
 fn select_option_contains_value(opt: &Value, expected: &Value) -> bool {
     let Some(options) = opt.get("options").and_then(Value::as_array) else {
         return true;
@@ -451,21 +493,32 @@ fn select_option_contains_value(opt: &Value, expected: &Value) -> bool {
     false
 }
 
-fn capability_options_for_model<'a>(capability: &'a Value, model_id: Option<&str>) -> &'a [Value] {
-    if let Some(mid) = model_id
-        && let Some(arr) = capability
-            .get("observedModelConfigOptions")
-            .and_then(Value::as_object)
-            .and_then(|map| map.get(mid))
-            .and_then(Value::as_array)
-    {
-        return arr.as_slice();
-    }
-    capability
+fn capability_options_for_model<'a>(
+    capability: &'a Value,
+    model_id: Option<&str>,
+) -> (&'a [Value], bool) {
+    let snapshot = capability
         .get("configOptions")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
-        .unwrap_or(&[])
+        .unwrap_or(&[]);
+    let Some(mid) = model_id else {
+        return (snapshot, true);
+    };
+    if let Some(arr) = capability
+        .get("observedModelConfigOptions")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(mid))
+        .and_then(Value::as_array)
+    {
+        return (arr.as_slice(), true);
+    }
+    let probed_model_id = snapshot
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
+        .and_then(|o| o.get("currentValue").and_then(Value::as_str))
+        .filter(|s| !s.is_empty());
+    (snapshot, probed_model_id == Some(mid))
 }
 
 fn parse_u64_strict(val: &Value) -> Option<u64> {
@@ -651,58 +704,56 @@ pub(crate) fn normalize_and_validate_schedule_agent_overrides(
 
     // Step 2: Validate against advertised capabilities if cached.
     if let Some(cap) = capability.as_ref() {
-        if let Some(ref mode) = mode_id {
-            let mode_opt = cap_base_opts
+        let find_option_by_category = |category: &str| {
+            cap_base_opts
                 .iter()
-                .find(|o| o.get("category").and_then(Value::as_str) == Some("mode"));
-            let mode_ok = if let Some(opt) = mode_opt {
-                select_option_contains_value(opt, &Value::String(mode.clone()))
-            } else if let Some(modes) = cap.get("modes").and_then(Value::as_array)
-                && !modes.is_empty()
-            {
-                modes
-                    .iter()
-                    .any(|m| m.get("id").and_then(Value::as_str) == Some(mode.as_str()))
-            } else {
-                true
-            };
-            if !mode_ok {
-                return Err("PERMISSION_UNAVAILABLE");
+                .find(|o| o.get("category").and_then(Value::as_str) == Some(category))
+        };
+        let selector_value_supported = |category: &str, legacy_key: &str, value: &str| {
+            if let Some(opt) = find_option_by_category(category) {
+                return select_option_contains_value(opt, &Value::String(value.to_string()));
             }
-        }
+            if let Some(items) = cap.get(legacy_key).and_then(Value::as_array)
+                && !items.is_empty()
+            {
+                return items.iter().any(|item| {
+                    if legacy_key == "models" {
+                        item.get("modelId")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(value)
+                    } else {
+                        item.get("id").and_then(Value::as_str) == Some(value)
+                    }
+                });
+            }
+            true
+        };
 
-        if let Some(ref model) = model_id {
-            let model_opt = cap_base_opts
-                .iter()
-                .find(|o| o.get("category").and_then(Value::as_str) == Some("model"));
-            let model_ok = if let Some(opt) = model_opt {
-                select_option_contains_value(opt, &Value::String(model.clone()))
-            } else if let Some(models) = cap.get("models").and_then(Value::as_array)
-                && !models.is_empty()
-            {
-                models.iter().any(|m| {
-                    m.get("modelId")
-                        .or_else(|| m.get("id"))
-                        .and_then(Value::as_str)
-                        == Some(model.as_str())
-                })
-            } else {
-                true
-            };
-            if !model_ok {
-                return Err("OWNER_OR_AGENT_UNAVAILABLE");
-            }
+        if let Some(ref mode) = mode_id
+            && !selector_value_supported("mode", "modes", mode)
+        {
+            return Err("PERMISSION_UNAVAILABLE");
+        }
+        if agent_role.is_none()
+            && let Some(ref model) = model_id
+            && !selector_value_supported("model", "models", model)
+        {
+            return Err("OWNER_OR_AGENT_UNAVAILABLE");
         }
 
         if let Some(ref opts) = normalized_opts {
-            let effective_model_id = model_id.as_deref().or_else(|| {
-                cap_base_opts
-                    .iter()
-                    .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
-                    .and_then(|o| o.get("id").and_then(Value::as_str))
-                    .and_then(|id| opts.get(id).and_then(Value::as_str))
-            });
-            let cap_opts = capability_options_for_model(cap, effective_model_id);
+            let effective_model_id = model_id
+                .as_deref()
+                .or_else(|| {
+                    find_option_by_category("model")
+                        .and_then(|o| o.get("id").and_then(Value::as_str))
+                        .and_then(|id| opts.get(id).and_then(Value::as_str))
+                })
+                .or_else(|| opts.get("model").and_then(Value::as_str))
+                .filter(|s| !s.is_empty());
+            let (cap_opts, has_target_model_schema) =
+                capability_options_for_model(cap, effective_model_id);
             for (id, value) in opts {
                 let Some(opt) = cap_opts
                     .iter()
@@ -716,11 +767,47 @@ pub(crate) fn normalize_and_validate_schedule_agent_overrides(
                     if !value.is_boolean() {
                         return Err("OWNER_OR_AGENT_UNAVAILABLE");
                     }
-                } else if opt_type == "select" && !select_option_contains_value(opt, value) {
-                    if matches!(category, "mode" | "_permission") {
-                        return Err("PERMISSION_UNAVAILABLE");
+                    if is_fast_mode_config_id(id)
+                        && value == &Value::Bool(true)
+                        && let Some(mid) = effective_model_id
+                        && let Some(tiers) = declared_speed_tiers(cap, mid)
+                        && !tiers.contains(&"fast")
+                    {
+                        return Err("OWNER_OR_AGENT_UNAVAILABLE");
                     }
-                    return Err("OWNER_OR_AGENT_UNAVAILABLE");
+                } else if opt_type == "select" {
+                    let Some(str_value) = value.as_str() else {
+                        return Err("OWNER_OR_AGENT_UNAVAILABLE");
+                    };
+                    if agent_role.is_some() && category == "model" {
+                        continue;
+                    }
+                    if !has_target_model_schema && let Some(mid) = effective_model_id {
+                        if is_thought_level_config_option(id, category) {
+                            if let Some(choices) = declared_effort_choices(cap, mid)
+                                && !choices.iter().any(|c| c.as_str() == Some(str_value))
+                            {
+                                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+                            }
+                            continue;
+                        }
+                        if is_fast_mode_config_id(id) {
+                            if let Some(tiers) = declared_speed_tiers(cap, mid)
+                                && !(is_normal_speed_alias(str_value)
+                                    || tiers.contains(&str_value)
+                                    || (str_value == "on" && !tiers.is_empty()))
+                            {
+                                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+                            }
+                            continue;
+                        }
+                    }
+                    if !select_option_contains_value(opt, value) {
+                        if matches!(category, "mode" | "_permission") {
+                            return Err("PERMISSION_UNAVAILABLE");
+                        }
+                        return Err("OWNER_OR_AGENT_UNAVAILABLE");
+                    }
                 }
             }
         }

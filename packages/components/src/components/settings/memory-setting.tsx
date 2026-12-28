@@ -9,7 +9,7 @@ import { Input } from '@lody/ui/input';
 import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   LODY_MEMORY_PROVIDER_ID,
   MEMORY_PROVIDERS,
@@ -136,6 +136,7 @@ const styles = stylex.create({
   itemName: { fontWeight: type.headingWeight },
   itemProviderTag: {
     fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.tertiaryLabel,
     whiteSpace: 'nowrap',
     flexShrink: 0,
@@ -163,6 +164,11 @@ const styles = stylex.create({
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
     color: colors.label,
     cursor: 'default',
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
   },
   connectedAgentBadgeWarning: {
     borderColor: `color-mix(in oklab, transparent, ${colors.warning} 45%)`,
@@ -197,16 +203,24 @@ const styles = stylex.create({
     WebkitLineClamp: 1,
     overflow: 'hidden',
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
     overflowWrap: 'anywhere',
     whiteSpace: 'pre-wrap',
   },
   installAction: { display: 'flex', flexDirection: 'column', paddingBlock: space[1] },
+  loadingCard: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingInline: space[4],
+    paddingBlock: space[4],
+  },
   emptyProviders: {
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'flex-start',
     gap: space[2],
     marginBottom: space[2],
   },
@@ -227,9 +241,16 @@ const styles = stylex.create({
     },
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    letterSpacing: text.controlTracking,
     color: colors.label,
     cursor: 'pointer',
-    transitionProperty: 'background-color',
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    transitionProperty: 'background-color, box-shadow',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
@@ -520,16 +541,27 @@ export function MemoryAssociationList({
   );
 }
 
+/** Calm loading card while memory providers are being probed on an online machine. */
+export function MemoryLoadingCard() {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(settingsRecordsCard)}>
+      <div role="status" {...stylex.props(styles.loadingCard)}>
+        <Spinner size="small" aria-hidden="true" />
+        <span {...stylex.props(catalog.meta)}>{t('settings.memory.everme.checking')}</span>
+      </div>
+    </div>
+  );
+}
+
 /** Empty state showcasing supported memory providers behind Add memory. */
 export function MemoryEmptyState({
-  probing = false,
   canAdd = true,
   canCreateLodyMemory = false,
   onCreateLodyMemory,
   onSelectProvider,
   onAdd,
 }: {
-  probing?: boolean;
   canAdd?: boolean;
   canCreateLodyMemory?: boolean;
   onCreateLodyMemory?: () => void;
@@ -578,9 +610,7 @@ export function MemoryEmptyState({
         </div>
         <p {...stylex.props(surface.emptyStateTitle)}>{t('settings.memory.emptyState.title')}</p>
         <p {...stylex.props(surface.emptyStateDescription)}>
-          {probing
-            ? t('settings.memory.everme.checking')
-            : t('settings.memory.emptyState.description')}
+          {t('settings.memory.emptyState.description')}
         </p>
         <div {...stylex.props(surface.emptyStateAction)}>
           <Button type="button" size="small" variant="secondary" disabled={!canAdd} onClick={onAdd}>
@@ -838,8 +868,11 @@ export function MemorySetting() {
     [visibleMachineIndex]
   );
   const localId = useAtomValue(localMachineIdAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const onlineIds = useOnlineMachineIds();
   const remote = useAppCapability('remoteMachines');
+  const cloudMemoryCapability = useAppCapability('cloudMemory');
+  const { repos: lodyRepos } = useMemoryRepos();
   const inPane = useInSettingsPane();
   const [selected, setSelected] = useRequestedMachineSelection({
     available: (machineId) => machines.has(machineId),
@@ -875,6 +908,7 @@ export function MemorySetting() {
       ) : null}
       {remote && inPane && pills.length > 1 ? (
         <SettingsLineTabs
+          ruled
           tabs={pills.map((pill) => ({
             ...pill,
             leading: (
@@ -887,6 +921,10 @@ export function MemorySetting() {
           current={machineId ?? ''}
           onChange={(id) => setSelected(id as MachineId)}
           label={t('settings.agent.machineTabs.machine', 'Machine')}
+          overflow={{
+            label: (count) => t('settings.agent.machineTabs.more', '{{count}} more', { count }),
+            searchPlaceholder: t('settings.agent.machineTabs.search', 'Search machines'),
+          }}
         />
       ) : null}
       {machineId ? (
@@ -899,7 +937,17 @@ export function MemorySetting() {
           memoryReposSupported={machineSupportsMemoryRepos(machines.get(machineId))}
         />
       ) : (
-        <p>{t('settings.memory.noMachine')}</p>
+        <>
+          {botModeEnabled && (cloudMemoryCapability || lodyRepos.length > 0) ? (
+            <LodyMemorySection
+              selectedMachineId={null}
+              selectedMachineOnline={false}
+              selectedMachineSupported={false}
+              refreshToken={0}
+            />
+          ) : null}
+          <p>{t('settings.memory.noMachine')}</p>
+        </>
       )}
     </div>
   );
@@ -997,7 +1045,15 @@ function MachineMemories({
 
   const externalList =
     shownItems.length === 0 ? (
-      <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
+      <SettingsEmptyList
+        action={
+          <Button type="button" size="small" variant="secondary" onClick={() => setQuery('')}>
+            {t('common.clear', 'Clear')}
+          </Button>
+        }
+      >
+        {t('settings.memory.noSearchResults')}
+      </SettingsEmptyList>
     ) : (
       <MemoryConfiguredList
         machineId={machineId}
@@ -1055,9 +1111,12 @@ function MachineMemories({
       ) : null}
 
       {items.length === 0 ? (
-        hasLodyRepos ? null : (
+        hasLodyRepos ? null : !canOpenDialog && !canCreateLodyMemory ? (
+          <SettingsEmptyList>{t('settings.memory.emptyState.title')}</SettingsEmptyList>
+        ) : probing ? (
+          <MemoryLoadingCard />
+        ) : (
           <MemoryEmptyState
-            probing={probing}
             canAdd={canOpenDialog}
             canCreateLodyMemory={canCreateLodyMemory}
             onCreateLodyMemory={botModeEnabled ? openCreateLodyMemory : undefined}

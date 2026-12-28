@@ -4,6 +4,7 @@ import {
   isSupportedBotAgentConfig,
   normalizeBotRunConfig,
   resolveSessionDefaultConfigOptionValues,
+  selectBotAgentConfig,
   updateBotRunConfig,
   type AcpCommandSummary,
   type AgentConfigId,
@@ -77,27 +78,9 @@ export function resolveBotAgentConfig(
   readonly agentConfig: AgentConfigMeta | undefined;
   readonly fallbackAgentConfigId: AgentConfigId | undefined;
 } {
-  const onMachine = target.machineId
-    ? configs.filter((cfg) => cfg.machineId === target.machineId)
-    : configs;
-  let rejectedBoundId = false;
-  if (target.agentConfigId) {
-    const exact = onMachine.find((cfg) => cfg.id === target.agentConfigId);
-    if (exact) {
-      if (isBotBoundAgentConfigAllowed(exact)) {
-        return { agentConfig: exact, fallbackAgentConfigId: exact.id };
-      }
-      rejectedBoundId = true;
-    }
-  }
-  const fallbackSorbet = onMachine.find((cfg) => isSupportedBotAgentConfig(cfg));
-  if (fallbackSorbet) {
-    return { agentConfig: fallbackSorbet, fallbackAgentConfigId: fallbackSorbet.id };
-  }
-  return {
-    agentConfig: undefined,
-    fallbackAgentConfigId: rejectedBoundId ? undefined : (target.agentConfigId ?? undefined),
-  };
+  return selectBotAgentConfig(configs, target, {
+    allowE2eScripted: typeof window !== 'undefined' && window.__LODY_E2E__ === true,
+  });
 }
 
 /**
@@ -157,9 +140,7 @@ export function buildBotRunConfigPreferences(
     providerConfigValues.model = providerModelId;
   }
 
-  let providerModelConfigOptions:
-    | Record<string, Record<string, AcpConfigOptionValue>>
-    | undefined;
+  let providerModelConfigOptions: Record<string, Record<string, AcpConfigOptionValue>> | undefined;
   if (providerSessionDefaults?.modelConfigOptionValues) {
     const filteredModels: Record<string, Record<string, AcpConfigOptionValue>> = {};
     for (const [modelId, entries] of Object.entries(
@@ -346,7 +327,9 @@ function useResolvedBotRunConfig({
   readonly sessionCommands?: AcpCommandSummary[];
   readonly enabled?: boolean;
 }) {
-  const effectiveMachineId = enabled ? (bot?.machineId ?? machineId ?? session?.machineId ?? null) : null;
+  const effectiveMachineId = enabled
+    ? (bot?.machineId ?? machineId ?? session?.machineId ?? null)
+    : null;
   const machineAgentConfigs = useAtomValue(
     getAgentConfigsByMachineAtomFamily(effectiveMachineId ?? undefined)
   );
@@ -384,22 +367,17 @@ function useResolvedBotRunConfig({
     [selectionInputs]
   );
 
-  const {
-    availableCommands,
-    capabilityAuthority,
-    modelOptions,
-    selectorOptions,
-    sessionMachine,
-  } = useSessionAcpSelectorContext({
-    machineId: effectiveMachineId,
-    configId: effectiveAgentConfigId,
-    cliType: effectiveCliType,
-    agentType: effectiveAgentType,
-    selectedModeId: null,
-    selectedModelId: candidates.modelId,
-    configOptionValues: candidates.configOptionValues,
-    sessionCommands,
-  });
+  const { availableCommands, capabilityAuthority, modelOptions, selectorOptions, sessionMachine } =
+    useSessionAcpSelectorContext({
+      machineId: effectiveMachineId,
+      configId: effectiveAgentConfigId,
+      cliType: effectiveCliType,
+      agentType: effectiveAgentType,
+      selectedModeId: null,
+      selectedModelId: candidates.modelId,
+      configOptionValues: candidates.configOptionValues,
+      sessionCommands,
+    });
 
   const resolved = useResolvedAcpSessionConfigSelection(selectionInputs, selectorOptions, {
     cliType: effectiveCliType,
@@ -429,7 +407,9 @@ function useResolvedBotRunConfig({
       );
       if (typeof value === 'string' && value.trim()) return value;
     }
-    return resolved.selectedModelId ?? normalizeBotRunConfig(effectiveBotRunConfig)?.modelId ?? null;
+    return (
+      resolved.selectedModelId ?? normalizeBotRunConfig(effectiveBotRunConfig)?.modelId ?? null
+    );
   }, [
     configOptionValues,
     effectiveBotRunConfig,
@@ -470,14 +450,19 @@ export function useBotRunConfigSummary({
   readonly enabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const { committedAgentConfig, configOptionSelectors, configOptionValues, modelOptions, selectedModelId } =
-    useResolvedBotRunConfig({
-      bot,
-      machineId,
-      agentConfigId,
-      effectiveBotRunConfig: bot?.runConfig,
-      enabled,
-    });
+  const {
+    committedAgentConfig,
+    configOptionSelectors,
+    configOptionValues,
+    modelOptions,
+    selectedModelId,
+  } = useResolvedBotRunConfig({
+    bot,
+    machineId,
+    agentConfigId,
+    effectiveBotRunConfig: bot?.runConfig,
+    enabled,
+  });
 
   const summaryLabel = useMemo(() => {
     if (!enabled) return null;

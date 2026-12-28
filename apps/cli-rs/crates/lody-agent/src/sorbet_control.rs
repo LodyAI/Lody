@@ -102,7 +102,10 @@ impl SorbetControlHost {
         } else {
             (PathBuf::from("node"), None)
         };
-        let script = find_js_adapter_entry(HELPER_FILE, dist.as_deref(), &self.env)?;
+        let script =
+            find_js_adapter_entry(HELPER_FILE, dist.as_deref(), &self.env).inspect_err(|err| {
+                lody_telemetry::tracing::warn!(error = %err, "sorbet control helper unavailable");
+            })?;
         let launch_env = BTreeMap::from([(
             "LODY_DATA_DIR".to_string(),
             self.data_dir.to_string_lossy().into_owned(),
@@ -217,6 +220,15 @@ impl SorbetControlHost {
                 next.insert("name".into(), json!(edit.name));
                 next.insert("protocol".into(), json!(edit.protocol));
                 next.insert("baseUrl".into(), json!(edit.base_url));
+                if let Some(auth_mode) = edit.auth_mode {
+                    next.insert("authMode".into(), json!(auth_mode));
+                }
+                if let Some(kind) = edit.kind {
+                    next.insert("kind".into(), json!(kind));
+                }
+                if let Some(preset_id) = edit.preset_id {
+                    next.insert("presetId".into(), json!(preset_id));
+                }
                 let reply = call("_sorbet/providers/custom/update", Value::Object(next))?;
                 Ok(SorbetControlResult::ProvidersUpdate {
                     provider: provider(reply)?,
@@ -397,7 +409,6 @@ console.log(JSON.stringify({ ok: true, result: { type: method, settings: { local
             .execute(SorbetControlCommand::HostSettingsGet {
                 include_harness_feedback: false,
                 include_locale: true,
-                include_tools: false,
             })
             .await
             .expect("settings");

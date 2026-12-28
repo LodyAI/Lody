@@ -171,6 +171,7 @@ struct Pr2CloudRpcStub {
     token_requests: SyncMutex<Vec<String>>,
     appended_records: SyncMutex<Vec<Value>>,
     mailbox_puts: SyncMutex<Vec<Value>>,
+    content_token_override: SyncMutex<Option<Value>>,
 }
 
 #[async_trait]
@@ -203,6 +204,9 @@ impl E2eeCloudRpcPort for Pr2CloudRpcStub {
                     "must send 32-byte hex device credential"
                 );
                 self.token_requests.lock().push(workspace_id);
+                if let Some(val) = self.content_token_override.lock().clone() {
+                    return Ok(val);
+                }
                 Ok(json!({
                     "token": "streams-grant-v2",
                     "bucketId": "lody-ec",
@@ -2383,4 +2387,660 @@ async fn private_desktop_and_machine_share_history_but_not_controls_and_rotate_w
     );
     srv.abort();
     drop(std::fs::remove_dir_all(dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_content_streams_token_enforces_lody_ec_bucket() {
+    let dir = make_temp_dir("content-bucket");
+    let ws = WorkspaceId("ws-pr2-content-bucket".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, cloud, _genesis, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+
+    let base_ok = json!({
+        "token": "streams-grant-v2",
+        "bucketId": "lody-ec",
+        "gatewayBaseUrl": "https://streams.lody.test",
+        "expiresIn": 300,
+        "expiresAt": 1_800_000_000_000u64,
+        "attachmentToken": "att-grant-v2",
+    });
+
+    *cloud.content_token_override.lock() = Some(base_ok.clone());
+    let ClientReply::Json { data: tok, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+        .await
+        .expect("lody-ec must succeed")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(tok["bucketId"], "lody-ec");
+
+    let invalid_cases = vec![
+        ("legacy", json!("lody-e2ee-content")),
+        ("plaintext", json!("lody")),
+        ("empty", json!("")),
+        ("null", Value::Null),
+        ("number", json!(123)),
+    ];
+    for (case, bad_bucket) in invalid_cases {
+        let mut bad = base_ok.clone();
+        bad["bucketId"] = bad_bucket;
+        *cloud.content_token_override.lock() = Some(bad);
+        let err = engine
+            .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+            .await
+            .expect_err("invalid bucketId must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "{case}");
+        assert_eq!(err.message, "invalid encrypted content bucket", "{case}");
+    }
+
+    let mut missing = base_ok.clone();
+    missing.as_object_mut().unwrap().remove("bucketId");
+    *cloud.content_token_override.lock() = Some(missing);
+    let err = engine
+        .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+        .await
+        .expect_err("missing bucketId must fail closed");
+    assert_eq!(err.kind, PortErrorKind::Forbidden, "missing");
+    assert_eq!(err.message, "invalid encrypted content bucket", "missing");
+
+    // INV-3 and usability enforcement: reject raw credential, empty token, zero expiresIn, and expired token.
+    let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
+    for (case, mut bad) in [
+        ("raw credential", base_ok.clone()),
+        ("empty token", base_ok.clone()),
+        ("zero expiresIn", base_ok.clone()),
+        ("expired", base_ok.clone()),
+    ] {
+        match case {
+            "raw credential" => {
+                bad["token"] = json!(custody.credential_hex.as_str());
+            }
+            "empty token" => {
+                bad["token"] = json!("   ");
+            }
+            "zero expiresIn" => {
+                bad["expiresIn"] = json!(0);
+            }
+            "expired" => {
+                bad.as_object_mut().unwrap().remove("expiresIn");
+                bad["expiresAt"] = json!(1_700_000_000_000u64);
+            }
+            _ => unreachable!(),
+        }
+        *cloud.content_token_override.lock() = Some(bad);
+        let err = engine
+            .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+            .await
+            .expect_err("unusable content grant must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "{case}");
+        assert_eq!(err.message, "invalid encrypted content grant", "{case}");
+    }
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_feature_response_allows_16mib_and_rejects_over_cap() {
+    let dir = make_temp_dir("feature-cap");
+    let ws = WorkspaceId("ws-pr2-feature-cap".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, _cloud, genesis_hex, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+    let genesis: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
+    let machine_id = "machine-cap-1";
+    let (machine_secrets, _) = admit_test_machine(&engine, &ws, &genesis_hex, machine_id).await;
+    let profile = ProtocolProfile::LODY_V1;
+    let machine_ident = machine_secrets.derive_identity(&profile).unwrap();
+    let machine_p384 = derive_device_p384_key(&machine_secrets.signature_seed, &profile);
+    let (machine_signer, _) = parse_p384_signing_key(machine_p384.private_scalar()).unwrap();
+    let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
+    let epoch_key = custody.open_epoch_by_number(0).unwrap().unwrap();
+    let resource = format!("rpc:{}", URL_SAFE_NO_PAD.encode(machine_id.as_bytes()));
+    let resp_key = derive_content_key_v1(
+        &epoch_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RpcResponse,
+    )
+    .unwrap();
+
+    let feat_req_id = "cd".repeat(16);
+    let feature_input = json!({
+        "requestId": feat_req_id,
+        "request": {
+            "workspaceId": ws.0,
+            "machineId": machine_id,
+            "method": "machine/ping",
+            "params": {},
+        }
+    });
+    let ClientReply::Json {
+        data: feat_prep, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_prepare_feature_rpc",
+            json!({ "input": feature_input }),
+        )
+        .await
+        .expect("prepareFeatureRpc")
+    else {
+        panic!("expected json");
+    };
+    let feat_frames: Vec<Vec<u8>> = feat_prep["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| hex::decode(v.as_str().unwrap()).unwrap())
+        .collect();
+    let mut feat_hasher = Sha256::new();
+    for f in &feat_frames {
+        feat_hasher.update((f.len() as u32).to_be_bytes());
+        feat_hasher.update(f);
+    }
+    let feat_digest: [u8; 32] = feat_hasher.finalize().into();
+    let feat_req_id_bytes = hex::decode(&feat_req_id).unwrap();
+
+    let seal_page = |total_pages: u32, total_bytes: u32, nonce_byte: u8| {
+        let mut p_payload = Vec::new();
+        p_payload.extend_from_slice(&total_pages.to_be_bytes());
+        p_payload.extend_from_slice(&total_bytes.to_be_bytes());
+        p_payload.extend_from_slice(b"{\"ok\":true}");
+        let mut body = vec![0u8];
+        body.extend_from_slice(&feat_req_id_bytes);
+        body.extend_from_slice(&feat_digest);
+        body.push(0u8);
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&(p_payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(&p_payload);
+        let frame = seal_content_v1_with_nonce(
+            &resp_key,
+            &genesis,
+            0,
+            &resource,
+            ContentPurpose::RpcResponse,
+            None,
+            &machine_ident.device_id,
+            &machine_signer,
+            &[],
+            &body,
+            &[nonce_byte; 24],
+        )
+        .unwrap();
+        hex::encode(frame)
+    };
+
+    // Over 16 MiB must fail closed with e2ee_feature_page.
+    let over_cap = seal_page(86, (16 * 1024 * 1024 + 1) as u32, 0x91);
+    let err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": feature_input, "frameHex": over_cap }),
+        )
+        .await
+        .expect_err("over 16 MiB must fail closed");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert_eq!(err.message, "e2ee_feature_page");
+
+    // Exactly 16 MiB (exceeds old 8 MiB limit) is accepted as a valid pending page.
+    let at_cap = seal_page(86, (16 * 1024 * 1024) as u32, 0x92);
+    let ClientReply::Json { data: ok_page, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": feature_input, "frameHex": at_cap }),
+        )
+        .await
+        .expect("16 MiB feature response cap must be accepted")
+    else {
+        panic!("expected json");
+    };
+    assert!(ok_page["response"].is_null());
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn private_rings_scrubbed_on_stop_and_isolated_on_single_workspace_reset() {
+    use lody_ports::{PrivateFrame, PrivateFrameError, PrivateRoomKeys};
+    use std::sync::atomic::Ordering;
+
+    let dir = make_temp_dir("priv-reset");
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let ws_a = WorkspaceId("ws-priv-reset-a".to_string());
+    let ws_b = WorkspaceId("ws-priv-reset-b".to_string());
+
+    let (repo, srv) = spawn_pr2_repo_client();
+    let kek = Arc::new(Pr2TestKekPort::default());
+    let bridge = Arc::new(Pr2TestHostBridge { kek });
+    let cloud = Arc::new(Pr2CloudRpcStub::default());
+    let store: Arc<dyn E2eeStore> =
+        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"));
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(Pr2TestBackend {
+                profile: pr2_profile(),
+                account_id: account_id.to_string(),
+            }),
+            bridge,
+            store,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    engine
+        .pins
+        .load_and_bind(&dir, ServerId::official_cloud().as_str())
+        .expect("bind pins dir");
+
+    let mut sessions = Vec::new();
+    for (idx, ws) in [&ws_a, &ws_b].iter().enumerate() {
+        let req_id = format!("req_priv_reset_{idx:03}");
+        let ClientReply::Json { data: prep, .. } = engine
+            .execute_e2ee_command(
+                &WorkspaceId("__account__".to_string()),
+                "desktop_prepare_creation",
+                json!({
+                    "accountId": account_id,
+                    "requestId": req_id,
+                    "name": format!("Priv Vault {idx}"),
+                    "slug": format!("priv-vault-{idx}"),
+                }),
+            )
+            .await
+            .expect("prepare")
+        else {
+            panic!("json");
+        };
+        let genesis_hex = prep["genesisHashHex"].as_str().unwrap().to_string();
+        engine
+            .execute_e2ee_command(
+                ws,
+                "desktop_record_created",
+                json!({
+                    "workspaceId": ws.0,
+                    "genesisHash": genesis_hex,
+                    "requestId": req_id,
+                }),
+            )
+            .await
+            .expect("record");
+        engine
+            .execute_e2ee_command(
+                ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "win-1" }),
+            )
+            .await
+            .expect("open");
+        let _ = admit_test_machine(&engine, ws, &genesis_hex, "m-1").await;
+        let ClientReply::Json { data: sess, .. } = engine
+            .execute_e2ee_command(
+                ws,
+                "desktop_private",
+                json!({ "op": "prepare", "machineId": "m-1" }),
+            )
+            .await
+            .expect("prepare private")
+        else {
+            panic!("json");
+        };
+        let sid = sess.as_str().unwrap().to_owned();
+        let keys: &dyn PrivateRoomKeys = &*engine;
+        keys.load(ws, &sid).await.expect("load private ring");
+        let custody = engine.unseal_workspace_custody(ws).await.unwrap();
+        let genesis = custody.scope.group_id;
+        let epoch_key = custody.open_epoch_by_number(0).unwrap().unwrap();
+        sessions.push(((*ws).clone(), sid, genesis, epoch_key));
+    }
+
+    let (ws_a_id, sid_a, gen_a, w_a) = &sessions[0];
+    let (ws_b_id, sid_b, gen_b, w_b) = &sessions[1];
+    let keys: &dyn PrivateRoomKeys = &*engine;
+    let frame_a = PrivateFrame {
+        workspace_id: ws_a_id,
+        session_id: sid_a,
+        resource: &format!("roost:{}:sh:{sid_a}", ws_a_id.0),
+        snapshot: false,
+        genesis: gen_a,
+        epoch: 0,
+        epoch_key: w_a,
+    };
+    let frame_b = PrivateFrame {
+        workspace_id: ws_b_id,
+        session_id: sid_b,
+        resource: &format!("roost:{}:sh:{sid_b}", ws_b_id.0),
+        snapshot: false,
+        genesis: gen_b,
+        epoch: 0,
+        epoch_key: w_b,
+    };
+    assert!(keys.seal(&frame_a, b"hi").is_ok());
+    assert!(keys.seal(&frame_b, b"hi").is_ok());
+
+    // Single-workspace reset clears ws_a's private rings and cancels open_key_rounds
+    // without bumping global logout_gen or disturbing ws_b's loaded rings.
+    let logout_gen_before = engine.logout_gen.load(Ordering::SeqCst);
+    engine
+        .execute_e2ee_command(
+            ws_a_id,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws_a_id.0,
+                "resetId": "11111111-2222-4333-8444-555555555559",
+                "confirm": true,
+            }),
+        )
+        .await
+        .expect("reset ws_a");
+    assert_eq!(
+        engine.logout_gen.load(Ordering::SeqCst),
+        logout_gen_before,
+        "single-workspace reset must not bump global logout_gen"
+    );
+    assert_eq!(
+        keys.seal(&frame_a, b"hi"),
+        Err(PrivateFrameError::MissingKey)
+    );
+    assert!(
+        keys.seal(&frame_b, b"hi").is_ok(),
+        "sibling workspace private ring must stay intact"
+    );
+
+    // clear_runtime_secrets() bumps logout_gen first and clears remaining private_rings.
+    engine.clear_runtime_secrets().await;
+    assert_eq!(
+        engine.logout_gen.load(Ordering::SeqCst),
+        logout_gen_before + 1
+    );
+    assert_eq!(
+        keys.seal(&frame_b, b"hi"),
+        Err(PrivateFrameError::MissingKey)
+    );
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_content_streams_token_prefers_relative_expires_in_under_clock_skew() {
+    let dir = make_temp_dir("content-clock-skew");
+    let ws = WorkspaceId("ws-pr2-clock-skew".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, cloud, _genesis, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+
+    // Local clock is 1_700_000_000_000, i.e., 10 minutes ahead of server time
+    // (server_now = 1_699_999_400_000, so server expiresAt = server_now + 300_000 = 1_699_999_700_000
+    // is in the past relative to local clock, while expiresIn = 300 is still valid).
+    *cloud.content_token_override.lock() = Some(json!({
+        "token": "streams-grant-skewed",
+        "bucketId": "lody-ec",
+        "gatewayBaseUrl": "https://streams.lody.test",
+        "expiresIn": 300,
+        "expiresAt": 1_699_999_700_000u64,
+    }));
+    let ClientReply::Json { data: tok, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+        .await
+        .expect("relative expiresIn must keep valid token usable when local clock is fast")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(tok["token"], "streams-grant-skewed");
+
+    // When expiresIn is missing, fall back to server expiresAt and reject if expired.
+    *cloud.content_token_override.lock() = Some(json!({
+        "token": "streams-grant-fallback-expired",
+        "bucketId": "lody-ec",
+        "gatewayBaseUrl": "https://streams.lody.test",
+        "expiresAt": 1_699_999_700_000u64,
+    }));
+    let err = engine
+        .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+        .await
+        .expect_err("missing expiresIn must fall back to expiresAt and reject expired grant");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert_eq!(err.message, "invalid encrypted content grant");
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_feature_response_rejects_conflicting_duplicate_page_and_guest_scope_drift() {
+    use crate::streams_remote_rpc::e2ee_wire::{RpcAuthRejection, authorize_rpc_ledger_peers};
+    use lody_core::e2ee::rpc_secret::e2ee_rpc_policy;
+    use loro_e2ee::loro_e2ee_core::protocol::ledger::types::Role;
+
+    let dir = make_temp_dir("dup-page-guest");
+    let ws = WorkspaceId("ws-pr2-dup-page".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, _cloud, genesis_hex, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+    let genesis: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
+    let machine_id = "machine-dup-1";
+    let (machine_secrets, _) = admit_test_machine(&engine, &ws, &genesis_hex, machine_id).await;
+    let profile = ProtocolProfile::LODY_V1;
+    let machine_ident = machine_secrets.derive_identity(&profile).unwrap();
+    let machine_p384 = derive_device_p384_key(&machine_secrets.signature_seed, &profile);
+    let (machine_signer, _) = parse_p384_signing_key(machine_p384.private_scalar()).unwrap();
+    let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
+    let (mut guest_ledger, _, _) = engine
+        .load_verified_ledger_for_desktop(&ws, genesis)
+        .await
+        .unwrap();
+
+    // 1. Guest authorization parity: Guest may ONLY call SessionRead Read RPCs, never Project/Machine/Write.
+    guest_ledger
+        .members
+        .get_mut(&custody.member_id)
+        .expect("custody member present")
+        .role = Role::Guest;
+    for allowed_method in [
+        "session/live-status",
+        "code-collab/open-diff-manifest",
+        "code-collab/read-blob",
+        "code-collab/v3-diff",
+        "code-collab/v3-diff-read",
+    ] {
+        let policy = e2ee_rpc_policy(allowed_method).unwrap();
+        assert!(
+            authorize_rpc_ledger_peers(
+                &guest_ledger,
+                &custody.device_id,
+                machine_id,
+                allowed_method,
+                &json!({ "sessionId": "s1" }),
+                Some(policy),
+            )
+            .is_ok(),
+            "guest SessionRead '{allowed_method}' must be allowed"
+        );
+    }
+    for denied_method in [
+        "local-project/list-branches",
+        "local-project/git-state",
+        "project/probe-local-member",
+        "machine/ping",
+        "file/list-dir",
+        "code-collab/v3-query",
+        "code-collab/v3-read",
+        "session/cancel",
+    ] {
+        let policy = e2ee_rpc_policy(denied_method).unwrap();
+        assert_eq!(
+            authorize_rpc_ledger_peers(
+                &guest_ledger,
+                &custody.device_id,
+                machine_id,
+                denied_method,
+                &json!({ "localProjectId": "p1", "sessionId": "s1" }),
+                Some(policy),
+            )
+            .err(),
+            Some(RpcAuthRejection::GuestDenied),
+            "guest '{denied_method}' must be denied"
+        );
+    }
+    assert_eq!(
+        authorize_rpc_ledger_peers(
+            &guest_ledger,
+            &custody.device_id,
+            machine_id,
+            "session/dispatch-turn",
+            &json!({ "sessionId": "s1" }),
+            None,
+        )
+        .err(),
+        Some(RpcAuthRejection::GuestDenied),
+        "guest direct dispatch must be denied"
+    );
+
+    // 2. Duplicate page byte conflict must be rejected instead of silently keeping first page.
+    let epoch_key = custody.open_epoch_by_number(0).unwrap().unwrap();
+    let resource = format!("rpc:{}", URL_SAFE_NO_PAD.encode(machine_id.as_bytes()));
+    let resp_key = derive_content_key_v1(
+        &epoch_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RpcResponse,
+    )
+    .unwrap();
+    let feat_req_id = "ef".repeat(16);
+    let feature_input = json!({
+        "requestId": feat_req_id,
+        "request": {
+            "workspaceId": ws.0,
+            "machineId": machine_id,
+            "method": "machine/ping",
+            "params": {},
+        }
+    });
+    let ClientReply::Json {
+        data: feat_prep, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_prepare_feature_rpc",
+            json!({ "input": feature_input }),
+        )
+        .await
+        .expect("prepareFeatureRpc")
+    else {
+        panic!("expected json");
+    };
+    let mut feat_hasher = Sha256::new();
+    for v in feat_prep["frames"].as_array().unwrap() {
+        let fb = hex::decode(v.as_str().unwrap()).unwrap();
+        feat_hasher.update((fb.len() as u32).to_be_bytes());
+        feat_hasher.update(&fb);
+    }
+    let feat_digest: [u8; 32] = feat_hasher.finalize().into();
+    let req_id_bytes = hex::decode(&feat_req_id).unwrap();
+
+    let outcome_bytes =
+        serde_json::to_vec(&json!({ "ok": true, "result": { "pong": 99 } })).unwrap();
+    let split = outcome_bytes.len() / 2;
+    let page0 = &outcome_bytes[..split];
+    let page1 = &outcome_bytes[split..];
+    let mut alt_page0 = page0.to_vec();
+    alt_page0[0] ^= b' '; // different bytes, same length
+
+    let seal_page = |seq: u32, chunk: &[u8], nonce_byte: u8| {
+        let mut p_payload = Vec::new();
+        p_payload.extend_from_slice(&2u32.to_be_bytes());
+        p_payload.extend_from_slice(&(outcome_bytes.len() as u32).to_be_bytes());
+        p_payload.extend_from_slice(chunk);
+        let mut body = vec![0u8];
+        body.extend_from_slice(&req_id_bytes);
+        body.extend_from_slice(&feat_digest);
+        body.push(if seq + 1 == 2 { 1u8 } else { 0u8 });
+        body.extend_from_slice(&seq.to_be_bytes());
+        body.extend_from_slice(&(p_payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(&p_payload);
+        let frame = seal_content_v1_with_nonce(
+            &resp_key,
+            &genesis,
+            0,
+            &resource,
+            ContentPurpose::RpcResponse,
+            None,
+            &machine_ident.device_id,
+            &machine_signer,
+            &[],
+            &body,
+            &[nonce_byte; 24],
+        )
+        .unwrap();
+        hex::encode(frame)
+    };
+
+    // First page 0 succeeds (pending).
+    let ClientReply::Json { data: r0, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": feature_input, "frameHex": seal_page(0, page0, 0xA1) }),
+        )
+        .await
+        .expect("initial page 0 must succeed")
+    else {
+        panic!("expected json");
+    };
+    assert!(r0["response"].is_null());
+
+    // Exact idempotent duplicate of page 0 is accepted cleanly.
+    let ClientReply::Json { data: r0_dup, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": feature_input, "frameHex": seal_page(0, page0, 0xA2) }),
+        )
+        .await
+        .expect("identical duplicate page 0 must remain idempotent")
+    else {
+        panic!("expected json");
+    };
+    assert!(r0_dup["response"].is_null());
+
+    // Conflicting duplicate of page 0 MUST be rejected!
+    let conflict_err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": feature_input, "frameHex": seal_page(0, &alt_page0, 0xA3) }),
+        )
+        .await
+        .expect_err("conflicting duplicate page 0 must fail");
+    assert_eq!(conflict_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(conflict_err.message, "e2ee_feature_page");
+
+    // Page 1 completes the valid original pages.
+    let ClientReply::Json { data: r1, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": feature_input, "frameHex": seal_page(1, page1, 0xA4) }),
+        )
+        .await
+        .expect("page 1 must complete original reassembly")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(
+        r1["response"],
+        json!({ "ok": true, "result": { "pong": 99 } })
+    );
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
 }

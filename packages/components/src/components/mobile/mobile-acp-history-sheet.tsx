@@ -1,4 +1,5 @@
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { control, corner, radius } from '@lody/ui/tokens/scales.stylex';
 import { useFoldAwareSheetHeight } from './use-vertical-division';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -121,6 +122,7 @@ const styles = stylex.create({
     marginTop: '0.125rem',
     fontSize: '0.72rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: 'hsl(var(--muted-foreground) / 0.8)',
   },
   failureList: {
@@ -186,6 +188,7 @@ const styles = stylex.create({
   errorText: {
     minWidth: 0,
     wordBreak: 'break-word',
+    textWrap: 'pretty',
   },
 
   /** The list of conversations. */
@@ -201,11 +204,10 @@ const styles = stylex.create({
   },
   listCard: {
     overflow: 'hidden',
-    borderRadius: themeRadius['2xl'],
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'hsl(var(--border) / 0.4)',
-    backgroundColor: themeColors.card,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.raisedBackground,
+    boxShadow: shadow.card,
   },
   /** The row that selects every conversation. */
   selectAllRow: {
@@ -217,7 +219,10 @@ const styles = stylex.create({
     paddingTop: themeSpace[3],
     paddingBottom: themeSpace[3],
     textAlign: 'left',
-    backgroundColor: { default: null, ':active': 'hsl(var(--muted) / 0.4)' },
+    backgroundColor: {
+      default: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+      ':active': 'hsl(var(--muted) / 0.4)',
+    },
     cursor: { default: null, ':disabled': 'default' },
     opacity: { default: 1, ':disabled': control.disabledOpacity },
     ...TRANSITION_COLORS,
@@ -267,27 +272,18 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   /** The list of conversations. */
   list: {
     maxHeight: '100%',
     overflowY: 'auto',
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.4)',
+    paddingBlock: themeSpace[1],
   },
-  /**
-   * One conversation. The list's `divide-y` and `space-y` both land here:
-   * a hairline under every conversation but the last, and a hair of space
-   * between them.
-   */
+  /** One conversation: separated by vertical row padding without stacked hairlines. */
   listItem: {
-    borderBottomWidth: { default: '0px', ':not(:last-child)': '1px' },
-    borderBottomStyle: { default: 'none', ':not(:last-child)': 'solid' },
-    borderBottomColor: 'hsl(var(--border) / 0.4)',
-    marginTop: '0px',
-    marginBottom: { default: '0px', ':not(:last-child)': '0.125rem' },
+    minWidth: 0,
   },
   /** One conversation's row. */
   row: {
@@ -324,7 +320,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.9rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.foreground,
   },
   /** The conversation's last activity. */
@@ -334,6 +330,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.72rem',
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   /** The row that resolves a conflict. */
@@ -354,12 +351,9 @@ const styles = stylex.create({
     width: themeSpace[4],
     height: themeSpace[4],
   },
-  /** The footer's import action. */
+  /** The footer's import action, separated by padding without a top border. */
   footer: {
     flexShrink: 0,
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.4)',
     paddingInline: themeSpace[4],
     paddingTop: themeSpace[3],
     paddingBottom:

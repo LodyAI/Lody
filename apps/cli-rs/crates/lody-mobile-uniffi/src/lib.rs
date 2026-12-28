@@ -43,7 +43,7 @@ pub use types::{
     MobilePendingPairing, MobileProductionConfig, MobileSessionEvent, MobileWorkspaceSecurityMode,
 };
 
-use callbacks::{MobileHostBridgeAdapter, MobileRpcHttp};
+use callbacks::MobileHostBridgeAdapter;
 use command_json::{encode_reply_envelope, parse_command_envelope};
 use lody_client::runtime::DEFAULT_REMOTE_ID;
 use lody_client::{
@@ -108,6 +108,7 @@ struct ProductionStoragePlan {
     repo_client: RwLock<Option<Arc<RepoClient>>>,
     at_rest_keys: Arc<AtRestKeyRing>,
     e2ee_store: Arc<SqliteE2eeStore>,
+    today_asset_http: RwLock<Option<reqwest::Client>>,
 }
 
 enum FacadePhase {
@@ -440,6 +441,7 @@ pub fn open_mobile_lody_client_with_ca(
             repo_client: RwLock::new(Some(repo_client)),
             at_rest_keys,
             e2ee_store,
+            today_asset_http: RwLock::new(None),
         },
         tokio_runtime,
         lifecycle_op_lock: Mutex::new(()),
@@ -468,6 +470,15 @@ fn map_client_event_kind(
 }
 
 fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileClientError {
+    if method == "e2eePairStart"
+        && err.code == lody_ports::ErrorCode::Conflict
+        && err.message == lody_client::e2ee::E2EE_PAIRING_SHOWN_BY_NEW_DEVICE
+    {
+        return MobileClientError::new(
+            lody_client::e2ee::E2EE_PAIRING_SHOWN_BY_NEW_DEVICE,
+            err.message,
+        );
+    }
     // The native bridges may discard the error message. A stale page needs
     // a fresh first request, whereas a generic conflict may indicate cancellation.
     if matches!(
@@ -1003,21 +1014,22 @@ impl MobileLodyClient {
                     Arc::clone(&self.clock),
                 );
                 if !self.read_only_offline {
-                    let rpc_http = match MobileRpcHttp::new(&plan.profile.network) {
-                        Ok(http) => Arc::new(http),
-                        Err(err) => {
-                            if created_repo_client
-                                && let Ok(mut guard) = plan.repo_client.write()
-                                && guard
-                                    .as_ref()
-                                    .is_some_and(|cur| Arc::ptr_eq(cur, &repo_client))
-                            {
-                                *guard = None;
-                                drop(self.tokio_runtime.block_on(repo_client.close()));
+                    let rpc_http =
+                        match lody_backend::ReqwestRpcStreamsHttp::new(&plan.profile.network) {
+                            Ok(http) => Arc::new(http),
+                            Err(err) => {
+                                if created_repo_client
+                                    && let Ok(mut guard) = plan.repo_client.write()
+                                    && guard
+                                        .as_ref()
+                                        .is_some_and(|cur| Arc::ptr_eq(cur, &repo_client))
+                                {
+                                    *guard = None;
+                                    drop(self.tokio_runtime.block_on(repo_client.close()));
+                                }
+                                return Err(err.into());
                             }
-                            return Err(err.into());
-                        }
-                    };
+                        };
                     if let Err(err) = host_bridge.attach_remote_rpc(Arc::new(
                         StreamsRemoteMachineRpc::new(&lody_e2ee_engine, rpc_http.clone()),
                     )) {

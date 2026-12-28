@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
 
 const hxBreathe = stylex.keyframes({
@@ -29,12 +30,12 @@ export const parts = stylex.create({
     display: 'flex',
     alignItems: 'flex-start',
     gap: '7px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.faint,
   },
   footnoteGlyph: { flex: 'none', marginTop: '2px' },
 
-  error: { marginTop: '6px', fontSize: '12px', color: hx.err },
+  error: { marginTop: '6px', fontSize: text.footnoteSize, color: hx.err },
 
   /** A group of records: one card, a line between each pair of rows. */
   list: {
@@ -84,7 +85,7 @@ export const parts = stylex.create({
     color: hx.ink,
   },
   rowTitleGlyph: { color: hx.muted },
-  rowHint: { marginTop: '2px', fontSize: '12px', lineHeight: 1.45, color: hx.muted },
+  rowHint: { marginTop: '2px', fontSize: text.footnoteSize, lineHeight: 1.45, color: hx.muted },
   rowControl: {
     flex: 'none',
     display: 'inline-flex',
@@ -142,8 +143,14 @@ export const parts = stylex.create({
     overflowWrap: 'anywhere',
     wordBreak: 'break-word',
   },
+  provSpinner: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    color: hx.muted,
+  },
   provSub: {
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.4,
     color: hx.muted,
     display: '-webkit-box',
@@ -152,7 +159,7 @@ export const parts = stylex.create({
     overflow: 'hidden',
     overflowWrap: 'anywhere',
   },
-  provMeta: { fontSize: '11.5px', color: hx.faint },
+  provMeta: { fontSize: text.captionSize, color: hx.faint },
   provActions: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -165,7 +172,7 @@ export const parts = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '8px',
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
   },
   provKey: { gridColumn: '2 / -1', overflow: 'hidden' },
@@ -176,7 +183,7 @@ export const parts = stylex.create({
     padding: '22px 20px',
     borderRadius: '12px',
     textAlign: 'center',
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.5,
     color: hx.muted,
     backgroundColor: hx.sunken,
@@ -195,7 +202,7 @@ export const parts = stylex.create({
     gap: '12px',
     padding: '10px 12px 10px 13px',
     borderRadius: '11px',
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.45,
     color: hx.muted,
     backgroundColor: hx.sunken,
@@ -242,7 +249,7 @@ export const parts = stylex.create({
     alignItems: 'center',
     gap: '7px',
     paddingInline: '2px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
   },
   skeletonRow: {
@@ -291,7 +298,7 @@ export const parts = stylex.create({
     height: '19px',
     padding: '0 7px',
     borderRadius: '999px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     color: hx.muted,
     backgroundColor: hx.sunken,
@@ -390,7 +397,7 @@ export const parts = stylex.create({
     outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${hx.accent}` },
   },
-  segItemSm: { height: '24px', padding: '0 9px', fontSize: '12px' },
+  segItemSm: { height: '24px', padding: '0 9px', fontSize: text.footnoteSize },
   segItemActive: { color: hx.ink },
   segDisabled: { opacity: 0.5 },
   segLabel: { position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '5px' },
@@ -405,7 +412,7 @@ export const parts = stylex.create({
   },
   popLabel: {
     padding: '7px 9px 5px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     letterSpacing: '0.01em',
     color: hx.faint,
@@ -445,7 +452,7 @@ export const parts = stylex.create({
   },
   popTwo: { display: 'grid', minWidth: 0, flex: 1 },
   popTwoName: { fontWeight: 520, color: hx.ink },
-  popTwoMeta: { fontSize: '11.5px', color: hx.muted },
+  popTwoMeta: { fontSize: text.captionSize, color: hx.muted },
   popCheck: { width: '14px', flexShrink: 0, color: hx.ink },
   popPlus: {
     width: '28px',
@@ -510,7 +517,7 @@ export const parts = stylex.create({
     gap: '5px',
     borderRadius: '4px',
     color: hx.muted,
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
     textDecoration: 'underline',
     textDecorationColor: hx.line,
@@ -532,7 +539,7 @@ export const parts = stylex.create({
     borderWidth: 0,
     borderRadius: '8px',
     fontFamily: 'inherit',
-    fontSize: { default: 'inherit', '@media (max-width: 639px)': '16px' },
+    fontSize: { default: 'inherit', '@media (max-width: 639px)': text.headlineSize },
     color: hx.ink,
     backgroundColor: hx.panel,
     boxShadow: {
@@ -546,7 +553,7 @@ export const parts = stylex.create({
   },
   inputMono: {
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
   },
 
   /** The harness's own prose scale, at the surface's 13px base. */

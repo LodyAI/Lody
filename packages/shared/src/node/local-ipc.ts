@@ -82,6 +82,12 @@ export { getLocalDaemonRunDir, ensureLocalDaemonRunDir } from './installation-pr
 import type { PlatformKind } from '../platform-kind';
 
 import { LOCAL_IPC_TOKEN_HEADER, makeWindowsLocalPipePath } from './local-ipc-auth';
+import {
+  LocalDaemonRunFileSchema,
+  tryReadLocalDaemonRunFile,
+  type LocalDaemonRunFile,
+} from './local-daemon-run-file';
+export { LocalDaemonRunFileSchema, tryReadLocalDaemonRunFile, type LocalDaemonRunFile };
 
 export const LOCAL_CONTROL_HEADER = 'x-lody-local-control';
 export const LOCAL_SESSION_CONTROL_PATH = '/session-control';
@@ -146,25 +152,6 @@ const LocalSessionControlStreamFrameSchema = z.discriminatedUnion('kind', [
 ]);
 
 type LocalControlHttpResponse = z.infer<typeof LocalControlHttpResponseSchema>;
-
-// Not `.strict()`: the run file is read across CLI/daemon version boundaries
-// during upgrade windows (S6), so a newer daemon adding a forward-compatible
-// field must still validate for an older reader. Only require the fields we read.
-const LocalDaemonRunFileSchema = z.object({
-  pid: z.number().int().positive(),
-  socketPath: z.string().min(1),
-  controlSocketPath: z.string().min(1),
-  version: z.string().min(1),
-  startedAt: z.string().min(1),
-  token: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
-  dataPlaneSocketPath: z.string().min(1).optional(),
-  terminalSocketPath: z.string().min(1).optional(),
-});
-
-export type LocalDaemonRunFile = z.infer<typeof LocalDaemonRunFileSchema>;
 
 export class IpcConnectError extends Data.TaggedError('IpcConnectError')<{
   message: string;

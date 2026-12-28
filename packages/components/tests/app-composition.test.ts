@@ -9,6 +9,8 @@ import {
   readMoveToStart,
   startLocalWorkspaceMove,
 } from '../src/components/local-workspaces/start-move';
+import { LocalWorkspaceMoveCard } from '../src/components/local-workspaces/local-workspace-notices';
+import { createTestI18n, withTestI18n } from './test-i18n';
 
 const { move, list } = vi.hoisted(() => ({
   move: vi.fn(),
@@ -116,5 +118,108 @@ describe('useLocalWorkspace', () => {
     expect(workspace?.id).toBe('lw_notes');
     await act(async () => root.unmount());
     vi.unstubAllGlobals();
+  });
+});
+
+describe('LocalWorkspaceMoveCard', () => {
+  const testI18n = createTestI18n({ keyLabels: true, exposeValues: true });
+
+  beforeEach(() => {
+    localStorage.clear();
+    list.mockReset();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('__LODY_LOCAL_WORKSPACES__', true);
+  });
+
+  afterEach(async () => {
+    localStorage.clear();
+    list.mockResolvedValue({
+      ownerUserId: 'local:owner',
+      workspaces: [{ workspaceId: 'lw_idle', name: 'Idle', directory: '/idle', state: 'open' }],
+    });
+    const local = await import('../src/providers/local-platform-provider');
+    await local.refreshLocalWorkspaces();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('preserves folder directory across null transitions for the same workspace without leaking to another', async () => {
+    const folder = '/private/tmp/my folders/Notes elsewhere';
+    list.mockResolvedValue({
+      ownerUserId: 'local:owner',
+      workspaces: [
+        {
+          workspaceId: 'lw_notes',
+          name: 'Notes',
+          directory: folder,
+          state: 'open',
+          move: { targetWorkspaceId: 'cloud-1', state: 'copying', uploaded: 1 },
+        },
+      ],
+    });
+    const local = await import('../src/providers/local-platform-provider');
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () =>
+        root.render(
+          withTestI18n(createElement(LocalWorkspaceMoveCard, { workspaceId: 'cloud-1' }), testI18n)
+        )
+      );
+      await act(() => local.refreshLocalWorkspaces());
+
+      list.mockResolvedValue({
+        ownerUserId: 'local:owner',
+        workspaces: [
+          {
+            workspaceId: 'lw_notes',
+            name: 'Notes',
+            directory: null,
+            state: 'open',
+            move: { targetWorkspaceId: 'cloud-1', state: 'copying', uploaded: 2 },
+          },
+        ],
+      });
+      await act(() => local.refreshLocalWorkspaces());
+
+      list.mockResolvedValue({ ownerUserId: 'local:owner', workspaces: [] });
+      await act(() => local.refreshLocalWorkspaces());
+
+      const movedNotes = container.querySelector(
+        '[data-testid="local-workspace-moved"]'
+      )?.textContent;
+      expect(movedNotes).toContain('localWorkspace.moved.folder');
+      expect(movedNotes).toContain(folder);
+
+      list.mockResolvedValue({
+        ownerUserId: 'local:owner',
+        workspaces: [
+          {
+            workspaceId: 'lw_default',
+            name: 'Lody',
+            directory: null,
+            state: 'open',
+            move: { targetWorkspaceId: 'cloud-1', state: 'copying', uploaded: 1 },
+          },
+        ],
+      });
+      await act(() => local.refreshLocalWorkspaces());
+
+      list.mockResolvedValue({
+        ownerUserId: 'local:owner',
+        workspaces: [{ workspaceId: 'lw_idle', name: 'Idle', directory: '/idle', state: 'open' }],
+      });
+      await act(() => local.refreshLocalWorkspaces());
+
+      const movedDefault = container.querySelector(
+        '[data-testid="local-workspace-moved"]'
+      )?.textContent;
+      expect(movedDefault).toContain('localWorkspace.moved.message');
+      expect(movedDefault).not.toContain(folder);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
   });
 });

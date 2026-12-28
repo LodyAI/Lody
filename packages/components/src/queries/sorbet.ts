@@ -19,10 +19,14 @@ import type {
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import type { AuthenticationMethod } from '@/components/harness/catalog';
 import type {
+  ConfigurableEndpoint,
   Credential,
   CustomProvider,
+  EndpointAuthMode,
+  EndpointKind,
   EndpointProtocol,
   HostSettingsStatus,
+  LocalGatewayProbeResult,
   SorbetModel,
 } from '@/components/harness/store';
 import { machineRpcKeys } from '@/lib/query-client';
@@ -119,9 +123,6 @@ export function applySorbetHostSettingsPatch(
       ...patch.harnessFeedback,
     };
   }
-  if (patch.tools !== undefined) {
-    next.tools = patch.tools;
-  }
   return next;
 }
 
@@ -169,6 +170,10 @@ export const sorbetQueryKeys = {
       configId,
       'models',
     ] as const,
+  providerEndpoints: (workspaceId: string, machineId: string) =>
+    [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'provider-endpoints'] as const,
+  localProbe: (workspaceId: string, machineId: string) =>
+    [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'local-probe'] as const,
 };
 
 export function sorbetAuthCatalogQueryOptions(args: {
@@ -259,6 +264,11 @@ export function sorbetProvidersQueryOptions(args: {
         name: provider.name,
         protocol: provider.protocol as EndpointProtocol,
         baseUrl: provider.baseUrl,
+        ...(provider.authMode !== undefined
+          ? { authMode: provider.authMode as EndpointAuthMode }
+          : {}),
+        ...(provider.kind !== undefined ? { kind: provider.kind as EndpointKind } : {}),
+        ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
         models: provider.models.map((model) => ({ id: model.id, name: model.name })),
       }));
     },
@@ -292,6 +302,60 @@ export function sorbetModelsQueryOptions(args: {
         throw new Error('Unexpected models response');
       }
       return result.models;
+    },
+  });
+}
+
+export function sorbetProviderEndpointsQueryOptions(args: {
+  runtime: WorkspaceRuntime | null;
+  workspaceId: string;
+  machineId: MachineId | null;
+  configId: AgentConfigId | null;
+  enabled: boolean;
+}) {
+  const { runtime, workspaceId, machineId, configId, enabled } = args;
+  return queryOptions<ConfigurableEndpoint[]>({
+    queryKey: sorbetQueryKeys.providerEndpoints(workspaceId, machineId ?? ''),
+    enabled: Boolean(enabled && runtime && machineId),
+    queryFn: async () => {
+      if (!runtime || !machineId) {
+        throw new Error('Sorbet provider endpoints unavailable');
+      }
+      const result = await runtime.requestLocalSorbetProviders(machineId, {
+        method: 'sorbet/provider-endpoints-list',
+        params: configId ? { configId } : {},
+      });
+      if (result.type !== 'sorbet/provider-endpoints-list') {
+        throw new Error('Unexpected provider endpoints response');
+      }
+      return result.endpoints;
+    },
+  });
+}
+
+export function sorbetLocalProbeQueryOptions(args: {
+  runtime: WorkspaceRuntime | null;
+  workspaceId: string;
+  machineId: MachineId | null;
+  enabled: boolean;
+}) {
+  const { runtime, workspaceId, machineId, enabled } = args;
+  return queryOptions<LocalGatewayProbeResult[]>({
+    queryKey: sorbetQueryKeys.localProbe(workspaceId, machineId ?? ''),
+    enabled: Boolean(enabled && runtime && machineId),
+    staleTime: 15_000,
+    queryFn: async () => {
+      if (!runtime || !machineId) {
+        throw new Error('Local gateway probe unavailable');
+      }
+      const result = await runtime.requestLocalSorbetProviders(machineId, {
+        method: 'sorbet/local-providers-probe',
+        params: {},
+      });
+      if (result.type !== 'sorbet/local-providers-probe') {
+        throw new Error('Unexpected local probe response');
+      }
+      return result.results;
     },
   });
 }
@@ -336,7 +400,6 @@ export function useSorbetHostSettingsQuery(args: {
   hostFeedbackCapable: boolean;
   hostClearCapable: boolean;
   hostLocaleCapable: boolean;
-  hostToolsCapable: boolean;
 }) {
   const {
     runtime,
@@ -347,7 +410,6 @@ export function useSorbetHostSettingsQuery(args: {
     hostFeedbackCapable,
     hostClearCapable,
     hostLocaleCapable,
-    hostToolsCapable,
   } = args;
   const queryClient = useQueryClient();
   const canAsk = !effectiveLoading && Boolean(runtime && machineId && hostSettingsCapable);
@@ -388,7 +450,7 @@ export function useSorbetHostSettingsQuery(args: {
     },
     onSuccess: (settings, patch) => {
       queryClient.setQueryData<SorbetHostSettings>(queryKey, (previous) =>
-        // Older v2-v5 daemons omit harnessFeedback on non-feedback writes; preserve
+        // Older v2-v4 daemons omit harnessFeedback on non-feedback writes; preserve
         // the previously read value so Support does not falsely report an outdated daemon.
         settings.harnessFeedback === undefined &&
         patch.harnessFeedback === undefined &&
@@ -435,7 +497,6 @@ export function useSorbetHostSettingsQuery(args: {
     (effectiveSettings === null || effectiveSettings.harnessFeedback !== undefined);
   const clearSupported = supported && hostClearCapable;
   const localeSupported = supported && hostLocaleCapable;
-  const toolsSupported = supported && hostToolsCapable;
 
   const mutateAsync = updateMutation.mutateAsync;
   const refetch = query.refetch;
@@ -459,7 +520,6 @@ export function useSorbetHostSettingsQuery(args: {
       feedbackSupported,
       clearSupported,
       localeSupported,
-      toolsSupported,
       saving,
       update,
       retry,
@@ -473,7 +533,6 @@ export function useSorbetHostSettingsQuery(args: {
       saving,
       status,
       supported,
-      toolsSupported,
       update,
     ]
   );

@@ -53,7 +53,7 @@ const styles = stylex.create({
     fontSize: text.headlineSize,
     lineHeight: text.headlineLeading,
     fontWeight: 500,
-    letterSpacing: '-0.015em',
+    letterSpacing: text.headingTracking,
   },
   readoutInstant: {
     color: colors.secondaryLabel,

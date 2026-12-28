@@ -87,6 +87,7 @@ const styles = stylex.create({
     lineHeight: text.headlineLeading,
     fontWeight: 600,
     letterSpacing: text.controlTracking,
+    textWrap: 'balance',
   },
   subtitle: {
     margin: 0,
@@ -94,12 +95,14 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 400,
+    textWrap: 'pretty',
   },
   caption: {
     margin: 0,
     color: colors.secondaryLabel,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
+    textWrap: 'pretty',
   },
 
   /* Tone text colors */
@@ -349,7 +352,7 @@ const styles = stylex.create({
   timelineBarBadge: {
     color: colors.onAccent,
     fontSize: text.captionSize,
-    lineHeight: 1,
+    lineHeight: text.captionLeading,
     fontWeight: 600,
     whiteSpace: 'nowrap',
     overflow: 'hidden',
@@ -400,7 +403,7 @@ const styles = stylex.create({
   },
   timelineMilestoneLabel: {
     fontSize: text.footnoteSize,
-    lineHeight: 1.1,
+    lineHeight: text.footnoteLeading,
     fontWeight: 600,
     whiteSpace: 'nowrap',
   },
@@ -502,18 +505,21 @@ const styles = stylex.create({
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
     fontWeight: 600,
+    textWrap: 'balance',
   },
   flowNodeSub: {
     margin: 0,
     color: colors.secondaryLabel,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    textWrap: 'pretty',
   },
   flowNodeNote: {
     margin: 0,
     color: colors.tertiaryLabel,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
+    textWrap: 'pretty',
   },
   flowNodeItems: {
     display: 'flex',
@@ -699,8 +705,7 @@ export function GenuiStat({
   const hasProgress = typeof progress === 'number' && Number.isFinite(progress);
   const maxVal = Math.max(1, num(max, 100));
   const spanCount = typeof span === 'number' && span > 1 ? Math.round(span) : undefined;
-  const displayValue =
-    typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+  const displayValue = typeof value === 'string' || typeof value === 'number' ? String(value) : '';
 
   return (
     <Card.Root
@@ -1105,10 +1110,7 @@ export function GenuiFlow({ title, subtitle, caption, gap, children }: GenuiProp
             {str(subtitle) ? <p {...stylex.props(styles.subtitle)}>{str(subtitle)}</p> : null}
           </div>
         ) : null}
-        <div
-          {...stylex.props(styles.flowBody)}
-          style={{ gap: typeof gap === 'number' ? gap : 8 }}
-        >
+        <div {...stylex.props(styles.flowBody)} style={{ gap: typeof gap === 'number' ? gap : 8 }}>
           {children}
         </div>
         {str(caption) ? <p {...stylex.props(styles.caption)}>{str(caption)}</p> : null}
@@ -1139,11 +1141,7 @@ export function GenuiFlowNode({
         : 'subtle';
   const resolvedTone = normalizeVisualTone(tone, 'neutral');
   const resolvedAlign =
-    align === 'start' || align === 'center'
-      ? align
-      : itemList.length > 0
-        ? 'start'
-        : 'center';
+    align === 'start' || align === 'center' ? align : itemList.length > 0 ? 'start' : 'center';
 
   const variantStyle =
     resolvedVariant === 'plain'

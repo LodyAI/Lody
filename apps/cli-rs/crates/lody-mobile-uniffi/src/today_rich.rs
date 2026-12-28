@@ -16,6 +16,9 @@ use lody_client::today::{
 use lody_core::ServerId;
 use lody_ports::{PortError, PortErrorKind, PortResult, encode_uri_component};
 use std::sync::Arc;
+use std::time::Duration;
+
+const TODAY_ASSET_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How a row renders: text, a code block, or a GFM table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -422,6 +425,29 @@ impl TodayAssetTransport for MobileTodayAssetHttp {
 }
 
 impl MobileLodyClient {
+    fn today_asset_http_client(&self) -> Result<reqwest::Client, MobileClientError> {
+        {
+            let guard = self
+                .production_plan
+                .today_asset_http
+                .read()
+                .map_err(|_| MobileClientError::internal("today asset http lock poisoned"))?;
+            if let Some(client) = guard.as_ref() {
+                return Ok(client.clone());
+            }
+        }
+        let built = lody_backend::convex_client::build_async_http_client(
+            &self.production_plan.profile.network,
+            Some(TODAY_ASSET_HTTP_TIMEOUT),
+        )?;
+        let mut guard = self
+            .production_plan
+            .today_asset_http
+            .write()
+            .map_err(|_| MobileClientError::internal("today asset http lock poisoned"))?;
+        Ok(guard.get_or_insert(built).clone())
+    }
+
     fn today_asset_cache(
         &self,
         attachment_token: Option<String>,
@@ -432,15 +458,16 @@ impl MobileLodyClient {
             .server_origin
             .trim_end_matches('/')
             .to_string();
-        let transport = self.host_bridge_adapter()?.map(|host| {
-            Arc::new(MobileTodayAssetHttp {
-                http: reqwest::Client::new(),
+        let transport = match self.host_bridge_adapter()? {
+            Some(host) => Some(Arc::new(MobileTodayAssetHttp {
+                http: self.today_asset_http_client()?,
                 base,
                 server_id: self.server_id.clone(),
                 host,
                 attachment_token,
-            }) as Arc<dyn TodayAssetTransport>
-        });
+            }) as Arc<dyn TodayAssetTransport>),
+            None => None,
+        };
         Ok(TodayAssetCache::new(self.base_data_dir.clone(), transport))
     }
 }
@@ -472,10 +499,12 @@ impl MobileLodyClient {
                     "Today node has no image",
                 ))
             })?;
-        let cached = TodayAssetCache::new(self.base_data_dir.clone(), None)
-            .path_for(&ws.0, &image.asset_id)?
-            .is_file();
-        let grant = if image.encryption.is_some() && !cached {
+        let cached_path = TodayAssetCache::new(self.base_data_dir.clone(), None)
+            .path_for(&ws.0, &image.asset_id)?;
+        if cached_path.is_file() {
+            return Ok(cached_path.to_string_lossy().into_owned());
+        }
+        let grant = if image.encryption.is_some() {
             Some(self.e2ee_attachment_token(ws.0.clone())?)
         } else {
             None
@@ -547,5 +576,56 @@ mod tests {
         assert_eq!(local.web_url, None);
         assert_eq!(local.plain_text, local.lody_url);
         assert!(local.html.ends_with(">a &lt;b&gt; &amp; c</a>"));
+    }
+
+    #[test]
+    fn today_asset_http_client_honors_custom_ca_bundle_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = |name: &str| crate::MobileProductionConfig {
+            server_id: "selfhost-ca-test".into(),
+            base_data_dir: dir.path().join(name).to_string_lossy().into_owned(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+            instance_id: "inst-ca-test".into(),
+            control_api_url: "https://api.example.test".into(),
+            auth_issuer_url: "https://auth.example.test".into(),
+            streams_sync_url: None,
+            user_id: Some("u1".into()),
+        };
+
+        let missing_ca = dir.path().join("missing-ca.pem");
+        let with_missing_ca =
+            crate::open_mobile_lody_client_with_ca(config("missing"), Some(missing_ca))
+                .expect("open client with missing ca path");
+        let err = with_missing_ca
+            .today_asset_http_client()
+            .expect_err("missing custom CA bundle must fail instead of falling back");
+        let MobileClientError::Failed { code, .. } = err;
+        assert_eq!(code, "invalid_input");
+        assert!(
+            with_missing_ca
+                .production_plan
+                .today_asset_http
+                .read()
+                .expect("read lock")
+                .is_none()
+        );
+
+        let with_default_ca =
+            crate::open_mobile_lody_client_with_ca(config("default"), None).expect("open client");
+        let _first = with_default_ca
+            .today_asset_http_client()
+            .expect("build default client");
+        assert!(
+            with_default_ca
+                .production_plan
+                .today_asset_http
+                .read()
+                .expect("read lock")
+                .is_some()
+        );
+        let _second = with_default_ca
+            .today_asset_http_client()
+            .expect("reuse cached client");
     }
 }
