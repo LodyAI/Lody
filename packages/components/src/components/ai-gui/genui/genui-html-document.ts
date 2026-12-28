@@ -151,18 +151,23 @@ function formatThemeCss(theme: GenuiHtmlThemeSnapshot): string {
   return `:root {\n  color-scheme: ${theme.colorScheme};\n${decls}\n}\n*, *::before, *::after { box-sizing: border-box; }\nhtml, body {\n  margin: 0;\n  padding: 0;\n  background: transparent;\n  color: var(--lody-text);\n  font-family: var(--lody-font-sans);\n  font-size: 13px;\n  line-height: 1.5;\n  -webkit-font-smoothing: antialiased;\n}\nhtml {\n  height: ${NOMINAL_VIEWPORT_HEIGHT}px !important;\n  min-height: 0 !important;\n}\nbody { display: flow-root; }`;
 }
 
-const VIEWPORT_HEIGHT_LENGTH = /(?<![\w.-])(-?(?:\d+\.?\d*|\.\d+))[sld]?v(h|b|min|max)\b/giu;
+const VIEWPORT_HEIGHT_LENGTH = /(-?(?:\d+\.?\d*|\.\d+))[sld]?v(h|b|min|max)\b/giu;
+const VIEWPORT_LENGTH_PREV = /[\w.-]/;
 
 /** Resolves CSS lengths that follow the frame height against the nominal viewport. */
 function pinViewportHeightUnits(css: string): string {
-  return css.replace(VIEWPORT_HEIGHT_LENGTH, (_match, amount: string, unit: string) => {
-    const pinned = `${(Number(amount) * NOMINAL_VIEWPORT_HEIGHT) / 100}px`;
-    const kind = unit.toLowerCase();
-    if (kind === 'h' || kind === 'b') return pinned;
-    // A negative amount swaps which of the two lengths is the smaller one.
-    const pick = (kind === 'min') === Number(amount) >= 0 ? 'min' : 'max';
-    return `${pick}(${amount}vw, ${pinned})`;
-  });
+  return css.replace(
+    VIEWPORT_HEIGHT_LENGTH,
+    (match, amount: string, unit: string, offset: number, source: string) => {
+      if (offset > 0 && VIEWPORT_LENGTH_PREV.test(source[offset - 1] ?? '')) return match;
+      const pinned = `${(Number(amount) * NOMINAL_VIEWPORT_HEIGHT) / 100}px`;
+      const kind = unit.toLowerCase();
+      if (kind === 'h' || kind === 'b') return pinned;
+      // A negative amount swaps which of the two lengths is the smaller one.
+      const pick = (kind === 'min') === Number(amount) >= 0 ? 'min' : 'max';
+      return `${pick}(${amount}vw, ${pinned})`;
+    }
+  );
 }
 
 function buildBridgeScript(nonce: string): string {
