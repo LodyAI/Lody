@@ -455,15 +455,22 @@ fn normalize_lexical_absolute_str(raw: &str) -> Option<String> {
         return None;
     }
     let normalized = raw.replace('\\', "/");
-    let prefix = if normalized.starts_with('/') {
-        "/"
-    } else if is_windows_drive_prefix(&normalized) {
-        &normalized[..3]
+    let stripped = normalized
+        .strip_prefix("//?/")
+        .filter(|rest| lody_ports::is_windows_drive_root(rest))
+        .unwrap_or_else(|| lody_ports::strip_leading_slash_windows_drive(&normalized));
+    let (prefix, rest) = if stripped.starts_with('/') {
+        ("/".to_string(), &stripped[1..])
+    } else if lody_ports::is_windows_drive_root(stripped) {
+        (
+            format!("{}:/", stripped.as_bytes()[0].to_ascii_uppercase() as char),
+            &stripped[3..],
+        )
     } else {
         return None;
     };
     let mut parts: Vec<&str> = Vec::new();
-    for part in normalized[prefix.len()..].split('/') {
+    for part in rest.split('/') {
         if part.is_empty() || part == "." {
             continue;
         }
@@ -506,7 +513,7 @@ fn resolve_workspace_relative_file_path(
     }
 
     let relative_candidate =
-        if Path::new(requested_path).is_absolute() || is_windows_drive_prefix(requested_path) {
+        if requested_path.starts_with('/') || is_windows_drive_prefix(requested_path) {
             let Some(target_norm) = normalize_lexical_absolute_str(requested_path) else {
                 return Err(CodeCollabRpcError::with_path(
                     CodeCollabErrorCode::InvalidPath,
@@ -1116,6 +1123,44 @@ mod tests {
                     .expect_err("escape symlink")
                     .code,
                 CodeCollabErrorCode::UnsupportedSkipped
+            );
+        }
+    }
+
+    #[test]
+    fn windows_leading_slash_and_verbatim_paths_strip_workspace_root() {
+        let symlink_root = Path::new("C:/symlink/project");
+        let canonical = Path::new(r"\\?\D:\work\project");
+        assert_eq!(
+            resolve_workspace_relative_file_path(
+                symlink_root,
+                canonical,
+                "/D:/work/project/src/scene.blend"
+            )
+            .expect("leading slash windows drive matches verbatim canonical root"),
+            "src/scene.blend"
+        );
+        assert_eq!(
+            resolve_workspace_relative_file_path(
+                symlink_root,
+                canonical,
+                "/d:/work/project/src/scene.blend"
+            )
+            .expect("lowercase drive letter matches verbatim canonical root"),
+            "src/scene.blend"
+        );
+        for invalid in [
+            "/E:/other/scene.blend",
+            "//D:/work/project/src/scene.blend",
+            "D:",
+            "/D:",
+            "D:中",
+        ] {
+            assert_eq!(
+                resolve_workspace_relative_file_path(symlink_root, canonical, invalid)
+                    .expect_err(invalid)
+                    .code,
+                CodeCollabErrorCode::InvalidPath
             );
         }
     }

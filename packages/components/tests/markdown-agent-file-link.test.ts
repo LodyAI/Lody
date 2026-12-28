@@ -12,6 +12,7 @@ import {
 } from '../src/lib/markdown-agent-file-link';
 import {
   resolveDirectMarkdownFileOpenTarget,
+  resolveMarkdownImagePath,
   resolveSessionFileOpenTarget,
 } from '../src/lib/session-file-open-target';
 
@@ -54,9 +55,10 @@ describe('Codex file citations through Markdown', () => {
   it.each([
     String.raw`C:\Users\agent\预算 draft.xlsx`,
     'C:/Users/agent/预算 draft.xlsx',
+    '/D:/work/预算 draft.xlsx',
     String.raw`d:\exports\report 100% #1.xlsx`,
   ])('preserves drive-qualified artifact targets: %s', (path) => {
-    const normalized = path.replace(/\\/gu, '/');
+    const normalized = path.replace(/\\/gu, '/').replace(/^\/([a-z]:\/)/iu, '$1');
     const html = renderCitation(`:codex-file-citation{path="${path}" purpose="output"}`);
     expect(html).toContain('data-card="true"');
     expect(html).toContain(`data-path="${normalized}"`);
@@ -160,8 +162,50 @@ describe('local file:// URI agent file links', () => {
     'file:///tmp/notes.md#heading',
     'https://example.com/notes.md',
     'javascript:alert(1)',
+    '//D:/work/scene.blend',
   ])('rejects non-local or malformed URI %s', (href) => {
     expect(isMarkdownAgentFileHref(href)).toBe(false);
     expect(parseMarkdownAgentFileHref(href)).toBeNull();
+  });
+
+  it('normalizes leading-slash Windows drive paths across parsing, copying, open targets, and Markdown images', () => {
+    expect(parseMarkdownAgentFileHref('/D%3A/work/models/scene.blend#L12')).toEqual({
+      filePath: 'D:/work/models/scene.blend',
+      startLine: 12,
+      endLine: undefined,
+      lineSuffixFormat: 'github',
+    });
+    expect(parseMarkdownAgentFileHref('/D:\\work\\models\\scene.blend')).toEqual({
+      filePath: 'D:/work/models/scene.blend',
+      startLine: undefined,
+      endLine: undefined,
+      lineSuffixFormat: undefined,
+    });
+    expect(resolveDirectMarkdownFileOpenTarget('/D:/work/%E6%A8%A1%E5%9E%8B.blend')).toEqual({
+      filePath: 'D:/work/模型.blend',
+      fromMarkdownLink: true,
+    });
+    expect(resolveDirectMarkdownFileOpenTarget('%2FD%3A/work/scene.blend')).toEqual({
+      filePath: 'D:/work/scene.blend',
+      fromMarkdownLink: true,
+    });
+    expect(getMarkdownAgentFileCopyPath('/D%3A/work/my%20models/scene.blend#L12')).toBe(
+      'D:/work/my models/scene.blend'
+    );
+    expect(
+      resolveSessionFileOpenTarget({
+        rawPath: '/D:/work/models/scene.blend#L4',
+        pathKind: 'markdown-href',
+        workspacePath: 'D:\\work',
+      })
+    ).toEqual({
+      filePath: 'models/scene.blend',
+      startLine: 4,
+      fromMarkdownLink: true,
+      lineSuffixFormat: 'github',
+    });
+    expect(resolveMarkdownImagePath('D:\\work\\README.md', '/D:/work/render.png')).toBe(
+      'D:/work/render.png'
+    );
   });
 });

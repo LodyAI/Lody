@@ -1136,3 +1136,20 @@ pub struct CodeCollabV3GitChangeList {
     pub entries: Vec<CodeCollabV3GitChangeCandidate>,
     pub limited_reason: Option<String>,
 }
+
+/// True when `raw` begins with a Windows drive root (`C:/` or `C:\`).
+pub fn is_windows_drive_root(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Strip a single leading `/` or `\` from URL-style Windows drive paths
+/// (`/D:/...`, `\D:\...`) without altering UNC (`//...`, `\\...`) paths.
+pub fn strip_leading_slash_windows_drive(raw: &str) -> &str {
+    raw.strip_prefix(['/', '\\'])
+        .filter(|rest| is_windows_drive_root(rest))
+        .unwrap_or(raw)
+}
