@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.126.1](https://github.com/LodyAI/Lody/compare/lody-cli-v0.126.0...lody-cli-v0.126.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* allow stopping out-of-turn active sessions across UI and CLI ([#4753](https://github.com/LodyAI/Lody/issues/4753)) ([c00199b](https://github.com/LodyAI/Lody/commit/c00199bba063ac026b81c7a5d929afc120f2fd9d)), closes [#4002](https://github.com/LodyAI/Lody/issues/4002)
+* **cli,cli-rs:** auto-detect and auto-register DeepSeek Harness on machine connect ([#5488](https://github.com/LodyAI/Lody/issues/5488)) ([e17ba3b](https://github.com/LodyAI/Lody/commit/e17ba3ba6edbd71fdbf1fb6b419e1ee05f045ba4))
+* **cli,components:** avoid cold npx capability-refresh timeout and stream runtime progress ([#5489](https://github.com/LodyAI/Lody/issues/5489)) ([9f090ba](https://github.com/LodyAI/Lody/commit/9f090ba75df5835846e8f8ca12525bd6f6649c53))
+* **files,electron,cli-rs:** normalize leading-slash Windows drive paths ([#5473](https://github.com/LodyAI/Lody/issues/5473)) ([15326d5](https://github.com/LodyAI/Lody/commit/15326d558160244d5cc500b201aae40124e24772))
+* **genui:** size inline HTML cards from their content only ([#5491](https://github.com/LodyAI/Lody/issues/5491)) ([822b356](https://github.com/LodyAI/Lody/commit/822b356102ffe126635f84f4725e25f97853c914))
+* **shared,cli,cli-rs:** resolve deep LODY_DATA_DIR POSIX sockets via S1 private short dir ([#5487](https://github.com/LodyAI/Lody/issues/5487)) ([3cd6a25](https://github.com/LodyAI/Lody/commit/3cd6a25974e61ae936b24cec440d9795c2a6d69f))
+
 ## [0.126.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.125.1...lody-cli-v0.126.0) (2026-12-28)
 
 
