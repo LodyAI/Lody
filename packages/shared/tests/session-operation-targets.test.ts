@@ -79,7 +79,7 @@ describe('Session operation target ownership', () => {
   );
 
   it('prunes protected logical branches and honors local PR lifecycle after archive', () => {
-    const { root, tab, opened, routeOnly } = mixedTree();
+    const { root, tab, opened, openedTab, routeOnly } = mixedTree();
     const reachable = new Set([root.id, tab.id]);
     const url = 'https://github.com/org/repo/pull/1';
     const step = (fields: Partial<SessionMeta> & { activityAt?: number }) =>
@@ -92,6 +92,7 @@ describe('Session operation target ownership', () => {
       { latestUserMsgId: 'pending' },
       { snoozedUntil: 101 },
       { pullRequests: [{ url, status: 'open' }] },
+      { pullRequests: [{ url, status: 'draft' }] },
       {
         pullRequests: [{ url, status: 'closed' }],
         [`prLifecycle:webhook:${url}`]: { s: 'open', u: 2 },
@@ -99,6 +100,14 @@ describe('Session operation target ownership', () => {
     ] satisfies Partial<SessionMeta>[]) {
       expect(step(fields)).toBe('prune');
     }
+    expect(archiveSettlementStep(tab, reachable, 100)).toBe('prune');
+    expect(archiveSettlementStep({ ...tab, isArchived: true }, reachable, 100)).toBe('descend');
+    const group = (fields: Partial<SessionMeta>) =>
+      archiveSettlementStep(opened, reachable, 100, [{ ...openedTab, ...fields }]);
+    expect(group({ lastMessageAt: 152 })).toBe(152);
+    expect(group({ status: { type: 'running' } })).toBe('prune');
+    expect(group({ pullRequests: [{ url, status: 'draft' }] })).toBe('prune');
+    expect(group({ isArchived: true, lastMessageAt: 152 })).toBe(100);
     expect(step({ openedBySessionId: routeOnly.id, parentConversationId: root.id })).toBe(100);
     expect(
       step({

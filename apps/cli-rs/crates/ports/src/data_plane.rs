@@ -2275,6 +2275,12 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(false)
     }
 
+    /// Probe all drafts, including paused and editing rows, without creating a room.
+    fn has_session_mq_rows(&self, _ws: &WorkspaceId, _id: &str) -> PortResult<bool> {
+        // An unwired reader cannot establish idleness.
+        Ok(true)
+    }
+
     fn read_loro_session_mq_entries(
         &self,
         _workspace_id: &WorkspaceId,

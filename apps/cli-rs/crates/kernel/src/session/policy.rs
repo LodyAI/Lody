@@ -67,7 +67,7 @@ pub fn can_accept_steer(
 /// Local facts for one descendant after containment archive has committed.
 #[derive(Clone, Copy)]
 pub struct ArchiveDescendant {
-    /// A Tab or an already archived conversation has no independent Status row.
+    /// Only archived members are transparent to settlement.
     pub hidden: bool,
     pub busy: bool,
     pub open_pr: bool,
@@ -85,6 +85,17 @@ pub enum ArchiveStep {
 }
 
 impl ArchiveDescendant {
+    /// Fold physical activity into the owning Status row, retaining its completion time.
+    pub fn with_tab(mut self, tab: Self) -> Self {
+        if !tab.hidden {
+            self.busy |= tab.busy;
+            self.open_pr |= tab.open_pr;
+            self.activity_at = self.activity_at.max(tab.activity_at);
+            self.snoozed_until = self.snoozed_until.max(tab.snoozed_until);
+        }
+        self
+    }
+
     /// Match Status tiering, including the return to Focus at snooze expiry.
     pub fn step(self, now_ms: i64) -> ArchiveStep {
         if self.hidden {

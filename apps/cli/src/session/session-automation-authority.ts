@@ -388,7 +388,9 @@ export class SessionAutomationAuthority {
       }
     );
     if (result.value === 'yes') {
-      void settleAfterArchive(this.deps.manager, group, (id) => this.hasArchiveWork(id));
+      void settleAfterArchive(this.deps.manager, group, this.deps.machineId, (id) =>
+        this.hasArchiveWork(id)
+      );
     }
     return result;
   }

@@ -65,9 +65,14 @@ pub(crate) fn has_active_goal(
         .and_then(|m| m.get("historyBackend"))
         .and_then(Value::as_str)
         == Some("roost");
-    let entries = dp
-        .read_history_entries(workspace_id, session_id, is_roost)
-        .unwrap_or_default();
+    // An archive probe must not materialize a missing session room.
+    let entries = if is_roost {
+        dp.roost_read_raw_entries(workspace_id, session_id)
+    } else {
+        dp.read_session_doc_snapshot_fields(workspace_id, session_id)
+            .map(|doc| doc.unwrap_or_default().history)
+    };
+    let Ok(entries) = entries else { return true };
     let latest_history_goal = entries.iter().rev().find_map(|entry| {
         if entry.get("type").and_then(Value::as_str) == Some("goal") {
             return Some(entry);

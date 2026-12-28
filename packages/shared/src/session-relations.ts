@@ -129,29 +129,48 @@ function collectDescendants<T extends Pick<SessionMeta, 'id'>>(
   return targets;
 }
 
-/** Walk the parent-first operation snapshot. Only successful writes open a new branch. */
+/** Each Status row owns the entire physical Tab closure in this parent-first snapshot. */
+export function archiveSettlementGroups(tree: readonly SessionMeta[]) {
+  const byMember = new Map<SessionId, SessionMeta[]>();
+  const groups: [SessionMeta, SessionMeta[]][] = [];
+  for (const meta of tree) {
+    const parent = normalizeSessionId(meta.parentSessionId);
+    const tabs = (parent && byMember.get(parent)) || [];
+    if (parent) tabs.push(meta);
+    else groups.push([meta, tabs]);
+    byMember.set(meta.id, tabs);
+  }
+  return groups;
+}
+
+type ArchiveMember = SessionMeta & { activityAt?: number; queuedCount?: number };
+
 export function archiveSettlementStep(
-  meta: SessionMeta & { activityAt?: number; queuedCount?: number },
+  meta: ArchiveMember,
   reachable: ReadonlySet<SessionId>,
-  nowMs: number
+  nowMs: number,
+  tabs: readonly ArchiveMember[] = []
 ): 'prune' | 'descend' | number {
   const parent = resolveSessionTreeParentId(meta);
   if (!parent || !reachable.has(parent)) return 'prune';
-  if (meta.isArchived || meta.parentSessionId) return 'descend';
-  if (
-    (meta.status && meta.status.type !== 'idle') ||
-    (meta.queuedCount ?? 0) > 0 ||
-    hasPendingUserTurnActivation(meta) ||
-    resolveSessionPullRequests(meta).some((pr) => pr.status === 'open')
-  )
-    return 'prune';
-  const createdAt =
-    typeof meta.createdAt === 'number' ? meta.createdAt : Date.parse(meta.createdAt);
-  const activityAt = Math.max(meta.lastMessageAt ?? 0, meta.activityAt ?? 0, createdAt || 0);
-  const tier = statusViewTier(
-    { activityAt, settledAt: meta.settledAt, snoozedUntil: meta.snoozedUntil },
-    nowMs
-  );
+  if (meta.isArchived) return 'descend';
+  if (meta.parentSessionId) return 'prune';
+  let activityAt = 0;
+  let snoozedUntil = 0;
+  for (const row of [meta, ...tabs]) {
+    if (row.isArchived) continue;
+    if (
+      (row.status && row.status.type !== 'idle') ||
+      (row.queuedCount ?? 0) > 0 ||
+      hasPendingUserTurnActivation(row) ||
+      resolveSessionPullRequests(row).some((pr) => pr.status === 'open' || pr.status === 'draft')
+    )
+      return 'prune';
+    snoozedUntil = Math.max(snoozedUntil, row.snoozedUntil ?? 0);
+    const created = typeof row.createdAt === 'number' ? row.createdAt : Date.parse(row.createdAt);
+    activityAt = Math.max(activityAt, row.lastMessageAt ?? 0, row.activityAt ?? 0, created || 0);
+  }
+  const tier = statusViewTier({ activityAt, settledAt: meta.settledAt, snoozedUntil }, nowMs);
   if (tier === 'later') return 'prune';
   return tier === 'settled' ? 'descend' : Math.max(nowMs, activityAt);
 }

@@ -117,6 +117,7 @@ import {
   canPermanentlyDeleteSession,
   isWorkspaceAdminRole,
   readSessionOperationTargets,
+  archiveSettlementGroups,
   archiveSettlementStep,
   isSessionGoalActive,
   type SessionLegacyMetaFields,
@@ -1457,6 +1458,7 @@ export async function runSessionOperationWithSyncedMetadata(
   operation: Extract<SessionOperation, 'archive' | 'restore' | 'delete'>,
   assertCanManage: (sessionId: SessionId) => Promise<unknown>,
   options?: {
+    confirmSettlementSync?: boolean;
     onBeforePhase?: (phase: 'preflight' | 'write') => Promise<void>;
   }
 ): Promise<SessionId[]> {
@@ -1487,10 +1489,15 @@ export async function runSessionOperationWithSyncedMetadata(
     }
   }
   await ensureWorkspaceMetaSynced(manager, reason);
-  if (operation === 'archive') {
-    const host = getDaemonWorkspace()?.host;
-    await settleAfterArchive(manager, targets, (id) =>
-      Boolean(host?.readActiveTurnId(id) || host?.hasArchiveWork?.(id))
+  const daemon = getDaemonWorkspace();
+  const host = daemon?.host;
+  if (operation === 'archive' && host && daemon.manager === manager) {
+    await settleAfterArchive(
+      manager,
+      targets,
+      daemon.machineId,
+      (id) => Boolean(host.readActiveTurnId(id) || host.hasArchiveWork?.(id)),
+      options?.confirmSettlementSync
     );
   }
   return descendants.map((session) => session.id);
@@ -1501,8 +1508,11 @@ export async function runSessionOperationWithSyncedMetadata(
 export async function settleAfterArchive(
   manager: LoroDocumentManager,
   archived: readonly [SessionMeta, ...SessionMeta[]],
-  hasWork: (id: SessionId) => boolean
+  machineId: string,
+  hasWork: (id: SessionId) => boolean,
+  confirmSync = false
 ): Promise<void> {
+  if (!machineId || archived[0].machineId !== machineId) return;
   const { repo } = manager;
   const nowMs = getServerNow();
   const reachable = new Set(archived.map((meta) => meta.id));
@@ -1510,6 +1520,7 @@ export async function settleAfterArchive(
   const project = (meta: SessionMeta) =>
     meta.project?.kind === 'local' ? meta.project.localProjectId : undefined;
   const admitted = (meta: SessionMeta) =>
+    meta.machineId === machineId &&
     archived.some(
       (owner) =>
         owner.machineId === meta.machineId &&
@@ -1521,13 +1532,19 @@ export async function settleAfterArchive(
     const tree = await readSessionOperationTargets(repo, archived[0].id, 'archive-tree');
     if (tree.filter((row) => reachable.has(row.id) && row.isArchived).length !== reachable.size)
       return;
-    for (const meta of tree) {
-      if (reachable.has(meta.id)) continue;
+    groups: for (const [root, tabs] of archiveSettlementGroups(tree)) {
+      if (reachable.has(root.id)) continue;
       try {
-        const step = archiveSettlementStep(meta, reachable, nowMs);
-        if (step === 'prune') continue;
-        if (step !== 'descend') {
-          if (!admitted(meta) || hasWork(meta.id)) continue;
+        if (archiveSettlementStep(root, reachable, nowMs, tabs) === 'prune') continue;
+        if (root.isArchived) {
+          reachable.add(root.id);
+          for (const tab of tabs)
+            if (archiveSettlementStep(tab, reachable, nowMs) === 'descend') reachable.add(tab.id);
+          continue;
+        }
+        const members = [root, ...tabs.filter((tab) => !tab.isArchived)];
+        for (const meta of members) {
+          if (!admitted(meta) || hasWork(meta.id)) continue groups;
           const idle = await manager.readSessionDocTransiently(
             meta.id,
             async (doc) => {
@@ -1539,23 +1556,42 @@ export async function settleAfterArchive(
             },
             { remoteSyncTimeoutMs: 0, localOnly: true }
           );
-          if (!idle) continue;
-          const room = getSessionRoomId(meta.id);
-          const entry = await repo.getDocMeta(room);
-          if (!entry?.meta || isLoroRepoDocDeleted(entry) || hasWork(meta.id)) continue;
-          const fresh = entry.meta as SessionMeta;
-          if (!admitted(fresh)) continue;
-          const settledAt = archiveSettlementStep(fresh, reachable, nowMs);
-          if (typeof settledAt !== 'number') continue;
-          await repo.upsertDocMeta(room, { settledAt, snoozedUntil: undefined });
+          if (!idle) continue groups;
+        }
+        const fresh: SessionMeta[] = [];
+        for (const meta of members) {
+          const entry = await repo.getDocMeta(getSessionRoomId(meta.id));
+          if (!entry?.meta || isLoroRepoDocDeleted(entry)) continue groups;
+          const row = entry.meta as SessionMeta;
+          if (!admitted(row) || row.isArchived || row.parentSessionId !== meta.parentSessionId)
+            continue groups;
+          fresh.push(row);
+        }
+        if (!fresh[0] || members.some(({ id }) => hasWork(id))) continue;
+        const step = archiveSettlementStep(fresh[0], reachable, nowMs, fresh.slice(1));
+        if (step === 'prune') continue;
+        if (typeof step === 'number') {
+          await repo.upsertDocMeta(getSessionRoomId(root.id), {
+            settledAt: step,
+            snoozedUntil: undefined,
+          });
           wrote = true;
         }
-        reachable.add(meta.id);
+        reachable.add(root.id);
+        for (const tab of tabs) reachable.add(tab.id);
       } catch {
         getLogger('session').debug('Skipped unavailable descendant after archive');
       }
     }
-    if (wrote) await repo.flush();
+    if (!wrote) return;
+    await repo.flush();
+    if (confirmSync) {
+      try {
+        await manager.waitUntilMetaSynced({ reason: 'session.archive:settle', timeoutMs: 1500 });
+      } catch {
+        getLogger('session').debug('Descendant completion sync unconfirmed after archive');
+      }
+    }
   } catch {
     getLogger('session').debug('Could not finish marking descendants completed after archive');
   }
@@ -7578,7 +7614,8 @@ const sessionArchiveCommand = new Command('archive')
           sessionId,
           'archive',
           (targetId) =>
-            assertSessionManagementAccess({ auth, workspace, manager, sessionId: targetId })
+            assertSessionManagementAccess({ auth, workspace, manager, sessionId: targetId }),
+          { confirmSettlementSync: true }
         );
 
         if (options.json) {

@@ -1246,6 +1246,7 @@ describe('session command helpers', () => {
         openedBySessionId: root.id,
         isArchived: root.isArchived,
       });
+      let syncedStamp: unknown;
       const independentSessions = [opened, openedChild, directlyOpened];
       const { SessionDocument } = await import('@/lib/loro/doc');
       const { composeTestSessionDoc } = await import('../../tests/session-doc-fixture');
@@ -1265,7 +1266,13 @@ describe('session command helpers', () => {
             for (const session of [child, ...independentSessions])
               await repo.upsertDocMeta(getSessionRoomId(session.id), session);
           },
-          waitUntilMetaSynced: async () => true,
+          waitUntilMetaSynced: async ({ reason }: { reason: string }) => {
+            if (reason.includes('settle')) {
+              syncedStamp = (await repo.getDocMeta(getSessionRoomId(opened.id)))?.meta.settledAt;
+              throw new Error('settlement sync failed');
+            }
+            return true;
+          },
           readSessionDocTransiently: async (
             id: SessionId,
             read: (doc: unknown) => Promise<unknown>
@@ -1304,6 +1311,18 @@ describe('session command helpers', () => {
             expect(entry?.meta.isArchived).toBe(operation === 'archive');
             if (operation === 'archive') expect(entry?.meta.status).toEqual({ type: 'idle' });
           }
+        }
+        if (operation === 'archive') {
+          for (const machineId of ['remote', root.machineId]) {
+            expect((await repo.getDocMeta(getSessionRoomId(opened.id)))?.meta).toEqual(opened);
+            const host = { readActiveTurnId: () => undefined };
+            await runWithDaemonWorkspace({ manager, machineId, host } as never, () =>
+              runSessionOperationWithSyncedMetadata(manager, root.id, operation, async () => {}, {
+                confirmSettlementSync: true,
+              })
+            );
+          }
+          expect(syncedStamp).toEqual(expect.any(Number));
         }
         for (const session of independentSessions) {
           const entry = await repo.getDocMeta(getSessionRoomId(session.id));

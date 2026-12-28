@@ -1862,7 +1862,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         id: 'archive-independent-tab' as SessionId,
         parentSessionId: openedByTab.id,
       };
-      const independentSessions = [opened, openedByTab, independentTab];
+      const leaf = {
+        ...openedByTab,
+        id: 'leaf' as SessionId,
+        openedBySessionId: independentTab.id,
+      };
+      const independentSessions = [opened, openedByTab, independentTab, leaf];
       const sessions = [root, tab, ...independentSessions];
       for (const session of sessions)
         await manager.repo.upsertDocMeta(getSessionRoomId(session.id), session);
@@ -1897,6 +1902,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           },
         },
       });
+      daemon.host = environment.host;
       if (composition === 'cloud') {
         admitSharedMachineManagement();
         vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
@@ -1928,6 +1934,13 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         );
 
       sync.mockResolvedValue();
+      expect((await archive()).isError).not.toBe(true);
+      for (const session of [openedByTab, leaf])
+        expect((await manager.repo.getDocMeta(getSessionRoomId(session.id)))?.meta).toEqual(
+          session
+        );
+      independentTab.status = SessionStatusFactory.idle();
+      await manager.repo.upsertDocMeta(getSessionRoomId(independentTab.id), independentTab);
       // Independent work keeps its resources. A retry preserves its completion time.
       let firstStamp: unknown;
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1951,7 +1964,9 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         });
       for (const session of independentSessions)
         expect((await manager.repo.getDocMeta(getSessionRoomId(session.id)))?.meta).toEqual(
-          session === openedByTab ? { ...session, settledAt: firstStamp } : session
+          session === openedByTab || session === leaf
+            ? { ...session, settledAt: firstStamp }
+            : session
         );
     }
   );

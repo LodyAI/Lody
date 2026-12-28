@@ -1829,7 +1829,11 @@ describe('Automation Session authority', () => {
       latestGoal: { status: 'active' },
     });
     f.barriers.add(add('busy', f.rootId));
-    add('receipt', f.rootId);
+    add('receipt', f.rootId, { settledAt: 10 });
+    const withTab = add('with-tab', f.rootId);
+    const nested = add('nested', withTab, { parentSessionId: withTab });
+    add('queued-tab', nested, { parentSessionId: nested });
+    add('under-tab', 'queued-tab');
     add('later', f.rootId, { snoozedUntil: Number.MAX_SAFE_INTEGER });
     add('open', f.rootId, {
       pullRequests: [{ url: 'https://github.com/org/repo/pull/1', status: 'open' }],
@@ -1845,7 +1849,7 @@ describe('Automation Session authority', () => {
       editingStartedAt: undefined,
       acpSessionConfig: { prompt: 'pending', cliType: 'builtin', agentType: 'synthetic' },
     });
-    f.authority.setPendingWork((id) => id === 'receipt');
+    f.authority.setPendingWork((id) => id === 'receipt' || id === 'queued-tab');
     for (const id of ['goal', 'busy', 'receipt', 'open', 'later', 'detached', 'queued'])
       add(id + '-child', id);
     const settled = Promise.withResolvers<void>();

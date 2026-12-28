@@ -1604,8 +1604,8 @@ fn retire_after_turn_agent_waits_for_native_work_then_retires_and_is_never_reuse
 
 #[test]
 fn archive_settlement_preserves_visible_branches_and_reopens_stale_watermarks() {
-    use lody_kernel::session::policy::{ArchiveDescendant, ArchiveStep::*};
-    let idle = ArchiveDescendant {
+    use lody_kernel::session::policy::{ArchiveDescendant as Row, ArchiveStep::*};
+    let idle = Row {
         hidden: false,
         busy: false,
         open_pr: false,
@@ -1613,48 +1613,27 @@ fn archive_settlement_preserves_visible_branches_and_reopens_stale_watermarks() 
         settled_at: None,
         activity_at: 40,
     };
+    let mut done = idle;
+    done.settled_at = Some(40);
+    done.snoozed_until = None;
     assert_eq!(idle.step(50), Settle(50));
-    for blocked in [
-        ArchiveDescendant { busy: true, ..idle },
-        ArchiveDescendant {
-            open_pr: true,
-            ..idle
-        },
-        ArchiveDescendant {
-            snoozed_until: Some(51),
-            ..idle
-        },
-    ] {
-        assert_eq!(blocked.step(50), Prune);
-        assert_eq!(
-            ArchiveDescendant {
-                hidden: true,
-                ..blocked
-            }
-            .step(50),
-            Descend
-        );
-    }
-    let done = ArchiveDescendant {
-        settled_at: Some(40),
-        snoozed_until: None,
-        ..idle
-    };
     assert_eq!(done.step(50), Descend);
-    assert_eq!(
-        ArchiveDescendant {
-            activity_at: 60,
-            ..done
-        }
-        .step(50),
-        Settle(60)
-    );
-    assert_eq!(
-        ArchiveDescendant {
-            snoozed_until: Some(45),
-            ..done
-        }
-        .step(50),
-        Settle(50)
-    );
+    let mut later = idle;
+    later.snoozed_until = Some(51);
+    let mut linked = idle;
+    linked.open_pr = true;
+    for mut blocked in [Row { busy: true, ..idle }, linked, later] {
+        assert_eq!(blocked.step(50), Prune);
+        assert_eq!(idle.with_tab(blocked).step(50), Prune);
+        assert_eq!(done.with_tab(blocked).step(50), Prune);
+        blocked.hidden = true;
+        assert_eq!(blocked.step(50), Descend);
+        assert_eq!(done.with_tab(blocked).step(50), Descend);
+    }
+    let mut recent = done;
+    recent.activity_at = 60;
+    assert_eq!(recent.step(50), Settle(60));
+    assert_eq!(done.with_tab(recent).step(50), Settle(60));
+    done.snoozed_until = Some(45);
+    assert_eq!(done.step(50), Settle(50));
 }
