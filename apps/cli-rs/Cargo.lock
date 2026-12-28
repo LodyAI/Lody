@@ -1487,22 +1487,7 @@ source = "git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a
 dependencies = [
  "bytes",
  "crc32c",
- "flock-v2-codec 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
- "hex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "flock-rs"
-version = "0.1.0"
-source = "git+https://github.com/loro-dev/flock?rev=928f7f95b2ebb71e2e701d13daea05438888fbcd#928f7f95b2ebb71e2e701d13daea05438888fbcd"
-dependencies = [
- "bytes",
- "crc32c",
- "flock-v2-codec 0.1.0 (git+https://github.com/loro-dev/flock?rev=928f7f95b2ebb71e2e701d13daea05438888fbcd)",
+ "flock-v2-codec",
  "hex",
  "serde",
  "serde_json",
@@ -1514,19 +1499,6 @@ dependencies = [
 name = "flock-v2-codec"
 version = "0.1.0"
 source = "git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59#1c33681b09cb4696cf5908397b5a14722dc91e59"
-dependencies = [
- "bytes",
- "hex",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "zstd 0.13.6",
-]
-
-[[package]]
-name = "flock-v2-codec"
-version = "0.1.0"
-source = "git+https://github.com/loro-dev/flock?rev=928f7f95b2ebb71e2e701d13daea05438888fbcd#928f7f95b2ebb71e2e701d13daea05438888fbcd"
 dependencies = [
  "bytes",
  "hex",
@@ -2585,7 +2557,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "fd-lock",
- "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
+ "flock-rs",
  "hex",
  "lody",
  "lody-agent",
@@ -2639,7 +2611,7 @@ dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 2.2.0",
  "flate2",
- "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
+ "flock-rs",
  "getrandom 0.3.4",
  "hex",
  "hmac",
@@ -2704,7 +2676,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
+ "flock-rs",
  "hex",
  "lody-agent",
  "lody-app",
@@ -2760,7 +2732,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "ed25519-dalek 2.2.0",
- "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
+ "flock-rs",
  "hex",
  "lody-ports",
  "lody-telemetry",
@@ -2896,7 +2868,7 @@ dependencies = [
  "fancy-regex",
  "fd-lock",
  "flate2",
- "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
+ "flock-rs",
  "futures-util",
  "hex",
  "http",
@@ -2965,7 +2937,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
+ "flock-rs",
  "getrandom 0.3.4",
  "hex",
  "lody-agent",
@@ -3130,8 +3102,8 @@ dependencies = [
 
 [[package]]
 name = "loro-e2ee"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3152,8 +3124,8 @@ dependencies = [
 
 [[package]]
 name = "loro-e2ee-core"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3216,8 +3188,8 @@ dependencies = [
 
 [[package]]
 name = "loro-json-patch"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "base64 0.22.1",
  "rmpv",
@@ -3228,8 +3200,8 @@ dependencies = [
 
 [[package]]
 name = "loro-json-patch-loro"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "loro",
  "loro-json-patch",
@@ -3255,8 +3227,8 @@ dependencies = [
 
 [[package]]
 name = "loro-repo-client"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3271,12 +3243,12 @@ dependencies = [
 
 [[package]]
 name = "loro-repo-engine"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "base64 0.22.1",
  "fast2s",
- "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=928f7f95b2ebb71e2e701d13daea05438888fbcd)",
+ "flock-rs",
  "futures-util",
  "getrandom 0.3.4",
  "libsqlite3-sys",
@@ -3304,8 +3276,8 @@ dependencies = [
 
 [[package]]
 name = "loro-repo-ports"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -3314,8 +3286,8 @@ dependencies = [
 
 [[package]]
 name = "loro-repo-storage"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "getrandom 0.3.4",
@@ -3330,8 +3302,8 @@ dependencies = [
 
 [[package]]
 name = "loro-repo-types"
-version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755eb801b37b2df69376#f9a7bf995fa129115871755eb801b37b2df69376"
+version = "0.3.1"
+source = "git+https://github.com/loro-dev/loro-repo?rev=6d397d237cf6383a42e46e953d5c03c14a646c96#6d397d237cf6383a42e46e953d5c03c14a646c96"
 dependencies = [
  "loro-json-patch",
  "loro-repo-ports",
