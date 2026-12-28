@@ -66,12 +66,16 @@ and `gitlab-transport.ts`.
 - **Bounded discovery probes and GitLab fingerprinting.** Candidate discovery
   skips known non-GitLab public hosts via `isSkippedNonGitLabHost` (GitHub,
   Bitbucket, Azure DevOps, Codeup, Gitee, Coding, Codeberg, Gitea, SourceHut),
-  enforces both a per-probe timeout and an overall `AbortSignal` deadline well
-  under the 35 s machine RPC timeout, classifies TLS failures via structured
-  error codes before message heuristics, requires `classifyGitLabVersionResponse`
-  to confirm a GitLab `/api/v4/version` fingerprint before reporting
-  `gitlab-auth-required`, and drops unconfigured inferred (`SOURCE_CONFIDENCE`)
-  candidates whose probe returns `reason: 'not-gitlab'`.
+  resolves scheme-less SSH inputs (`~/.ssh/config` and SSH/SCP remotes) against
+  already-configured instances (by base hostname and `sshHosts`) and explicit-URL
+  candidates (`glab`, `GITLAB_HOST`, HTTP/HTTPS remotes) before defaulting to
+  `https://`, enforces both a per-probe timeout and an overall `AbortSignal`
+  deadline well under the 35 s machine RPC timeout, classifies TLS failures via
+  structured error codes before message heuristics, requires
+  `classifyGitLabVersionResponse` to confirm a GitLab `/api/v4/version`
+  fingerprint before reporting `gitlab-auth-required`, and drops unconfigured
+  inferred (`SOURCE_CONFIDENCE`) candidates whose probe returns
+  `reason: 'not-gitlab'`.
 - **Secret-free managed worktree remotes.** `resolveGitLabGitTransport` must keep
   the Git `origin` clone URL free of embedded credentials and return host-scoped
   `(key, value)` config entries applied via `appendGitConfigEnvOverlay` (never
