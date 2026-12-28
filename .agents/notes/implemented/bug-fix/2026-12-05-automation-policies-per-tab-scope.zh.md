@@ -11,7 +11,7 @@ Translation: current
 作用域前后不一致。在子标签页里开启对 PR 驱动的策略完全无效——PR 事件的 scope 只写
 属主会话；而压缩和自动化归档要等整个 `archive-tree` 空闲，兄弟或父会话的活动会阻塞
 标签页自己的独立工作。现在设置严格绑定配置它的会话：PR 事实按成员会话逐份发布，读取
-方通过属主 meta 解析关联，所有自动化动作的 settle 和执行只覆盖包含关系。
+方通过属主 meta 解析关联，归档和压缩只等待包含关系内的会话。
 
 ## 问题
 
@@ -39,10 +39,14 @@ Translation: current
   去重。需要关联或工作区发布状态的读取方（`advanceDelivery`、`observeCurrentPr`、
   `configureSessionPolicies` 的当前合并准入）在会话自身没有关联时通过属主 meta 解
   析，与 `resolveWorkspaceSessionContext` 的属主回退一致。
-- **包含关系是唯一的 settle/执行作用域。** `session.group.settled` 一律按
+- **包含关系决定归档屏障。** `session.group.settled` 一律按
   `contained` 评估（目标会话加它自己的标签页），`authority.archive` 扫描的正是它要
   修改的那组会话：settle 扫描、重写屏障和归档目标是同一组。仅被树打开的会话是有自己
   生命周期的独立工作，从不阻塞也不加入邻居的自动化。
+- **归档提交后再标记完成。** 开启者离开 Focus 后，空闲后代会重新显示为顶层行。
+  [#5455](https://github.com/LodyAI/Lody/issues/5455) 在归档后用可逆的状态变更收起这些行。
+  忙碌、有开放 PR 或稍后提醒的可见父行保护整条分支。只用本机信息，漏掉的行会留在
+  Focus，归档无需等待。
 - **交付需求折叠进属主轮询。** `deliveryObservationOwners` 返回原始的规则会话 id；
   轮询器在构造目标时把成员需求折叠进属主条目，因为轮询按属主枚举。
 

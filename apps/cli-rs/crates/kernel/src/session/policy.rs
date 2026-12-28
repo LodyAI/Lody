@@ -63,3 +63,41 @@ pub fn can_accept_steer(
     }
     Ok(())
 }
+
+/// Local facts for one descendant after containment archive has committed.
+#[derive(Clone, Copy)]
+pub struct ArchiveDescendant {
+    /// A Tab or an already archived conversation has no independent Status row.
+    pub hidden: bool,
+    pub busy: bool,
+    pub open_pr: bool,
+    pub snoozed_until: Option<i64>,
+    pub settled_at: Option<i64>,
+    pub activity_at: i64,
+}
+
+/// Only a successful settle allows traversal below a newly completed row.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ArchiveStep {
+    Prune,
+    Descend,
+    Settle(i64),
+}
+
+impl ArchiveDescendant {
+    /// Match Status tiering, including the return to Focus at snooze expiry.
+    pub fn step(self, now_ms: i64) -> ArchiveStep {
+        if self.hidden {
+            ArchiveStep::Descend
+        } else if self.busy || self.open_pr || self.snoozed_until.is_some_and(|at| at > now_ms) {
+            ArchiveStep::Prune
+        } else if self
+            .settled_at
+            .is_some_and(|at| at > 0 && at >= self.activity_at.max(self.snoozed_until.unwrap_or(0)))
+        {
+            ArchiveStep::Descend
+        } else {
+            ArchiveStep::Settle(now_ms.max(self.activity_at))
+        }
+    }
+}

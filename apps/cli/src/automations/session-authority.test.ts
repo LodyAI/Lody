@@ -109,6 +109,10 @@ function groupFixture() {
     getAcpCapabilities: async () => ({
       availableCommands: [{ name: 'compact', description: 'Compact', kind: 'command' }],
     }),
+    readSessionDocTransiently: async (
+      id: SessionId,
+      read: (doc: SessionDocument) => Promise<unknown>
+    ) => read(await manager.getOrCreateSessionDoc(id)),
     getOrCreateSessionDoc: async (id: SessionId) => {
       let doc = docs.get(id);
       if (!doc) {
@@ -1792,6 +1796,72 @@ describe('Automation Session authority', () => {
     } finally {
       ledger.close();
     }
+  });
+
+  it('settles idle descendants after archive without waiting on independent work', async () => {
+    const f = groupFixture();
+    const add = (name: string, parent: string, fields: Partial<SessionMeta> = {}) => {
+      const id = name as SessionId;
+      f.meta.set(id, {
+        ...required(f.meta.get(f.rootId)),
+        id,
+        openedBySessionId: parent as SessionId,
+        ...fields,
+      });
+      return id;
+    };
+    const failed = add('unavailable', f.rootId);
+    add('under-unavailable', failed);
+    const release = Promise.withResolvers<void>();
+    const read = f.manager.readSessionDocTransiently.bind(f.manager);
+    f.manager.readSessionDocTransiently = async (id, body, options) => {
+      if (id === failed) {
+        await release.promise;
+        throw new Error('Child unavailable');
+      }
+      return read(id, body, options);
+    };
+    const idle = add('idle', f.childId, { snoozedUntil: 1 });
+    const done = add('done', idle, { settledAt: 10, lastMessageAt: 9 });
+    const old = add('old', done, { isArchived: true });
+    const leaf = add('leaf', old, { settledAt: 10, lastMessageAt: 11 });
+    Object.assign(required(f.meta.get(add('goal', f.rootId))), {
+      latestGoal: { status: 'active' },
+    });
+    f.barriers.add(add('busy', f.rootId));
+    add('receipt', f.rootId);
+    add('later', f.rootId, { snoozedUntil: Number.MAX_SAFE_INTEGER });
+    add('open', f.rootId, {
+      pullRequests: [{ url: 'https://github.com/org/repo/pull/1', status: 'open' }],
+    });
+    add('detached', f.rootId, { parentConversationId: null });
+    const queued = await f.manager.getOrCreateSessionDoc(add('queued', f.rootId));
+    await queued.pushMessageQueue({
+      userTurnId: 'queued-turn',
+      userId: 'user',
+      task: 'pending',
+      timestamp: '2026-10-26T00:00:00Z',
+      isEditing: false,
+      editingStartedAt: undefined,
+      acpSessionConfig: { prompt: 'pending', cliType: 'builtin', agentType: 'synthetic' },
+    });
+    f.authority.setPendingWork((id) => id === 'receipt');
+    for (const id of ['goal', 'busy', 'receipt', 'open', 'later', 'detached', 'queued'])
+      add(id + '-child', id);
+    const settled = Promise.withResolvers<void>();
+    f.afterUpsertDocMeta((id) => {
+      if (id === leaf) settled.resolve();
+    });
+    expect(await f.authority.archive(f.rootId, 'user', allowed)).toMatchObject({ value: 'yes' });
+    expect(f.barriers.has(f.rootId)).toBe(false);
+    release.resolve();
+    await settled.promise;
+    expect(f.writes).toEqual([f.childId, f.rootId, idle, leaf]);
+    expect(f.meta.get(idle)?.isArchived).toBe(false);
+    expect(f.meta.get(idle)?.snoozedUntil).toBeUndefined();
+    expect(f.meta.get(done)?.settledAt).toBe(10);
+    expect(f.meta.get(leaf)?.settledAt).toBeGreaterThan(10);
+    expect(f.meta.get(leaf)?.settledAt).toBe(f.meta.get(idle)?.settledAt);
   });
 
   it('archives a child Tab alone without the root or its other Tabs', async () => {

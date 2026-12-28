@@ -871,6 +871,53 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
     );
 
     // 7. archive cascades to child tabs (sess-tab under sess-target).
+    for (id, parent, extra) in [
+        ("idle", "sess-tab", ("snoozedUntil", json!(1))),
+        ("done", "idle", ("settledAt", json!(50))),
+        (
+            "leaf",
+            "done",
+            ("lastMessageAt", json!(1_760_000_008_000_i64)),
+        ),
+        (
+            "busy",
+            "sess-target",
+            ("status", json!({"type": "requestPermission"})),
+        ),
+        (
+            "open",
+            "sess-target",
+            (
+                "pullRequests",
+                json!([{"url":"https://github.com/org/repo/pull/1","status":"open"}]),
+            ),
+        ),
+        (
+            "later",
+            "sess-target",
+            ("snoozedUntil", json!(1_760_000_006_000_i64)),
+        ),
+        (
+            "detached",
+            "sess-target",
+            ("parentConversationId", Value::Null),
+        ),
+        ("queue", "sess-target", ("queuedCount", json!(1))),
+        ("blocked", "busy", ("createdAt", json!(1))),
+    ] {
+        seed_extra_session(
+            &hub,
+            &ws,
+            id,
+            vec![
+                ("machineId", json!(mid)),
+                ("ownerUserId", json!("user-1")),
+                ("createdAt", json!(1)),
+                ("openedBySessionId", json!(parent)),
+                extra,
+            ],
+        );
+    }
     let archive_req = parse_lody_session_manage_call(
         ws.clone(),
         SessionId("sess-root".to_string()),
@@ -883,6 +930,19 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
             .expect("archive"),
     );
     assert_eq!(archived["archivedChildSessionIds"], json!(["sess-tab"]));
+    let fields = |id| hub.read_session_meta_fields_map(&ws, id).unwrap().unwrap();
+    assert_eq!(fields("idle")["settledAt"], json!(1_760_000_005_000_i64));
+    assert_ne!(fields("idle").get("isArchived"), Some(&json!(true)));
+    assert!(
+        fields("idle")
+            .get("snoozedUntil")
+            .is_none_or(Value::is_null)
+    );
+    assert_eq!(fields("done")["settledAt"], json!(50));
+    assert_eq!(fields("leaf")["settledAt"], json!(1_760_000_008_000_i64));
+    for id in ["busy", "open", "later", "detached", "queue", "blocked"] {
+        assert!(!fields(id).contains_key("settledAt"), "{id}");
+    }
     assert!(
         DataPlaneSyncPort::read_session_meta_entry(&*hub, &ws, "sess-target")
             .expect("read target meta")
@@ -895,4 +955,39 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
             .expect("tab meta exists")
             .is_archived
     );
+
+    for (sid, field, parent) in [
+        ("ipc-root", "parentConversationId", Value::Null),
+        ("ipc-tab", "parentSessionId", json!("ipc-root")),
+        ("ipc-worker", "openedBySessionId", json!("ipc-tab")),
+    ] {
+        seed_extra_session(
+            &hub,
+            &ws,
+            sid,
+            vec![
+                ("machineId", json!(mid)),
+                ("userId", json!("user-1")),
+                (field, parent),
+            ],
+        );
+    }
+    runtime
+        .execute(
+            &VerifiedPrincipal::LocalHost {
+                caller_pid: Some(1),
+                account_id: None,
+            },
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("ipc-root".into()),
+            },
+        )
+        .expect("IPC archive");
+    assert_eq!(fields("ipc-tab")["isArchived"], json!(true));
+    assert_eq!(
+        fields("ipc-worker")["settledAt"],
+        json!(1_760_000_005_000_i64)
+    );
+    assert_ne!(fields("ipc-worker").get("isArchived"), Some(&json!(true)));
 }

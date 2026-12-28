@@ -1853,6 +1853,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const openedByTab = {
         ...opened,
         id: 'archive-opened-by-tab' as SessionId,
+        status: SessionStatusFactory.idle(),
         openedBySessionId: tab.id,
         openedByRootSessionId: sessionId,
       };
@@ -1927,7 +1928,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         );
 
       sync.mockResolvedValue();
-      // Repeated archive is idempotent and must not reach independently opened work.
+      // Independent work keeps its resources. A retry preserves its completion time.
+      let firstStamp: unknown;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const result = await archive();
         expect(result.isError, JSON.stringify(result)).not.toBe(true);
@@ -1936,6 +1938,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           sessionId,
           archivedChildSessionIds: [tab.id],
         });
+        const stamp = (await manager.repo.getDocMeta(getSessionRoomId(openedByTab.id)))?.meta
+          .settledAt;
+        expect(stamp).toEqual(expect.any(Number));
+        if (!attempt) firstStamp = stamp;
+        else expect(stamp).toBe(firstStamp);
       }
       for (const session of [root, tab])
         expect((await manager.repo.getDocMeta(getSessionRoomId(session.id)))?.meta).toMatchObject({
@@ -1944,7 +1951,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         });
       for (const session of independentSessions)
         expect((await manager.repo.getDocMeta(getSessionRoomId(session.id)))?.meta).toEqual(
-          session
+          session === openedByTab ? { ...session, settledAt: firstStamp } : session
         );
     }
   );

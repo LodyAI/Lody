@@ -14,6 +14,7 @@ import {
   resolveSessionOperationTargetsFromMetas,
 } from '../src/session-operation-targets';
 import {
+  archiveSettlementStep,
   collectSessionArchiveTargets,
   filterValidParentConversationCandidates,
   validateSetParentConversation,
@@ -76,6 +77,39 @@ describe('Session operation target ownership', () => {
       ]);
     }
   );
+
+  it('prunes protected logical branches and honors local PR lifecycle after archive', () => {
+    const { root, tab, opened, routeOnly } = mixedTree();
+    const reachable = new Set([root.id, tab.id]);
+    const url = 'https://github.com/org/repo/pull/1';
+    const step = (fields: Partial<SessionMeta> & { activityAt?: number }) =>
+      archiveSettlementStep({ ...opened, ...fields }, reachable, 100);
+    for (const fields of [
+      { parentConversationId: null },
+      { parentConversationId: routeOnly.id },
+      { status: { type: 'running' } },
+      { status: { type: 'requestPermission' } },
+      { latestUserMsgId: 'pending' },
+      { snoozedUntil: 101 },
+      { pullRequests: [{ url, status: 'open' }] },
+      {
+        pullRequests: [{ url, status: 'closed' }],
+        [`prLifecycle:webhook:${url}`]: { s: 'open', u: 2 },
+      },
+    ] satisfies Partial<SessionMeta>[]) {
+      expect(step(fields)).toBe('prune');
+    }
+    expect(step({ openedBySessionId: routeOnly.id, parentConversationId: root.id })).toBe(100);
+    expect(
+      step({
+        pullRequests: [{ url, status: 'open' }],
+        [`prLifecycle:machine:${url}`]: { s: 'merged', u: 2 },
+      })
+    ).toBe(100);
+    expect(step({ createdAt: new Date(150).toISOString(), lastMessageAt: 120 })).toBe(150);
+    expect(step({ settledAt: 30, activityAt: 151 })).toBe(151);
+    expect(step({ settledAt: 30, lastMessageAt: 30 })).toBe('descend');
+  });
 
   it('archive-tree follows opened Sessions and Tabs downward only', async () => {
     const tree = mixedTree();

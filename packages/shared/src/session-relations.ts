@@ -1,5 +1,7 @@
 import type { SessionId } from './ids';
-import type { SessionMeta } from './schema';
+import { hasPendingUserTurnActivation, type SessionMeta } from './schema';
+import { resolveSessionPullRequests } from './session-pull-requests';
+import { statusViewTier } from './status-view/tiers';
 import { resolveLogicalParentRowId } from './status-view/opened-by-tree';
 
 export type SessionLogicalParentRecord = Pick<
@@ -125,6 +127,33 @@ function collectDescendants<T extends Pick<SessionMeta, 'id'>>(
     }
   }
   return targets;
+}
+
+/** Walk the parent-first operation snapshot. Only successful writes open a new branch. */
+export function archiveSettlementStep(
+  meta: SessionMeta & { activityAt?: number; queuedCount?: number },
+  reachable: ReadonlySet<SessionId>,
+  nowMs: number
+): 'prune' | 'descend' | number {
+  const parent = resolveSessionTreeParentId(meta);
+  if (!parent || !reachable.has(parent)) return 'prune';
+  if (meta.isArchived || meta.parentSessionId) return 'descend';
+  if (
+    (meta.status && meta.status.type !== 'idle') ||
+    (meta.queuedCount ?? 0) > 0 ||
+    hasPendingUserTurnActivation(meta) ||
+    resolveSessionPullRequests(meta).some((pr) => pr.status === 'open')
+  )
+    return 'prune';
+  const createdAt =
+    typeof meta.createdAt === 'number' ? meta.createdAt : Date.parse(meta.createdAt);
+  const activityAt = Math.max(meta.lastMessageAt ?? 0, meta.activityAt ?? 0, createdAt || 0);
+  const tier = statusViewTier(
+    { activityAt, settledAt: meta.settledAt, snoozedUntil: meta.snoozedUntil },
+    nowMs
+  );
+  if (tier === 'later') return 'prune';
+  return tier === 'settled' ? 'descend' : Math.max(nowMs, activityAt);
 }
 
 /** Archive contained Tabs only; logical parent relations are not lifecycle ownership. */

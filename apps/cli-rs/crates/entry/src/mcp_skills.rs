@@ -1589,8 +1589,8 @@ const HELP: &str = r###"[
       },
       {
         "action": "archive",
-        "summary": "Archive selected conversations and contained Tabs; independently opened conversations are excluded.",
-        "description": "Idempotently archive one Session with sessionId, or 1-20 Sessions with sessionIds; provide exactly one field. Batch ids must be unique. Batch results preserve input order and failures are isolated per item; successful archives remain applied. Each target includes its contained child Tabs. Independently opened Sessions (openedBySessionId) are not archived. Pending Operation Deliveries remain pending until a human restores the Session.",
+        "summary": "Archive conversations and contained Tabs, then mark eligible idle sub-conversations as completed.",
+        "description": "Idempotently archive one Session with sessionId, or 1-20 Sessions with sessionIds; provide exactly one field. Batch ids must be unique. Batch results preserve input order and failures are isolated per item; successful archives remain applied. Each target includes its contained child Tabs. Independent sub-conversations stay unarchived. Idle descendants may be marked completed unless snoozed or linked to an open PR. Pending Operation Deliveries remain pending until a human restores the Session.",
         "arguments": "sessionId?: string, sessionIds?: string[] (1-20 items)",
         "signature": "{\n  sessionId?: string;\n  sessionIds?: string[]; // 1-20 items\n}"
       },

@@ -1709,8 +1709,19 @@ impl DaemonRuntime {
                 workspace_id,
                 session_id,
             } => {
+                let tabs = automation_pr_events::collect_contained_session_ids(
+                    self,
+                    &workspace_id,
+                    &session_id.0,
+                );
+                for tab in &tabs {
+                    self.archive_single_session(&workspace_id, &SessionId(tab.clone()))
+                        .await?;
+                }
                 self.archive_single_session(&workspace_id, &session_id)
                     .await?;
+                self.settle_after_archive(&workspace_id, &session_id.0, &tabs)
+                    .await;
                 Ok(AppResponse::SessionArchived { session_id })
             }
             AppCommand::DeliverSessionInbox { req } => {

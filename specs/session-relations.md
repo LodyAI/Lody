@@ -67,7 +67,7 @@ parent field. `openedByRootSessionId` alone never selects an archive target.
 | Permanently delete an archived root | The selected Session and the same direct children.                                           | Read one ready Repo metadata snapshot, independent of the UI projection.     |
 | Delete exact Session ids            | Exactly the ids supplied by the caller.                                                      | Must not wait for global metadata hydration or discover additional Sessions. |
 
-Every side effect follows the same target set as the state or document operation.
+Archive side effects follow the archive target set.
 Terminal closure, machine commands and queues, launch-config removal, and worktree
 cleanup must not affect a Session excluded from the operation targets.
 
@@ -81,6 +81,20 @@ its sub-conversations, it affects A, T, B and C, including further opened descen
 and their Tabs. CLI and MCP archive stay containment-only. Restore of A affects A and T only; B and C can be restored separately.
 Archived-root deletion of A deletes A and T while B and C survive. Exact deletion of
 T deletes only T.
+
+## Completion after non-interactive archive
+
+After CLI, MCP or archive-after-merge archives A and T, it can mark idle B and C
+and their logical descendants completed. This best-effort pass starts at the archived
+group and follows the current parent, including precise Tab openers. Detachment
+ends the link. Busy conversations, open PRs known locally and future snoozes
+protect the whole branch. Archived and still-completed rows retain their state
+and allow descent. Newer activity makes a previously completed row eligible again.
+
+The pass shares one timestamp, covers activity through the latest message or
+creation time, and clears expired snoozes. It never extends the archive wait,
+stops independent work or rolls back archive. Desktop confirmation choices and
+explicit MCP completion keep their existing scope.
 
 ## Provenance after deletion
 
@@ -123,7 +137,7 @@ Terminal closure follows each accepted write and is best-effort; metadata rollba
 cannot undo resource shutdown. Permanent deletion processes children before the root.
 
 This Spec does not define worker supervision, status or result aggregation, unread or
-permission routing, worker panels, settle, or handoff behavior. Those product choices
+permission routing, worker panels, general completion policy or handoff behavior. Those product choices
 remain separate in [#529](https://github.com/LodyAI/Lody/issues/529).
 
 ## Evidence

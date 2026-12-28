@@ -9352,6 +9352,7 @@ export class MessageHandler {
           { pendingInput: 'preserve', prePromptSession: 'discard', pauseInbox: false }
         );
       },
+      hasArchiveWork: (sessionId) => this.getAutomationSessionAuthority().hasArchiveWork(sessionId),
       readActiveTurnId: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).activeTurnId,
       markTurnSettleOnCompletion: (sessionId) =>

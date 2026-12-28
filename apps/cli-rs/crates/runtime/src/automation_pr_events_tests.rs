@@ -146,6 +146,19 @@ async fn archive_after_merge_emits_event_waits_for_contained_group_and_archives_
     engine
         .upsert_session_meta(&session_snapshot(&ws, &child, &uid, &mid, 1, Vec::new()))
         .unwrap();
+    let idle = SessionId("independent".into());
+    engine
+        .upsert_session_meta(&session_snapshot(&ws, &idle, &uid, &mid, 0, Vec::new()))
+        .unwrap();
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &idle.0,
+        &BTreeMap::from([
+            ("openedBySessionId".into(), json!(child.0)),
+            ("lastMessageAt".into(), json!(100)),
+        ]),
+    )
+    .unwrap();
     let mut parent_patch = BTreeMap::new();
     parent_patch.insert("parentSessionId".to_string(), json!(root.0));
     DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &child.0, &parent_patch)
@@ -181,7 +194,18 @@ async fn archive_after_merge_emits_event_waits_for_contained_group_and_archives_
         pr_store,
         gh,
     );
-    *runtime.data_plane_slot.write() = Some(hub as Arc<dyn DataPlaneSyncPort>);
+    *runtime.data_plane_slot.write() = Some(hub.clone() as Arc<dyn DataPlaneSyncPort>);
+
+    // A partial or unconfirmed archive must leave independent work visible.
+    runtime
+        .settle_after_archive(&ws, &root.0, std::slice::from_ref(&child.0))
+        .await;
+    assert!(
+        !hub.read_session_meta_fields_map(&ws, &idle.0)
+            .unwrap()
+            .unwrap()
+            .contains_key("settledAt")
+    );
 
     let spec = PrPollTargetSpec {
         workspace_id: ws.clone(),
@@ -289,6 +313,12 @@ async fn archive_after_merge_emits_event_waits_for_contained_group_and_archives_
             .status,
         SessionRunStatus::Archived
     );
+    let fields = hub
+        .read_session_meta_fields_map(&ws, &idle.0)
+        .unwrap()
+        .unwrap();
+    assert!(fields["settledAt"].as_i64().unwrap() >= 100);
+    assert_ne!(fields.get("isArchived"), Some(&json!(true)));
     runtime.shutdown().await;
 }
 

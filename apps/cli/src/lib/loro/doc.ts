@@ -4105,7 +4105,9 @@ export class LoroDocumentManager {
   async readSessionDocTransiently<T>(
     sessionId: SessionId,
     read: (sessionDoc: SessionDocument) => Promise<T>,
-    options: { remoteSyncTimeoutMs: number }
+    options:
+      | { remoteSyncTimeoutMs: number; localOnly?: false }
+      | { localOnly: true; remoteSyncTimeoutMs: 0 }
   ): Promise<T> {
     if (this.cleaningUp) {
       throw new Error('Workspace document manager is closing');
@@ -4155,6 +4157,7 @@ export class LoroDocumentManager {
           !this.usesPrivateSessionProvider(sessionId) &&
           !this.offline &&
           !this.isRemotePlaintextSessionMeta(sessionMeta) &&
+          !options.localOnly &&
           options.remoteSyncTimeoutMs > 0 &&
           !this.cleaningUp &&
           nativeNamespaceRemote(this.nativeRoost.client, this.workspaceId)
@@ -4181,7 +4184,10 @@ export class LoroDocumentManager {
         // waited must not leave the next history read on an empty replica, while a
         // stuck sync must not add latency to every read.
         const retained = this.localDocRoomBridges.get(docId);
-        const room = this.cleaningUp ? null : await this.joinTransientDocRoom(sessionId, docId);
+        const room =
+          this.cleaningUp || options.localOnly
+            ? null
+            : await this.joinTransientDocRoom(sessionId, docId);
         const syncRoom = retained ? (retained.syncWaitExpired ? null : retained.sub) : room;
         let syncWaitExpired = false;
         let outcome: { ok: true; value: T } | { ok: false; error: unknown };

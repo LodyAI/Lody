@@ -1247,6 +1247,8 @@ describe('session command helpers', () => {
         isArchived: root.isArchived,
       });
       const independentSessions = [opened, openedChild, directlyOpened];
+      const { SessionDocument } = await import('@/lib/loro/doc');
+      const { composeTestSessionDoc } = await import('../../tests/session-doc-fixture');
       const repo = await LoroRepo.create({});
       try {
         await repo.upsertDocMeta(getSessionRoomId(root.id), root);
@@ -1264,6 +1266,14 @@ describe('session command helpers', () => {
               await repo.upsertDocMeta(getSessionRoomId(session.id), session);
           },
           waitUntilMetaSynced: async () => true,
+          readSessionDocTransiently: async (
+            id: SessionId,
+            read: (doc: unknown) => Promise<unknown>
+          ) => {
+            const doc = new SessionDocument(repo, id, async () => {}, getLogger('test'));
+            composeTestSessionDoc(doc);
+            return read(doc);
+          },
           cleanSessionDoc: async (id: SessionId) => {
             cleaned.push(id);
           },
@@ -1298,7 +1308,9 @@ describe('session command helpers', () => {
         for (const session of independentSessions) {
           const entry = await repo.getDocMeta(getSessionRoomId(session.id));
           expect(isLoroRepoDocDeleted(entry)).toBe(false);
-          expect(entry?.meta).toEqual(session);
+          if (operation === 'archive' && !session.parentSessionId) {
+            expect(entry?.meta).toEqual({ ...session, settledAt: expect.any(Number) });
+          } else expect(entry?.meta).toEqual(session);
         }
         expect(cleaned).toEqual(operation === 'delete' ? [child.id, root.id] : []);
       } finally {

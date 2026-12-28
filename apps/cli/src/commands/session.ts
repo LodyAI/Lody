@@ -117,6 +117,9 @@ import {
   canPermanentlyDeleteSession,
   isWorkspaceAdminRole,
   readSessionOperationTargets,
+  archiveSettlementStep,
+  isSessionGoalActive,
+  type SessionLegacyMetaFields,
   type BillingQuotaAdmission,
   evaluateSessionCreateQuota,
   evaluateSessionTurnQuota,
@@ -1484,7 +1487,78 @@ export async function runSessionOperationWithSyncedMetadata(
     }
   }
   await ensureWorkspaceMetaSynced(manager, reason);
+  if (operation === 'archive') {
+    const host = getDaemonWorkspace()?.host;
+    await settleAfterArchive(manager, targets, (id) =>
+      Boolean(host?.readActiveTurnId(id) || host?.hasArchiveWork?.(id))
+    );
+  }
   return descendants.map((session) => session.id);
+}
+
+/** Keep the post-commit pass local. Reuse only machine/project access already
+ * established for this operation, without a second cloud authorization round trip. */
+export async function settleAfterArchive(
+  manager: LoroDocumentManager,
+  archived: readonly [SessionMeta, ...SessionMeta[]],
+  hasWork: (id: SessionId) => boolean
+): Promise<void> {
+  const { repo } = manager;
+  const nowMs = getServerNow();
+  const reachable = new Set(archived.map((meta) => meta.id));
+  let wrote = false;
+  const project = (meta: SessionMeta) =>
+    meta.project?.kind === 'local' ? meta.project.localProjectId : undefined;
+  const admitted = (meta: SessionMeta) =>
+    archived.some(
+      (owner) =>
+        owner.machineId === meta.machineId &&
+        owner.userId === meta.userId &&
+        project(owner) === project(meta)
+    );
+  try {
+    // Only read the tree. A concurrent restore cancels this pass.
+    const tree = await readSessionOperationTargets(repo, archived[0].id, 'archive-tree');
+    if (tree.filter((row) => reachable.has(row.id) && row.isArchived).length !== reachable.size)
+      return;
+    for (const meta of tree) {
+      if (reachable.has(meta.id)) continue;
+      try {
+        const step = archiveSettlementStep(meta, reachable, nowMs);
+        if (step === 'prune') continue;
+        if (step !== 'descend') {
+          if (!admitted(meta) || hasWork(meta.id)) continue;
+          const idle = await manager.readSessionDocTransiently(
+            meta.id,
+            async (doc) => {
+              const backend = await createSessionBackend(doc, meta);
+              if ((await backend.getMessageQueue()).length) return false;
+              return !isSessionGoalActive(
+                (await backend.readLatestGoal()) ?? (meta as SessionLegacyMetaFields).latestGoal
+              );
+            },
+            { remoteSyncTimeoutMs: 0, localOnly: true }
+          );
+          if (!idle) continue;
+          const room = getSessionRoomId(meta.id);
+          const entry = await repo.getDocMeta(room);
+          if (!entry?.meta || isLoroRepoDocDeleted(entry) || hasWork(meta.id)) continue;
+          const fresh = entry.meta as SessionMeta;
+          if (!admitted(fresh)) continue;
+          const settledAt = archiveSettlementStep(fresh, reachable, nowMs);
+          if (typeof settledAt !== 'number') continue;
+          await repo.upsertDocMeta(room, { settledAt, snoozedUntil: undefined });
+          wrote = true;
+        }
+        reachable.add(meta.id);
+      } catch {
+        getLogger('session').debug('Skipped unavailable descendant after archive');
+      }
+    }
+    if (wrote) await repo.flush();
+  } catch {
+    getLogger('session').debug('Could not finish marking descendants completed after archive');
+  }
 }
 
 async function syncMachineFlockDocsForRead(
