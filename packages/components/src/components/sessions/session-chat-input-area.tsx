@@ -63,6 +63,7 @@ import {
   getContextWindowUsageData,
   resolveAgentQuotaSummary,
 } from '@/lib/session-usage';
+import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import {
   canOpenDesktopSlashHubForElement,
   openDesktopSlashHubForElement,
@@ -1189,6 +1190,15 @@ export const SessionChatInputArea = memo(
     const activeCliType = resolvedComposerAgent.target.cliType;
     const activeAgentType = resolvedComposerAgent.target.agentType;
     const effectiveQuotaConfig = resolvedComposerAgent.target.agentConfig ?? quotaConfig;
+    const targetAgentConfigId = composerAgent
+      ? composerAgent.target.agentConfigId
+      : session.agentConfigId;
+    const showCodexResetForecast = canShowCodexResetForecast({
+      cliType: activeCliType,
+      agentType: activeAgentType,
+      agentConfigId: targetAgentConfigId,
+      config: effectiveQuotaConfig,
+    });
     const resolvedAgentLockMode: AgentLockMode = resolvedComposerAgent.mode.kind;
     const resolvedOnAgentConfigChange =
       resolvedComposerAgent.mode.kind !== 'locked'
@@ -3475,6 +3485,7 @@ export const SessionChatInputArea = memo(
           modelLabel={selectedModelLabel}
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
+          showCodexResetForecast={showCodexResetForecast}
           displayMode={isMobile ? 'compact' : 'desktop-strip'}
           stripLayoutBudget={isMobile ? undefined : desktopFooterBudget.budget}
           xstyle={isMobile && styles.mobileUsage}

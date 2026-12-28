@@ -8,6 +8,8 @@ import type { AgentConfigId, SessionContextWindowUsage } from '@lody/shared';
 import { Spinner } from '@lody/ui/spinner';
 
 import { Button } from '@lody/ui/button';
+import { CodexResetForecastDialogHost } from '@/components/codex-reset/codex-reset-forecast-dialog';
+import { CodexResetForecastUsageRow } from '@/components/codex-reset/codex-reset-forecast-entry';
 import { Popover } from '@lody/ui/popover';
 import { Progress } from '@lody/ui/progress';
 import { Separator } from '@lody/ui/separator';
@@ -40,6 +42,13 @@ export type SessionUsagePopoverProps = {
   modelLabel?: string | null;
   isContextCompacting?: boolean;
   showRateLimitWithoutContext?: boolean;
+  /**
+   * Eligibility for the third-party Codex reset forecast, decided by the caller
+   * from `canShowCodexResetForecast` with the provider's full config. False
+   * keeps the row unmounted, so a non-Codex composer makes no request and pays
+   * for no clock tick.
+   */
+  showCodexResetForecast?: boolean;
   /** `desktop-strip` shows explicit Ctx / 5h / Weekly rings side by side on desktop. */
   displayMode?: 'compact' | 'desktop-strip';
   /** Measured footer space for adaptive desktop-strip visibility. */
@@ -58,12 +67,14 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
   modelLabel,
   isContextCompacting = false,
   showRateLimitWithoutContext = false,
+  showCodexResetForecast = false,
   displayMode = 'compact',
   stripLayoutBudget,
   className,
   xstyle,
 }: SessionUsagePopoverProps) {
   const { t, i18n } = useTranslation();
+  const [isForecastOpen, setIsForecastOpen] = useState(false);
   const [pendingRefresh, setPendingRefresh] = useState<{
     promise: Promise<boolean>;
     trigger: NonNullable<SessionUsagePopoverProps['onRefreshQuota']>;
@@ -198,13 +209,14 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         });
 
   return (
-    <Popover.Root
-      onOpenChange={(open) => {
-        if (open && onRefreshQuota) {
-          setPendingRefresh({ promise: onRefreshQuota(), trigger: onRefreshQuota });
-        }
-      }}
-    >
+    <>
+      <Popover.Root
+        onOpenChange={(open) => {
+          if (open && onRefreshQuota) {
+            setPendingRefresh({ promise: onRefreshQuota(), trigger: onRefreshQuota });
+          }
+        }}
+      >
       <Popover.Trigger
         render={
           <Button
@@ -383,8 +395,24 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
             <span>{t('sessions.usage.refreshing', 'Refreshing usage…')}</span>
           </div>
         ) : null}
+
+        {/* Codex only, and only while a forecast is in force: why the limits
+          above may reset sooner than their own countdown suggests. */}
+        {showCodexResetForecast ? (
+          <CodexResetForecastUsageRow enabled onOpen={() => setIsForecastOpen(true)} />
+        ) : null}
       </Popover.Content>
     </Popover.Root>
+      {/* Hosted outside the popover on purpose: opening the dialog dismisses the
+          popover, which would unmount a dialog rendered inside its content. */}
+      {showCodexResetForecast ? (
+        <CodexResetForecastDialogHost
+          enabled
+          open={isForecastOpen}
+          onOpenChange={setIsForecastOpen}
+        />
+      ) : null}
+    </>
   );
 });
 
