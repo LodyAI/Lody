@@ -5,6 +5,7 @@ import {
   SESSION_IMAGE_MAX_COUNT,
   SESSION_IMAGE_MAX_SIZE_BYTES,
   formatBotChannelMessagePrompt,
+  getWorkspaceFlockDocId,
   maskExternalId,
   verifyWorkspaceBot,
   type BotChannelSettings,
@@ -21,12 +22,18 @@ import {
   type SessionBotTriggersResponse,
   type SessionId,
   type SessionMeta,
-  type WorkspaceBot,
+  type VerifiedWorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
-import { readWorkspaceBotByIdFromRepo } from '@/bot/bot-catalog';
+import {
+  readWorkspaceBotByIdFromRepo,
+  resolveBotHostStatus,
+  watchFlockKeyPrefix,
+  type FlockPrefixWatcher,
+} from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { SessionInputAttachment } from '@/lib/session-input-content';
 import type { OrchestrationConnection } from '@/orchestration/platform/database';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -307,6 +314,7 @@ export interface BotConnectionRuntimeDeps {
   readonly fetchImpl?: typeof fetch;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
   readonly mediaStore?: BotChannelMediaStore;
+  readonly onBotCatalogChanged?: () => void;
 }
 
 /**
@@ -324,6 +332,7 @@ export class BotConnectionRuntime {
   private readonly conversationLocks = new Map<string, Promise<void>>();
   private readonly lifecycle = new LifecycleController();
   private readonly runtimeCtx: ChannelRuntimeContext;
+  private botFlockWatcher: FlockPrefixWatcher | null = null;
 
   constructor(private readonly deps: BotConnectionRuntimeDeps) {
     initBotConnectorSchema(deps.connection);
@@ -341,6 +350,12 @@ export class BotConnectionRuntime {
       getHandle: (connectionId) => this.activeHandles.get(connectionId),
       getLiveStatus: (connectionId) => this.liveStatuses.get(connectionId),
       trackInflight: (promise) => this.lifecycle.track(promise),
+      onBotMoved: (connectionId) => {
+        const stored = this.getRow(connectionId);
+        if (stored && this.lifecycle.isRunning) {
+          this.lifecycle.track(this.syncConnectionHandle(stored));
+        }
+      },
     };
   }
 
@@ -417,6 +432,41 @@ export class BotConnectionRuntime {
         );
       })
     );
+    this.lifecycle.track(
+      this.attachBotHostingWatcher().catch((error) => {
+        reportIfWasmFault(error);
+        this.deps.logger.debug(
+          `[bot-connections] Failed attaching Bot host watcher: ${formatErrorMessage(error)}`
+        );
+      })
+    );
+  }
+
+  private async attachBotHostingWatcher(): Promise<void> {
+    const watcher = await watchFlockKeyPrefix({
+      repo: this.deps.manager.repo,
+      docId: getWorkspaceFlockDocId(this.deps.workspaceId),
+      keyPrefix: 'bot',
+      isDisposed: () => !this.lifecycle.isRunning,
+      onChange: () => {
+        this.lifecycle.track(
+          this.reconcileBotHosting().catch((error) => {
+            reportIfWasmFault(error);
+            this.deps.logger.debug(
+              `[bot-connections] Bot host reconcile failed: ${formatErrorMessage(error)}`
+            );
+          })
+        );
+        this.deps.onBotCatalogChanged?.();
+      },
+    });
+    if (!this.lifecycle.isRunning) {
+      watcher.dispose();
+      return;
+    }
+    this.botFlockWatcher?.dispose();
+    this.botFlockWatcher = watcher;
+    await this.reconcileBotHosting();
   }
 
   /** Lists display titles of enabled channel connections owned by `botId` directly from SQLite. */
@@ -441,6 +491,8 @@ export class BotConnectionRuntime {
 
   dispose(): Promise<void> {
     return this.lifecycle.dispose(async () => {
+      this.botFlockWatcher?.dispose();
+      this.botFlockWatcher = null;
       const handleDisposals = this.drainActiveHandles();
       this.liveStatuses.clear();
       await Promise.allSettled(handleDisposals);
@@ -547,6 +599,20 @@ export class BotConnectionRuntime {
     const plugin = getChannelPlugin(this.deps.registry, config.pluginId);
     if (!plugin) return;
 
+    if (row.bot_id) {
+      const hosting = await resolveBotHostStatus(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.machineId,
+        row.bot_id as BotId
+      );
+      if (hosting.kind !== 'hosted') {
+        await this.stopConnectionHandle(row.id);
+        this.markPausedStatus(row);
+        return;
+      }
+    }
+
     await this.stopConnectionHandle(row.id);
     if (!this.lifecycle.isRunning) return;
     const beforeStart = this.getRow(row.id);
@@ -587,6 +653,19 @@ export class BotConnectionRuntime {
         await this.disposeHandleSafely(row.id, handle);
         return;
       }
+      if (latestRow.bot_id) {
+        const postStartHosting = await resolveBotHostStatus(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.machineId,
+          latestRow.bot_id as BotId
+        );
+        if (postStartHosting.kind !== 'hosted') {
+          await this.disposeHandleSafely(row.id, handle);
+          this.markPausedStatus(latestRow);
+          return;
+        }
+      }
       const unexpectedOld = this.activeHandles.get(row.id);
       if (unexpectedOld && unexpectedOld !== handle) {
         this.activeHandles.delete(row.id);
@@ -619,6 +698,15 @@ export class BotConnectionRuntime {
       this.liveStatuses.set(row.id, { connectionId: row.id, state: 'error', lastError: errMsg });
       this.recordConnectionError(row.id, errMsg);
     }
+  }
+
+  private markPausedStatus(row: StoredConnectionRow): void {
+    if (this.lifecycle.isDisposingOrDisposed) return;
+    this.liveStatuses.set(row.id, {
+      connectionId: row.id,
+      state: 'paused',
+      ...(row.last_connected_at !== null ? { lastConnectedAt: row.last_connected_at } : {}),
+    });
   }
 
   private recordConnectionError(connectionId: string, errMsg: string): void {
@@ -670,6 +758,43 @@ export class BotConnectionRuntime {
     for (const row of rows) {
       if (!this.lifecycle.isRunning) return;
       await this.syncConnectionHandle(row);
+    }
+  }
+
+  /**
+   * Reconciles live channel handles against Workspace Flock `WorkspaceBot.machineId` / `isArchived`:
+   * stops any active connection whose Bot moved to another machine or was archived, and starts
+   * enabled connections whose Bot returned to this host.
+   */
+  async reconcileBotHosting(): Promise<void> {
+    if (!this.lifecycle.isRunning) return;
+    const rows = this.deps.connection.raw
+      .prepare(`SELECT * FROM bot_connections WHERE enabled = 1`)
+      .all() as StoredConnectionRow[];
+    const rowsById = new Map<string, StoredConnectionRow>(rows.map((row) => [row.id, row]));
+    for (const activeId of this.activeHandles.keys()) {
+      if (!rowsById.has(activeId)) {
+        const stored = this.getRow(activeId);
+        if (stored) rowsById.set(activeId, stored);
+      }
+    }
+    for (const row of rowsById.values()) {
+      if (!this.lifecycle.isRunning) return;
+      if (!row.bot_id) continue;
+      const hosting = await resolveBotHostStatus(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.machineId,
+        row.bot_id as BotId
+      );
+      const shouldRun = hosting.kind === 'hosted' && Boolean(row.enabled);
+      const isRunningHandle = this.activeHandles.has(row.id);
+      const liveState = this.liveStatuses.get(row.id)?.state;
+      if (!shouldRun && (isRunningHandle || (liveState !== undefined && liveState !== 'paused'))) {
+        await this.syncConnectionHandle(row);
+      } else if (shouldRun && !isRunningHandle) {
+        await this.syncConnectionHandle(row);
+      }
     }
   }
 
@@ -1321,6 +1446,29 @@ export class BotConnectionRuntime {
           idempotencySuffix,
         });
 
+      // Fence on authoritative Workspace Flock host ownership BEFORE pairing/group side effects.
+      const botId = (row.bot_id as BotId | null) ?? null;
+      const hostStatus = await resolveBotHostStatus(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.machineId,
+        botId
+      );
+      if (hostStatus.kind !== 'hosted') {
+        if (hostStatus.kind === 'moved') {
+          this.lifecycle.track(this.syncConnectionHandle(row));
+        } else if (!hostStatus.transient) {
+          this.lifecycle.track(this.syncConnectionHandle(row));
+          await sendDirectReply('当前 Bot 已归档或不可用，请在 Lody 中检查状态。', 'archived');
+        }
+        return;
+      }
+      const resolvedVerifiedBot: VerifiedWorkspaceBot | null = hostStatus.bot;
+      const primarySessionId =
+        resolvedVerifiedBot?.activeSessionId ?? (row.bot_session_id as SessionId);
+      const ownerUserId = resolvedVerifiedBot?.ownerUserId ?? row.owner_user_id;
+      const botName = resolvedVerifiedBot?.name || row.remote_bot_name || 'Bot';
+
       let recordedGroupTitle: string | undefined;
       const groupScopeId =
         ref.chatType === 'group' ? ref.groupScopeId?.trim() || ref.chatId : ref.chatId;
@@ -1338,7 +1486,7 @@ export class BotConnectionRuntime {
         ref.chatType === 'group' && ref.authScopeIds && ref.authScopeIds.length > 0
           ? ref.authScopeIds
           : [ref.chatId];
-      const connOwnerUserId = row.owner_user_id || this.deps.userId;
+      const connOwnerUserId = ownerUserId || this.deps.userId;
       const auth = authorizeChannelActor(this.deps.connection, {
         connectionId,
         ownerUserId: connOwnerUserId,
@@ -1381,27 +1529,6 @@ export class BotConnectionRuntime {
           'pair'
         );
         return;
-      }
-
-      let primarySessionId = row.bot_session_id as SessionId;
-      const botId = (row.bot_id as BotId | null) ?? null;
-      let resolvedBot: WorkspaceBot | null = null;
-      let ownerUserId = row.owner_user_id;
-      let botName = row.remote_bot_name || 'Bot';
-      if (botId) {
-        const bot = await readWorkspaceBotByIdFromRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          botId
-        );
-        if (!bot || bot.isArchived) {
-          await sendDirectReply('当前 Bot 已归档或不可用，请在 Lody 中检查状态。', 'archived');
-          return;
-        }
-        resolvedBot = bot;
-        primarySessionId = bot.activeSessionId;
-        ownerUserId = bot.ownerUserId;
-        botName = bot.name || botName;
       }
 
       const isOwner = Boolean(
@@ -1529,16 +1656,18 @@ export class BotConnectionRuntime {
       const effectiveBotId =
         botId ??
         (await resolveBotIdForSession(this.deps.manager, this.deps.workspaceId, primarySessionId));
-      const effectiveBot =
-        resolvedBot ??
+      const verifiedBot =
+        resolvedVerifiedBot ??
         (effectiveBotId
-          ? await readWorkspaceBotByIdFromRepo(
-              this.deps.manager.repo,
-              this.deps.workspaceId,
-              effectiveBotId
+          ? verifyWorkspaceBot(
+              await readWorkspaceBotByIdFromRepo(
+                this.deps.manager.repo,
+                this.deps.workspaceId,
+                effectiveBotId
+              ),
+              this.deps.workspaceId
             )
           : null);
-      const verifiedBot = verifyWorkspaceBot(effectiveBot, this.deps.workspaceId);
       const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
       const { ctxRow, contextMeta } = await this.ensureChannelContextSession({
         connectionRow: latestRow,

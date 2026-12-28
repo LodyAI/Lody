@@ -13,8 +13,9 @@
 
 - Serialize per-connection runtime mutations (sync, upsert, update, delete) and per-conversation creation with `withKeyedLock` (`dispatch.ts`).
 - Track asynchronous handlers and maintenance work through `LifecycleController.track` (`dispatch.ts`). Both `BotTriggerService.dispose()` and `BotConnectionRuntime.dispose()` delegate to memoized `LifecycleController.dispose`, stopping timers and active handles and awaiting `drainInflight()` before closing the SQLite connection (note `dispose()` returns a `Promise<void>`).
-- Keep `BotTriggerService`'s own minimal deadline timer (`scheduleNextTick` / `runPass` in `service.ts`) separate from `Automations.layer` (`runtime/engine.ts`): folding it in would couple slow external connector polls (e.g. GitHub API) onto `Automations`'s single `gate` semaphore and startup/disposal fate (whereas `lody-fleet.ts` starts both independently), violate `Automations`'s state-not-time rule, and require bridging the Promise-based `LoroDocumentManager` and separate connector SQLite database.
+- Keep `BotTriggerService`'s deadline timer (`scheduleNextTick` / `runPass` in `service.ts`) separate from `Automations.layer` (`runtime/engine.ts`): folding it in would couple slow external connector polls onto `Automations`'s single `gate` semaphore and lifecycle (`lody-fleet.ts` starts both independently), violate `Automations`'s state-not-time rule, and bridge Promise-based `LoroDocumentManager` with connector SQLite.
 - Partition pending trigger events by `subjectKey` (`service.ts`) so distinct subjects (such as separate PRs) execute in parallel isolated contexts while follow-ups on the same subject share history.
+- Fence connectors and triggers via `resolveBotHostStatus` (`../../bot/bot-catalog.ts`) with `BotConnectionRuntime` watching `{workspaceId}:wf` (`watchFlockKeyPrefix`): verify hosting before pairing and post-connect, drop `moved` silently, and never spin-loop `moved`/`archived` triggers.
 
 ## Inbound authorization and fast-ACK
 

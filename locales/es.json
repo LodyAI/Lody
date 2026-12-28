@@ -10714,5 +10714,22 @@
   "sessions.infoCard.snoozedUntil": "hasta {{time}}",
   "sessions.infoCard.status": "Estado",
   "sessions.infoCard.woken": "Pospuesto finalizado",
-  "sidebar.status.woken": "Pospuesto finalizado"
+  "sidebar.status.woken": "Pospuesto finalizado",
+  "bot.shared.machineSwitchedToast": "{{name}} se movió a otra máquina. Se inició un chat nuevo aquí.",
+  "bot.switchMachine.action": "Cambiar máquina",
+  "bot.switchMachine.title": "Cambiar de máquina",
+  "bot.switchMachine.currentMachine": "Actual: {{name}}",
+  "bot.switchMachine.noTargets": "No hay otra máquina en línea compatible con Lody Agent y Memoria.",
+  "bot.switchMachine.memoryLabel": "Memoria",
+  "bot.switchMachine.upgradeCloudTitle": "Actualizar a Memoria en la nube",
+  "bot.switchMachine.upgradeCloudMeta": "Sincroniza automáticamente en todos los dispositivos",
+  "bot.switchMachine.moveLocalTitle": "Mover copia local a la nueva máquina",
+  "bot.switchMachine.moveLocalMeta": "Copia todos los archivos Markdown directamente a la nueva máquina",
+  "bot.switchMachine.createFreshTitle": "Crear memoria nueva",
+  "bot.switchMachine.createFreshMeta": "Empieza desde cero en la nueva máquina; los archivos anteriores se conservan",
+  "bot.switchMachine.sourceOfflineWarning": "La máquina actual está sin conexión, por lo que no se puede transferir la memoria local ahora.",
+  "bot.switchMachine.switching": "Cambiando…",
+  "bot.switchMachine.confirm": "Cambiar de máquina",
+  "bot.switchMachine.successToast": "Se movió “{{name}}” a {{machine}}",
+  "bot.switchMachine.failedToast": "No se pudo cambiar de máquina."
 }

@@ -10711,5 +10711,22 @@
   "sessions.infoCard.snoozedUntil": "until {{time}}",
   "sessions.infoCard.status": "Status",
   "sessions.infoCard.woken": "Returned from snooze",
-  "sidebar.status.woken": "Returned from snooze"
+  "sidebar.status.woken": "Returned from snooze",
+  "bot.shared.machineSwitchedToast": "{{name}} moved to a new machine. Started a fresh chat here.",
+  "bot.switchMachine.action": "Change machine",
+  "bot.switchMachine.title": "Switch machine",
+  "bot.switchMachine.currentMachine": "Current: {{name}}",
+  "bot.switchMachine.noTargets": "No other online machine with Lody Agent and Memory support is available.",
+  "bot.switchMachine.memoryLabel": "Memory",
+  "bot.switchMachine.upgradeCloudTitle": "Upgrade to Cloud Memory",
+  "bot.switchMachine.upgradeCloudMeta": "Sync across all devices automatically",
+  "bot.switchMachine.moveLocalTitle": "Move local copy to new machine",
+  "bot.switchMachine.moveLocalMeta": "Copy all Markdown files directly to the new machine",
+  "bot.switchMachine.createFreshTitle": "Create new memory",
+  "bot.switchMachine.createFreshMeta": "Start fresh on the new machine; files on the old machine stay untouched",
+  "bot.switchMachine.sourceOfflineWarning": "The current host machine is offline, so local memory cannot be transferred right now.",
+  "bot.switchMachine.switching": "Switching...",
+  "bot.switchMachine.confirm": "Switch machine",
+  "bot.switchMachine.successToast": "Switched “{{name}}” to {{machine}}",
+  "bot.switchMachine.failedToast": "Could not switch machine."
 }

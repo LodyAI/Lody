@@ -5,10 +5,10 @@ import {
   canManageWorkspaceBot,
   canReadWorkspaceBot,
   DEFAULT_BOT_NAME,
-  findBotMemberChatSession,
   getSessionRoomId,
   isLodyMemoryBinding,
   parseBrowserAddress,
+  resolveBotMemberChatSessions,
   type BotId,
   type BotReplyRef,
   type SessionId,
@@ -60,7 +60,10 @@ import {
   type SessionSidePanelTabItem,
 } from '@/components/sessions/session-side-panel-tab-bar';
 import { SidebarHistoryControls } from '@/components/sidebar-history-controls';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  useEffectiveOnlineMachineIds,
+  useMachineOnlineStatus,
+} from '@/hooks/use-machine-online-status';
 import {
   createBotMemoryRepo,
   resolveMemoryRepoTargetMachineId,
@@ -398,7 +401,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
-  const onlineMachineIds = useOnlineMachineIds();
+  const effectiveOnlineMachineIds = useEffectiveOnlineMachineIds();
   const metaCacheReady = useAtomValue(docMetaCacheReadyAtom);
   const {
     loaded: botsCatalogLoaded,
@@ -417,12 +420,6 @@ export function BotDetail({ botId }: BotDetailProps) {
     [botMemoryId, memoryRepos]
   );
   const showMemoryTab = Boolean(bot && !bot.isArchived && (isOwner || botMemoryRepo));
-  const effectiveOnlineMachineIds = useMemo(() => {
-    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
-    const next = new Set(onlineMachineIds);
-    next.add(localMachineId);
-    return next;
-  }, [localMachineId, onlineMachineIds]);
   const memoryTargetMachineId = useMemo(
     () =>
       botMemoryRepo
@@ -445,11 +442,15 @@ export function BotDetail({ botId }: BotDetailProps) {
     memoryTargetMachineMeta?.name?.trim() || memoryTargetMachineId || undefined;
   const canDiscoverBot = bot ? canReadWorkspaceBot(bot, currentUserId) : false;
   const canDirectChatBot = bot ? canDirectChatWorkspaceBot(bot, currentUserId) : false;
-  const sharedMemberSession = useMemo(
+  const { active: sharedMemberSession, stale: staleSharedMemberSessions } = useMemo(
     () =>
-      bot && !isOwner ? findBotMemberChatSession(allActiveSessions, bot, currentUserId) : null,
+      bot && !isOwner
+        ? resolveBotMemberChatSessions(allActiveSessions, bot, currentUserId)
+        : { active: null, stale: [] },
     [allActiveSessions, bot, currentUserId, isOwner]
   );
+  const staleSharedMemberSessionsRef = useRef(staleSharedMemberSessions);
+  staleSharedMemberSessionsRef.current = staleSharedMemberSessions;
   const ownerDisplayName = useMemo(
     () =>
       bot && !isOwner
@@ -789,11 +790,15 @@ export function BotDetail({ botId }: BotDetailProps) {
     });
   }, []);
 
-  const startOrResetMemberChatSession = useCallback(async () => {
-    if (!bot || isOwner || !currentUserId || creatingMemberSession) return;
+  const autoHealedMemberBotKeyRef = useRef<string | null>(null);
+
+  const startOrResetMemberChatSession = useCallback(async (): Promise<boolean> => {
+    if (!bot || isOwner || !currentUserId || creatingMemberSession) return false;
     setCreatingMemberSession(true);
     try {
-      const previousSessionId = sharedMemberSession?.id ?? null;
+      const previousSessionIds = new Set<SessionId>();
+      if (sharedMemberSession?.id) previousSessionIds.add(sharedMemberSession.id);
+      for (const stale of staleSharedMemberSessionsRef.current) previousSessionIds.add(stale.id);
       const { agentConfig: matchedConfig, fallbackAgentConfigId } = resolveBotAgentConfig(
         allExecutorConfigs,
         { machineId: bot.machineId, agentConfigId: bot.agentConfigId }
@@ -807,15 +812,17 @@ export function BotDetail({ botId }: BotDetailProps) {
         agentConfig: matchedConfig,
         fallbackAgentConfigId,
       });
-      if (previousSessionId) {
+      for (const previousSessionId of previousSessionIds) {
         void archiveSession(previousSessionId, { includeOpenedSessions: false }).catch(() => {});
       }
+      return true;
     } catch (error) {
       toast.error(
         error instanceof Error
           ? error.message
           : t('bot.shared.startChatFailed', 'Could not start a private chat with this Bot.')
       );
+      return false;
     } finally {
       setCreatingMemberSession(false);
     }
@@ -828,6 +835,51 @@ export function BotDetail({ botId }: BotDetailProps) {
     currentUserId,
     isOwner,
     sharedMemberSession?.id,
+    t,
+  ]);
+
+  // Auto-heal a teammate's existing shared-Bot chat when the Bot switches host machines.
+  // Wait until both Bot catalog and session metadata finish hydrating so cold boot never
+  // creates duplicate sessions before the already-created new-machine session arrives.
+  useEffect(() => {
+    if (
+      !botsCatalogLoaded ||
+      !metaCacheReady ||
+      !bot ||
+      bot.isArchived ||
+      isOwner ||
+      !canDirectChatBot ||
+      !currentUserId ||
+      sharedMemberSession ||
+      staleSharedMemberSessions.length === 0 ||
+      creatingMemberSession
+    ) {
+      return;
+    }
+    const healKey = `${bot.id}:${bot.machineId}`;
+    if (autoHealedMemberBotKeyRef.current === healKey) return;
+    autoHealedMemberBotKeyRef.current = healKey;
+    void startOrResetMemberChatSession().then((created) => {
+      if (!created) return;
+      toast.info(
+        t(
+          'bot.shared.machineSwitchedToast',
+          '{{name}} moved to a new machine. Started a fresh chat here.',
+          { name: bot.name }
+        )
+      );
+    });
+  }, [
+    bot,
+    botsCatalogLoaded,
+    canDirectChatBot,
+    creatingMemberSession,
+    currentUserId,
+    isOwner,
+    metaCacheReady,
+    sharedMemberSession,
+    staleSharedMemberSessions.length,
+    startOrResetMemberChatSession,
     t,
   ]);
 

@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   getSessionRoomId,
+  getWorkspaceFlockDocId,
   readBotWorkItemsFromBotFlock,
   readSessionBotContextKind,
+  readWorkspaceBotFromFlock,
+  writeWorkspaceBotToFlock,
   type BotId,
   type MachineId,
   type SessionId,
@@ -1378,5 +1381,95 @@ describe('BotTriggerService Feishu channel integration', () => {
     } finally {
       connection.close();
     }
+  });
+
+  it('drops racing unpaired and paired inbound events silently before disconnect and auto-reconciles via Workspace Flock watcher', async () => {
+    const h = await createTriggerHarness({
+      workspaceId: 'ws-feishu-fence' as WorkspaceId,
+      machineId: 'machine-old' as MachineId,
+      userId: 'user-owner-1',
+      coordinatorId: 'bot-primary-old' as SessionId,
+      botVisibility: 'private',
+      agentType: 'sorbet',
+      initialNowMs: Date.parse('2026-12-20T04:00:00.000Z'),
+      start: true,
+      withFeishu: {
+        validSecret: 'sec_fence_feishu',
+        remoteBotName: () => 'Chief',
+        remoteBotId: 'ou_bot_fence',
+      },
+    });
+    const feishu = h.feishu!;
+    await connectAndPairFeishu(h, {
+      connectionId: 'conn_feishu_fence',
+      appId: 'cli_fence_1',
+      appSecret: 'sec_fence_feishu',
+      senderId: 'ou_owner',
+      chatId: 'oc_dm_owner',
+    });
+    const disposedBeforeMove = feishu.disposedCount;
+    const sentBeforeMove = feishu.sent.length;
+
+    // 1. Race before disconnect: move the Bot in Flock, then immediately emit an UNPAIRED DM
+    // before the Flock watcher microtask fires (while the old handle is still live in activeHandles).
+    const flockHandle = await h.manager.repo.openFlockDoc!(
+      getWorkspaceFlockDocId('ws-feishu-fence' as WorkspaceId)
+    );
+    const existingBot = readWorkspaceBotFromFlock(flockHandle.flock, h.botId)!;
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...existingBot,
+      machineId: 'machine-new' as MachineId,
+      activeSessionId: 'bot-primary-new' as SessionId,
+      revision: existingBot.revision + 1,
+    });
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId: 'conn_feishu_fence',
+        senderId: 'ou_stranger_unpaired',
+        chatId: 'oc_dm_stranger',
+        messageId: 'om_unpaired_after_move',
+        eventId: 'evt_unpaired_after_move',
+        occurredAt: h.now() + 1000,
+        text: 'hello stranger after move',
+      })
+    );
+    await h.service.awaitPendingWork();
+    // Must neither issue a pairing code reply nor enqueue any turn, and must dispose the stale live handle.
+    expect(feishu.sent.length).toBe(sentBeforeMove);
+    expect(h.enqueuedSessions).toHaveLength(0);
+    expect(feishu.disposedCount).toBe(disposedBeforeMove + 1);
+    expect(
+      h.service.getConnectionRuntime().readStatusSnapshot(h.coordinatorId, h.botId)
+        .connectionRuntimeById['conn_feishu_fence']?.state
+    ).toBe('paused');
+
+    // 2. Live Workspace Flock watcher round-trip: return Bot to machine-old, then move away again.
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...existingBot,
+      machineId: 'machine-old' as MachineId,
+      activeSessionId: h.coordinatorId,
+      revision: existingBot.revision + 2,
+    });
+    await Promise.resolve();
+    await h.service.awaitPendingWork();
+    expect(
+      h.service.getConnectionRuntime().readStatusSnapshot(h.coordinatorId, h.botId)
+        .connectionRuntimeById['conn_feishu_fence']?.state
+    ).toBe('connected');
+
+    const disposedBeforeSecondMove = feishu.disposedCount;
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...existingBot,
+      machineId: 'machine-new' as MachineId,
+      activeSessionId: 'bot-primary-new' as SessionId,
+      revision: existingBot.revision + 3,
+    });
+    await Promise.resolve();
+    await h.service.awaitPendingWork();
+    expect(feishu.disposedCount).toBe(disposedBeforeSecondMove + 1);
+    expect(
+      h.service.getConnectionRuntime().readStatusSnapshot(h.coordinatorId, h.botId)
+        .connectionRuntimeById['conn_feishu_fence']?.state
+    ).toBe('paused');
   });
 });

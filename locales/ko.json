@@ -10712,5 +10712,22 @@
   "sessions.infoCard.snoozedUntil": "{{time}}까지",
   "sessions.infoCard.status": "상태",
   "sessions.infoCard.woken": "다시 알림 만료됨",
-  "sidebar.status.woken": "다시 알림 만료됨"
+  "sidebar.status.woken": "다시 알림 만료됨",
+  "bot.shared.machineSwitchedToast": "{{name}}이(가) 새 머신으로 이동했습니다. 여기에서 새 채팅을 시작했습니다.",
+  "bot.switchMachine.action": "머신 변경",
+  "bot.switchMachine.title": "머신 전환",
+  "bot.switchMachine.currentMachine": "현재: {{name}}",
+  "bot.switchMachine.noTargets": "Lody Agent와 메모리를 지원하는 다른 온라인 머신이 없습니다.",
+  "bot.switchMachine.memoryLabel": "메모리",
+  "bot.switchMachine.upgradeCloudTitle": "클라우드 메모리로 업그레이드",
+  "bot.switchMachine.upgradeCloudMeta": "모든 기기에서 자동으로 동기화",
+  "bot.switchMachine.moveLocalTitle": "로컬 복사본을 새 머신으로 이동",
+  "bot.switchMachine.moveLocalMeta": "모든 Markdown 파일을 새 머신으로 직접 복사",
+  "bot.switchMachine.createFreshTitle": "새 메모리 만들기",
+  "bot.switchMachine.createFreshMeta": "새 머신에서 새로 시작하며 기존 머신의 파일은 유지됩니다",
+  "bot.switchMachine.sourceOfflineWarning": "현재 호스트 머신이 오프라인이라 로컬 메모리를 전송할 수 없습니다.",
+  "bot.switchMachine.switching": "전환 중…",
+  "bot.switchMachine.confirm": "머신 전환",
+  "bot.switchMachine.successToast": "“{{name}}”을(를) {{machine}}(으)로 전환했습니다",
+  "bot.switchMachine.failedToast": "머신을 전환하지 못했습니다."
 }

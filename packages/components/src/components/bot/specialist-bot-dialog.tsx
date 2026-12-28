@@ -42,7 +42,10 @@ import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { MemoryBindingPicker } from '@/components/memory/memory-binding-picker';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  useEffectiveOnlineMachineIds,
+  useMachineOnlineStatus,
+} from '@/hooks/use-machine-online-status';
 import {
   createBotMemoryRepo,
   resolveMemoryRepoTargetMachineId,
@@ -79,6 +82,7 @@ import {
   syncBotAvatarMutation,
 } from './bot-session-lifecycle';
 import { useBotRunConfigSummary } from './bot-run-config';
+import { SwitchBotMachineDialog } from './switch-bot-machine-dialog';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 11%)`;
 const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 42%)`;
@@ -485,6 +489,13 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
+  machineReadonlyRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    flexWrap: 'wrap',
+  },
   footerBar: {
     display: 'flex',
     alignItems: 'center',
@@ -623,7 +634,7 @@ export function SpecialistBotDialog({
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
-  const onlineMachineIds = useOnlineMachineIds();
+  const effectiveOnlineMachineIds = useEffectiveOnlineMachineIds();
   const userId = useWorkspaceLocalAccountId();
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
@@ -683,16 +694,10 @@ export function SpecialistBotDialog({
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
   const [skillNames, setSkillNames] = useState<string[]>([]);
   const [customSkillInput, setCustomSkillInput] = useState('');
+  const [switchMachineOpen, setSwitchMachineOpen] = useState(false);
   const initializedKeyRef = useRef<string | null>(null);
   const soulLoadGenRef = useRef(0);
   const loadedMemoryIdRef = useRef<string | null>(null);
-
-  const effectiveOnlineMachineIds = useMemo(() => {
-    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
-    const next = new Set(onlineMachineIds);
-    next.add(localMachineId);
-    return next;
-  }, [localMachineId, onlineMachineIds]);
 
   const preferredBotMachineId =
     mode === 'edit'
@@ -1592,7 +1597,8 @@ export function SpecialistBotDialog({
   ];
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <>
+      <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content
         width="min(620px, 94vw)"
         padding="none"
@@ -1802,12 +1808,25 @@ export function SpecialistBotDialog({
                       )}
                     </span>
                   </div>
-                  <span {...stylex.props(styles.machineReadonly)}>
-                    <Laptop size={14} />
-                    {editMachineName ?? t('common.unknown', 'Unknown')}
-                    {editAgentLabel ? ` · ${editAgentLabel}` : ''}
-                    {editModelSummary ? ` · ${editModelSummary}` : ''}
-                  </span>
+                  <div {...stylex.props(styles.machineReadonlyRow)}>
+                    <span {...stylex.props(styles.machineReadonly)}>
+                      <Laptop size={14} />
+                      {editMachineName ?? t('common.unknown', 'Unknown')}
+                      {editAgentLabel ? ` · ${editAgentLabel}` : ''}
+                      {editModelSummary ? ` · ${editModelSummary}` : ''}
+                    </span>
+                    {editBot ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="small"
+                        data-specialist-switch-machine-btn=""
+                        onClick={() => setSwitchMachineOpen(true)}
+                      >
+                        {t('bot.switchMachine.action', 'Change machine')}
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
               </>
             ) : (
@@ -1869,6 +1888,17 @@ export function SpecialistBotDialog({
           </div>
         </div>
       </Dialog.Content>
-    </Dialog.Root>
+      </Dialog.Root>
+      {mode === 'edit' && editBot ? (
+        <SwitchBotMachineDialog
+          open={switchMachineOpen}
+          onOpenChange={setSwitchMachineOpen}
+          bot={editBot}
+          onSwitched={() => {
+            onOpenChange(false);
+          }}
+        />
+      ) : null}
+    </>
   );
 }

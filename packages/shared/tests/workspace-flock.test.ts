@@ -99,6 +99,7 @@ import {
   derivePrimaryBotId,
   findBotMemberChatSession,
   findManagedActiveWorkspaceBot,
+  resolveBotMemberChatSessions,
   findPrimaryWorkspaceBot,
   listColleaguePrimaryWorkspaceBots,
   listMentionableWorkspaceBots,
@@ -832,6 +833,57 @@ describe('WorkspaceBot first-class catalog rows', () => {
       'sess-bob-member-new'
     );
     expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'carol')).toBeNull();
+    expect(resolveBotMemberChatSessions(sessions, aliceSharedRelease, 'bob').stale).toEqual([]);
+
+    // After switching the shared Bot to a new machine, old-machine teammate chats
+    // become stale while the owner still follows `activeSessionId` with `stale: []`.
+    const movedRelease: WorkspaceBot = {
+      ...aliceSharedRelease,
+      machineId: 'machine-alice-2' as MachineId,
+    };
+    const sessionsWithArchivedOld: SessionMeta[] = [
+      ...sessions,
+      {
+        id: 'sess-bob-archived-old' as SessionId,
+        machineId: 'machine-alice' as MachineId,
+        userId: 'bob',
+        createdAt: '2026-12-10T01:30:00.000Z',
+        isArchived: true,
+        bot: { version: 1, botId: aliceSharedRelease.id, contextKey: 'member:bob' },
+      } as SessionMeta,
+    ];
+    expect(resolveBotMemberChatSessions(sessionsWithArchivedOld, movedRelease, 'alice')).toEqual({
+      active: sessions[0],
+      stale: [],
+    });
+    const bobBeforeHeal = resolveBotMemberChatSessions(
+      sessionsWithArchivedOld,
+      movedRelease,
+      'bob'
+    );
+    expect(bobBeforeHeal.active).toBeNull();
+    expect(bobBeforeHeal.stale.map((s) => s.id)).toEqual([
+      'sess-bob-member-old',
+      'sess-bob-member-new',
+    ]);
+    const withNewMachineChat: SessionMeta[] = [
+      ...sessionsWithArchivedOld,
+      {
+        id: 'sess-bob-member-m2' as SessionId,
+        machineId: 'machine-alice-2' as MachineId,
+        userId: 'bob',
+        createdAt: '2026-12-10T03:00:00.000Z',
+        lastMessageAt: 3000,
+        isArchived: false,
+        bot: { version: 1, botId: aliceSharedRelease.id, contextKey: 'member:bob' },
+      } as SessionMeta,
+    ];
+    const bobAfterHeal = resolveBotMemberChatSessions(withNewMachineChat, movedRelease, 'bob');
+    expect(bobAfterHeal.active?.id).toBe('sess-bob-member-m2');
+    expect(bobAfterHeal.stale.map((s) => s.id)).toEqual([
+      'sess-bob-member-old',
+      'sess-bob-member-new',
+    ]);
 
     expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'alice')).toEqual({
       allowed: true,
