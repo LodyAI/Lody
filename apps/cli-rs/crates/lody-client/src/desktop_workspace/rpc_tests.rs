@@ -1438,6 +1438,44 @@ async fn plaintext_rpc_token_inflight_generation_fence_drops_stale_writeback() {
 }
 
 #[tokio::test]
+async fn plaintext_rpc_token_cached_for_connected_only_workspace_and_fenced() {
+    let h = RpcHarness::start("ws-plain-primary", WorkspaceSecurityMode::Plaintext).await;
+    let ws2 = WorkspaceId("ws-plain-connected-only".to_owned());
+    let (win, _rx) = h.window();
+
+    let avail = win
+        .execute("available", json!({ "workspaceId": ws2.0 }))
+        .await
+        .expect("available connects second plaintext workspace");
+    assert_eq!(avail, json!(true));
+    assert!(h.runtime.is_workspace_connected(&ws2));
+    assert!(!h.runtime.is_workspace_attached(&ws2));
+
+    let calls_before = h.backend.plain_direct_calls.load(Ordering::Relaxed)
+        + h.backend.plain_host_calls.lock().len() as u64;
+    let t1 = get_plaintext_token(&h.runtime, &ws2, None)
+        .await
+        .expect("first token mint");
+    let t2 = get_plaintext_token(&h.runtime, &ws2, None)
+        .await
+        .expect("second token hit cache");
+    assert_eq!(t1.token.as_str(), t2.token.as_str());
+    let calls_after = h.backend.plain_direct_calls.load(Ordering::Relaxed)
+        + h.backend.plain_host_calls.lock().len() as u64;
+    assert_eq!(
+        calls_after - calls_before,
+        1,
+        "connected-only plaintext workspace must cache its minted RPC token"
+    );
+
+    h.runtime.detach_workspace(&ws2).expect("detach ws2");
+    assert!(
+        !h.runtime.plaintext_rpc_tokens.lock().contains_key(&ws2),
+        "detach_workspace must clear cached plaintext token"
+    );
+}
+
+#[tokio::test]
 async fn ensure_ready_aborts_without_starting_reader_when_last_reader_closes_during_tail() {
     let h = RpcHarness::start("ws-rpc-tail-close", encrypted_mode()).await;
     h.http.stall_tail.store(true, Ordering::Relaxed);

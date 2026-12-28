@@ -292,6 +292,63 @@ impl UnsealedWorkspaceCustody {
     }
 }
 
+fn hash_wrapped_dek(blob: &WrappedKekBlob) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((blob.provider_id.len() as u64).to_be_bytes());
+    hasher.update(blob.provider_id.as_bytes());
+    hasher.update((blob.ciphertext.len() as u64).to_be_bytes());
+    hasher.update(&blob.ciphertext);
+    hasher.finalize().into()
+}
+
+#[derive(Default)]
+pub(super) struct UnsealedDekCache {
+    entries: BTreeMap<WorkspaceId, CachedWorkspaceDek>,
+    ws_gens: BTreeMap<WorkspaceId, u64>,
+    clear_gen: u64,
+}
+
+impl UnsealedDekCache {
+    pub(super) fn clear_gen(&self) -> u64 {
+        self.clear_gen
+    }
+
+    pub(super) fn ws_gen(&self, ws: &WorkspaceId) -> u64 {
+        self.ws_gens.get(ws).copied().unwrap_or(0)
+    }
+
+    pub(super) fn evict_workspace(&mut self, ws: &WorkspaceId) {
+        let next = self.ws_gen(ws).wrapping_add(1);
+        self.ws_gens.insert(ws.clone(), next);
+        self.entries.remove(ws);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.clear_gen = self.clear_gen.wrapping_add(1);
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self, ws: &WorkspaceId) -> Option<&CachedWorkspaceDek> {
+        self.entries.get(ws)
+    }
+}
+
+pub(super) struct CachedWorkspaceDek {
+    server_id: String,
+    group_id: [u8; 32],
+    device_id: [u8; 32],
+    key_id: String,
+    wrapped_dek_hash: [u8; 32],
+    logout_gen: u64,
+    dek: Zeroizing<[u8; 32]>,
+}
+
 pub(super) struct RawUnsealedCustody {
     pub(super) device_id: [u8; 32],
     pub(super) member_id: MembershipId,
@@ -301,42 +358,12 @@ pub(super) struct RawUnsealedCustody {
     pub(super) dek: Zeroizing<[u8; 32]>,
 }
 
-/// Unwraps and decrypts a persisted [`GroupLocalState`] custody container in a single KEK call.
-pub(super) async fn unseal_custody_blob(
-    engine: &LoroE2eeRuntimeEngine,
-    kek_ws: &WorkspaceId,
+fn open_custody_materials(
     scope: &CustodyScope,
-    loaded: &GroupLocalState,
+    container: CustodyContainer,
+    dek: Zeroizing<[u8; 32]>,
     open_secrets: bool,
 ) -> PortResult<RawUnsealedCustody> {
-    unseal_custody_blob_with_bridge(&engine.host_bridge, kek_ws, scope, loaded, open_secrets).await
-}
-
-pub(super) async fn unseal_custody_blob_with_bridge(
-    host_bridge: &std::sync::Arc<dyn crate::host_bridge::ClientHostBridge>,
-    kek_ws: &WorkspaceId,
-    scope: &CustodyScope,
-    loaded: &GroupLocalState,
-    open_secrets: bool,
-) -> PortResult<RawUnsealedCustody> {
-    let container = CustodyContainer::decode(&loaded.custody_blob)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    if container.wiped {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!("{E2EE_REASON_REVOKED}workspace custody container wiped"),
-        ));
-    }
-    let aad = custody_kek_aad(scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
-    let dek = crate::e2ee_adapter::HostBridgeKekAdapter::new(
-        std::sync::Arc::clone(host_bridge),
-        kek_ws.0.clone(),
-        "lody-host-kek",
-    )
-    .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
-    .await
-    .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
-
     let credential_hex = container
         .encrypted_credential_blob
         .as_deref()
@@ -386,9 +413,47 @@ pub(super) async fn unseal_custody_blob_with_bridge(
     })
 }
 
+/// Unwraps and decrypts a persisted [`GroupLocalState`] custody container in a single KEK call.
+pub(super) async fn unseal_custody_blob(
+    engine: &LoroE2eeRuntimeEngine,
+    kek_ws: &WorkspaceId,
+    scope: &CustodyScope,
+    loaded: &GroupLocalState,
+    open_secrets: bool,
+) -> PortResult<RawUnsealedCustody> {
+    unseal_custody_blob_with_bridge(&engine.host_bridge, kek_ws, scope, loaded, open_secrets).await
+}
+
+pub(super) async fn unseal_custody_blob_with_bridge(
+    host_bridge: &std::sync::Arc<dyn crate::host_bridge::ClientHostBridge>,
+    kek_ws: &WorkspaceId,
+    scope: &CustodyScope,
+    loaded: &GroupLocalState,
+    open_secrets: bool,
+) -> PortResult<RawUnsealedCustody> {
+    let container = CustodyContainer::decode(&loaded.custody_blob)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    if container.wiped {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!("{E2EE_REASON_REVOKED}workspace custody container wiped"),
+        ));
+    }
+    let aad = custody_kek_aad(scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
+    let dek = crate::e2ee_adapter::HostBridgeKekAdapter::new(
+        std::sync::Arc::clone(host_bridge),
+        kek_ws.0.clone(),
+        "lody-host-kek",
+    )
+    .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+    .await
+    .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+    open_custody_materials(scope, container, dek, open_secrets)
+}
+
 impl LoroE2eeRuntimeEngine {
-    /// Single primitive loading SQLite custody and unwrapping the host KEK once for an active,
-    /// unlocked, unrevoked workspace.
+    /// Single primitive loading SQLite custody and unwrapping (or reusing a generation-fenced
+    /// cached DEK for) an active, unlocked, unrevoked workspace.
     pub(super) async fn unseal_workspace_custody(
         &self,
         ws: &WorkspaceId,
@@ -396,11 +461,42 @@ impl LoroE2eeRuntimeEngine {
         self.unseal_workspace_custody_checked(ws, None, true).await
     }
 
+    /// Always performs a fresh Keychain `unwrap_kek` bypassing the in-memory DEK cache.
+    pub(super) async fn unseal_workspace_custody_uncached(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<UnsealedWorkspaceCustody> {
+        self.unseal_workspace_custody_checked_uncached(ws, None, true)
+            .await
+    }
+
+    /// Always performs a fresh Keychain `unwrap_kek` with optional genesis check and secret opening.
+    pub(super) async fn unseal_workspace_custody_checked_uncached(
+        &self,
+        ws: &WorkspaceId,
+        expected_genesis_hex: Option<&str>,
+        open_secrets: bool,
+    ) -> PortResult<UnsealedWorkspaceCustody> {
+        self.unseal_workspace_custody_inner(ws, expected_genesis_hex, open_secrets, false)
+            .await
+    }
+
     pub(super) async fn unseal_workspace_custody_checked(
         &self,
         ws: &WorkspaceId,
         expected_genesis_hex: Option<&str>,
         open_secrets: bool,
+    ) -> PortResult<UnsealedWorkspaceCustody> {
+        self.unseal_workspace_custody_inner(ws, expected_genesis_hex, open_secrets, true)
+            .await
+    }
+
+    async fn unseal_workspace_custody_inner(
+        &self,
+        ws: &WorkspaceId,
+        expected_genesis_hex: Option<&str>,
+        open_secrets: bool,
+        use_cache: bool,
     ) -> PortResult<UnsealedWorkspaceCustody> {
         let expected_gid = expected_genesis_hex
             .map(|raw| GenesisHash::parse_lowercase_hex(raw).map(GenesisHash::into_bytes))
@@ -447,6 +543,18 @@ impl LoroE2eeRuntimeEngine {
                 format!("{E2EE_REASON_REVOKED}{}", reason.as_str()),
             ));
         }
+
+        // Snapshot all cache generations before the first `.await` (Invariant 6) so a
+        // reader close, lock, reset, or logout racing with `store.load` cannot be masked.
+        let (start_logout_gen, logout_clear, start_clear_gen, start_ws_gen) = {
+            let guard = self.unsealed_deks.read();
+            (
+                self.logout_gen.load(Ordering::SeqCst),
+                self.logout_in_progress.load(Ordering::SeqCst) == 0,
+                guard.clear_gen(),
+                guard.ws_gen(ws),
+            )
+        };
 
         let backend = self.control_backend();
         let scope = CustodyScope {
@@ -495,7 +603,108 @@ impl LoroE2eeRuntimeEngine {
             .flatten()
             .map(|c| (c.head, c.length));
 
-        let raw = unseal_custody_blob(self, ws, &scope, &loaded, open_secrets).await?;
+        let container = CustodyContainer::decode(&loaded.custody_blob)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if container.wiped {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("{E2EE_REASON_REVOKED}workspace custody container wiped"),
+            ));
+        }
+
+        let wrapped_dek_hash = hash_wrapped_dek(&container.wrapped_dek);
+
+        let (hit, stale) = if use_cache
+            && logout_clear
+            && self.logout_in_progress.load(Ordering::SeqCst) == 0
+            && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+        {
+            let guard = self.unsealed_deks.read();
+            if guard.clear_gen() == start_clear_gen && guard.ws_gen(ws) == start_ws_gen {
+                match guard.entries.get(ws) {
+                    Some(cached)
+                        if cached.logout_gen == start_logout_gen
+                            && cached.server_id == scope.server_id
+                            && cached.group_id == scope.group_id
+                            && cached.device_id == container.device_id
+                            && cached.key_id == container.key_id
+                            && cached.wrapped_dek_hash == wrapped_dek_hash =>
+                    {
+                        (Some(cached.dek.clone()), false)
+                    }
+                    Some(_) => (None, true),
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        if stale {
+            let mut guard = self.unsealed_deks.write();
+            if guard.clear_gen() == start_clear_gen && guard.ws_gen(ws) == start_ws_gen {
+                guard.entries.remove(ws);
+            }
+        }
+        let cached_dek = if hit.is_some()
+            && self.logout_in_progress.load(Ordering::SeqCst) == 0
+            && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+        {
+            hit
+        } else {
+            None
+        };
+
+        let raw = if let Some(dek) = cached_dek {
+            match open_custody_materials(&scope, container, dek, open_secrets) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    self.unsealed_deks.write().evict_workspace(ws);
+                    return Err(err);
+                }
+            }
+        } else {
+            let aad =
+                custody_kek_aad(&scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
+            let dek = crate::e2ee_adapter::HostBridgeKekAdapter::new(
+                std::sync::Arc::clone(&self.host_bridge),
+                ws.0.clone(),
+                "lody-host-kek",
+            )
+            .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+            .await
+            .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+
+            if use_cache
+                && logout_clear
+                && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+                && self.logout_in_progress.load(Ordering::SeqCst) == 0
+                && self.is_workspace_unlocked(ws)
+            {
+                let mut guard = self.unsealed_deks.write();
+                if self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+                    && self.logout_in_progress.load(Ordering::SeqCst) == 0
+                    && guard.clear_gen() == start_clear_gen
+                    && guard.ws_gen(ws) == start_ws_gen
+                {
+                    guard.entries.insert(
+                        ws.clone(),
+                        CachedWorkspaceDek {
+                            server_id: scope.server_id.clone(),
+                            group_id: scope.group_id,
+                            device_id: container.device_id,
+                            key_id: container.key_id.clone(),
+                            wrapped_dek_hash,
+                            logout_gen: start_logout_gen,
+                            dek: dek.clone(),
+                        },
+                    );
+                }
+            }
+
+            open_custody_materials(&scope, container, dek, open_secrets)?
+        };
         let credential_hex = raw.credential_hex.ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Unauthorized,

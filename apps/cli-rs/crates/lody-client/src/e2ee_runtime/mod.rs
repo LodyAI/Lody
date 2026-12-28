@@ -212,6 +212,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
     private_install: parking_lot::Mutex<()>,
     private_rings: parking_lot::Mutex<desktop_private::LoadedRings>,
+    unsealed_deks: RwLock<custody::UnsealedDekCache>,
     desktop_rpc_originals: RwLock<BTreeMap<WorkspaceId, desktop_content_rpc::DesktopRpcOriginals>>,
     desktop_local_pairings:
         RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
@@ -292,6 +293,7 @@ impl LoroE2eeRuntimeEngine {
             desktop_ledger_positions: RwLock::new(BTreeMap::new()),
             private_install: parking_lot::Mutex::new(()),
             private_rings: parking_lot::Mutex::default(),
+            unsealed_deks: RwLock::new(custody::UnsealedDekCache::default()),
             desktop_rpc_originals: RwLock::new(BTreeMap::new()),
             desktop_local_pairings: RwLock::new(BTreeMap::new()),
             desktop_account_pairing: RwLock::new(
@@ -548,6 +550,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.logout_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.private_rings.lock().clear();
+        self.unsealed_deks.write().clear();
         let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
         let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
             .workspaces

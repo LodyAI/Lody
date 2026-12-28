@@ -4,16 +4,20 @@
 use super::access::WorkspaceAccessMode;
 use super::{DesktopChannel, DesktopWindow, ObservationId, params, unsupported, validate_id};
 use crate::rooms::{PresenceRows, wire_value_from_json};
-use crate::runtime::DEFAULT_REMOTE_ID;
+use crate::runtime::{DEFAULT_REMOTE_ID, LodyClientRuntime};
 use lody_ports::{
     PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
 };
 use loro_repo_client::loro_repo_types::{RemoteHealthState, RemoteStatus, RoomKey};
-use loro_repo_client::{EphemeralSetOpts, Observed};
+use loro_repo_client::{EphemeralSetOpts, Namespace, Observation, Observed};
+use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_TTL_MS: u64 = 90_000;
 const MIN_TTL_MS: u64 = 5_000;
@@ -96,12 +100,370 @@ fn map_remote_sync_state(statuses: &[RemoteStatus], is_local: bool) -> &'static 
     }
 }
 
-fn entries_to_map(entries: Vec<(String, Value)>) -> Map<String, Value> {
-    let mut map = Map::new();
-    for (k, v) in entries {
-        map.insert(k, v);
+// ---------------------------------------------------------------------------
+// Shared per-workspace remote sync state & ephemeral observers (across windows)
+// ---------------------------------------------------------------------------
+
+type RemoteSyncRegistryKey = (usize, String);
+type EphemeralRegistryKey = (usize, String, String);
+
+fn remote_sync_registry()
+-> &'static Mutex<HashMap<RemoteSyncRegistryKey, Weak<SharedWorkspaceRemoteSyncState>>> {
+    static REGISTRY: OnceLock<
+        Mutex<HashMap<RemoteSyncRegistryKey, Weak<SharedWorkspaceRemoteSyncState>>>,
+    > = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ephemeral_registry()
+-> &'static Mutex<HashMap<EphemeralRegistryKey, Weak<SharedWorkspaceEphemeral>>> {
+    static REGISTRY: OnceLock<
+        Mutex<HashMap<EphemeralRegistryKey, Weak<SharedWorkspaceEphemeral>>>,
+    > = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct SharedWorkspaceRemoteSyncState {
+    _runtime: Arc<LodyClientRuntime>,
+    key: RemoteSyncRegistryKey,
+    cancel: CancellationToken,
+    state_tx: watch::Sender<&'static str>,
+}
+
+impl Drop for SharedWorkspaceRemoteSyncState {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut reg = remote_sync_registry().lock();
+        if reg
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            reg.remove(&self.key);
+        }
     }
-    map
+}
+
+impl SharedWorkspaceRemoteSyncState {
+    fn subscribe(&self) -> watch::Receiver<&'static str> {
+        self.state_tx.subscribe()
+    }
+
+    fn remove_from_registry(&self, weak: &Weak<Self>) {
+        let mut reg = remote_sync_registry().lock();
+        if reg
+            .get(&self.key)
+            .is_some_and(|entry| Weak::ptr_eq(entry, weak))
+        {
+            reg.remove(&self.key);
+        }
+    }
+}
+
+async fn acquire_shared_remote_sync(
+    runtime: &Arc<LodyClientRuntime>,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+) -> Option<Arc<SharedWorkspaceRemoteSyncState>> {
+    if is_local_workspace_id(&ws.0) {
+        return None;
+    }
+    let key = (Arc::as_ptr(runtime) as usize, ws.0.clone());
+    if let Some(existing) = remote_sync_registry()
+        .lock()
+        .get(&key)
+        .and_then(Weak::upgrade)
+    {
+        return Some(existing);
+    }
+
+    let mut obs = ns
+        .subscribe_remote_status(Some(DEFAULT_REMOTE_ID))
+        .await
+        .ok()?;
+    let initial_statuses = obs.next().await?;
+    let initial_state = map_remote_sync_state(&initial_statuses, false);
+
+    let mut reg = remote_sync_registry().lock();
+    if let Some(existing) = reg.get(&key).and_then(Weak::upgrade) {
+        return Some(existing);
+    }
+
+    let cancel = CancellationToken::new();
+    let (state_tx, _) = watch::channel(initial_state);
+    let shared = Arc::new(SharedWorkspaceRemoteSyncState {
+        _runtime: Arc::clone(runtime),
+        key: key.clone(),
+        cancel: cancel.clone(),
+        state_tx,
+    });
+    reg.insert(key, Arc::downgrade(&shared));
+    drop(reg);
+
+    let weak = Arc::downgrade(&shared);
+    drop(tokio::spawn(async move {
+        cancel
+            .run_until_cancelled(run_remote_sync_observation(weak, obs))
+            .await;
+    }));
+    Some(shared)
+}
+
+async fn run_remote_sync_observation(
+    weak: Weak<SharedWorkspaceRemoteSyncState>,
+    mut obs: Observation<Vec<RemoteStatus>>,
+) {
+    while let Some(statuses) = obs.next().await {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        let next_state = map_remote_sync_state(&statuses, is_local_workspace_id(&shared.key.1));
+        shared.state_tx.send_if_modified(|cur| {
+            if *cur == next_state {
+                false
+            } else {
+                *cur = next_state;
+                true
+            }
+        });
+    }
+    if let Some(shared) = weak.upgrade() {
+        shared.remove_from_registry(&weak);
+    }
+}
+
+enum EphemeralUpdate {
+    Entries(Arc<Value>),
+    Invalidated,
+}
+
+#[derive(Default)]
+struct SharedEphemeralState {
+    rows: PresenceRows,
+    initialized: bool,
+    invalidated: bool,
+    failed: Option<String>,
+    next_sub_id: u64,
+    subscribers: HashMap<u64, mpsc::UnboundedSender<EphemeralUpdate>>,
+}
+
+struct SharedWorkspaceEphemeral {
+    _runtime: Arc<LodyClientRuntime>,
+    key: EphemeralRegistryKey,
+    cancel: CancellationToken,
+    state: Mutex<SharedEphemeralState>,
+    ready_tx: watch::Sender<u64>,
+}
+
+struct EphemeralSubscriberGuard {
+    shared: Arc<SharedWorkspaceEphemeral>,
+    sub_id: u64,
+}
+
+impl Drop for EphemeralSubscriberGuard {
+    fn drop(&mut self) {
+        self.shared.state.lock().subscribers.remove(&self.sub_id);
+    }
+}
+
+impl Drop for SharedWorkspaceEphemeral {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut reg = ephemeral_registry().lock();
+        if reg
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            reg.remove(&self.key);
+        }
+    }
+}
+
+impl SharedWorkspaceEphemeral {
+    fn notify_progress(&self) {
+        self.ready_tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn remove_from_registry(&self, weak: &Weak<Self>) {
+        let mut reg = ephemeral_registry().lock();
+        if reg
+            .get(&self.key)
+            .is_some_and(|entry| Weak::ptr_eq(entry, weak))
+        {
+            reg.remove(&self.key);
+        }
+    }
+
+    async fn wait_ready(&self) -> PortResult<()> {
+        let mut rx = self.ready_tx.subscribe();
+        loop {
+            {
+                let st = self.state.lock();
+                if st.initialized {
+                    return Ok(());
+                }
+                if let Some(err) = &st.failed {
+                    return Err(PortError::new(PortErrorKind::Unavailable, err.clone()));
+                }
+                if st.invalidated {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "ephemeral_invalidated",
+                    ));
+                }
+            }
+            tokio::select! {
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "ephemeral_closed",
+                        ));
+                    }
+                }
+                () = self.cancel.cancelled() => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "ephemeral_closed",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn subscribe(
+        self: &Arc<Self>,
+    ) -> Option<(
+        EphemeralSubscriberGuard,
+        Map<String, Value>,
+        mpsc::UnboundedReceiver<EphemeralUpdate>,
+    )> {
+        let mut st = self.state.lock();
+        if st.invalidated || st.failed.is_some() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        st.next_sub_id = st.next_sub_id.wrapping_add(1);
+        let sub_id = st.next_sub_id;
+        st.subscribers.insert(sub_id, tx);
+        let snapshot = st.rows.snapshot_map();
+        drop(st);
+        Some((
+            EphemeralSubscriberGuard {
+                shared: Arc::clone(self),
+                sub_id,
+            },
+            snapshot,
+            rx,
+        ))
+    }
+}
+
+fn acquire_shared_ephemeral(
+    runtime: &Arc<LodyClientRuntime>,
+    ws: &WorkspaceId,
+    channel: &str,
+    ns: &Namespace,
+) -> Arc<SharedWorkspaceEphemeral> {
+    let key = (
+        Arc::as_ptr(runtime) as usize,
+        ws.0.clone(),
+        channel.to_owned(),
+    );
+    let mut reg = ephemeral_registry().lock();
+    if let Some(existing) = reg.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+
+    let cancel = CancellationToken::new();
+    let (ready_tx, _) = watch::channel(0_u64);
+    let shared = Arc::new(SharedWorkspaceEphemeral {
+        _runtime: Arc::clone(runtime),
+        key: key.clone(),
+        cancel: cancel.clone(),
+        state: Mutex::new(SharedEphemeralState::default()),
+        ready_tx,
+    });
+    reg.insert(key, Arc::downgrade(&shared));
+    drop(reg);
+
+    let weak = Arc::downgrade(&shared);
+    let ns_owned = ns.clone();
+    let channel_owned = channel.to_owned();
+    drop(tokio::spawn(async move {
+        cancel
+            .run_until_cancelled(run_ephemeral_observation(weak, ns_owned, channel_owned))
+            .await;
+    }));
+    shared
+}
+
+async fn run_ephemeral_observation(
+    weak: Weak<SharedWorkspaceEphemeral>,
+    ns: Namespace,
+    channel: String,
+) {
+    let mut obs = ns.ephemeral(RoomKey::meta(), &channel).observe();
+    if let Err(err) = obs.ready().await {
+        if let Some(shared) = weak.upgrade() {
+            shared.state.lock().failed = Some(err.to_string());
+            shared.remove_from_registry(&weak);
+            shared.notify_progress();
+        }
+        return;
+    }
+
+    while let Some(ev) = obs.next().await {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        if matches!(ev, Observed::Invalidated) {
+            let mut st = shared.state.lock();
+            st.invalidated = true;
+            let subs = std::mem::take(&mut st.subscribers);
+            drop(st);
+            shared.remove_from_registry(&weak);
+            for (_, tx) in subs {
+                drop(tx.send(EphemeralUpdate::Invalidated));
+            }
+            shared.notify_progress();
+            return;
+        }
+        let is_snapshot = matches!(ev, Observed::Snapshot(_));
+        let should_notify = {
+            let mut st = shared.state.lock();
+            if st.rows.apply_entries(ev) {
+                let was_initialized = st.initialized;
+                if is_snapshot {
+                    st.initialized = true;
+                }
+                if !st.subscribers.is_empty() {
+                    let payload = Arc::new(Value::Object(st.rows.snapshot_map()));
+                    st.subscribers.retain(|_, tx| {
+                        tx.send(EphemeralUpdate::Entries(Arc::clone(&payload)))
+                            .is_ok()
+                    });
+                }
+                is_snapshot && !was_initialized
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            shared.notify_progress();
+        }
+    }
+
+    if let Some(shared) = weak.upgrade() {
+        let mut st = shared.state.lock();
+        st.invalidated = true;
+        let subs = std::mem::take(&mut st.subscribers);
+        drop(st);
+        shared.remove_from_registry(&weak);
+        for (_, tx) in subs {
+            drop(tx.send(EphemeralUpdate::Invalidated));
+        }
+        shared.notify_progress();
+    }
 }
 
 fn is_valid_minimal_id(value: Option<&Value>) -> bool {
@@ -256,36 +618,43 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
 
     let ns = window.runtime().open_namespace(&ws).await?;
     let channel = input.channel;
-    let mut obs = ns.ephemeral(RoomKey::meta(), &channel).observe();
-    let initial_entries = ns
-        .ephemeral(RoomKey::meta(), &channel)
-        .read()
-        .await
-        .map(|entries| entries_to_map(PresenceRows::from_wire_entries(&entries)))
-        .unwrap_or_default();
-    let initial_sync_state = if is_local {
-        "synced"
+    let (sub_guard, initial_entries, mut eph_rx) = {
+        let mut attempt = 0_u8;
+        loop {
+            let shared = acquire_shared_ephemeral(window.runtime(), &ws, &channel, &ns);
+            shared.wait_ready().await?;
+            if let Some(subscribed) = shared.subscribe() {
+                break subscribed;
+            }
+            attempt = attempt.saturating_add(1);
+            if attempt >= 2 {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "ephemeral_invalidated",
+                ));
+            }
+        }
+    };
+
+    let (remote_sync, mut sync_rx, initial_sync_state) = if is_local {
+        (None, None, "synced")
+    } else if let Some(rs) = acquire_shared_remote_sync(window.runtime(), &ws, &ns).await {
+        let mut rx = rs.subscribe();
+        let state = *rx.borrow_and_update();
+        (Some(rs), Some(rx), state)
     } else {
         let statuses = ns
             .remote_status(Some(DEFAULT_REMOTE_ID))
             .await
             .unwrap_or_default();
-        map_remote_sync_state(&statuses, false)
+        (None, None, map_remote_sync_state(&statuses, false))
     };
 
     let window_for_task = Arc::clone(window);
     let ws_for_allowed = ws.clone();
-    let ws_for_task = ws.clone();
-    let initial_state = initial_sync_state.to_owned();
-    let mut status_rx = if is_local {
-        None
-    } else {
-        ns.subscribe_remote_status(Some(DEFAULT_REMOTE_ID))
-            .await
-            .ok()
-    };
 
     if cancel.is_cancelled() {
+        drop(sub_guard);
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             "desktop window closed",
@@ -306,49 +675,50 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
             }
         },
         async move {
-            let mut rows = PresenceRows::default();
-            let mut last_sync_state = initial_state;
+            let _sub_guard = sub_guard;
+            let _remote_sync = remote_sync;
+            let mut last_sync_state = initial_sync_state;
             loop {
                 tokio::select! {
-                    ev = obs.next() => {
-                        let Some(ev) = ev else {
-                            let mut event = Map::new();
-                            event.insert("event".to_owned(), json!({ "kind": "invalidated" }));
-                            window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
-                            return;
-                        };
-                        if matches!(ev, Observed::Invalidated) {
-                            let mut event = Map::new();
-                            event.insert("event".to_owned(), json!({ "kind": "invalidated" }));
-                            window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
-                            return;
-                        }
-                        if let Some(entries) = rows.apply(ev) {
-                            let mut event = Map::new();
-                            event.insert(
-                                "event".to_owned(),
-                                json!({
-                                    "kind": "entries",
-                                    "entries": Value::Object(entries_to_map(entries)),
-                                    "syncState": last_sync_state,
-                                }),
-                            );
-                            window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
+                    ev = eph_rx.recv() => {
+                        match ev {
+                            Some(EphemeralUpdate::Entries(entries)) => {
+                                let entries_val = Arc::unwrap_or_clone(entries);
+                                let mut event = Map::new();
+                                event.insert(
+                                    "event".to_owned(),
+                                    json!({
+                                        "kind": "entries",
+                                        "entries": entries_val,
+                                        "syncState": last_sync_state,
+                                    }),
+                                );
+                                window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
+                            }
+                            Some(EphemeralUpdate::Invalidated) | None => {
+                                let mut event = Map::new();
+                                event.insert("event".to_owned(), json!({ "kind": "invalidated" }));
+                                window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
+                                return;
+                            }
                         }
                     }
                     changed = async {
-                        match status_rx.as_mut() {
-                            Some(rx) => rx.next().await,
+                        match sync_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        let Some(statuses) = changed else {
-                            status_rx = None;
+                        if changed.is_err() {
+                            sync_rx = None;
+                            continue;
+                        }
+                        let Some(rx) = sync_rx.as_mut() else {
                             continue;
                         };
-                        let next_state = map_remote_sync_state(&statuses, is_local_workspace_id(&ws_for_task.0));
+                        let next_state = *rx.borrow_and_update();
                         if next_state != last_sync_state {
-                            last_sync_state = next_state.to_owned();
+                            last_sync_state = next_state;
                             let mut event = Map::new();
                             event.insert(
                                 "event".to_owned(),
@@ -476,6 +846,10 @@ mod tests {
         eph_subs: HashMap<u64, String>,
         status_subs: Vec<u64>,
         health: Option<RemoteHealthState>,
+        fail_eph_channel: Option<String>,
+        sub_tx: Option<tokio::sync::watch::Sender<usize>>,
+        unsub_tx: Option<tokio::sync::watch::Sender<usize>>,
+        unsub_count: usize,
     }
 
     struct EphHarness {
@@ -620,10 +994,20 @@ mod tests {
                 RpcResult::EphemeralSnapshot { entries }
             }
             ClientRequest::EphemeralSubscribe { channel, .. } => {
+                let mut st = eng.lock();
+                if st.fail_eph_channel.as_deref() == Some(channel.as_str()) {
+                    return ServerMessage::Err {
+                        req_id,
+                        error: RepoError::Unsupported("ephemeral revoked".to_owned()),
+                    };
+                }
                 let sub_id = *next_sub;
                 *next_sub += 1;
-                let mut st = eng.lock();
                 st.eph_subs.insert(sub_id, channel.clone());
+                let sub_count = st.eph_subs.len();
+                if let Some(tx) = &st.sub_tx {
+                    tx.send_replace(sub_count);
+                }
                 let entries = st.entries.get(&channel).cloned().unwrap_or_default();
                 RpcResult::EphemeralSubscribed { sub_id, entries }
             }
@@ -658,8 +1042,16 @@ mod tests {
             }
             ClientRequest::Unsubscribe { sub_id } => {
                 let mut st = eng.lock();
-                st.eph_subs.remove(&sub_id);
+                let removed_eph = st.eph_subs.remove(&sub_id).is_some();
+                let prev_status_len = st.status_subs.len();
                 st.status_subs.retain(|&id| id != sub_id);
+                if removed_eph || st.status_subs.len() < prev_status_len {
+                    st.unsub_count += 1;
+                    let count = st.unsub_count;
+                    if let Some(tx) = &st.unsub_tx {
+                        tx.send_replace(count);
+                    }
+                }
                 RpcResult::ack(TxId::ZERO, TxId::ZERO)
             }
             ClientRequest::CreateRoom { .. }
@@ -1031,5 +1423,386 @@ mod tests {
             .await
             .expect_err("prompt-suggestions read-only");
         assert_eq!(ro_err.message, "ephemeral_channel_read_only");
+    }
+
+    async fn wait_for_catalog_eph_subs(h: &EphHarness) -> (HashSet<u64>, HashSet<u64>) {
+        let (sub_tx, mut sub_rx) = tokio::sync::watch::channel(h.engine.lock().eph_subs.len());
+        h.engine.lock().sub_tx = Some(sub_tx);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            drop(sub_rx.wait_for(|&count| count >= 2).await);
+        })
+        .await
+        .expect("catalog_sync initial ephemeral subscriptions");
+        let st = h.engine.lock();
+        (
+            st.eph_subs.keys().copied().collect(),
+            st.status_subs.iter().copied().collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn two_windows_share_ephemeral_observer_and_drop_on_last_close() {
+        let h = EphHarness::start("ws-eph-share", WorkspaceSecurityMode::Plaintext).await;
+        let (unsub_tx, mut unsub_rx) = tokio::sync::watch::channel(0_usize);
+        h.engine.lock().unsub_tx = Some(unsub_tx);
+
+        let initial_val = json!({
+            "kind": "desktop-foreground",
+            "userId": "user-2",
+            "instanceId": "inst-2",
+            "updatedAt": 1
+        });
+        h.engine.lock().entries.insert(
+            "presence".to_owned(),
+            vec![EphemeralEntryWire {
+                key: "desktop:user-2:inst-2".to_owned(),
+                origin: EphemeralOrigin::Remote {
+                    remote_id: DEFAULT_REMOTE_ID.to_owned(),
+                },
+                value: Some(wire_value_from_json(&initial_val).expect("wire")),
+            }],
+        );
+
+        let (base_eph, base_status) = wait_for_catalog_eph_subs(&h).await;
+        let (win1, _acc1, mut rx1) = h.window();
+        let (win2, _acc2, mut rx2) = h.window();
+
+        let init1 = win1
+            .execute(
+                "observeEphemeral",
+                json!({
+                    "workspaceId": h.ws.0,
+                    "observationId": OBS_1,
+                    "channel": "presence"
+                }),
+            )
+            .await
+            .expect("win1 observe");
+        let init2 = win2
+            .execute(
+                "observeEphemeral",
+                json!({
+                    "workspaceId": h.ws.0,
+                    "observationId": "22222222-2222-4222-8222-222222222222",
+                    "channel": "presence"
+                }),
+            )
+            .await
+            .expect("win2 observe");
+        assert_eq!(init1["entries"]["desktop:user-2:inst-2"], initial_val);
+        assert_eq!(init2["entries"]["desktop:user-2:inst-2"], initial_val);
+
+        let sub_id = {
+            let st = h.engine.lock();
+            let added_eph: Vec<u64> = st
+                .eph_subs
+                .keys()
+                .copied()
+                .filter(|id| !base_eph.contains(id))
+                .collect();
+            let added_status: Vec<u64> = st
+                .status_subs
+                .iter()
+                .copied()
+                .filter(|id| !base_status.contains(id))
+                .collect();
+            assert_eq!(
+                added_eph.len(),
+                1,
+                "two windows must share one ephemeral subscription"
+            );
+            assert_eq!(
+                added_status.len(),
+                1,
+                "two windows must share one remote_status subscription"
+            );
+            added_eph[0]
+        };
+
+        let delta1 = json!({
+            "kind": "desktop-foreground",
+            "userId": "user-3",
+            "instanceId": "inst-3",
+            "updatedAt": 2
+        });
+        drop(h.push_tx.send(ServerMessage::EphemeralPatch {
+            sub_id,
+            replace: false,
+            entries: vec![EphemeralEntryWire {
+                key: "desktop:user-3:inst-3".to_owned(),
+                origin: EphemeralOrigin::Remote {
+                    remote_id: DEFAULT_REMOTE_ID.to_owned(),
+                },
+                value: Some(wire_value_from_json(&delta1).expect("wire")),
+            }],
+        }));
+
+        for rx in [&mut rx1, &mut rx2] {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let ev = rx.recv().await.expect("event");
+                    if ev.channel == DesktopChannel::Ephemeral
+                        && ev.payload["event"]["kind"] == "entries"
+                        && ev.payload["event"]["entries"]["desktop:user-3:inst-3"] == delta1
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("both windows receive delta1");
+        }
+
+        // Closing Window 1 keeps shared observer alive for Window 2.
+        win1.close();
+        let delta2 = json!({
+            "kind": "desktop-foreground",
+            "userId": "user-4",
+            "instanceId": "inst-4",
+            "updatedAt": 3
+        });
+        drop(h.push_tx.send(ServerMessage::EphemeralPatch {
+            sub_id,
+            replace: false,
+            entries: vec![EphemeralEntryWire {
+                key: "desktop:user-4:inst-4".to_owned(),
+                origin: EphemeralOrigin::Remote {
+                    remote_id: DEFAULT_REMOTE_ID.to_owned(),
+                },
+                value: Some(wire_value_from_json(&delta2).expect("wire")),
+            }],
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = rx2.recv().await.expect("event");
+                if ev.channel == DesktopChannel::Ephemeral
+                    && ev.payload["event"]["kind"] == "entries"
+                    && ev.payload["event"]["entries"]["desktop:user-4:inst-4"] == delta2
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("win2 still receives delta2 after win1 closes");
+        assert_eq!(
+            h.engine
+                .lock()
+                .eph_subs
+                .keys()
+                .filter(|id| !base_eph.contains(id))
+                .count(),
+            1
+        );
+
+        // Closing Window 2 drops both shared observers and clears registry slots.
+        win2.close();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            drop(unsub_rx.wait_for(|&count| count >= 2).await);
+        })
+        .await
+        .expect("engine unsubscribes both ephemeral and remote status on last close");
+        let st = h.engine.lock();
+        assert_eq!(
+            st.eph_subs
+                .keys()
+                .filter(|id| !base_eph.contains(id))
+                .count(),
+            0
+        );
+        assert_eq!(
+            st.status_subs
+                .iter()
+                .filter(|id| !base_status.contains(id))
+                .count(),
+            0
+        );
+        drop(st);
+        let rt_ptr = Arc::as_ptr(&h.runtime) as usize;
+        assert!(
+            ephemeral_registry()
+                .lock()
+                .get(&(rt_ptr, h.ws.0.clone(), "presence".to_owned()))
+                .and_then(Weak::upgrade)
+                .is_none()
+        );
+        assert!(
+            remote_sync_registry()
+                .lock()
+                .get(&(rt_ptr, h.ws.0.clone()))
+                .and_then(Weak::upgrade)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn three_channels_across_two_windows_share_one_remote_status_subscription() {
+        let h = EphHarness::start("ws-eph-3ch", WorkspaceSecurityMode::Plaintext).await;
+        let (base_eph, base_status) = wait_for_catalog_eph_subs(&h).await;
+        let (win1, _acc1, mut rx1) = h.window();
+        let (win2, _acc2, mut rx2) = h.window();
+
+        let obs_ids = [
+            ("presence", "11111111-1111-4111-8111-111111111111"),
+            ("prompt-suggestions", "22222222-2222-4222-8222-222222222222"),
+            ("machine-monitor", "33333333-3333-4333-8333-333333333333"),
+        ];
+        let obs_ids2 = [
+            ("presence", "44444444-4444-4444-8444-444444444444"),
+            ("prompt-suggestions", "55555555-5555-4555-8555-555555555555"),
+            ("machine-monitor", "66666666-6666-4666-8666-666666666666"),
+        ];
+        for (ch, oid) in obs_ids {
+            drop(
+                win1.execute(
+                    "observeEphemeral",
+                    json!({ "workspaceId": h.ws.0, "observationId": oid, "channel": ch }),
+                )
+                .await
+                .expect("win1 observe"),
+            );
+        }
+        for (ch, oid) in obs_ids2 {
+            drop(
+                win2.execute(
+                    "observeEphemeral",
+                    json!({ "workspaceId": h.ws.0, "observationId": oid, "channel": ch }),
+                )
+                .await
+                .expect("win2 observe"),
+            );
+        }
+
+        let status_sub = {
+            let st = h.engine.lock();
+            let added_eph_count = st
+                .eph_subs
+                .keys()
+                .filter(|id| !base_eph.contains(id))
+                .count();
+            let added_status: Vec<u64> = st
+                .status_subs
+                .iter()
+                .copied()
+                .filter(|id| !base_status.contains(id))
+                .collect();
+            assert_eq!(added_eph_count, 3, "one ephemeral sub per channel");
+            assert_eq!(
+                added_status.len(),
+                1,
+                "single remote_status sub shared across all 3 channels and both windows"
+            );
+            added_status[0]
+        };
+
+        drop(h.push_tx.send(ServerMessage::RemoteStatusPatch {
+            sub_id: status_sub,
+            statuses: status_vec(&h.ws.0, RemoteHealthState::Retrying, false),
+        }));
+
+        for (rx, expected) in [(&mut rx1, obs_ids), (&mut rx2, obs_ids2)] {
+            let mut seen = HashSet::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while seen.len() < 3 {
+                    let ev = rx.recv().await.expect("event");
+                    if ev.channel == DesktopChannel::Ephemeral
+                        && ev.payload["event"]["kind"] == "syncState"
+                        && ev.payload["event"]["syncState"] == "reconnecting"
+                        && let Some(oid) = ev.payload["observationId"].as_str()
+                    {
+                        seen.insert(oid.to_owned());
+                    }
+                }
+            })
+            .await
+            .expect("all 3 channels receive reconnecting");
+            for (_, oid) in expected {
+                assert!(seen.contains(oid));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidated_shared_ephemeral_cleans_registry_and_resubscribes() {
+        let h = EphHarness::start("ws-eph-inv", WorkspaceSecurityMode::Plaintext).await;
+        let (base_eph, _base_status) = wait_for_catalog_eph_subs(&h).await;
+        let (win1, _acc1, mut rx1) = h.window();
+        let (win2, _acc2, _rx2) = h.window();
+
+        drop(
+            win1.execute(
+                "observeEphemeral",
+                json!({
+                    "workspaceId": h.ws.0,
+                    "observationId": OBS_1,
+                    "channel": "presence"
+                }),
+            )
+            .await
+            .expect("win1 observe"),
+        );
+        let first_sub = *h
+            .engine
+            .lock()
+            .eph_subs
+            .keys()
+            .find(|id| !base_eph.contains(id))
+            .unwrap();
+
+        // Fail resubscribe on the gap triggered by SubError so loro-repo-client emits Observed::Invalidated.
+        h.engine.lock().fail_eph_channel = Some("presence".to_owned());
+        drop(h.push_tx.send(ServerMessage::SubError {
+            sub_id: first_sub,
+            tx_id: TxId::ZERO,
+            room_tx_id: TxId::ZERO,
+            error: RepoError::Storage("ephemeral reset".to_owned()),
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = rx1.recv().await.expect("event");
+                if ev.channel == DesktopChannel::Ephemeral
+                    && ev.payload["event"]["kind"] == "invalidated"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("win1 receives invalidated");
+
+        let rt_ptr = Arc::as_ptr(&h.runtime) as usize;
+        assert!(
+            ephemeral_registry()
+                .lock()
+                .get(&(rt_ptr, h.ws.0.clone(), "presence".to_owned()))
+                .and_then(Weak::upgrade)
+                .is_none(),
+            "invalidated shared ephemeral must remove its registry slot"
+        );
+
+        h.engine.lock().fail_eph_channel = None;
+        drop(
+            win2.execute(
+                "observeEphemeral",
+                json!({
+                    "workspaceId": h.ws.0,
+                    "observationId": "22222222-2222-4222-8222-222222222222",
+                    "channel": "presence"
+                }),
+            )
+            .await
+            .expect("win2 resubscribes cleanly"),
+        );
+        let second_sub = *h
+            .engine
+            .lock()
+            .eph_subs
+            .keys()
+            .find(|id| !base_eph.contains(id) && **id != first_sub)
+            .unwrap();
+        assert_ne!(
+            first_sub, second_sub,
+            "subsequent observer must spawn fresh sub"
+        );
     }
 }

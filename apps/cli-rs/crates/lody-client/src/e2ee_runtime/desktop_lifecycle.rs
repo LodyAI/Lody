@@ -468,6 +468,7 @@ impl LoroE2eeRuntimeEngine {
             AccountResolution::Confirmed(current) => {
                 if container.user_id != Self::account_user_id_bytes(current) {
                     let removed = self.desktop_readers.write().remove(workspace_id);
+                    self.unsealed_deks.write().evict_workspace(workspace_id);
                     self.open_key_rounds.cancel_workspace(workspace_id);
                     if removed.is_some_and(|m| !m.is_empty()) {
                         self.notify_desktop_readers_closed(workspace_id);
@@ -1271,6 +1272,7 @@ impl LoroE2eeRuntimeEngine {
             }
         };
         if closed {
+            self.unsealed_deks.write().evict_workspace(workspace_id);
             self.open_key_rounds.cancel_workspace(workspace_id);
             self.prune_expired_feature_originals(workspace_id);
             self.notify_desktop_readers_closed(workspace_id);
@@ -1322,6 +1324,7 @@ impl LoroE2eeRuntimeEngine {
             }
         };
         if closed {
+            self.unsealed_deks.write().evict_workspace(workspace_id);
             self.open_key_rounds.cancel_workspace(workspace_id);
             self.notify_desktop_readers_closed(workspace_id);
         }
