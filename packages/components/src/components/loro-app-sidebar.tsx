@@ -2149,7 +2149,7 @@ function sameParentRecords(
     if (
       a.id !== b.id ||
       (a.parentSessionId ?? null) !== (b.parentSessionId ?? null) ||
-      (a.parentConversationId ?? undefined) !== (b.parentConversationId ?? undefined) ||
+      a.parentConversationId !== b.parentConversationId ||
       (a.openedBySessionId ?? null) !== (b.openedBySessionId ?? null) ||
       (a.openedByRootSessionId ?? null) !== (b.openedByRootSessionId ?? null) ||
       (a.isArchived === true) !== (b.isArchived === true)

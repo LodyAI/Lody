@@ -1483,16 +1483,44 @@ dependencies = [
 [[package]]
 name = "flock-rs"
 version = "0.1.0"
-source = "git+https://github.com/loro-dev/flock?rev=928f7f95b2ebb71e2e701d13daea05438888fbcd#928f7f95b2ebb71e2e701d13daea05438888fbcd"
+source = "git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59#1c33681b09cb4696cf5908397b5a14722dc91e59"
 dependencies = [
  "bytes",
  "crc32c",
- "flock-v2-codec",
+ "flock-v2-codec 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
  "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "flock-rs"
+version = "0.1.0"
+source = "git+https://github.com/loro-dev/flock?rev=928f7f95b2ebb71e2e701d13daea05438888fbcd#928f7f95b2ebb71e2e701d13daea05438888fbcd"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "flock-v2-codec 0.1.0 (git+https://github.com/loro-dev/flock?rev=928f7f95b2ebb71e2e701d13daea05438888fbcd)",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "flock-v2-codec"
+version = "0.1.0"
+source = "git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59#1c33681b09cb4696cf5908397b5a14722dc91e59"
+dependencies = [
+ "bytes",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "zstd 0.13.6",
 ]
 
 [[package]]
@@ -2557,7 +2585,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "fd-lock",
- "flock-rs",
+ "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
  "hex",
  "lody",
  "lody-agent",
@@ -2611,7 +2639,7 @@ dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 2.2.0",
  "flate2",
- "flock-rs",
+ "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
  "getrandom 0.3.4",
  "hex",
  "hmac",
@@ -2676,7 +2704,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "flock-rs",
+ "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
  "hex",
  "lody-agent",
  "lody-app",
@@ -2732,7 +2760,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "ed25519-dalek 2.2.0",
- "flock-rs",
+ "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
  "hex",
  "lody-ports",
  "lody-telemetry",
@@ -2868,7 +2896,7 @@ dependencies = [
  "fancy-regex",
  "fd-lock",
  "flate2",
- "flock-rs",
+ "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
  "futures-util",
  "hex",
  "http",
@@ -2937,7 +2965,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "flock-rs",
+ "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=1c33681b09cb4696cf5908397b5a14722dc91e59)",
  "getrandom 0.3.4",
  "hex",
  "lody-agent",
@@ -3248,7 +3276,7 @@ source = "git+https://github.com/loro-dev/loro-repo?rev=f9a7bf995fa129115871755e
 dependencies = [
  "base64 0.22.1",
  "fast2s",
- "flock-rs",
+ "flock-rs 0.1.0 (git+https://github.com/loro-dev/flock?rev=928f7f95b2ebb71e2e701d13daea05438888fbcd)",
  "futures-util",
  "getrandom 0.3.4",
  "libsqlite3-sys",

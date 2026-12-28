@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   schemaVersion: 1,
-  generatedAt: '2026-12-28T05:39:17.533Z',
+  generatedAt: '2026-12-28T14:22:31.117Z',
   entries: [
     {
       id: 'bundled-theme-ayu',
@@ -2795,7 +2795,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       license: 'AGPL-3.0-only',
       homepage: 'https://www.npmjs.com/package/@loro-dev/flock-wasm',
       description: 'WASM bindings for flock-rs.',
-      versions: ['0.5.0'],
+      versions: ['0.6.1'],
     },
     {
       id: 'pkg-loro-dev-json-patch-unlicensed',

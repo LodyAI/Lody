@@ -125,7 +125,7 @@ zeroize = { version = "=1.9.2", features = ["alloc", "derive"] }
 zstd = "=0.14.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 loro = "=1.21.2"
-flock-rs = { git = "https://github.com/loro-dev/flock", rev = "928f7f95b2ebb71e2e701d13daea05438888fbcd" }
+flock-rs = { git = "https://github.com/loro-dev/flock", rev = "1c33681b09cb4696cf5908397b5a14722dc91e59" }
 loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "f9a7bf995fa129115871755eb801b37b2df69376", default-features = false }
 loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "f9a7bf995fa129115871755eb801b37b2df69376", features = ["content"] }
 loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "f9a7bf995fa129115871755eb801b37b2df69376", default-features = false }
