@@ -86,9 +86,7 @@ function staticProps(element: UiElement): Record<string, unknown> | undefined {
   return props;
 }
 
-function tryParseLeaf(
-  source: string
-): { tag: string; props: Record<string, unknown> } | undefined {
+function tryParseLeaf(source: string): { tag: string; props: Record<string, unknown> } | undefined {
   let element: UiElement | undefined;
   try {
     element = singleRootElement(parseView(source));

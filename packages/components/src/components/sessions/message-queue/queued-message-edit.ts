@@ -214,9 +214,7 @@ function hasAttachmentSpans(blocks: readonly SessionInputBlock[]): boolean {
 function serializeAttachmentSpans(blocks: readonly SessionInputBlock[]): string {
   return JSON.stringify(
     blocks.flatMap((block) =>
-      block.type === 'text'
-        ? (block.spans ?? []).filter((span) => span.kind === 'attachment')
-        : []
+      block.type === 'text' ? (block.spans ?? []).filter((span) => span.kind === 'attachment') : []
     )
   );
 }

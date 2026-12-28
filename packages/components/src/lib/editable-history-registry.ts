@@ -48,9 +48,7 @@ export function getFocusedEditableHistoryOwner(
   return match;
 }
 
-export function getFocusedEditableHistorySnapshot(
-  doc?: Document
-): EditableHistorySnapshot {
+export function getFocusedEditableHistorySnapshot(doc?: Document): EditableHistorySnapshot {
   const owner = getFocusedEditableHistoryOwner(doc);
   if (!owner) return INACTIVE_SNAPSHOT;
   return {
@@ -66,10 +64,7 @@ export function getFocusedEditableHistorySnapshot(
  * owns focus (and is not mid-IME composition), signaling the host NOT to run
  * Chromium's native `webContents.undo()`/`redo()` fallback.
  */
-export function runFocusedEditableHistory(
-  direction: 'undo' | 'redo',
-  doc?: Document
-): boolean {
+export function runFocusedEditableHistory(direction: 'undo' | 'redo', doc?: Document): boolean {
   const owner = getFocusedEditableHistoryOwner(doc);
   if (!owner || owner.isComposing()) return false;
   if (direction === 'undo') {

@@ -708,7 +708,10 @@ export function SessionContinuationNote({
       }}
       triggerDataAttributes={{ 'data-session-continuation-trigger': '' }}
       popoverBody={
-        nextCheck || view.checkedAt !== undefined || view.expiresAt !== undefined || view.lastError ? (
+        nextCheck ||
+        view.checkedAt !== undefined ||
+        view.expiresAt !== undefined ||
+        view.lastError ? (
           <div {...stylex.props(styles.rows)}>
             {view.lastError ? (
               <SessionAutomationNoteRow
@@ -716,7 +719,9 @@ export function SessionContinuationNote({
                 label={t('sessions.continuation.lastError', '失败原因')}
                 value={
                   <span title={view.lastError}>
-                    {view.lastError.length > 96 ? view.lastError.slice(0, 96) + '…' : view.lastError}
+                    {view.lastError.length > 96
+                      ? view.lastError.slice(0, 96) + '…'
+                      : view.lastError}
                   </span>
                 }
               />

@@ -72,9 +72,7 @@ export function stepPointerHeld(
   if (held) {
     return {
       state:
-        state.kind === 'pointer'
-          ? state
-          : { kind: 'pointer', gesture: null, scrollEnded: false },
+        state.kind === 'pointer' ? state : { kind: 'pointer', gesture: null, scrollEnded: false },
       settledGesture: null,
     };
   }

@@ -293,7 +293,10 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
           if (!matched) {
             throw new Error('Permission request not found');
           }
-          if (renderedPromptKey && permissionResponsePromptKey(matched.prompt) !== renderedPromptKey) {
+          if (
+            renderedPromptKey &&
+            permissionResponsePromptKey(matched.prompt) !== renderedPromptKey
+          ) {
             throw new Error('Permission prompt changed before response');
           }
           const promptToSign = renderedPrompt ?? matched.prompt;

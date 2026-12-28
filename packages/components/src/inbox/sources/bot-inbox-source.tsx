@@ -6,10 +6,7 @@ import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
 import { useBotConversation } from '@/components/bot/bot-conversation';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
-import {
-  resolveBotAvatarUrl,
-  useWorkspaceBotsCatalog,
-} from '@/hooks/use-workspace-bots-catalog';
+import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';

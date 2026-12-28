@@ -1349,8 +1349,8 @@ export function createConversationViewFromReader(
         : {
             kind: 'changed',
             ids: touchedSurvivors,
-            indexIds: page.rows.map((row, index) =>
-              rowFromDirectory(row, page.startPosition + index).id
+            indexIds: page.rows.map(
+              (row, index) => rowFromDirectory(row, page.startPosition + index).id
             ),
           }
     );
@@ -1402,7 +1402,10 @@ export function createConversationViewFromReader(
             }
           }
           while (!rebasing && nextHasMore && nextCursor && collectedCount < desiredCount) {
-            const remaining = Math.min(SESSION_HISTORY_READ_MAX_PAGE, desiredCount - collectedCount);
+            const remaining = Math.min(
+              SESSION_HISTORY_READ_MAX_PAGE,
+              desiredCount - collectedCount
+            );
             const older = await pagedReader.readOlder(nextCursor, remaining);
             validatePage(older);
             if (disposed) return;
@@ -1419,8 +1422,7 @@ export function createConversationViewFromReader(
             nextCursor = nextHasMore ? older.cursor : null;
             if (!progressed) break;
           }
-          const mergedEntries =
-            pageStack.length === 1 ? latest.rows : pageStack.reverse().flat();
+          const mergedEntries = pageStack.length === 1 ? latest.rows : pageStack.reverse().flat();
           const applied = await applyCursorWindow(mergedEntries, nextHasMore, nextCursor, {
             refreshSurvivors: true,
             expectedStructureEpoch: structureBefore,

@@ -328,8 +328,7 @@ const ZH_COPY: PulseCopy = {
     idle: '轮次间隔',
     idleDesc: '同一会话相邻轮次之间的停留间隙',
     waitingTitle: '人工等待瓶颈 (Waiting on You)',
-    waitingStats: (asks, typical, longest) =>
-      `${asks} 次等待 · 中位 ${typical} · 最长 ${longest}`,
+    waitingStats: (asks, typical, longest) => `${asks} 次等待 · 中位 ${typical} · 最长 ${longest}`,
     noWaits: '该时间窗内没有记录到权限审批阻塞。',
   },
   models: {
@@ -359,8 +358,7 @@ const ZH_COPY: PulseCopy = {
     contextTitle: '上下文压力与压缩拐点',
     contextSummary: (compactions, highCount) =>
       `${compactions} 次上下文压缩 · ${highCount} 个会话超过 85% 水位`,
-    contextHint:
-      '接近满载或多次压缩后模型容易遗忘约束；建议在腐化前及时 Fork 或拆分子会话。',
+    contextHint: '接近满载或多次压缩后模型容易遗忘约束；建议在腐化前及时 Fork 或拆分子会话。',
     noContextPressure: '当前所有活跃会话均处于健康的上下文水位内。',
     hygieneTitle: '结束归因与工作区卫生',
     hygieneSummary: (completed, failed, cancelled) =>
@@ -387,9 +385,7 @@ const ZH_COPY: PulseCopy = {
     filterNotable: '关键节点',
     filterAll: '全部步骤',
     summaryLine: (turns, steps, failed) =>
-      failed > 0
-        ? `${turns} 轮 · ${steps} 步 · ${failed} 步失败`
-        : `${turns} 轮 · ${steps} 步`,
+      failed > 0 ? `${turns} 轮 · ${steps} 步 · ${failed} 步失败` : `${turns} 轮 · ${steps} 步`,
     routineFolded: (count, duration) => `已折叠 ${count} 个常规快速步骤（共 ${duration}）`,
     remoteTag: '跨机器',
     compactionLabel: '上下文压缩',

@@ -110,7 +110,7 @@ export function resolveBuiltinAccountModeState(input: {
   if (nativeBuiltin && isMultiAccountRestrictedAgentType(input.agentType)) {
     const unsupportedProfile = Boolean(
       (input.formCodexAuth && !input.supportsCodexProfiles) ||
-        (input.formAccountProfile && !input.supportsAgentProfiles)
+      (input.formAccountProfile && !input.supportsAgentProfiles)
     );
     return {
       policy: {
@@ -208,8 +208,7 @@ export function resolveBuiltinAccountModeState(input: {
   const accountProfile = input.formAccountProfile;
   const hasIsolatedAccount = hasManagedAccountProfile({ codexAuth, accountProfile });
   const unsupportedProfile = Boolean(
-    (codexAuth && !input.supportsCodexProfiles) ||
-      (accountProfile && !input.supportsAgentProfiles)
+    (codexAuth && !input.supportsCodexProfiles) || (accountProfile && !input.supportsAgentProfiles)
   );
   return {
     policy: { kind: 'none' },

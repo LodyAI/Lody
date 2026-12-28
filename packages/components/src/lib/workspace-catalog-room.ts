@@ -128,7 +128,8 @@ const reuseUnchangedRecord = <T>(
   if (
     prevKeys.length === nextKeys.length &&
     nextKeys.every(
-      (key) => Object.prototype.hasOwnProperty.call(previous, key) && sameJson(previous[key], next[key])
+      (key) =>
+        Object.prototype.hasOwnProperty.call(previous, key) && sameJson(previous[key], next[key])
     )
   ) {
     return previous;

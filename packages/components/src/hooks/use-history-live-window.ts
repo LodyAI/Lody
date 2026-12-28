@@ -34,10 +34,7 @@ const resolveInitialSince = (
  * supplied, remounting while the session stayed `live` preserves its existing
  * window instead of resetting `since`.
  */
-export function useHistoryLiveWindow(
-  sync: HistoryLiveSync,
-  sessionId?: string
-): HistoryLiveWindow {
+export function useHistoryLiveWindow(sync: HistoryLiveSync, sessionId?: string): HistoryLiveWindow {
   const [state, setState] = useState<{
     sessionId: string | undefined;
     sync: HistoryLiveSync;

@@ -55,9 +55,7 @@ export function useCloudMachinePowerActions(): CloudMachinePowerActions {
       const task = (async () => {
         try {
           await sleepCloudMachineAction({ workspaceId, lodyMachineId: machineId });
-          toast.info(
-            t('slashHub.cloudMachine.sleepTriggered', 'Putting cloud machine to sleep…')
-          );
+          toast.info(t('slashHub.cloudMachine.sleepTriggered', 'Putting cloud machine to sleep…'));
         } catch (error) {
           toast.error(
             mapCloudMachineOperationError(

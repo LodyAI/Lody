@@ -172,7 +172,11 @@ export function resolveMemoryRepoTargetMachineId(
 
 /** Reactive Lody Memory catalog and reverse Bot bindings for the active workspace. */
 export function useMemoryRepos(): MemoryReposSnapshot {
-  const { memoryRepos: allRepos, loaded, synced } = useWorkspaceCatalogSelector(
+  const {
+    memoryRepos: allRepos,
+    loaded,
+    synced,
+  } = useWorkspaceCatalogSelector(
     (snapshot) => ({
       memoryRepos: snapshot.memoryRepos,
       loaded: snapshot.loaded,

@@ -458,7 +458,8 @@ function installUploadProbe(controller: TodayEditorController, day: TodayDate) {
     },
     async insert(at, count) {
       const store = stores.get(day)!;
-      const nodeId = at === null ? null : store.outline.getAllNodes().find((n) => n.text === at)!.id;
+      const nodeId =
+        at === null ? null : store.outline.getAllNodes().find((n) => n.text === at)!.id;
       const files = await Promise.all(
         Array.from({ length: count }, async (_, index) => {
           const canvas = new OffscreenCanvas(640, 360);

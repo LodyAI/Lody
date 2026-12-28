@@ -798,7 +798,17 @@ function MentionActionsBridge({
   React.useImperativeHandle(
     actionsRef,
     () => ({
-      insertExternalMention: ({ text, id, at, replaceEnd, prefix, suffix, meta, focus, history }) => {
+      insertExternalMention: ({
+        text,
+        id,
+        at,
+        replaceEnd,
+        prefix,
+        suffix,
+        meta,
+        focus,
+        history,
+      }) => {
         if (context.disabled || context.readonly || !text) return false;
         onMentionInsert({
           text,

@@ -394,7 +394,11 @@ export function GenuiHtmlSurface({
                     : t('sessions.genui.htmlExpand', 'Expand')
                 }
               >
-                {expanded ? <Minimize2 size={13} aria-hidden /> : <Maximize2 size={13} aria-hidden />}
+                {expanded ? (
+                  <Minimize2 size={13} aria-hidden />
+                ) : (
+                  <Maximize2 size={13} aria-hidden />
+                )}
               </button>
             </>
           ) : null}
@@ -431,9 +435,13 @@ export function GenuiHtmlSurface({
               {t('sessions.genui.htmlStreamingTitle', 'Generating interactive HTML…')}
             </span>
             <span {...stylex.props(styles.placeholderHint)}>
-              {t('sessions.genui.htmlStreamingHint', '{{count}} lines received — mounts when complete.', {
-                count: lineCount,
-              })}
+              {t(
+                'sessions.genui.htmlStreamingHint',
+                '{{count}} lines received — mounts when complete.',
+                {
+                  count: lineCount,
+                }
+              )}
             </span>
           </div>
         </div>
