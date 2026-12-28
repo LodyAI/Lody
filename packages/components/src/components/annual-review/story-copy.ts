@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import {
   parseDateKey,
+  resolveFeaturedReviewYear,
   toQuote,
   type JellyfishId,
   type PigmentIndex,
@@ -26,7 +27,7 @@ const SETTLED_DAYS = 3;
 const MOST_NAMES = 4;
 const ENDING_PROJECTS = 4;
 const ENDING_COMPANIONS = 3;
-/** A longer name would leave no room for the dates beside it on the card. */
+/** A longer name would make the line under the workspace small on the card. */
 const CARD_NAME_LENGTH = 18;
 
 export type FrameCopy = { readonly label: string; readonly title: string; readonly body: string };
@@ -540,7 +541,13 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
   const print: KeepsakeText = {
     workspace,
     days: day,
-    range: format.rangeWithYear(story.dayDates[0]!, story.dayDates.at(-1)!),
+    /* In January the days are still last year's, unless they only began then. */
+    year: String(
+      Math.max(
+        resolveFeaturedReviewYear(new Date(story.now)),
+        parseDateKey(story.dayDates[0]!).getFullYear()
+      )
+    ),
     today: identity?.person
       ? t('annualReview.keepsake.owner', '{{name}}, day {{day}}', {
           name: format.beside(clip(identity.person, CARD_NAME_LENGTH)),

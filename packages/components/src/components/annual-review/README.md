@@ -48,8 +48,10 @@ Someone who is shown a picture has to see whose it is without being told.
 
 - The workspace is named at both ends: in the first scene's last line and over the title of the
   ending. In between nothing repeats it; a name kept in a corner over every scene was taken out.
-- The card has the workspace's icon and name where a pass has them, and under them the dates,
-  with their years, and the person's name. An account that was never named gets none.
+- The card has the workspace's icon and name where a pass has them, under them the person's name
+  and day, and the year across from it under Lody. An account that was never named gets none.
+  There are no dates: two of them beside a name do not fit on that line. Words on the card that
+  are too long are set smaller, never squeezed.
 - `workspace-tile.ts` draws the icon for pictures as the sidebar has it. It only takes a logo
   from the avatar cache, because a canvas that holds another site's image cannot be saved, and
   falls back to the letter rather than keep the card waiting.

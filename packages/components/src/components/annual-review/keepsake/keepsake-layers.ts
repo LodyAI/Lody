@@ -13,7 +13,8 @@ export type KeepsakeText = {
   readonly workspace: StoryWorkspace | null;
   /** The day count, large, in foil. */
   readonly days: string;
-  readonly range: string;
+  readonly year: string;
+  /** Whose days they are, and how many by today. */
   readonly today: string;
   readonly name: string;
   readonly line: string;
@@ -105,23 +106,30 @@ async function floatBoats(merged: number, floor: number): Promise<HTMLCanvasElem
 const FACT_GAP = 44;
 const TILE = 88;
 
-/** Side by side with room between them. A long language narrows the words and keeps the room. */
-function setApart(
+/**
+ * Side by side with room between them. What is too long is set smaller as a whole:
+ * squeezed letters look like a mistake.
+ */
+function setRow(
   g: CanvasRenderingContext2D,
+  type: { readonly weight: number; readonly size: number; readonly font: string },
   words: readonly string[],
   from: number,
   y: number,
   room: number,
-  gap: number
+  gap = 0
 ): void {
-  const widths = words.map((text) => g.measureText(text).width);
-  const free = room - gap * (widths.length - 1);
-  const squeeze = Math.min(1, free / widths.reduce((sum, width) => sum + width, 0));
+  const setIn = (size: number) => (g.font = `${type.weight} ${size}px ${type.font}`);
+  const measure = () => words.map((text) => g.measureText(text).width);
+  setIn(type.size);
+  const free = room - gap * (words.length - 1);
+  const wide = measure().reduce((sum, width) => sum + width, 0);
+  if (wide > free) setIn((type.size * free) / wide);
+  const widths = measure();
   let x = from;
   words.forEach((text, i) => {
-    const width = widths[i]! * squeeze;
-    g.fillText(text, x, y, width);
-    x += width + gap;
+    g.fillText(text, x, y);
+    x += widths[i]! + gap;
   });
 }
 
@@ -144,6 +152,12 @@ async function printWords(
   const signature = g.measureText('Lody').width;
   g.fillText('Lody', WIDTH - MARGIN - signature, top);
   g.drawImage(mark, WIDTH - MARGIN - signature - 48, top - 32, 40, 40);
+  const small = { weight: 400, size: 28, font };
+  g.font = `400 28px ${font}`;
+  const year = g.measureText(text.year).width;
+  g.globalAlpha = 0.85;
+  g.fillText(text.year, WIDTH - MARGIN - year, top + 46);
+  g.globalAlpha = 1;
   if (text.workspace && tile) {
     const from = MARGIN + TILE + 24;
     g.drawImage(tile, MARGIN, top - 37, TILE, TILE);
@@ -155,31 +169,24 @@ async function printWords(
       top + 2
     );
     g.globalAlpha = 0.85;
-    g.font = `400 28px ${font}`;
-    setApart(g, [text.range, text.today], from, top + 46, room - TILE - 24, 30);
+    setRow(g, small, [text.today], from, top + 46, room - TILE - 24 - year - 36);
   } else {
-    g.font = `500 31px ${font}`;
-    g.fillText(text.range, MARGIN, top, room - signature - 70);
-    g.globalAlpha = 0.8;
-    g.font = `400 28px ${font}`;
-    g.fillText(text.today, MARGIN, top + 44, room);
+    setRow(g, { weight: 500, size: 31, font }, [text.today], MARGIN, top, room - signature - 84);
   }
   g.globalAlpha = 0.8;
-  g.font = `400 28px ${font}`;
 
   /* Set from the bottom up, so a longer line pushes the name and not the edge. */
   const fits = (line: string) => g.measureText(line).width <= room;
   let y = HEIGHT - MARGIN - 6;
-  setApart(g, text.facts, MARGIN, y, room, FACT_GAP);
+  setRow(g, small, text.facts, MARGIN, y, room, FACT_GAP);
   g.globalAlpha = 1;
   g.font = `400 33px ${font}`;
   y -= 62;
   for (const line of wrapWords(text.line, fits).toReversed()) {
-    g.fillText(line, MARGIN, y, room);
+    g.fillText(line, MARGIN, y);
     y -= 46;
   }
-  g.font = `600 70px ${font}`;
-  g.fillText(text.name, MARGIN, y - 18, room);
+  setRow(g, { weight: 600, size: 70, font }, [text.name], MARGIN, y - 18, room);
   return { sheet: canvas, nameTop: y - 18 - g.measureText(text.name).actualBoundingBoxAscent };
 }
 

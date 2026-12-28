@@ -456,31 +456,33 @@ describe('the words', () => {
     }
   });
 
-  it('says whose the card is and from when, in years that will still be read later', () => {
-    const cardOf = (locale: string, person: string | null, firstDay: string, hidden = false) => {
+  it('says whose the card is and which year it is of', () => {
+    const cardOf = (person: string | null, now: Date, firstDay = '2026-01-04', hidden = false) => {
       const base = yearStory();
-      const story = { ...base, dayDates: [firstDay, ...base.dayDates.slice(1)] };
+      const dayDates = [firstDay, ...base.dayDates.slice(1)];
+      const story = { ...base, now: now.getTime(), dayDates };
       return buildStoryCopy({
         story,
         identity: { ...identity, person },
         frames: [],
         quotes: {},
         hidden,
-        locale,
+        locale: 'en',
         t,
       }).keepsake.print;
     };
-    const card = cardOf('en', 'Marisol', '2026-01-04');
+    const december = new Date(2026, 11, 24);
+    const january = new Date(2027, 0, 9);
+    const card = cardOf('Marisol', december);
     expect(card.workspace).toEqual(identity.workspace);
-    expect(card.range.replace(/\s/gu, ' ')).toBe('Jan 4 – Dec 24, 2026');
     expect(card.today).toBe('Marisol, day 355');
-    expect(cardOf('zh-CN', 'Marisol', '2026-01-04').range).toBe('2026 年 1 月 4 日 – 12 月 24 日');
-    expect(cardOf('zh-CN', 'Marisol', '2025-03-02').range).toBe(
-      '2025 年 3 月 2 日 – 2026 年 12 月 24 日'
-    );
+    expect(card.year).toBe('2026');
+    /* January still looks back, except for someone who only came then. */
+    expect(cardOf('Marisol', january).year).toBe('2026');
+    expect(cardOf('Marisol', january, '2027-01-03').year).toBe('2027');
     /* Without a name of their own, or when names are hidden, the day stands alone. */
-    expect(cardOf('en', null, '2026-01-04').today).toBe('Today is day 355.');
-    const nobody = cardOf('en', 'Marisol', '2026-01-04', true);
+    expect(cardOf(null, december).today).toBe('Today is day 355.');
+    const nobody = cardOf('Marisol', december, '2026-01-04', true);
     expect(nobody.workspace).toBeNull();
     expect(nobody.today).toBe('Today is day 355.');
   });
