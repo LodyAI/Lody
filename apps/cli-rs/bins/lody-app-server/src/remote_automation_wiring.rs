@@ -102,39 +102,25 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn embedded_remote_sync_wires_and_clears_automation_hook() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::mock_convex_server::{MockConvexServer, MockHttpResponse};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server_cancel = tokio_util::sync::CancellationToken::new();
-        let server_cancel_clone = server_cancel.clone();
-        let server_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = server_cancel_clone.cancelled() => break,
-                    accepted = listener.accept() => {
-                        let Ok((mut stream, _)) = accepted else { break };
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 8192];
-                            let n = stream.read(&mut buf).await.unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let body = if req.contains("validateCliToken") {
-                                r#"{"status":"success","value":{"valid":true,"userId":"u-auto-test","user":{"id":"u-auto-test","email":"auto@test.local","name":"Auto Test"}}}"#
-                            } else {
-                                r#"{"status":"success","value":{"valid":true,"ok":true,"workspaces":[]}}"#
-                            };
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            drop(stream.write_all(resp.as_bytes()).await);
-                        });
-                    }
-                }
+        let _server = MockConvexServer::start_sync(|req| {
+            if req.body_str().contains("validateCliToken") {
+                MockHttpResponse::convex_success(serde_json::json!({
+                    "valid": true,
+                    "userId": "u-auto-test",
+                    "user": { "id": "u-auto-test", "email": "auto@test.local", "name": "Auto Test" }
+                }))
+            } else {
+                MockHttpResponse::convex_success(serde_json::json!({
+                    "valid": true,
+                    "ok": true,
+                    "workspaces": []
+                }))
             }
-        });
+        })
+        .await;
+        let base_url = _server.url().to_string();
 
         struct StaticHostBridge;
         #[async_trait::async_trait]
@@ -237,8 +223,5 @@ mod tests {
         assert!(attached_host[0].has_remote_automation_hook());
         wiring_host.clear();
         assert!(!attached_host[0].has_remote_automation_hook());
-
-        server_cancel.cancel();
-        drop(server_task);
     }
 }

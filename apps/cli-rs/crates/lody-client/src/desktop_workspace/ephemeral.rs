@@ -448,95 +448,26 @@ async fn set_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortResul
 mod tests {
     use super::*;
     use crate::desktop_workspace::DesktopEvent;
-    use crate::desktop_workspace::test_support::TestAccess;
-    use crate::host_bridge::ClientHostBridge;
+    use crate::desktop_workspace::test_support::{
+        StubControlBackend, StubHostBridge, TestAccess, spawn_duplex_repo_server,
+        test_server_profile,
+    };
     use crate::port::{ClientStartConfig, LodyClientPort};
     use crate::runtime::LodyClientRuntime;
     use async_trait::async_trait;
-    use lody_core::{
-        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-    };
-    use lody_ports::{
-        MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
-    };
+    use lody_ports::VirtualClock;
     use loro_repo_client::loro_repo_types::{
         ClientEnvelope, ClientRequest, EngineIdentity, EphemeralEntryWire, EphemeralOrigin,
-        RepoError, RpcResult, ServerMessage, TxId, decode_json_body, encode_length_prefixed,
+        RepoError, RpcResult, ServerMessage, TxId,
     };
-    use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
     use parking_lot::Mutex;
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
 
     const OBS_1: &str = "11111111-1111-4111-8111-111111111111";
-
-    struct StubBackend(ServerProfile);
-
-    #[async_trait]
-    impl AuthAndAccessPort for StubBackend {
-        async fn verify_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        async fn verify_delegated_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        async fn register_machine(
-            &self,
-            _ws: &WorkspaceId,
-            _m: &lody_ports::MachineId,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-            Ok(Some(UserId("user-1".to_owned())))
-        }
-    }
-
-    #[async_trait]
-    impl StreamsTokenPort for StubBackend {
-        async fn mint_streams_sync_token(&self, _ws: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("offline"))
-        }
-        async fn mint_streams_sync_token_with_host_auth(
-            &self,
-            _ws: &WorkspaceId,
-            _t: &str,
-        ) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("offline"))
-        }
-    }
-
-    impl LodyControlBackend for StubBackend {
-        fn profile(&self) -> &ServerProfile {
-            &self.0
-        }
-        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-            self
-        }
-        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-            self
-        }
-    }
-
-    struct StubBridge;
-
-    #[async_trait]
-    impl ClientHostBridge for StubBridge {
-        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-    }
 
     #[derive(Default)]
     struct EphEngineState {
@@ -590,71 +521,20 @@ mod tests {
                 health: Some(RemoteHealthState::Current),
                 ..EphEngineState::default()
             }));
-            let (push_tx, mut push_rx) = mpsc::unbounded_channel::<ServerMessage>();
-            let (client_io, server_io) = duplex(256 * 1024);
             let eng_srv = Arc::clone(&engine);
-            let server = tokio::spawn(async move {
-                let (mut reader, mut writer) = tokio::io::split(server_io);
-                let mut next_sub = 1_u64;
-                let mut len_buf = [0u8; 4];
-                loop {
-                    tokio::select! {
-                        biased;
-                        Some(msg) = push_rx.recv() => {
-                            if let Ok(frame) = encode_length_prefixed(&msg) {
-                                drop(writer.write_all(&frame).await);
-                            }
-                        }
-                        res = reader.read_exact(&mut len_buf) => {
-                            if res.is_err() {
-                                break;
-                            }
-                            let len = u32::from_be_bytes(len_buf) as usize;
-                            let mut body = vec![0u8; len];
-                            if reader.read_exact(&mut body).await.is_err() {
-                                break;
-                            }
-                            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                                continue;
-                            };
-                            let reply = handle_eph_request(&eng_srv, &mut next_sub, env);
-                            if let Ok(frame) = encode_length_prefixed(&reply) {
-                                drop(writer.write_all(&frame).await);
-                            }
-                        }
-                    }
-                }
+            let mut next_sub = 1_u64;
+            let duplex_srv = spawn_duplex_repo_server(256 * 1024, move |env, out_tx| {
+                let reply = handle_eph_request(&eng_srv, &mut next_sub, env);
+                drop(out_tx.send(reply));
             });
 
-            let repo_client = RepoClient::new(
-                Box::new(FramedStreamTransport::new(client_io)),
-                ClientOptions::default(),
-            );
-            let profile = ServerProfile {
-                server_id: ServerId::official_cloud(),
-                server_origin: "https://api.lody.ai".to_owned(),
-                discovery: WellKnownDiscoveryDoc {
-                    schema_version: 1,
-                    instance_id: "inst-eph-tests".to_owned(),
-                    control_api_url: "https://api.lody.ai/api".to_owned(),
-                    auth_issuer_url: "https://api.lody.ai".to_owned(),
-                    site_origin: None,
-                    auth_methods: Vec::new(),
-                    streams_sync_url: None,
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: BackendCapabilities::local_only(),
-                },
-                network: BackendNetworkPolicy::default(),
-            };
+            let profile = test_server_profile("inst-eph-tests", None);
             let e2ee = Arc::new(StubE2ee(Mutex::new(mode.clone())));
             let ws = WorkspaceId(ws_id.to_owned());
             let runtime = Arc::new(LodyClientRuntime::new(
-                repo_client,
-                Arc::new(StubBackend(profile.clone())),
-                Arc::new(StubBridge),
+                duplex_srv.repo_client,
+                Arc::new(StubControlBackend::new(profile.clone(), "user-1")),
+                Arc::new(StubHostBridge),
                 e2ee,
                 Arc::new(VirtualClock::new(1_760_000_000_000 + id)),
             ));
@@ -673,10 +553,10 @@ mod tests {
                 .expect("attach workspace");
             Self {
                 engine,
-                push_tx,
+                push_tx: duplex_srv.push_tx,
                 runtime,
                 ws,
-                _server: server,
+                _server: duplex_srv.server_task,
             }
         }
 
