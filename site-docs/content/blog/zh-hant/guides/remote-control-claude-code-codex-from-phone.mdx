@@ -12,9 +12,9 @@ tag: 指南
 - **單台機器上使用付費 Claude Code：** 執行 `claude --rc`（或在進行中的工作階段內輸入 `/rc`），然後開啟 Claude iOS/Android App。
 - **macOS 或 Windows 上的 Codex：** 在 ChatGPT 或 Codex 桌面版前往 **Settings → Connections → Control this Mac or PC** 完成配對，並用 ChatGPT 行動 App 掃描 QR Code。
 - **嚴格要求零中繼隱私或原本就在 `tmux` 裡工作：** 在 Tailscale 網路的 `tmux` 內執行 `claude` 或 `codex`，並透過 Blink/Termius（iOS）或 Termux + Mosh（Android）連線。
-- **同時用 Claude Code 與 Codex、無介面 Linux 伺服器或使用 API Key：** 使用專用行動端用戶端——如果你需要零知識端對端加密中繼，可選 **[Happy](https://happy.engineering)**（MIT 開源，端對端加密中繼）；如果你想在多台機器間使用鎖定畫面／動態島核准與行級 diff 留言，可選 **Lody**（我們的用戶端；Apache 2.0 開源應用 + 託管同步）。
+- **同時用 Claude Code 與 Codex、無介面 Linux 伺服器或使用 API Key：** 使用專用行動端用戶端——如果你需要零知識端對端加密中繼，可選 **[Happy](https://happy.engineering)**（MIT 開源，端對端加密中繼）；如果你想在多台機器間使用即時動態島／主畫面小工具、Agent 配額追蹤與行級 diff 留言，可選 **Lody**（我們的用戶端；Apache 2.0 開源應用 + 託管同步）。
 
-Lody 是我們自己開發的產品，請帶著這個前提來比較。沒人真的想在手機上寫程式；真正的需求是確認本機 Agent 跑完了沒、檢查並核准卡住的指令、快速掃一眼 diff，然後補一句指示讓它繼續下一輪，直到你回到座位。
+Lody 是我們自己開發的產品，請帶著這個前提來比較。沒人真的想在手機上寫程式；真正的需求是查看哪些本機執行已經完成、在 Agent 因設計抉擇暫停時回答釐清問題、快速瀏覽 diff 並留下行級留言，以及在回到座位前繼續推進下一輪對話。
 
 ## 四種方案比較
 
@@ -112,12 +112,12 @@ Lody 完全略過 PTY 畫面串流。它的主機背景服務執行在 macOS、L
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/mobile-remote/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="iPhone 動態島中顯示的 Lody 檔案編輯權限請求，帶有 Deny 與 Allow 按鈕。"
+      alt="Lody 精簡動態島膠囊的 UI 版面預覽，顯示 3 個進行中對話串，旁邊為 iOS Conversation progress 主畫面小工具。"
     />
-    <figcaption>iOS 動態島上的工具呼叫核准（實機畫面配置）。</figcaption>
+    <figcaption>UI 版面預覽：精簡動態島膠囊（3 個對話串）與 iOS Conversation progress 小工具。</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -126,20 +126,20 @@ Lody 完全略過 PTY 畫面串流。它的主機背景服務執行在 macOS、L
       height="950"
       alt="展開後的 iPhone 動態島 UI 版面預覽，顯示橫跨 Claude Code、Codex 與 Antigravity 的三個 Lody 對話串。"
     />
-    <figcaption>UI 版面預覽：展開後的動態島同時追蹤各 Agent 等待中、執行中與已完成的對話串。</figcaption>
+    <figcaption>UI 版面預覽：展開後的動態島同時追蹤各 Agent 的 Question（提問）、Running（執行中）與 Completed（已完成）對話串。</figcaption>
   </figure>
 </div>
 
-在 iOS 上，進行中的工作階段會常駐在動態島與鎖定畫面即時動態。在 Android 16 上則使用 Live Updates；Android 14 與 15 會退回帶有「允許／拒絕」動作的標準通知。別盲目核准被截斷的指令：點擊任何提醒都會在 App 內開啟完整指令、參數與周邊 diff，依工作階段設定的權限模式還能自動核准安全的唯讀或測試指令，避免通知疲勞。
+在 iOS 上，進行中的工作階段會常駐在動態島（使用其他 App 時顯示為精簡膠囊，輕點即可展開列表）與鎖定畫面即時動態，並搭配 **Conversation progress**（對話進度）與 **Agent limits**（Agent 限額，顯示 Codex、Claude 等服務商剩餘的 5 小時與 7 天訂閱額度）主畫面小工具。在 Android 16 上則使用 Live Updates；Android 14 與 15 會退回標準通知。多數開發者會使用指令白名單或沙盒 worktree 來避免頻繁的指令核准——因此行動端提醒主要聚焦在執行 **Completed**（完成）、發生錯誤或提出釐清 **Question**（問題）時（若某個對話串仍需工具核准，點擊通知即可檢視完整指令與 diff 後再確認）。
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/mobile-remote/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="Lody iOS 鎖定畫面即時動態與 Android 16 Live Updates 預覽圖，顯示一個等待中、一個執行中與一個已完成的程式設計 Agent，並附有 Allow 與 Deny 按鈕。"
+    height="688"
+    alt="Lody UI 版面預覽：左側顯示 iOS 鎖定畫面與 Android 16 Live Updates 中的 Question、Running 與 Completed 對話串；右側顯示 iOS Agent limits 小工具，呈現 Codex、Claude 與 Kimi 剩餘的 5 小時與 7 天配額。"
   />
-  <figcaption>UI 版面預覽：iOS 鎖定畫面即時動態與 Android 16 Live Updates 並列展示。</figcaption>
+  <figcaption>UI 版面預覽：鎖定畫面與 Android 16 Live Updates（左）以及顯示剩餘 5h/7d 配額的 iOS Agent limits 小工具（右）。</figcaption>
 </figure>
 
 在手機 App 內，你可以切換多個平行 worktree，在任何在線的 Mac、Windows 或 Linux 主機上發起全新工作階段，打開 [diff 檢視器](/zh-hant/docs/diff-viewer/)直接在特定程式碼行附上留言（不必在對話框裡手打行號），甚至在遇到 [Claude 的 5 小時限額](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)時把目前對話串直接交棒給 Codex。如果搭火車時手機失去訊號，主機背景服務上的任務仍會不中斷地繼續執行，訊號恢復後 App 會自動重新連線，排隊的後續指令也會依序送出。

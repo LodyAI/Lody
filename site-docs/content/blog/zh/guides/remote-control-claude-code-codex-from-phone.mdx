@@ -12,9 +12,9 @@ tag: 指南
 - **单台机器上使用付费 Claude Code：** 运行 `claude --rc`（或在已有会话中输入 `/rc`），然后打开 Claude iOS/Android App。
 - **macOS 或 Windows 上的 Codex：** 在 ChatGPT 或 Codex 桌面端打开 **Settings → Connections → Control this Mac or PC** 配对本机，再用 ChatGPT 手机 App 扫码连接。
 - **严格要求零中继隐私或原本就在 `tmux` 里工作：** 在 Tailscale 内网的 `tmux` 中运行 `claude` 或 `codex`，通过 Blink/Termius（iOS）或 Termux + Mosh（Android）接入。
-- **同时用 Claude Code 和 Codex、无界面 Linux 服务器或使用 API Key：** 使用专用移动端客户端——如果你需要零知识端到端加密中继，可选 **[Happy](https://happy.engineering)**（MIT 开源，端到端加密中继）；如果你希望在多台机器间实现锁屏 / 灵动岛审批和行级 diff 评论，可选 **Lody**（我们自己的客户端；Apache 2.0 开源应用 + 托管同步）。
+- **同时用 Claude Code 和 Codex、无界面 Linux 服务器或使用 API Key：** 使用专用移动端客户端——如果你需要零知识端到端加密中继，可选 **[Happy](https://happy.engineering)**（MIT 开源，端到端加密中继）；如果你希望在多台机器间使用实时灵动岛 / 主屏幕小组件、Agent 配额追踪以及行级 diff 评论，可选 **Lody**（我们自己的客户端；Apache 2.0 开源应用 + 托管同步）。
 
-Lody 是我们自己做的产品，你可以带着这个前提来对照看。没人真的想在手机上写代码；真正的需求是确认本地 Agent 跑完了没有、检查并批准卡住的命令、快速浏览 diff，然后补一句提示让它继续跑下一轮，直到你回到工位。
+Lody 是我们自己做的产品，你可以带着这个前提来对照看。没人真的想在手机上写代码；真正的需求是查看哪些本地任务已经跑完、在 Agent 因设计方案暂停时回答澄清问题、快速浏览 diff 并留下行级评论，以及在回到工位前继续推进下一轮对话。
 
 ## 四种方案对比
 
@@ -112,12 +112,12 @@ Lody 完全绕开了 PTY 画面流。它的宿主机守护进程运行在 macOS�
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/mobile-remote/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="iPhone 灵动岛中显示的 Lody 文件编辑权限请求，带有 Deny 和 Allow 按钮。"
+      alt="Lody 紧凑型灵动岛胶囊的 UI 布局预览，显示 3 个活跃线程，旁边是 iOS 对话进度（Conversation progress）主屏幕小组件。"
     />
-    <figcaption>iOS 灵动岛上的工具调用审批（真机界面布局）。</figcaption>
+    <figcaption>UI 布局预览：紧凑型灵动岛胶囊（3 个线程）与 iOS 对话进度小组件。</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -126,20 +126,20 @@ Lody 完全绕开了 PTY 画面流。它的宿主机守护进程运行在 macOS�
       height="950"
       alt="展开后的 iPhone 灵动岛 UI 布局预览，展示跨越 Claude Code、Codex 和 Antigravity 的三个 Lody 会话线程。"
     />
-    <figcaption>UI 布局预览：展开后的灵动岛同时追踪各 Agent 等待中、运行中和已完成的线程。</figcaption>
+    <figcaption>UI 布局预览：展开后的灵动岛同时追踪各 Agent 的 Question（提问）、Running（运行中）与 Completed（已完成）线程。</figcaption>
   </figure>
 </div>
 
-在 iOS 上，活跃会话会常驻在灵动岛和锁屏实时活动中。在 Android 16 上则会使用 Live Updates；Android 14 和 15 会回退为带有“允许 / 拒绝”按钮的标准通知。不要盲目批准被截断的命令：点击任意提醒都会在 App 内打开完整命令、参数以及周边 diff，按会话配置的权限模式还能自动批准安全的只读或测试命令，避免通知轰炸。
+在 iOS 上，活跃会话会常驻在灵动岛（使用其他 App 时显示为紧凑胶囊，轻点即可展开列表）和锁屏实时活动中，并配有 **Conversation progress**（对话进度）和 **Agent limits**（Agent 限额，显示 Codex、Claude 等服务商剩余的 5 小时和 7 天订阅额度）主屏幕小组件。在 Android 16 上则使用 Live Updates；Android 14 和 15 会回退为标准通知。大多数开发者会配置命令白名单或沙盒 worktree 来避免频繁审批命令——因此移动端提醒主要聚焦在运行 **Completed**（完成）、出错或提出澄清 **Question**（问题）时（如果某个线程仍需工具审批，点击通知即可查看完整命令与 diff 后再确认）。
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/mobile-remote/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="Lody iOS 锁屏实时活动与 Android 16 Live Updates 预览图，展示一个等待中、一个运行中和一个已完成的编程 Agent，并带有 Allow 和 Deny 按钮。"
+    height="688"
+    alt="Lody UI 布局预览：左侧展示 iOS 锁屏与 Android 16 Live Updates 中的 Question、Running 和 Completed 线程；右侧展示 iOS Agent limits 小组件，显示 Codex、Claude 和 Kimi 剩余的 5 小时与 7 天配额。"
   />
-  <figcaption>UI 布局预览：iOS 锁屏实时活动与 Android 16 Live Updates 并排展示。</figcaption>
+  <figcaption>UI 布局预览：锁屏与 Android 16 Live Updates（左）以及显示剩余 5h/7d 配额的 iOS Agent limits 小组件（右）。</figcaption>
 </figure>
 
 在手机 App 内，你可以切换多个并行 worktree，在任意在线的 Mac、Windows 或 Linux 宿主机上启动全新会话，打开 [diff 查看器](/zh/docs/diff-viewer/)直接在特定代码行附上评论（再也不用在聊天框里手敲行号），甚至在触发 [Claude 的 5 小时限额](/zh/blog/guides/switch-claude-code-codex-antigravity/)时把当前线程直接转交给 Codex。如果坐地铁或火车时手机断网，宿主机守护进程上的任务依然会照常继续，信号恢复后 App 会自动重连，排队的后续指令也会按顺序发出。

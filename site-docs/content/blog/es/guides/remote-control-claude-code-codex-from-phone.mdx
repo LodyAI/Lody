@@ -12,9 +12,9 @@ Elige el camino más corto que encaje con tu entorno:
 - **Claude Code de pago en un solo equipo:** ejecuta `claude --rc` (o `/rc` dentro de una sesión activa) y abre la app de Claude para iOS o Android.
 - **Codex en macOS o Windows:** empareja la app de escritorio de ChatGPT o Codex en **Settings → Connections → Control this Mac or PC** y escanea el código QR desde la app móvil de ChatGPT.
 - **Privacidad estricta sin relays o si ya vives en `tmux`:** ejecuta `claude` o `codex` dentro de `tmux` sobre Tailscale y conéctate con Blink/Termius (iOS) o Termux + Mosh (Android).
-- **Tanto Claude Code como Codex, Linux sin entorno gráfico o API keys en una sola app móvil:** usa un cliente dedicado — **[Happy](https://happy.engineering)** (MIT, relay con cifrado de extremo a extremo) si quieres sincronización de conocimiento cero, o **Lody** (nuestro cliente; apps Apache 2.0 + sincronización alojada) si quieres aprobaciones desde la pantalla de bloqueo / Dynamic Island y comentarios en línea sobre diffs en varias máquinas.
+- **Tanto Claude Code como Codex, Linux sin entorno gráfico o API keys en una sola app móvil:** usa un cliente dedicado — **[Happy](https://happy.engineering)** (MIT, relay con cifrado de extremo a extremo) si quieres sincronización de conocimiento cero, o **Lody** (nuestro cliente; apps Apache 2.0 + sincronización alojada) si quieres widgets en tiempo real en Dynamic Island y la pantalla de inicio, seguimiento de cuotas de agentes y comentarios en línea sobre diffs en varias máquinas.
 
-Nosotros desarrollamos Lody, así que ten presente ese sesgo al leer la comparativa. Nadie quiere programar desde un teléfono; el trabajo real consiste en comprobar si un agente local terminó, inspeccionar y aprobar un comando detenido, revisar el diff por encima y lanzar el siguiente turno hasta que vuelvas a tu mesa.
+Nosotros desarrollamos Lody, así que ten presente ese sesgo al leer la comparativa. Nadie quiere escribir código desde un teléfono; el trabajo real consiste en ver qué ejecuciones locales han terminado, responder a una pregunta aclaratoria cuando un agente se detiene ante una decisión de diseño, ojear el diff con comentarios por línea e impulsar el siguiente turno hasta que vuelvas a tu mesa.
 
 ## Cómo se comparan los cuatro enfoques
 
@@ -112,12 +112,12 @@ Lody prescinde por completo de la transmisión PTY. Su daemon en el host se ejec
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/mobile-remote/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="Dynamic Island del iPhone mostrando una solicitud de permiso de edición de archivo de Lody con botones Deny y Allow."
+      alt="Vista previa de diseño de interfaz de la cápsula compacta de Dynamic Island de Lody mostrando 3 hilos activos junto al widget de pantalla de inicio Conversation progress de iOS."
     />
-    <figcaption>Aprobación de llamada de herramienta en Dynamic Island en iOS (disposición real del dispositivo).</figcaption>
+    <figcaption>Vista previa de diseño de interfaz: cápsula compacta de Dynamic Island (3 hilos) y widget Conversation progress de iOS.</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -126,20 +126,20 @@ Lody prescinde por completo de la transmisión PTY. Su daemon en el host se ejec
       height="950"
       alt="Vista previa de diseño de interfaz de la Dynamic Island expandida del iPhone mostrando tres hilos de Lody entre Claude Code, Codex y Antigravity."
     />
-    <figcaption>Vista previa de diseño de interfaz: Dynamic Island expandida siguiendo hilos en espera, en ejecución y completados entre agentes.</figcaption>
+    <figcaption>Vista previa de diseño de interfaz: Dynamic Island expandida siguiendo hilos en Question (pregunta), Running (en ejecución) y Completed (completados) entre agentes.</figcaption>
   </figure>
 </div>
 
-En iOS, las sesiones activas permanecen fijadas en Dynamic Island y en Live Activities de la pantalla de bloqueo. En Android 16 usan Live Updates; Android 14 y 15 recurren a notificaciones estándar con acciones Allow/Deny. Nunca apruebes a ciegas un comando truncado: al tocar cualquier alerta se abre el comando completo, los argumentos y el diff circundante dentro de la app, y los modos de permiso por sesión te permiten aprobar automáticamente comandos seguros de lectura/pruebas para evitar la fatiga por alertas.
+En iOS, las sesiones activas permanecen fijadas en Dynamic Island (cápsula compacta al usar otras apps, lista expandida al tocar) y en Live Activities de la pantalla de bloqueo, además de widgets en la pantalla de inicio para **Conversation progress** y **Agent limits** (cuotas restantes de suscripción de 5h y 7d en Codex, Claude y otros proveedores). En Android 16 usan Live Updates; Android 14 y 15 recurren a notificaciones estándar. La mayoría de los desarrolladores usan listas de permitidos o worktrees en sandbox para evitar aprobaciones constantes de comandos, así que las alertas móviles se centran en cuando una ejecución se **completa**, encuentra un error o hace una **pregunta** aclaratoria (y si un hilo aun así solicita aprobación de herramienta, al tocar se abre el comando completo y el diff antes de confirmar).
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/mobile-remote/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="Diagrama de vista previa de Live Activity en la pantalla de bloqueo de iOS y Live Updates en Android 16 de Lody mostrando un agente de código en espera, uno en ejecución y uno completado con botones Allow y Deny."
+    height="688"
+    alt="Vista previa de diseño de interfaz de la pantalla de bloqueo de Lody y Android 16 Live Updates a la izquierda mostrando hilos Question, Running y Completed, y el widget iOS Agent limits a la derecha mostrando las cuotas restantes de 5h y 7d para Codex, Claude y Kimi."
   />
-  <figcaption>Vista previa de diseño de interfaz: Live Activity en la pantalla de bloqueo en iOS junto a Live Updates en Android 16.</figcaption>
+  <figcaption>Vista previa de diseño de interfaz: pantalla de bloqueo y Android 16 Live Updates (izquierda) y widget iOS Agent limits con las cuotas restantes de 5h/7d (derecha).</figcaption>
 </figure>
 
 Dentro de la app móvil puedes cambiar entre worktrees paralelos, iniciar una sesión nueva en cualquier host Mac, Windows o Linux conectado, abrir el [visor de diffs](/es/docs/diff-viewer/) para adjuntar un comentario a una línea concreta en lugar de escribir números de línea en el chat y pasar un hilo de Claude Code a Codex si alcanzas el [límite de 5 horas de Claude](/es/blog/guides/switch-claude-code-codex-antigravity/). Si tu teléfono pierde cobertura en un tren, las ejecuciones continúan sin interrupción en el daemon del host, la app se reconecta automáticamente cuando vuelve el servicio y los mensajes en cola se envían en orden.

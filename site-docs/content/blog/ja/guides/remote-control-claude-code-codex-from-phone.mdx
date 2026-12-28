@@ -12,9 +12,9 @@ tag: ガイド
 - **1 台のマシンで有料版の Claude Code を使う場合:** `claude --rc` を実行する（または実行中のセッション内で `/rc` を入力する）だけで、Claude の iOS / Android アプリから操作できます。
 - **macOS または Windows で Codex を使う場合:** ChatGPT または Codex デスクトップアプリの **Settings → Connections → Control this Mac or PC** でペアリングし、ChatGPT モバイルアプリで QR コードを読み取ります。
 - **リレーサーバーを一切挟まないプライバシー重視、またはすでに `tmux` 中心で運用している場合:** Tailscale 経由の `tmux` 内で `claude` や `codex` を動かし、Blink / Termius（iOS）または Termux + Mosh（Android）からアタッチします。
-- **Claude Code と Codex の併用、ヘッドレス Linux、または API キーを 1 つのモバイルアプリでまとめたい場合:** 専用のクライアントを使います。ゼロ知識の中継プライバシーが必要なら **[Happy](https://happy.engineering)**（MIT、エンドツーエンド暗号化リレー）、複数マシンをまたいだロック画面 / Dynamic Island 承認や行単位の diff コメントが欲しいなら **Lody**（私たちが開発しているクライアント。Apache 2.0 アプリ + ホスト型同期）が向いています。
+- **Claude Code と Codex の併用、ヘッドレス Linux、または API キーを 1 つのモバイルアプリでまとめたい場合:** 専用のクライアントを使います。ゼロ知識の中継プライバシーが必要なら **[Happy](https://happy.engineering)**（MIT、エンドツーエンド暗号化リレー）、複数マシンをまたいでライブ Dynamic Island / ホーム画面ウィジェット、エージェントのクォータ追跡、行単位の diff コメントが欲しいなら **Lody**（私たちが開発しているクライアント。Apache 2.0 アプリ + ホスト型同期）が向いています。
 
-Lody は私たち自身が開発している製品なので、その前提を踏まえて読み比べてください。スマホで本格的にコードを書きたい人はいません。本当にやりたいのは、ローカルのエージェントが終わったかを確認し、承認待ちで止まったコマンドを確認して許可し、diff をざっと見て次の指示を出し、デスクに戻るまで作業を進めさせておくことです。
+Lody は私たち自身が開発している製品なので、その前提を踏まえて読み比べてください。スマホでコードを書きたい人はいません。本当にやりたいのは、どのローカル実行が完了したかを確認し、エージェントが設計上の選択で止まったときに確認の質問へ答え、行コメント付きで diff をざっと確認し、デスクに戻るまで次のターンを進めることです。
 
 ## 4 つのアプローチの比較
 
@@ -112,12 +112,12 @@ Lody は PTY ストリーミングを一切行いません。macOS、Linux、Win
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/mobile-remote/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="Deny ボタンと Allow ボタンを備えた Lody のファイル編集権限リクエストを表示する iPhone の Dynamic Island。"
+      alt="3 つのアクティブなスレッドを表示する Lody のコンパクト Dynamic Island ピルと、iOS の Conversation progress ホーム画面ウィジェットを並べた UI レイアウトプレビュー。"
     />
-    <figcaption>iOS の Dynamic Island でのツール呼び出し承認（実機レイアウト）。</figcaption>
+    <figcaption>UI レイアウトプレビュー: コンパクト Dynamic Island ピル（3 スレッド）と iOS の Conversation progress ウィジェット。</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -126,20 +126,20 @@ Lody は PTY ストリーミングを一切行いません。macOS、Linux、Win
       height="950"
       alt="Claude Code、Codex、Antigravity をまたぐ 3 つの Lody スレッドを表示した拡張 iPhone Dynamic Island の UI レイアウトプレビュー。"
     />
-    <figcaption>UI レイアウトプレビュー: 複数エージェントの待機中・実行中・完了済みスレッドを追跡する拡張 Dynamic Island。</figcaption>
+    <figcaption>UI レイアウトプレビュー: 複数エージェントの Question（質問）・Running（実行中）・Completed（完了）スレッドを追跡する拡張 Dynamic Island。</figcaption>
   </figure>
 </div>
 
-iOS では、アクティブなセッションが Dynamic Island とロック画面のライブアクティビティに常駐します。Android 16 では Live Updates が使われ、Android 14 / 15 では Allow / Deny アクション付きの標準通知にフォールバックします。途中で切れたコマンドを盲目的に承認する必要はありません。どの通知をタップしてもアプリ内でコマンド全文、引数、周辺の diff が開きますし、セッションごとの権限モードを使えば安全な読み取り・テストコマンドを自動承認して通知疲れを防ぐこともできます。
+iOS では、アクティブなセッションが Dynamic Island（他アプリ使用時はコンパクトなピル表示、タップでリスト展開）とロック画面のライブアクティビティに常駐するほか、**Conversation progress** と **Agent limits**（Codex、Claude などのプロバイダーにおける残り 5 時間・7 日間のサブスクリプション枠）のホーム画面ウィジェットも利用できます。Android 16 では Live Updates が使われ、Android 14 / 15 では標準通知にフォールバックします。多くの開発者は許可リストやサンドボックス化された worktree を使って頻繁なコマンド承認を避けているため、モバイル通知は実行が**完了**したとき、エラーが発生したとき、または確認の**質問**が出たときに絞られます（ツール承認を求めるスレッドが残っている場合も、タップすれば確認前にコマンド全文と diff を開けます）。
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/mobile-remote/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="待機中、実行中、完了済みのコーディングエージェントと Allow / Deny ボタンを表示した Lody iOS ロック画面ライブアクティビティおよび Android 16 Live Updates のプレビュー図。"
+    height="688"
+    alt="左側に Question、Running、Completed のスレッドを表示する Lody のロック画面と Android 16 Live Updates、右側に Codex、Claude、Kimi の残り 5 時間・7 日間クォータを表示する iOS の Agent limits ウィジェットを配置した UI レイアウトプレビュー。"
   />
-  <figcaption>UI レイアウトプレビュー: iOS ロック画面のライブアクティビティと Android 16 Live Updates。</figcaption>
+  <figcaption>UI レイアウトプレビュー: ロック画面 &amp; Android 16 Live Updates（左）と残り 5h/7d クォータを表示する iOS Agent limits ウィジェット（右）。</figcaption>
 </figure>
 
 モバイルアプリ内では、並列の worktree を切り替えたり、オンラインになっている Mac / Windows / Linux ホスト上で新しいセッションを開始したり、[diff ビューアー](/ja/docs/diff-viewer/)を開いてチャットに行番号を手打ちする代わりに特定の行へ直接コメントを付けたり、[Claude の 5 時間上限](/ja/blog/guides/switch-claude-code-codex-antigravity/)に達した際にスレッドを Claude Code から Codex へ引き継いだりできます。電車内などでスマホの電波が途切れても、ホストデーモン上の実行は中断されずに進み、通信が戻るとアプリが自動で再接続し、キューに溜まった追加指示も順番に送信されます。

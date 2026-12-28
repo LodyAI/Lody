@@ -12,9 +12,9 @@ Pick the shortest path that fits your setup:
 - **Paid Claude Code on one machine:** run `claude --rc` (or `/rc` inside an active session) and open the Claude iOS/Android app.
 - **Codex on macOS or Windows:** pair the ChatGPT or Codex desktop app under **Settings → Connections → Control this Mac or PC** and scan the QR code from the ChatGPT mobile app.
 - **Strict zero-relay privacy or already living in `tmux`:** run `claude` or `codex` inside `tmux` over Tailscale and attach with Blink/Termius (iOS) or Termux + Mosh (Android).
-- **Both Claude Code and Codex, headless Linux, or API keys in one mobile app:** use a dedicated client — **[Happy](https://happy.engineering)** (MIT, end-to-end encrypted relay) if you want zero-knowledge sync, or **Lody** (our client; Apache 2.0 apps + hosted sync) if you want Lock Screen / Dynamic Island approvals and inline diff comments across multiple machines.
+- **Both Claude Code and Codex, headless Linux, or API keys in one mobile app:** use a dedicated client — **[Happy](https://happy.engineering)** (MIT, end-to-end encrypted relay) if you want zero-knowledge sync, or **Lody** (our client; Apache 2.0 apps + hosted sync) if you want live Dynamic Island / Home Screen widgets, agent quota tracking, and inline diff comments across multiple machines.
 
-We build Lody, so take the comparison with that bias in mind. Nobody wants to write code on a phone; the real job is checking if a local agent finished, inspecting and approving a stalled command, skimming the diff, and nudging the next turn until you are back at your desk.
+We build Lody, so take the comparison with that bias in mind. Nobody wants to write code on a phone; the real job is seeing which local runs finished, answering a clarifying question when an agent pauses on a design choice, skimming the diff with line comments, and nudging the next turn until you are back at your desk.
 
 ## How the four approaches compare
 
@@ -112,12 +112,12 @@ Lody skips PTY streaming completely. Its host daemon runs on macOS, Linux, or Wi
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/mobile-remote/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="iPhone Dynamic Island showing a Lody file-edit permission request with Deny and Allow buttons."
+      alt="UI layout preview of Lody compact Dynamic Island pill showing 3 active threads alongside the iOS Conversation progress Home Screen widget."
     />
-    <figcaption>Dynamic Island tool-call approval on iOS (actual device layout).</figcaption>
+    <figcaption>UI layout preview: compact Dynamic Island pill (3 threads) and iOS Conversation progress widget.</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -126,20 +126,20 @@ Lody skips PTY streaming completely. Its host daemon runs on macOS, Linux, or Wi
       height="950"
       alt="UI layout preview of expanded iPhone Dynamic Island showing three Lody threads across Claude Code, Codex, and Antigravity."
     />
-    <figcaption>UI layout preview: expanded Dynamic Island tracking waiting, running, and completed threads across agents.</figcaption>
+    <figcaption>UI layout preview: expanded Dynamic Island tracking Question, Running, and Completed threads across agents.</figcaption>
   </figure>
 </div>
 
-On iOS, active sessions stay pinned in Dynamic Island and Lock Screen Live Activities. On Android 16 they use Live Updates; Android 14 and 15 fall back to standard notifications with Allow/Deny actions. Never blind-approve a truncated command: tapping any alert opens the full command, arguments, and surrounding diff inside the app, and per-session permission modes let you auto-approve safe read/test commands to avoid alert fatigue.
+On iOS, active sessions stay pinned in Dynamic Island (compact pill when using other apps, expanded list on tap) and Lock Screen Live Activities, plus Home Screen widgets for **Conversation progress** and **Agent limits** (remaining 5h and 7d subscription allowances across Codex, Claude, and other providers). On Android 16 they use Live Updates; Android 14 and 15 fall back to standard notifications. Most developers run allowlists or sandboxed worktrees to avoid constant command approvals—so mobile alerts focus on when a run **completes**, hits an error, or asks a clarifying **question** (and if a thread still requests tool approval, tapping opens the full command and diff before you confirm).
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/mobile-remote/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="Preview diagram of Lody iOS Lock Screen Live Activity and Android 16 Live Updates showing one waiting, one running, and one completed coding agent with Allow and Deny buttons."
+    height="688"
+    alt="UI layout preview of Lody Lock Screen and Android 16 Live Updates on the left showing Question, Running, and Completed threads, and the iOS Agent limits widget on the right showing remaining 5h and 7d quotas for Codex, Claude, and Kimi."
   />
-  <figcaption>UI layout preview: Lock Screen Live Activity on iOS alongside Android 16 Live Updates.</figcaption>
+  <figcaption>UI layout preview: Lock Screen &amp; Android 16 Live Updates (left) and the iOS Agent limits widget showing remaining 5h/7d quotas (right).</figcaption>
 </figure>
 
 Inside the mobile app, you can switch across parallel worktrees, start a brand-new session on any online Mac, Windows, or Linux host, open the [diff viewer](/docs/diff-viewer/) to attach a comment to a specific line instead of typing line numbers in chat, and hand a thread over from Claude Code to Codex if you hit [Claude's 5-hour cap](/blog/guides/switch-claude-code-codex-antigravity/). If your phone loses signal on a train, runs continue uninterrupted on the host daemon, the app reconnects automatically when service returns, and queued follow-ups flush in order.

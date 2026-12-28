@@ -12,9 +12,9 @@ tag: 가이드
 - **한 대의 머신에서 유료 Claude Code 사용:** `claude --rc`를 실행(또는 실행 중인 세션 안에서 `/rc` 입력)하고 Claude iOS/Android 앱을 엽니다.
 - **macOS 또는 Windows에서 Codex 사용:** ChatGPT 또는 Codex 데스크톱 앱의 **Settings → Connections → Control this Mac or PC**에서 페어링한 뒤 ChatGPT 모바일 앱으로 QR 코드를 스캔합니다.
 - **엄격한 무중계(zero-relay) 프라이버시 또는 이미 `tmux` 중심으로 작업:** Tailscale 네트워크 위의 `tmux` 안에서 `claude`나 `codex`를 실행하고 Blink/Termius(iOS) 또는 Termux + Mosh(Android)로 접속합니다.
-- **Claude Code와 Codex 동시 사용, 헤드리스 Linux, 또는 API 키를 하나의 모바일 앱에서 사용:** 전용 클라이언트를 사용하세요. 영지식(zero-knowledge) 동기화가 필요하다면 **[Happy](https://happy.engineering)**(MIT, 종단간 암호화 릴레이)를, 여러 머신에 걸쳐 잠금 화면/Dynamic Island 승인과 인라인 diff 댓글을 쓰고 싶다면 **Lody**(저희가 만든 클라이언트, Apache 2.0 앱 + 호스팅 동기화)를 선택하면 됩니다.
+- **Claude Code와 Codex 동시 사용, 헤드리스 Linux, 또는 API 키를 하나의 모바일 앱에서 사용:** 전용 클라이언트를 사용하세요. 영지식(zero-knowledge) 동기화가 필요하다면 **[Happy](https://happy.engineering)**(MIT, 종단간 암호화 릴레이)를, 여러 머신에 걸쳐 실시간 Dynamic Island / 홈 화면 위젯, 에이전트 쿼터 추적, 인라인 diff 댓글을 쓰고 싶다면 **Lody**(저희가 만든 클라이언트, Apache 2.0 앱 + 호스팅 동기화)를 선택하면 됩니다.
 
-Lody는 저희가 직접 개발하는 제품이므로 이 편향을 감안하고 비교를 읽어 주세요. 폰으로 직접 코딩하고 싶은 사람은 없습니다. 진짜 필요한 일은 로컬 에이전트가 끝났는지 확인하고, 멈춰 있는 명령을 검토해 승인하고, diff를 빠르게 훑어본 뒤 자리로 돌아갈 때까지 다음 턴을 이어가게 지시하는 것입니다.
+Lody는 저희가 직접 개발하는 제품이므로 이 편향을 감안하고 비교를 읽어 주세요. 폰으로 코딩하고 싶은 사람은 없습니다. 진짜 필요한 일은 어떤 로컬 실행이 끝났는지 확인하고, 에이전트가 설계 선택 때문에 멈췄을 때 확인 질문에 답하며, 줄 댓글로 diff를 훑어보고 자리로 돌아갈 때까지 다음 턴을 이어가게 지시하는 것입니다.
 
 ## 네 가지 접근 방식 비교
 
@@ -112,12 +112,12 @@ Lody는 PTY 스트리밍을 완전히 건너뜁니다. macOS, Linux 또는 Windo
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/mobile-remote/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="Deny 및 Allow 버튼이 있는 Lody 파일 편집 권한 요청을 표시하는 iPhone Dynamic Island."
+      alt="3개의 활성 스레드를 보여 주는 Lody 컴팩트 Dynamic Island 필과 iOS Conversation progress 홈 화면 위젯의 UI 레이아웃 미리보기."
     />
-    <figcaption>iOS Dynamic Island에서의 도구 호출 승인(실제 기기 레이아웃).</figcaption>
+    <figcaption>UI 레이아웃 미리보기: 컴팩트 Dynamic Island 필(3개 스레드)과 iOS Conversation progress 위젯.</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -126,20 +126,20 @@ Lody는 PTY 스트리밍을 완전히 건너뜁니다. macOS, Linux 또는 Windo
       height="950"
       alt="Claude Code, Codex, Antigravity에 걸친 세 개의 Lody 스레드를 표시한 확장된 iPhone Dynamic Island의 UI 레이아웃 미리보기."
     />
-    <figcaption>UI 레이아웃 미리보기: 여러 에이전트에서 대기 중, 실행 중, 완료된 스레드를 추적하는 확장된 Dynamic Island.</figcaption>
+    <figcaption>UI 레이아웃 미리보기: 여러 에이전트에서 Question(질문), Running(실행 중), Completed(완료됨) 스레드를 추적하는 확장된 Dynamic Island.</figcaption>
   </figure>
 </div>
 
-iOS에서는 활성 세션이 Dynamic Island와 잠금 화면 라이브 액티비티에 고정됩니다. Android 16에서는 Live Updates를 사용하며, Android 14와 15에서는 허용/거부 버튼이 포함된 일반 알림으로 폴백됩니다. 잘린 명령을 무작정 승인할 필요가 없습니다. 어떤 알림이든 탭하면 앱 안에서 전체 명령, 인수, 주변 diff가 열리며, 세션별 권한 모드를 사용하면 안전한 읽기/테스트 명령을 자동 승인해 알림 피로를 줄일 수 있습니다.
+iOS에서는 활성 세션이 Dynamic Island(다른 앱을 쓸 때는 컴팩트 필 형태, 탭하면 목록으로 확장)와 잠금 화면 라이브 액티비티에 고정되며, **Conversation progress** 및 **Agent limits**(Codex, Claude 등 제공업체의 남은 5시간 및 7일 구독 한도) 홈 화면 위젯도 제공합니다. Android 16에서는 Live Updates를 사용하며, Android 14와 15에서는 일반 알림으로 폴백됩니다. 대부분의 개발자는 잦은 명령 승인을 피하기 위해 허용 목록이나 샌드박스 worktree를 사용하므로, 모바일 알림은 실행이 **완료**되거나 오류가 발생하거나 확인 **질문**이 올라올 때에 집중됩니다(여전히 도구 승인을 요청하는 스레드가 있어도 탭하면 확인 전에 전체 명령과 diff를 열어 볼 수 있습니다).
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/mobile-remote/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="대기 중, 실행 중, 완료된 코딩 에이전트와 Allow 및 Deny 버튼을 보여 주는 Lody iOS 잠금 화면 라이브 액티비티 및 Android 16 Live Updates 미리보기 다이어그램."
+    height="688"
+    alt="왼쪽에 Question, Running, Completed 스레드를 보여 주는 Lody 잠금 화면 및 Android 16 Live Updates와, 오른쪽에 Codex, Claude, Kimi의 남은 5시간 및 7일 쿼터를 보여 주는 iOS Agent limits 위젯의 UI 레이아웃 미리보기."
   />
-  <figcaption>UI 레이아웃 미리보기: iOS 잠금 화면 라이브 액티비티와 Android 16 Live Updates.</figcaption>
+  <figcaption>UI 레이아웃 미리보기: 잠금 화면 및 Android 16 Live Updates(왼쪽)와 남은 5h/7d 쿼터를 보여 주는 iOS Agent limits 위젯(오른쪽).</figcaption>
 </figure>
 
 모바일 앱 안에서 병렬 worktree를 전환하고, 온라인 상태인 모든 Mac, Windows 또는 Linux 호스트에서 새 세션을 시작하고, 채팅에 줄 번호를 직접 입력하는 대신 [diff 뷰어](/ko/docs/diff-viewer/)를 열어 특정 줄에 댓글을 달 수 있으며, [Claude의 5시간 한도](/ko/blog/guides/switch-claude-code-codex-antigravity/)에 걸렸을 때 스레드를 Claude Code에서 Codex로 넘길 수도 있습니다. 기차 안에서 폰 신호가 끊기더라도 호스트 데몬에서는 실행이 중단 없이 계속되며, 연결이 복구되면 앱이 자동으로 다시 연결되고 대기 중이던 후속 지시도 순서대로 전송됩니다.
