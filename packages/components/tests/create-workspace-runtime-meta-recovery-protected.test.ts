@@ -3211,6 +3211,21 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       expect(
         invocations.some((entry) => entry.channel === 'nativeWorkspaceMeta.sendEncryptedDispatch')
       ).toBe(true);
+      const sendInvocation = invocations.find(
+        (entry) => entry.channel === 'nativeWorkspaceMeta.sendEncryptedDispatch'
+      );
+      expect(sendInvocation?.payload).toMatchObject({
+        workspaceId: 'workspace-app-srv-enc',
+        targetMachineId: 'machine-1',
+        requestId,
+        prepared: {
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex: 'deadbeef',
+        },
+      });
     } finally {
       await runtime.dispose();
       setElectronIpcBridgeOverride(null);

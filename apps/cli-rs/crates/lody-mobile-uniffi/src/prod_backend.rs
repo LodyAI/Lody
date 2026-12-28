@@ -813,7 +813,7 @@ pub(crate) fn build_production_e2ee_engine(
 /// Shares the no-redirect, no-retry HTTP client with native Streams.
 pub(crate) struct NativeReadControl {
     pub(crate) backend: Arc<MobileConvexControlBackend>,
-    pub(crate) http: Arc<crate::callbacks::MobileRpcHttp>,
+    pub(crate) http: Arc<lody_backend::ReqwestRpcStreamsHttp>,
 }
 
 #[async_trait]
@@ -838,7 +838,7 @@ impl lody_client::streams_remote_rpc::plain_reads::PlainReadControl for NativeRe
                     )
                 })?;
             post_convex_rpc(
-                &self.http.0,
+                self.http.client(),
                 url,
                 "machines:listSessionAccess",
                 &serde_json::json!({"workspaceId":workspace.0}),
@@ -874,7 +874,7 @@ impl lody_client::streams_remote_rpc::plain_reads::PlainReadControl for NativeRe
         url.set_path("/api/rpc/identity");
         let mut response = self
             .http
-            .0
+            .client()
             .post(url.as_str())
             .bearer_auth(login)
             .json(&serde_json::json!({

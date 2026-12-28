@@ -34,6 +34,7 @@ use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use loro_repo_client::{Namespace, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::broadcast;
 
@@ -143,6 +144,7 @@ struct WorkspaceEvictionHandles {
     state: Arc<Mutex<RuntimePhase>>,
     plain_reads: Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
     plaintext_rpc_tokens: Arc<Mutex<BTreeMap<WorkspaceId, CachedPlaintextRpcToken>>>,
+    plaintext_rpc_token_gen: Arc<AtomicU64>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
 }
 
@@ -198,7 +200,11 @@ impl WorkspaceEvictionHandles {
             }
         }
         let _removed_policy = self.role_policies.write().remove(workspace_id);
-        let _removed_plain_rpc_token = self.plaintext_rpc_tokens.lock().remove(workspace_id);
+        {
+            let mut map = self.plaintext_rpc_tokens.lock();
+            self.plaintext_rpc_token_gen.fetch_add(1, Ordering::AcqRel);
+            map.remove(workspace_id);
+        }
 
         if reason == WorkspaceEvictionReason::Revoked
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -247,6 +253,7 @@ pub struct LodyClientRuntime {
     pub(crate) plain_reads:
         Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
     pub(crate) plaintext_rpc_tokens: Arc<Mutex<BTreeMap<WorkspaceId, CachedPlaintextRpcToken>>>,
+    pub(crate) plaintext_rpc_token_gen: Arc<AtomicU64>,
     pub(crate) mobile_cursor_key: std::sync::OnceLock<zeroize::Zeroizing<[u8; 32]>>,
     repo_client: Arc<RepoClient>,
     control_backend: RwLock<Arc<dyn LodyControlBackend>>,
@@ -317,6 +324,7 @@ impl LodyClientRuntime {
         ));
         let plain_reads = Arc::new(Mutex::new(None));
         let plaintext_rpc_tokens = Arc::new(Mutex::new(BTreeMap::new()));
+        let plaintext_rpc_token_gen = Arc::new(AtomicU64::new(0));
         let state = Arc::new(Mutex::new(RuntimePhase::Stopped));
         let eviction = WorkspaceEvictionHandles {
             repo_client: Arc::clone(&repo_client),
@@ -326,6 +334,7 @@ impl LodyClientRuntime {
             state: Arc::clone(&state),
             plain_reads: Arc::clone(&plain_reads),
             plaintext_rpc_tokens: Arc::clone(&plaintext_rpc_tokens),
+            plaintext_rpc_token_gen: Arc::clone(&plaintext_rpc_token_gen),
             role_policies: Arc::clone(&role_policies),
         };
         let bus_for_e2ee_v1 = Arc::clone(&event_bus);
@@ -334,9 +343,12 @@ impl LodyClientRuntime {
         let e2ee_engine_v1 = Arc::clone(&e2ee_engine);
         let session_sync_pre_logout = Arc::clone(&session_sync);
         let plaintext_tokens_pre_logout = Arc::clone(&plaintext_rpc_tokens);
+        let plaintext_token_gen_pre_logout = Arc::clone(&plaintext_rpc_token_gen);
         e2ee_engine.attach_pre_logout_hook(Arc::new(move || {
             session_sync_pre_logout.halt_all_for_logout();
-            plaintext_tokens_pre_logout.lock().clear();
+            let mut map = plaintext_tokens_pre_logout.lock();
+            plaintext_token_gen_pre_logout.fetch_add(1, Ordering::AcqRel);
+            map.clear();
         }));
         e2ee_engine.attach_event_sink(Arc::new(move |state| {
             match &state {
@@ -393,6 +405,7 @@ impl LodyClientRuntime {
         let runtime = Self {
             plain_reads,
             plaintext_rpc_tokens,
+            plaintext_rpc_token_gen,
             mobile_cursor_key: std::sync::OnceLock::new(),
             repo_client,
             control_backend: RwLock::new(control_backend),
@@ -497,6 +510,7 @@ impl LodyClientRuntime {
             state: Arc::clone(&self.state),
             plain_reads: Arc::clone(&self.plain_reads),
             plaintext_rpc_tokens: Arc::clone(&self.plaintext_rpc_tokens),
+            plaintext_rpc_token_gen: Arc::clone(&self.plaintext_rpc_token_gen),
             role_policies: Arc::clone(&self.role_policies),
         }
     }
@@ -1270,13 +1284,19 @@ impl LodyClientRuntime {
         }
     }
 
+    pub(crate) fn clear_plaintext_rpc_tokens(&self) {
+        let mut map = self.plaintext_rpc_tokens.lock();
+        self.plaintext_rpc_token_gen.fetch_add(1, Ordering::AcqRel);
+        map.clear();
+    }
+
     /// Synchronously tears down local sync tasks and caches on an unpublished `LodyClientRuntime`
     /// whose `start()` was canceled or failed before publication, without wiping shared host
     /// at-rest key rings that a newer start generation may already be using.
     pub fn abort_unpublished_start(&self) {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
         self.close_plain_reads();
-        self.plaintext_rpc_tokens.lock().clear();
+        self.clear_plaintext_rpc_tokens();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
@@ -1914,7 +1934,7 @@ impl LodyClientPort for LodyClientRuntime {
             workspaces: BTreeMap::new(),
             title_gen_cancels: BTreeMap::new(),
         };
-        self.plaintext_rpc_tokens.lock().clear();
+        self.clear_plaintext_rpc_tokens();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
@@ -1970,9 +1990,8 @@ impl LodyClientPort for LodyClientRuntime {
     async fn stop(&self) -> PortResult<()> {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
         self.close_plain_reads();
-        self.plaintext_rpc_tokens.lock().clear();
+        self.clear_plaintext_rpc_tokens();
         let was_started = prev.is_running();
-        self.plaintext_rpc_tokens.lock().clear();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();

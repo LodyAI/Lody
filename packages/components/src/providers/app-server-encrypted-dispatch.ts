@@ -11,10 +11,7 @@ import type {
 } from '@lody/shared/local-machine-rpc';
 import type { LodyIpcInvokeBridge } from '@/lib/electron-ipc-client';
 import { requestFailureCode } from '@/lib/e2ee-actionable-failure';
-import {
-  E2EE_MACHINE_NOT_SHARED,
-  EncryptedPrepareTimeout,
-} from '@/lib/encrypted-dispatch-outcome';
+import { E2EE_MACHINE_NOT_SHARED, EncryptedPrepareTimeout } from '@/lib/encrypted-dispatch-outcome';
 
 const PREPARE_DEADLINE_MS = 200;
 const DISPATCH_TIMEOUT_MS = 2_500;
@@ -131,6 +128,7 @@ export function createAppServerEncryptedDispatch(options: {
                 targetMachineId: machineId,
                 input,
                 requestId: original.requestId,
+                prepared: original,
                 timeoutMs: DISPATCH_TIMEOUT_MS,
               }
             )) as E2eeDispatchAck | null | undefined;
