@@ -3861,3 +3861,173 @@ async fn e2ee_pr5_inflight_unwrap_does_not_repopulate_after_last_reader_close() 
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+struct GatedE2eeStore {
+    inner: SqliteE2eeStore,
+    load_gate: SyncMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+}
+
+#[async_trait]
+impl E2eeStore for GatedE2eeStore {
+    async fn load(
+        &self,
+        scope: &loro_e2ee::CustodyScope,
+    ) -> Result<Option<loro_e2ee::GroupLocalState>, loro_e2ee::StoreError> {
+        let gate = self.load_gate.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        self.inner.load(scope).await
+    }
+
+    async fn save_atomic(
+        &self,
+        scope: &loro_e2ee::CustodyScope,
+        expected_rev: Option<u64>,
+        state: &loro_e2ee::GroupLocalState,
+    ) -> Result<u64, loro_e2ee::StoreError> {
+        self.inner.save_atomic(scope, expected_rev, state).await
+    }
+
+    async fn delete(&self, scope: &loro_e2ee::CustodyScope) -> Result<(), loro_e2ee::StoreError> {
+        self.inner.delete(scope).await
+    }
+}
+
+#[tokio::test]
+async fn e2ee_pr5_store_load_race_does_not_repopulate_after_last_reader_close() {
+    let dir = make_temp_dir("pr5-dek-store-race");
+    let ws = WorkspaceId("ws-pr5-dek-store-race".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (repo, srv) = spawn_pr2_repo_client();
+    let kek = Arc::new(Pr2TestKekPort::default());
+    let bridge = Arc::new(Pr2TestHostBridge {
+        kek: Arc::clone(&kek),
+    });
+    let cloud = Arc::new(Pr2CloudRpcStub::default());
+    let gated_store = Arc::new(GatedE2eeStore {
+        inner: SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"),
+        load_gate: SyncMutex::new(None),
+    });
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(Pr2TestBackend {
+                profile: pr2_profile(),
+                account_id: account_id.to_string(),
+            }),
+            bridge,
+            Arc::clone(&gated_store) as Arc<dyn E2eeStore>,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    engine
+        .pins
+        .load_and_bind(&dir, ServerId::official_cloud().as_str())
+        .expect("bind pins dir");
+
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": "req_pr5_store_race_001",
+                "name": "PR5 Store Race Vault",
+                "slug": "pr5-store-race-vault",
+            }),
+        )
+        .await
+        .expect("prepare creation")
+    else {
+        panic!("expected json");
+    };
+    let genesis_hex = prep["genesisHashHex"].as_str().unwrap().to_string();
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_record_created",
+                json!({
+                    "workspaceId": ws.0,
+                    "genesisHash": genesis_hex,
+                    "requestId": "req_pr5_store_race_001",
+                }),
+            )
+            .await
+            .expect("record created"),
+    );
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "reader-1" }),
+            )
+            .await
+            .expect("open reader-1"),
+    );
+
+    let seal_payload = json!({
+        "epoch": 0,
+        "room": { "kind": "meta" },
+        "context": {
+            "protocol": "loro-streams-crdt-payload-protection",
+            "version": 2,
+            "kind": "update_batch",
+        },
+        "plaintextB64": B64_STD.encode(b"store race payload"),
+        "additionalDataB64": "",
+    });
+
+    // Pause desktop_seal inside E2eeStore::load(), close the last desktop reader, then resume.
+    engine.unsealed_deks.write().clear();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *gated_store.load_gate.lock() = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let eng_task = Arc::clone(&engine);
+    let ws_task = ws.clone();
+    let payload_task = seal_payload.clone();
+    let inflight = tokio::spawn(async move {
+        eng_task
+            .execute_e2ee_command(&ws_task, "desktop_seal", payload_task)
+            .await
+    });
+    entered.notified().await;
+    engine.release_desktop_reader_lease(&ws, Some("reader-1"));
+    release.notify_one();
+    drop(inflight.await.expect("join"));
+    assert!(
+        engine.unsealed_deks.read().get(&ws).is_none(),
+        "desktop_seal suspended in store.load() must not populate unsealed_deks after last reader closed"
+    );
+
+    // Reopening and sealing must perform a fresh unwrap_kek.
+    drop(
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": account_id, "readerOwner": "reader-2" }),
+            )
+            .await
+            .expect("reopen reader-2"),
+    );
+    kek.unwrap_calls.store(0, Ordering::SeqCst);
+    drop(
+        engine
+            .execute_e2ee_command(&ws, "desktop_seal", seal_payload)
+            .await
+            .expect("seal after reopen"),
+    );
+    assert_eq!(
+        kek.unwrap_calls.load(Ordering::SeqCst),
+        1,
+        "reopen + seal must unwrap freshly after store.load() raced with last reader close"
+    );
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

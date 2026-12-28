@@ -544,6 +544,18 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
+        // Snapshot all cache generations before the first `.await` (Invariant 6) so a
+        // reader close, lock, reset, or logout racing with `store.load` cannot be masked.
+        let (start_logout_gen, logout_clear, start_clear_gen, start_ws_gen) = {
+            let guard = self.unsealed_deks.read();
+            (
+                self.logout_gen.load(Ordering::SeqCst),
+                self.logout_in_progress.load(Ordering::SeqCst) == 0,
+                guard.clear_gen(),
+                guard.ws_gen(ws),
+            )
+        };
+
         let backend = self.control_backend();
         let scope = CustodyScope {
             server_id: backend.profile().server_id.as_str().to_string(),
@@ -600,15 +612,15 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
-        let start_logout_gen = self.logout_gen.load(Ordering::SeqCst);
-        let logout_clear = self.logout_in_progress.load(Ordering::SeqCst) == 0;
         let wrapped_dek_hash = hash_wrapped_dek(&container.wrapped_dek);
 
-        let (start_clear_gen, start_ws_gen, hit, stale) = {
+        let (hit, stale) = if use_cache
+            && logout_clear
+            && self.logout_in_progress.load(Ordering::SeqCst) == 0
+            && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+        {
             let guard = self.unsealed_deks.read();
-            let clear_gen = guard.clear_gen();
-            let ws_gen = guard.ws_gen(ws);
-            if use_cache && logout_clear {
+            if guard.clear_gen() == start_clear_gen && guard.ws_gen(ws) == start_ws_gen {
                 match guard.entries.get(ws) {
                     Some(cached)
                         if cached.logout_gen == start_logout_gen
@@ -618,14 +630,16 @@ impl LoroE2eeRuntimeEngine {
                             && cached.key_id == container.key_id
                             && cached.wrapped_dek_hash == wrapped_dek_hash =>
                     {
-                        (clear_gen, ws_gen, Some(cached.dek.clone()), false)
+                        (Some(cached.dek.clone()), false)
                     }
-                    Some(_) => (clear_gen, ws_gen, None, true),
-                    None => (clear_gen, ws_gen, None, false),
+                    Some(_) => (None, true),
+                    None => (None, false),
                 }
             } else {
-                (clear_gen, ws_gen, None, false)
+                (None, false)
             }
+        } else {
+            (None, false)
         };
         if stale {
             let mut guard = self.unsealed_deks.write();
