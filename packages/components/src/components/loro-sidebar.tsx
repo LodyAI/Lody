@@ -182,6 +182,8 @@ const shellStyles = stylex.create({
     minWidth: 0,
     paddingInlineStart: '9px',
   },
+  /** The macOS window buttons reach 24px past the rail into this row. */
+  railHeadingBesideWindowControls: { paddingInlineStart: '26px' },
   railTitle: { margin: 0, fontSize: text.bodySize, fontWeight: themeFontWeight.semibold },
   switcherAvatar: { fontSize: '9px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 4)' },
   switcherMenuAvatar: { fontSize: '10px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 5)' },
@@ -2496,7 +2498,12 @@ export const LoroSidebar = memo(function LoroSidebar({
                 <AuthRecoveryEntrySlot />
               </div>
             ) : rail ? (
-              <div {...stylex.props(shellStyles.railHeading)}>
+              <div
+                {...stylex.props(
+                  shellStyles.railHeading,
+                  _isElectronMacOS && shellStyles.railHeadingBesideWindowControls
+                )}
+              >
                 <h2 {...stylex.props(shellStyles.railTitle)}>{sectionLabels[rail.section]}</h2>
                 {workspaceIdentityStatus ? (
                   <ConnectionPill

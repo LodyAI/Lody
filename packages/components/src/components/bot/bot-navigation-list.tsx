@@ -33,7 +33,7 @@ export type BotNavigationItem = {
 
 type BotRowActions = {
   readonly selectedBotId: string | null;
-  /** On a page beside the list a Bot unfolds, so its conversations can be dragged there. */
+  /** Beside Today a Bot unfolds, so its conversations can be dragged into the notes. */
   readonly expandable: boolean;
   readonly onSelectBot: (botId: string) => void;
   readonly onEditBot: (botId: string) => void;
@@ -82,7 +82,7 @@ export function BotNavigationList({
       {personal.length > 0 ? (
         <BotGroup
           kind="specialist"
-          label={t('bot.navigation.personal', 'Personal Bots')}
+          label={t('bot.navigation.personal', 'Your Bots')}
           addLabel={newBotLabel}
           onAdd={() => onCreateBot('private')}
         >
