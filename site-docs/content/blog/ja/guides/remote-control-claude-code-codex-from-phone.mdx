@@ -7,14 +7,14 @@ imageAlt: ノート PC とスマートフォンがつながり、スマホ画面
 tag: ガイド
 ---
 
-自分の環境に合わせて最短のルートを選んでください。
+用途や環境に合わせて、一番手っ取り早いルートから選んでみてください。
 
-- **1 台のマシンで有料版の Claude Code を使う場合:** `claude --rc` を実行する（または実行中のセッション内で `/rc` を入力する）だけで、Claude の iOS / Android アプリから操作できます。
+- **1 台のマシンで有料プランの Claude Code だけを使う場合:** `claude --rc` を実行する（または実行中のセッション内で `/rc` を入力する）だけで、Claude の iOS / Android アプリから操作できます。
 - **macOS または Windows で Codex を使う場合:** ChatGPT または Codex デスクトップアプリの **Settings → Connections → Control this Mac or PC** でペアリングし、ChatGPT モバイルアプリで QR コードを読み取ります。
-- **リレーサーバーを一切挟まないプライバシー重視、またはすでに `tmux` 中心で運用している場合:** Tailscale 経由の `tmux` 内で `claude` や `codex` を動かし、Blink / Termius（iOS）または Termux + Mosh（Android）からアタッチします。
-- **Claude Code と Codex の併用、ヘッドレス Linux、または API キーを 1 つのモバイルアプリでまとめたい場合:** 専用のクライアントを使います。ゼロ知識の中継プライバシーが必要なら **[Happy](https://happy.engineering)**（MIT、エンドツーエンド暗号化リレー）、複数マシンをまたいでライブ Dynamic Island / ホーム画面ウィジェット、エージェントのクォータ追跡、行単位の diff コメントが欲しいなら **Lody**（私たちが開発しているクライアント。Apache 2.0 アプリ + ホスト型同期）が向いています。
+- **リレーサーバーを挟まずに通信したい場合や、すでに `tmux` 中心で運用している場合:** Tailscale 経由の `tmux` 内で `claude` や `codex` を動かし、Blink / Termius（iOS）または Termux + Mosh（Android）からアタッチします。
+- **Claude Code と Codex の併用、ヘッドレス Linux、または API キーを 1 つのモバイルアプリでまとめたい場合:** 専用のクライアントを使います。ゼロ知識の中継プライバシーが必要なら **[Happy](https://happy.engineering)**（MIT、エンドツーエンド暗号化リレー）、複数のマシンを横断して Dynamic Island やホーム画面ウィジェット、エージェントのクォータ追跡、行単位の diff コメントまでまとめて使いたいなら **Lody**（私たちが開発しているクライアント。Apache 2.0 アプリ + ホスト型同期）が向いています。
 
-Lody は私たち自身が開発している製品なので、その前提を踏まえて読み比べてください。スマホでコードを書きたい人はいません。本当にやりたいのは、どのローカル実行が完了したかを確認し、エージェントが設計上の選択で止まったときに確認の質問へ答え、行コメント付きで diff をざっと確認し、デスクに戻るまで次のターンを進めることです。
+Lody は私たち自身が開発している製品ですので、その点を踏まえて読み比べてください。そもそもスマホでコードを書きたい人はいませんよね。本当にやりたいのは、どのローカル実行が終わったかを把握し、エージェントが設計判断で止まったときに質問へ答え、行コメント付きで diff を確認して、デスクに戻るまで作業を止めずに進めることです。
 
 ## 4 つのアプローチの比較
 
@@ -31,9 +31,9 @@ Lody は私たち自身が開発している製品なので、その前提を踏
 | **Diff レビュー** | チャット内のツールブロック（Claude）/ ファイル差分（Codex） | 約 48 列幅で折り返された生のターミナル出力 | カラー表示のモバイル差分ビュー | 行単位コメント付きのファイル差分ビューアー |
 | **料金** | ベンダーのプランに含まれる | 無料（有料 SSH アプリ代を除く） | 無料（MIT オープンソース） | Free（ワークスペースあたり最大 200 セッション）+ [Plus](/ja/price/)（年払いで月 $8、または月 $10） |
 
-**ローカルリモート操作 vs クラウドサンドボックス:** 上記の選択肢はすべて自分のハードウェア上で動くため、未コミットのファイル、ローカル DB、ローカル MCP サーバーをそのまま使えます。その代わり、ホスト側がスリープせずオンラインであり続ける必要があります（macOS では外部電源と外部ディスプレイを繋がないまま MacBook の蓋を閉じるとスリープします）。ノート PC を閉じてリュックにしまったまま動かし続ける必要があり、デスクトップ機や Linux マシンも手元にない場合は、代わりに **Claude Code on the web** や **Codex Cloud** のようなクラウドサンドボックスを使ってください（ローカル環境は使えませんが、GitHub 経由で同期されるホスト型コンテナ上で実行されます）。
+**ローカルホスト型 vs クラウドサンドボックス:** 上記の選択肢はすべて自分のハードウェア上で動くため、未コミットのファイル、ローカル DB、ローカル MCP サーバーをそのまま使えます。その代わり、ホスト側がスリープせずオンラインであり続ける必要があります（macOS では外部電源と外部ディスプレイを繋がないまま MacBook の蓋を閉じるとスリープします）。ノート PC を閉じてバッグにしまったまま動かし続ける必要があり、デスクトップ機や Linux サーバーも用意できない場合は、**Claude Code on the web** や **Codex Cloud** のようなクラウドサンドボックスを検討してください（ローカル環境は使えませんが、GitHub 経由で同期されるホスト型コンテナ上で実行されます）。
 
-## 1. ベンダー組み込みのリモート操作
+## 1. ベンダー公式のリモート操作
 
 ### Claude Code Remote Control
 
@@ -48,11 +48,11 @@ claude remote-control --spawn worktree --capacity 4 --name "dev-box"
 
 ターミナルでスペースキーを押すと QR コードが表示され、Claude の iOS / Android アプリの **Code** タブ（または `claude.ai/code`）から開けます。`w` キーで `same-dir` と `worktree` の分離モードを切り替えられます。通信にはアウトバウンドの HTTPS が使われるためポート開放や VPN は不要で、ファイルと MCP サーバーもローカルに残ります。（メッセージアプリ上で手軽に状況を確認したい場合は、MCP 経由で Telegram や Discord とセッションをブリッジする **Claude Code Channels** も利用できます。）
 
-本格的に頼る前に知っておくべき注意点が 3 つあります。
+本格的に運用する前に知っておきたい注意点が 3 つあります。
 
 1. **API キー直接利用やサードパーティゲートウェイには非対応:** Remote Control には `/login` で認証した有料の `claude.ai` サブスクリプションが必要です。`ANTHROPIC_API_KEY` の直接利用や Bedrock、Vertex はサポートされていません（シェルで `ANTHROPIC_API_KEY` が export されている場合は先に unset してください）。また、Team / Enterprise ワークスペースでは組織管理者が Remote Control を有効にする必要がある場合があります。
 2. **Linux に組み込みデーモンがない:** ヘッドレスサーバーでは `tmux` やユーザー `systemd` サービスで `claude remote-control` を常駐させる必要があります（`ExecStart=/path/to/claude remote-control --spawn worktree` と `Restart=always`、`loginctl enable-linger "$USER"` を設定）。`/config` のトグルは新規起動時の `--rc` 入力を省くだけのものです。
-3. **セッションの鮮度:** デスクトップ側でプロンプト入力待ちのまま止まると、アイドル切断やモバイル側のステータス更新遅れが起きることがあります。スレッドの再読み込みやサーバーの再起動で大抵解消します。
+3. **セッションの同期ズレ:** デスクトップ側でプロンプト入力待ちのまま止まると、アイドル切断やモバイル側のステータス更新遅れが起きることがあります。スレッドの再読み込みやサーバーの再起動で大抵解消します。
 
 ### ChatGPT / Codex デスクトップ経由の Codex
 
@@ -68,7 +68,7 @@ OpenAI は単体のモバイル版 Codex アプリを提供していません。
 
 - **クライアント:** iOS では **Blink** または **Termius**、Android では **Termux**（`mosh` と `openssh` を併用）。
 - **スマホ側の SSH 鍵管理を省く:** ホスト側で `tailscale ssh` を有効にすれば、秘密鍵をスマホにコピーしなくても Tailscale がデバイス認証を処理します。
-- **Wi-Fi から 5G への切り替えに耐える:** Tailscale 経由で `mosh` を使い、`tmux new -A -s agents` セッションへ接続します（注意: `mosh` を使う場合は Tailscale IP 上で通常の `sshd` を動かし UDP `60000–61000` を許可してください。`mosh` の SSH ブートストラップはユーザー空間の `tailscale ssh` に対してよくハングするためです）。Tailscale が DERP 経由でリレーする場合でも、通信は WireGuard 上の SSH / Mosh 内で暗号化され続けます。
+- **Wi-Fi と 5G の切り替えに耐える:** Tailscale 経由で `mosh` を使い、`tmux new -A -s agents` セッションへ接続します（注意: `mosh` を使う場合は Tailscale IP 上で通常の `sshd` を動かし UDP `60000–61000` を許可してください。`mosh` の SSH ブートストラップはユーザー空間の `tailscale ssh` に対してよくハングするためです）。Tailscale が DERP 経由でリレーする場合でも、通信は WireGuard 上の SSH / Mosh 内で暗号化され続けます。
 - **最小限のプッシュ通知を追加する:** エージェントが入力待ちで止まっても `tmux` はスマホを起こしてくれないため、CLI フックを `ntfy.sh` や Pushover へ繋ぎます。`ntfy.sh` のトピック名はデフォルトで公開される点に注意し、長いランダムなトピック名かアクセストークンを使ってください。
   - **Claude Code (`~/.claude/settings.json`):**
 
@@ -112,7 +112,7 @@ Lody は PTY ストリーミングを一切行いません。macOS、Linux、Win
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/_docs-assets/mobile-remote/dynamic-island-compact.webp"
+      src="/_docs-assets/mobile-remote/dynamic-island-compact-ja.webp"
       width="1600"
       height="950"
       alt="3 つのアクティブなスレッドを表示する Lody のコンパクト Dynamic Island ピルと、iOS の Conversation progress ホーム画面ウィジェットを並べた UI レイアウトプレビュー。"
@@ -121,7 +121,7 @@ Lody は PTY ストリーミングを一切行いません。macOS、Linux、Win
   </figure>
   <figure className="guide-media">
     <img
-      src="/_docs-assets/mobile-remote/dynamic-island-parallel.webp"
+      src="/_docs-assets/mobile-remote/dynamic-island-parallel-ja.webp"
       width="1600"
       height="950"
       alt="Claude Code、Codex、Antigravity をまたぐ 3 つの Lody スレッドを表示した拡張 iPhone Dynamic Island の UI レイアウトプレビュー。"
@@ -130,11 +130,11 @@ Lody は PTY ストリーミングを一切行いません。macOS、Linux、Win
   </figure>
 </div>
 
-iOS では、アクティブなセッションが Dynamic Island（他アプリ使用時はコンパクトなピル表示、タップでリスト展開）とロック画面のライブアクティビティに常駐するほか、**Conversation progress** と **Agent limits**（Codex、Claude などのプロバイダーにおける残り 5 時間・7 日間のサブスクリプション枠）のホーム画面ウィジェットも利用できます。Android 16 では Live Updates が使われ、Android 14 / 15 では標準通知にフォールバックします。多くの開発者は許可リストやサンドボックス化された worktree を使って頻繁なコマンド承認を避けているため、モバイル通知は実行が**完了**したとき、エラーが発生したとき、または確認の**質問**が出たときに絞られます（ツール承認を求めるスレッドが残っている場合も、タップすれば確認前にコマンド全文と diff を開けます）。
+iOS では、アクティブなセッションが Dynamic Island（他アプリ使用時はコンパクトなピル表示、長押しでリスト展開）とロック画面のライブアクティビティに常駐するほか、**Conversation progress** と **Agent limits**（Codex、Claude などのプロバイダーにおける残り 5 時間・7 日間のサブスクリプション枠）のホーム画面ウィジェットも利用できます。Android 16 では Live Updates が使われ、Android 14 / 15 では標準通知にフォールバックします。多くの開発者は許可リストやサンドボックス化された worktree を使って頻繁なコマンド承認を避けているため、モバイル通知は実行が**完了**したとき、エラーが発生したとき、または確認の**質問**が出たときに絞られます（ツール承認を求めるスレッドが残っている場合も、タップすれば確認前にコマンド全文と diff を開けます）。
 
 <figure className="guide-media">
   <img
-    src="/_docs-assets/mobile-remote/ios-android-live-updates.webp"
+    src="/_docs-assets/mobile-remote/ios-android-live-updates-ja.webp"
     width="2400"
     height="688"
     alt="左側に Question、Running、Completed のスレッドを表示する Lody のロック画面と Android 16 Live Updates、右側に Codex、Claude、Kimi の残り 5 時間・7 日間クォータを表示する iOS の Agent limits ウィジェットを配置した UI レイアウトプレビュー。"
@@ -194,6 +194,6 @@ loginctl enable-linger "$USER"
 ## セキュリティモデル、データ保持、料金
 
 - **マシン上に留まるもの:** ソースコードのチェックアウト、プロバイダーの API キー、OAuth トークンは `claude` や `codex` を実行しているホスト上に留まります。Lody はクラウドシェル経由でプロバイダー認証情報をプロキシするのではなく、ローカルのエージェント CLI を実行します。
-- **Lody のサーバーを通るもの:** 会話の状態は TLS 経由で同期され、Lody のホストサーバー上に**サーバー側で読取可能な状態**で保存されます。また、モバイルでファイル差分を開く際はそのサーバー経由で取得されます。Lody は**あなたの会話、コード、添付ファイル、エージェント出力をモデルの学習に使用しません**（[プライバシーポリシー](/ja/privacy/)を参照）。ワークスペースやアカウントデータはいつでも削除できます。
+- **Lody のサーバーを通るもの:** 会話の状態は TLS 経由で同期され、Lody のホストサーバー上に**サーバー側で読み取れる状態**で保存されます。また、モバイルでファイル差分を開く際はそのサーバー経由で取得されます。Lody は**あなたの会話、コード、添付ファイル、エージェント出力をモデルの学習に使用しません**（[プライバシーポリシー](/ja/privacy/)を参照）。ワークスペースやアカウントデータはいつでも削除できます。
 - **オープンソース vs ホスト型同期:** Lody の Desktop、CLI、iOS、Android クライアントは Apache 2.0 ライセンスのオープンソースですが、同期バックエンドはホスト型です（セルフホスト不可）。プロンプトや差分を第三者に一切見せないことが脅威モデル上の要件である場合は、**Tailscale + SSH** または **Happy**（E2EE）を利用してください。
 - **料金:** Free ティアには**ワークスペースあたり最大 200 件の既存セッション**が含まれます（1 セッションあたりのターン数無制限、無料ワークスペース最大 2 つ、フルのモバイルアクセス込み）。**Plus**（年払いで $8/シート/月、または月払いで $10/シート/月）ではセッション数とワークスペース数の上限がなくなります。詳細は[料金ページ](/ja/price/)をご覧ください。
