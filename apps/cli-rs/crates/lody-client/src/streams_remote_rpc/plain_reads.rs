@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -114,8 +115,16 @@ struct Session {
     user: String,
     credential: [u8; 32],
     directory: tokio::sync::Mutex<Option<(u64, Value)>>,
+    admitted_v3: Arc<Mutex<HashSet<String>>>,
     identity: tokio::sync::Mutex<Option<Arc<Identity>>>,
     sync: tokio::sync::Mutex<Option<Arc<SyncGrant>>>,
+}
+
+#[derive(Default)]
+struct ActiveState {
+    session: Option<Arc<Session>>,
+    admitted_scope: Option<(WorkspaceId, String)>,
+    admitted_v3: Arc<Mutex<HashSet<String>>>,
 }
 
 /// One active login. Dropping it also invalidates in-flight requests even
@@ -125,7 +134,7 @@ pub(crate) struct PlainReads {
     epoch: AtomicU64,
     control: Arc<dyn PlainReadControl>,
     http: Arc<dyn RpcStreamsHttp>,
-    active: Mutex<Option<Arc<Session>>>,
+    active: Mutex<ActiveState>,
 }
 
 pub(crate) struct ReadTarget {
@@ -149,7 +158,7 @@ impl LodyClientRuntime {
             epoch: Default::default(),
             control,
             http,
-            active: Mutex::new(None),
+            active: Mutex::new(ActiveState::default()),
         }));
         self
     }
@@ -161,18 +170,18 @@ impl LodyClientRuntime {
     }
 }
 
-fn access_snapshot(rows: &Value, machine: &str) -> PortResult<Option<Snapshot>> {
-    let mut matches = rows
-        .as_array()
-        .ok_or_else(invalid)?
-        .iter()
-        .filter(|r| r["machineId"] == machine);
-    let row = matches.next().ok_or_else(rejected)?;
-    if matches.next().is_some() || row["canManage"] != true {
-        return Err(rejected());
+fn parse_row_snapshot(row: &Value) -> PortResult<Option<Snapshot>> {
+    match row.get("canManage").and_then(Value::as_bool) {
+        Some(true) => {}
+        // Non-owner workspace members never enter owner-only plain v3 reads; allow legacy fallback.
+        Some(false) => return Ok(None),
+        None => return Err(rejected()),
     }
-    // An explicit owner row without an advertisement is an older Host.
-    let Some(raw) = row.get("codeCollabV3StreamsContext") else {
+    // An explicit owner row without an advertisement (or with explicit null) is an older Host.
+    let Some(raw) = row
+        .get("codeCollabV3StreamsContext")
+        .filter(|v| !v.is_null())
+    else {
         return Ok(None);
     };
     let mut context: Snapshot = serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
@@ -181,13 +190,46 @@ fn access_snapshot(rows: &Value, machine: &str) -> PortResult<Option<Snapshot>> 
         || !context
             .host_instance
             .bytes()
-            .all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         || !(1..=9_007_199_254_740_991).contains(&context.capability_generation)
         || !context.capabilities.has_any_plain_streams_read()
     {
         return Err(invalid());
     }
     Ok(Some(context))
+}
+
+fn access_snapshot(rows: &Value, machine: &str) -> PortResult<Option<Snapshot>> {
+    let mut matches = rows
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .filter(|r| r["machineId"] == machine);
+    let row = matches.next().ok_or_else(rejected)?;
+    if matches.next().is_some() {
+        return Err(rejected());
+    }
+    parse_row_snapshot(row)
+}
+
+fn record_admitted_v3(rows: &Value, admitted_v3: &mut HashSet<String>) {
+    let Some(arr) = rows.as_array() else {
+        return;
+    };
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for row in arr {
+        if let Some(id) = row.get("machineId").and_then(Value::as_str) {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    for row in arr {
+        if let Some(id) = row.get("machineId").and_then(Value::as_str)
+            && counts.get(id) == Some(&1)
+            && matches!(parse_row_snapshot(row), Ok(Some(_)))
+        {
+            admitted_v3.insert(id.to_owned());
+        }
+    }
 }
 
 fn now(rt: &LodyClientRuntime) -> u64 {
@@ -207,7 +249,9 @@ async fn login(rt: &LodyClientRuntime) -> PortResult<Zeroizing<String>> {
         .await?
         .filter(|v| !v.is_empty() && v.trim() == v)
     else {
-        rt.close_plain_reads();
+        if let Some(reads) = rt.plain_reads.lock().clone() {
+            reads.retire_session();
+        }
         return Err(rejected());
     };
     Ok(Zeroizing::new(token))
@@ -228,18 +272,34 @@ impl Session {
     ) -> PortResult<(u64, Option<Snapshot>)> {
         let mut cache = self.directory.lock().await;
         let start = clock();
+        let mut refreshed = false;
         if cache
             .as_ref()
             .is_none_or(|(end, _)| *end <= start.saturating_add(5_000))
         {
             *cache = None;
             *cache = Some((start.saturating_add(120_000), refresh.await?));
+            refreshed = true;
         }
         let (deadline, rows) = cache.as_ref().ok_or_else(rejected)?;
         if *deadline <= clock() {
             return Err(rejected());
         }
-        Ok((*deadline, access_snapshot(rows, machine)?))
+        let snapshot = access_snapshot(rows, machine);
+        let mut admitted = self.admitted_v3.lock();
+        if refreshed {
+            record_admitted_v3(rows, &mut admitted);
+        }
+        match snapshot? {
+            Some(context) => {
+                admitted.insert(machine.to_owned());
+                Ok((*deadline, Some(context)))
+            }
+            // Once admitted to v3 in this auth scope, losing canManage or v3 context
+            // must never silently downgrade back to legacy RPC.
+            None if admitted.contains(machine) => Err(rejected()),
+            None => Ok((*deadline, None)),
+        }
     }
 }
 
@@ -247,7 +307,15 @@ impl PlainReads {
     pub(crate) fn invalidate(&self) {
         let mut active = self.active.lock();
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        *active = None;
+        active.session = None;
+        active.admitted_scope = None;
+        active.admitted_v3 = Arc::default();
+    }
+
+    fn retire_session(&self) {
+        let mut active = self.active.lock();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        active.session = None;
     }
 
     pub(crate) fn set_generation(&self, generation: u64) {
@@ -261,12 +329,16 @@ impl PlainReads {
         let valid = is_active(rt, &session.workspace)
             && Sha256::digest(token.as_bytes()).as_slice() == session.credential;
         let mut active = self.active.lock();
-        if !active.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
+        if !active
+            .session
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, session))
+        {
             return Err(rejected());
         }
         if !valid {
             self.epoch.fetch_add(1, Ordering::SeqCst);
-            *active = None;
+            active.session = None;
             return Err(rejected());
         }
         Ok(())
@@ -313,29 +385,39 @@ impl PlainReads {
         if !is_active(rt, ws) {
             return Err(rejected());
         }
-        let session = {
-            let mut active = self.active.lock();
-            if epoch != self.epoch.load(Ordering::SeqCst) {
-                return Err(rejected());
-            }
-            if active
-                .as_ref()
-                .is_some_and(|s| s.workspace != *ws || s.user != user || s.credential != credential)
+        let session =
             {
-                self.epoch.fetch_add(1, Ordering::SeqCst);
-                *active = None;
-            }
-            Arc::clone(active.get_or_insert_with(|| {
-                Arc::new(Session {
-                    workspace: ws.clone(),
-                    user: user.into(),
-                    credential,
-                    directory: Default::default(),
-                    identity: Default::default(),
-                    sync: Default::default(),
-                })
-            }))
-        };
+                let mut active = self.active.lock();
+                if epoch != self.epoch.load(Ordering::SeqCst) {
+                    return Err(rejected());
+                }
+                if active
+                    .admitted_scope
+                    .as_ref()
+                    .is_none_or(|(scope_ws, scope_user)| scope_ws != ws || scope_user != user)
+                {
+                    active.admitted_scope = Some((ws.clone(), user.into()));
+                    active.admitted_v3 = Arc::default();
+                }
+                if active.session.as_ref().is_some_and(|s| {
+                    s.workspace != *ws || s.user != user || s.credential != credential
+                }) {
+                    self.epoch.fetch_add(1, Ordering::SeqCst);
+                    active.session = None;
+                }
+                let admitted_v3 = Arc::clone(&active.admitted_v3);
+                Arc::clone(active.session.get_or_insert_with(|| {
+                    Arc::new(Session {
+                        workspace: ws.clone(),
+                        user: user.into(),
+                        credential,
+                        directory: Default::default(),
+                        admitted_v3,
+                        identity: Default::default(),
+                        sync: Default::default(),
+                    })
+                }))
+            };
         let (deadline, snapshot) = session
             .lookup(machine, || now(rt), async {
                 self.check(rt, &session).await?;
@@ -638,24 +720,216 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_pages_require_unique_owned_machine_and_supported_read_plane() {
+    fn ordinary_pages_allow_teammates_and_null_context_while_rejecting_missing_duplicate_or_malformed()
+     {
         let mut rows = directory();
         let context = access_snapshot(&rows, "m").unwrap().unwrap();
         assert_eq!(context.capabilities.code_collab_v3_streams_browse, Some(1));
+        assert_eq!(context.capabilities.code_collab_v3_streams_files, Some(1));
+        assert_eq!(
+            context.capabilities.code_collab_v3_streams_diff_list,
+            Some(1)
+        );
+        assert_eq!(context.capabilities.code_collab_v3_streams_diff, None);
         assert_eq!(context.capabilities.code_collab_v3_streams_save, None);
-        assert!(access_snapshot(&rows, "other").is_err());
-        assert!(access_snapshot(&json!([rows[0], rows[0]]), "m").is_err());
+
+        // Diff implies diffList, without implying browse/files.
+        let diff_only = json!([{"machineId":"m","canManage":true,"codeCollabV3StreamsContext":{
+            "hostInstance":"ab".repeat(16),"capabilityGeneration":2,
+            "capabilities":{"codeCollabV3StreamsDiff":1}
+        }}]);
+        let diff_ctx = access_snapshot(&diff_only, "m").unwrap().unwrap();
+        assert_eq!(diff_ctx.capabilities.code_collab_v3_streams_diff, Some(1));
+        assert_eq!(
+            diff_ctx.capabilities.code_collab_v3_streams_diff_list,
+            Some(1)
+        );
+        assert_eq!(diff_ctx.capabilities.code_collab_v3_streams_browse, None);
+        assert_eq!(diff_ctx.capabilities.code_collab_v3_streams_files, None);
+
+        // Missing or duplicate machineId in the authenticated directory is rejected.
+        assert_eq!(
+            access_snapshot(&rows, "other").unwrap_err().kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            access_snapshot(&json!([rows[0], rows[0]]), "m")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        // Teammates (canManage: false) fall back to legacy RPC regardless of v3 context.
         rows[0]["canManage"] = json!(false);
-        assert!(access_snapshot(&rows, "m").is_err());
-        rows[0]["canManage"] = json!(true);
-        rows[0]["codeCollabV3StreamsContext"]["capabilities"] =
-            json!({"codeCollabV3E2eeBrowse":1,"codeCollabV3StreamsSave":1});
-        assert!(access_snapshot(&rows, "m").is_err());
+        assert!(access_snapshot(&rows, "m").unwrap().is_none());
+        assert!(
+            access_snapshot(&json!([{"machineId":"m","canManage":false}]), "m")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            access_snapshot(
+                &json!([{"machineId":"m","canManage":false,"codeCollabV3StreamsContext":null}]),
+                "m"
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Missing or non-boolean canManage is rejected.
+        assert_eq!(
+            access_snapshot(&json!([{"machineId":"m"}]), "m")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            access_snapshot(&json!([{"machineId":"m","canManage":null}]), "m")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        // Owner with omitted or explicit null v3 context falls back to legacy RPC.
         assert!(
             access_snapshot(&json!([{"machineId":"m","canManage":true}]), "m")
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            access_snapshot(
+                &json!([{"machineId":"m","canManage":true,"codeCollabV3StreamsContext":null}]),
+                "m"
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Non-null malformed or unsupported-only v3 context fails closed.
+        rows[0]["canManage"] = json!(true);
+        rows[0]["codeCollabV3StreamsContext"]["capabilities"] =
+            json!({"codeCollabV3E2eeBrowse":1,"codeCollabV3StreamsSave":1});
+        assert_eq!(
+            access_snapshot(&rows, "m").unwrap_err().kind,
+            PortErrorKind::Unavailable
+        );
+        for bad in [
+            json!("malformed"),
+            json!(123),
+            json!({}),
+            json!({"hostInstance":"short","capabilityGeneration":1,"capabilities":{"codeCollabV3StreamsBrowse":1}}),
+            json!({"hostInstance":"ab".repeat(16),"capabilityGeneration":0,"capabilities":{"codeCollabV3StreamsBrowse":1}}),
+        ] {
+            let malformed =
+                json!([{"machineId":"m","canManage":true,"codeCollabV3StreamsContext":bad}]);
+            assert_eq!(
+                access_snapshot(&malformed, "m").unwrap_err().kind,
+                PortErrorKind::Unavailable
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_v3_machine_cannot_silently_downgrade_while_teammates_retain_fallback() {
+        let session = Session {
+            workspace: WorkspaceId("ws".into()),
+            user: "user".into(),
+            credential: [9; 32],
+            directory: Default::default(),
+            admitted_v3: Default::default(),
+            identity: Default::default(),
+            sync: Default::default(),
+        };
+        let initial = json!([
+            directory()[0],
+            {"machineId":"teammate","canManage":false,"codeCollabV3StreamsContext":directory()[0]["codeCollabV3StreamsContext"]},
+            {"machineId":"legacy_null","canManage":true,"codeCollabV3StreamsContext":null},
+        ]);
+        // First lookup admits "m" to v3; teammate and legacy_null remain on legacy fallback.
+        assert_eq!(
+            session
+                .lookup("m", || 1_000, async { Ok(initial.clone()) })
+                .await
+                .unwrap()
+                .1
+                .unwrap()
+                .capability_generation,
+            1
+        );
+        assert!(
+            session
+                .lookup("teammate", || 1_001, async { Err(rejected()) })
+                .await
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert!(
+            session
+                .lookup("legacy_null", || 1_002, async { Err(rejected()) })
+                .await
+                .unwrap()
+                .1
+                .is_none()
+        );
+
+        // Subsequent refreshes revoking canManage, omitting context, or setting null must block downgrade for "m".
+        for (idx, revoked) in [
+            json!([
+                {"machineId":"m","canManage":false,"codeCollabV3StreamsContext":directory()[0]["codeCollabV3StreamsContext"]},
+                {"machineId":"teammate","canManage":false},
+                {"machineId":"legacy_null","canManage":true,"codeCollabV3StreamsContext":null},
+            ]),
+            json!([
+                {"machineId":"m","canManage":true},
+                {"machineId":"teammate","canManage":false},
+                {"machineId":"legacy_null","canManage":true},
+            ]),
+            json!([
+                {"machineId":"m","canManage":true,"codeCollabV3StreamsContext":null},
+                {"machineId":"teammate","canManage":false},
+                {"machineId":"legacy_null","canManage":true,"codeCollabV3StreamsContext":null},
+            ]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = 120_000 * (idx as u64 + 1);
+            assert_eq!(
+                session
+                    .lookup("m", || t, async { Ok(revoked) })
+                    .await
+                    .unwrap_err()
+                    .kind,
+                PortErrorKind::Forbidden
+            );
+            // Unadmitted teammate and legacy machines still fall back cleanly on the same directory snapshot.
+            assert!(
+                session
+                    .lookup("teammate", || t + 1, async { Err(rejected()) })
+                    .await
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+            assert!(
+                session
+                    .lookup("legacy_null", || t + 2, async { Err(rejected()) })
+                    .await
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+        }
+
+        // Restoring an authenticated owner v3 advertisement re-admits "m".
+        let restored = session
+            .lookup("m", || 500_000, async { Ok(directory()) })
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(restored.capability_generation, 1);
     }
 
     #[tokio::test]
@@ -665,6 +939,7 @@ mod tests {
             user: "user".into(),
             credential: [9; 32],
             directory: Default::default(),
+            admitted_v3: Default::default(),
             identity: Default::default(),
             sync: Default::default(),
         };
@@ -747,6 +1022,7 @@ mod tests {
                 user: "user".into(),
                 credential: [8; 32],
                 directory: Default::default(),
+                admitted_v3: Default::default(),
                 identity: Default::default(),
                 sync: Default::default(),
             }),
@@ -805,6 +1081,85 @@ mod tests {
             open_reply(&body, "req", "different", method, &cipher)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn authorize_enforces_partial_capability_subsets_and_rejects_legacy_methods() {
+        let target = ReadTarget {
+            session: Arc::new(Session {
+                workspace: WorkspaceId("ws".into()),
+                user: "user".into(),
+                credential: [8; 32],
+                directory: Default::default(),
+                admitted_v3: Default::default(),
+                identity: Default::default(),
+                sync: Default::default(),
+            }),
+            machine: "m".into(),
+            // directory() advertises Files (=> Browse) and DiffList, without Diff.
+            snapshot: access_snapshot(&directory(), "m").unwrap().unwrap(),
+            identity: Arc::new(identity(&issued()).unwrap()),
+            deadline: 200_000,
+        };
+        let host = "ab".repeat(16);
+        assert!(
+            target
+                .authorize(
+                    "code-collab/v3-query",
+                    &json!({"kind":"dir","hostInstance":host,"capabilityGeneration":1})
+                )
+                .is_ok()
+        );
+        assert!(
+            target
+                .authorize(
+                    "code-collab/v3-query",
+                    &json!({"kind":"file","hostInstance":host,"capabilityGeneration":1})
+                )
+                .is_ok()
+        );
+        assert!(
+            target
+                .authorize(
+                    "code-collab/v3-read",
+                    &json!({"hostInstance":host,"capabilityGeneration":1})
+                )
+                .is_ok()
+        );
+        assert!(
+            target
+                .authorize(
+                    "code-collab/v3-diff",
+                    &json!({"hostInstance":host,"capabilityGeneration":1})
+                )
+                .is_ok()
+        );
+        // Diff body methods are not advertised in this partial capability snapshot.
+        assert!(
+            target
+                .authorize(
+                    "code-collab/v3-diff",
+                    &json!({"path":"a.rs","hostInstance":host,"capabilityGeneration":1})
+                )
+                .is_err()
+        );
+        assert!(
+            target
+                .authorize(
+                    "code-collab/v3-diff-read",
+                    &json!({"hostInstance":host,"capabilityGeneration":1})
+                )
+                .is_err()
+        );
+        // Legacy fallback methods must never be dispatched over plain v3 ReadTarget.
+        assert!(
+            target
+                .authorize(
+                    "code-collab/open-diff-manifest",
+                    &json!({"hostInstance":host,"capabilityGeneration":1})
+                )
+                .is_err()
         );
     }
 }

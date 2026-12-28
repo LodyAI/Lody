@@ -1650,13 +1650,19 @@ async fn forward_file_rpc(
     rpc_method: &str,
     payload: Value,
 ) -> PortResult<Value> {
-    if let Some(target_read) = &target.plain_read {
+    if runtime.is_workspace_e2ee(&target.workspace_id) != target.encrypted {
+        return Err(stale());
+    }
+    if rpc_method.starts_with("code-collab/v3-") && !target.encrypted {
+        let Some(target_read) = &target.plain_read else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "permission_denied",
+            ));
+        };
         return target_read
             .send(runtime, rpc_method, payload, &target.owner_session_id)
             .await;
-    }
-    if runtime.is_workspace_e2ee(&target.workspace_id) != target.encrypted {
-        return Err(stale());
     }
     let Some(rpc) = runtime.host_bridge_ref().remote_machine_rpc() else {
         return Err(PortError::new(
