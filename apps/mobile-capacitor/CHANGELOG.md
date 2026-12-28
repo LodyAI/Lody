@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.126.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.125.1...lody-mobile-v0.126.0) (2026-12-28)
+
+
+### Bug Fixes
+
+* **e2ee:** honor queue withdrawals and preserve sessions across engine switches ([#5334](https://github.com/LodyAI/Lody/issues/5334)) ([ae565d1](https://github.com/LodyAI/Lody/commit/ae565d19c76e894bd9a2920b30c2109e783fbd72))
+* **mobile:** fix descender clipping, CJK labels, and iOS widget numerals ([#5361](https://github.com/LodyAI/Lody/issues/5361)) ([1d243b5](https://github.com/LodyAI/Lody/commit/1d243b51597c3485eb283a002bd11d5fc2f16443))
+
 ## [0.125.1](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.125.0...lody-mobile-v0.125.1) (2026-12-25)
 
 
