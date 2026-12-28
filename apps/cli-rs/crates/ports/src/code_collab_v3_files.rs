@@ -21,6 +21,8 @@ pub const CODE_COLLAB_V3_MAX_KNOWN_KEYS: usize = 16;
 pub const CODE_COLLAB_V3_MAX_TEXT_BYTES: u64 = 10 * 1024 * 1024;
 /// Maximum raw byte size for binary file previews in v3 (5 MiB).
 pub const CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES: u64 = 5 * 1024 * 1024;
+/// Maximum raw byte size for chunked read-only file handles (`requireDigest: false`, 100 MiB).
+pub const CODE_COLLAB_V3_MAX_FILE_READ_BYTES: u64 = 100 * 1024 * 1024;
 /// Maximum number of chunks in a single multipart save (640 chunks -> <= 80-byte bitmap).
 pub const CODE_COLLAB_V3_MAX_SAVE_BLOCKS: usize = 640;
 /// Maximum byte length of the LSB-first received bitmap.

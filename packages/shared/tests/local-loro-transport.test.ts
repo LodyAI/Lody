@@ -836,6 +836,8 @@ describe('LocalLoroTransportAdapter workspace subscribe retry', () => {
       expect(clientBFlock.get(['m', 'doc-1', 'toDelete'])).toBeUndefined();
       expect(clientBFlock.getEntry(['m', 'doc-1', 'toDelete'])?.clock).toBeDefined();
       expect(clientBFlock.getMvr(['m', 'doc-1', 'tags'])).toEqual(['alpha']);
+      expect(serverFlock.get(['m', 'doc-1', 'nullable'])).toBeNull();
+      expect(clientBFlock.get(['m', 'doc-1', 'nullable'])).toBeNull();
 
       serverFlock.put(['m', 'cli', 'status'], 'running');
       const cloudPeer = new Flock('cloud-peer');

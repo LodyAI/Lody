@@ -1467,4 +1467,135 @@ describe('Code Collab v3 Stage 2 content engine & provider integration', () => {
       expect(relative.snapshot).toEqual({ kind: 'text', text: 'from-v3\n', eol: 'lf' });
     }
   });
+
+  it('streams > 5 MiB binary previews and downloads via requireDigest: false while preserving 25 MiB Office and 10 MiB text ceilings', async () => {
+    const sixMiB = 6 * 1024 * 1024;
+    const thirtyMiB = 30 * 1024 * 1024;
+    const twelveMiB = 12 * 1024 * 1024;
+    const mp4Bytes = new Uint8Array(sixMiB);
+    mp4Bytes.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], 0);
+    mp4Bytes.set([0x54, 0x41, 0x49, 0x4c], sixMiB - 4);
+
+    const queryCalls: Array<{ path: string; requireDigest?: boolean }> = [];
+    const readHandles: string[] = [];
+
+    const client = new CodeCollabV3ContextClient({
+      plane: 'streams',
+      sessionId: SESSION_ID,
+      initialContext: makeFullContext({
+        codeCollabV3StreamsBrowse: 1,
+        codeCollabV3StreamsFiles: 1,
+      }),
+      transport: {
+        requestContext: async () => null,
+        query: async (params): Promise<CodeCollabV3QueryResponse> => {
+          if (params.kind !== 'file') return { status: 'error', code: 'invalid_request' };
+          queryCalls.push({ path: params.path, requireDigest: params.requireDigest });
+          if (params.path === 'media/clip.mp4' || params.path === 'files/archive.zip') {
+            if (params.requireDigest !== false) {
+              return { status: 'error', code: 'too_large' };
+            }
+            return {
+              status: 'ok',
+              file: {
+                handle: `h-${params.path}`,
+                version: 'v-mp4',
+                rawBytes: sixMiB,
+                kind: 'binary',
+                blockBytes: 65536,
+              },
+            };
+          }
+          if (params.path === 'docs/deck.docx') {
+            if (params.requireDigest !== false) {
+              return { status: 'error', code: 'too_large' };
+            }
+            return {
+              status: 'ok',
+              file: {
+                handle: 'h-docx',
+                version: 'v-docx',
+                rawBytes: thirtyMiB,
+                kind: 'binary',
+                blockBytes: 65536,
+              },
+            };
+          }
+          if (params.path === 'logs/huge.txt') {
+            if (params.requireDigest !== false) {
+              return { status: 'error', code: 'too_large' };
+            }
+            return {
+              status: 'ok',
+              file: {
+                handle: 'h-txt',
+                version: 'v-txt',
+                rawBytes: twelveMiB,
+                kind: 'binary',
+                blockBytes: 65536,
+              },
+            };
+          }
+          return { status: 'error', code: 'file_not_found' };
+        },
+        read: async (params): Promise<CodeCollabV3ReadResponse> => {
+          readHandles.push(params.handle);
+          const end = Math.min(sixMiB, params.offset + params.length);
+          const slice = mp4Bytes.subarray(params.offset, end);
+          return {
+            status: 'ok',
+            blocks: [makeRawBlock(slice, params.offset, sixMiB, 'v-mp4')],
+            nextOffset: null,
+          };
+        },
+        diff: async () => ({ status: 'error', code: 'unavailable' }),
+      },
+    });
+
+    const provider = new CodeCollabSessionFileProvider({
+      runtime: {
+        ...createCodeCollabRuntime({ sessionId: SESSION_ID }),
+        v3: { client, mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS },
+      },
+    });
+
+    const signal = new AbortController().signal;
+
+    // 1. Active viewer opens 6 MiB .mp4: preview gets too_large -> retries requireDigest: false -> streams chunks.
+    const openedMp4 = await provider.openFile('media/clip.mp4', { previewSignal: signal });
+    expect(openedMp4.status).toBe('ready');
+    if (openedMp4.status === 'ready') {
+      expect(openedMp4.snapshot.kind).toBe('binary');
+      if (openedMp4.snapshot.kind === 'binary') {
+        expect(openedMp4.snapshot.bytes?.byteLength).toBe(sixMiB);
+        expect(Array.from(openedMp4.snapshot.bytes!.subarray(0, 8))).toEqual([
+          0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+        ]);
+        expect(Array.from(openedMp4.snapshot.bytes!.subarray(sixMiB - 4))).toEqual([
+          0x54, 0x41, 0x49, 0x4c,
+        ]);
+      }
+    }
+    expect(queryCalls).toEqual([
+      { path: 'media/clip.mp4', requireDigest: undefined },
+      { path: 'media/clip.mp4', requireDigest: false },
+    ]);
+
+    // 2. Office > 25 MiB (30 MiB .docx) fails closed with blob-too-large before issuing any v3-read.
+    readHandles.length = 0;
+    const openedDocx = await provider.openFile('docs/deck.docx', { previewSignal: signal });
+    expect(openedDocx).toMatchObject({ status: 'unavailable', reason: 'blob-too-large' });
+    expect(readHandles).toEqual([]);
+
+    // 3. Normal text > 10 MiB does NOT retry with requireDigest: false and stays text-too-large.
+    queryCalls.length = 0;
+    const openedTxt = await provider.openFile('logs/huge.txt', { previewSignal: signal });
+    expect(openedTxt).toMatchObject({ status: 'unavailable', reason: 'text-too-large' });
+    expect(queryCalls).toEqual([{ path: 'logs/huge.txt', requireDigest: undefined }]);
+
+    // 4. downloadFile on a 6 MiB .zip streams full bytes via v3 requireDigest: false + v3-read.
+    const downloaded = await provider.downloadFile('files/archive.zip', signal);
+    expect(downloaded?.byteLength).toBe(sixMiB);
+    expect(Array.from(downloaded!.subarray(sixMiB - 4))).toEqual([0x54, 0x41, 0x49, 0x4c]);
+  });
 });
