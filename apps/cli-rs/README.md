@@ -28,6 +28,16 @@ The runtime sets the Lody Session and workspace owner after merging launch envir
 A Tab keeps its own Session id and uses its parent as workspace owner. The adapter's
 ACP id is for protocol calls such as resume and fork. Title generation runs separately.
 
+## Steer history
+
+A running turn can accept multiple Steers. Each accepted input keeps its own
+user turn ID while the latest input owns the active invocation. The runtime
+tracks the IDs accepted in that generation and writes their terminal status
+to Loro or Roost before publishing the last input's completion pointer. An
+unrelated queued or unconfirmed input stays outside that set. The mobile
+[self-host diagnostic](../mobile/ios/apps/ios/verification/e2e/README.md#webview-message-recovery)
+checks both histories against a real daemon and scripted ACP.
+
 ## Code Collab v3
 
 Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust
