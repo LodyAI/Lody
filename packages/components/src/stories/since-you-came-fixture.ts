@@ -1,9 +1,11 @@
 import {
   buildSinceYouCameStory,
+  buildStoryTokens,
   type SinceYouCameStory,
   type StoryIdentity,
   type StoryQuotes,
   type StorySessionInput,
+  type StoryTokens,
 } from '@/lib/annual-review';
 
 const tidepoolLogo = `data:image/svg+xml,${encodeURIComponent(
@@ -272,4 +274,21 @@ export function firstDayStory(): SinceYouCameStory {
   return story('first-day', [
     session(december(24, 22, 5), { title: '你好，先随便聊聊', lines: 0, project: undefined }),
   ]);
+}
+
+/** Made-up usage that follows the sessions of a story, with a colleague's beside it. */
+export function tokensFor(story: SinceYouCameStory): StoryTokens | null {
+  const roll = dice(9);
+  const DAY = 24 * 60 * 60 * 1000;
+  const buckets = story.days.map((day, index) => {
+    const tokens = Math.round((day?.sessions ?? 0) * (2 + 9 * roll() ** 2) * 1_000_000);
+    return {
+      bucketStartMs: Date.parse(`${story.dayDates[index]}T00:00:00Z`),
+      byUser: [
+        { userId: 'you', tokens, costUSD: (tokens / 1_000_000) * 0.62 },
+        { userId: 'colleague', tokens: 80_000_000, costUSD: 50 },
+      ],
+    };
+  });
+  return buildStoryTokens({ bucketSizeMs: DAY, totals: {}, buckets }, 'you', story.now);
 }

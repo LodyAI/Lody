@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import {
   buildSinceYouCameStory,
+  buildStoryTokens,
   readStoryQuotes,
   readYearNotes,
   toQuote,
@@ -15,6 +16,7 @@ import {
   FIXTURE_NOW,
   newcomerStory,
   session,
+  tokensFor,
   yearStory,
 } from '../src/stories/since-you-came-fixture';
 import { thingsFor } from '../src/components/annual-review/ending/ending-art';
@@ -623,6 +625,7 @@ describe('the words', () => {
             identity,
             frames: [],
             quotes: {},
+            tokens: tokensFor(story),
             hidden,
             locale: 'en',
             t,
@@ -704,6 +707,92 @@ describe('the words', () => {
       expect(story.pigments.names[pigment!] ?? name).toBe(name);
     }
     expect(endingOf(story, true).projects).toBeNull();
+  });
+});
+
+describe('the tokens', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const use = (date: string, mine: number, others = 0) => ({
+    bucketStartMs: Date.parse(`${date}T00:00:00Z`),
+    byUser: [
+      { userId: 'someone else', tokens: others, costUSD: others / 1000 },
+      { userId: 'me', tokens: mine, costUSD: mine / 1000 },
+    ],
+  });
+  const read = (buckets: ReturnType<typeof use>[], now: string, unpricedModels?: string[]) =>
+    buildStoryTokens(
+      { bucketSizeMs: DAY, totals: { unpricedModels }, buckets },
+      'me',
+      Date.parse(now)
+    );
+
+  it('counts only what the person used, out of a whole workspace', () => {
+    const tokens = read(
+      [use('2026-12-20', 1000, 900_000), use('2026-12-22', 3000), use('2026-12-23', 0, 5000)],
+      '2026-12-24T15:00:00Z'
+    )!;
+    expect(tokens).toMatchObject({ tokens: 4000, costUSD: 4, activeDays: 2, costIsPartial: false });
+    expect(tokens.busiest).toEqual({ date: '2026-12-22', tokens: 3000 });
+    expect(read([use('2026-12-20', 0, 900_000)], '2026-12-24T15:00:00Z')).toBeNull();
+  });
+
+  it('puts every day under its weekday, from the first use to today', () => {
+    /* 2026-12-15 is a Tuesday and 2026-12-24 a Thursday. */
+    const { weeks } = read([use('2026-12-15', 10)], '2026-12-24T15:00:00Z')!;
+    expect(weeks.map((week) => week.map((day) => day?.date.slice(-2) ?? null))).toEqual([
+      [null, null, '15', '16', '17', '18', '19'],
+      ['20', '21', '22', '23', '24', null, null],
+    ]);
+  });
+
+  it('shows the last year of a longer stay, and still counts all of it', () => {
+    const { weeks, tokens } = read(
+      [use('2024-03-01', 500), use('2026-12-24', 10)],
+      '2026-12-24T15:00:00Z'
+    )!;
+    expect(weeks).toHaveLength(53);
+    expect(weeks.at(-1)!.map((day) => day?.date)).toContain('2026-12-24');
+    expect(tokens).toBe(510);
+  });
+
+  it('keeps ordinary days visible beside one very heavy day', () => {
+    const buckets = Array.from({ length: 20 }, (_, i) =>
+      use(`2026-12-${String(i + 1).padStart(2, '0')}`, i === 7 ? 1_000_000 : 1000)
+    );
+    const days = read(buckets, '2026-12-20T15:00:00Z')!.weeks.flat();
+    expect(days.find((day) => day?.date === '2026-12-03')!.heat).toBeGreaterThan(0.5);
+  });
+
+  it('keeps the amounts out of the page and the ending when hidden', () => {
+    const t = ((_key: string, fallback: string, values: Record<string, unknown> = {}) =>
+      fallback.replace(/{{(\w+)}}/g, (_match, name: string) => String(values[name]))) as never;
+    const tokens = read([use('2026-12-22', 7_654_321)], '2026-12-24T15:00:00Z');
+    const say = (hidden: boolean) =>
+      buildStoryCopy({
+        story: yearStory(),
+        identity: null,
+        frames: [],
+        quotes: {},
+        tokens,
+        hidden,
+        locale: 'en',
+        t,
+      });
+    const shown = say(false);
+    expect(shown.tokens!.facts.map(({ figure }) => figure)).toEqual([
+      '7.7M tokens',
+      '$7,654',
+      'December 22',
+    ]);
+    /* The last picture is made to be sent on, so it never says what the days cost. */
+    expect(shown.ending.tokens!.figure).toBe('7.7M tokens');
+    expect(JSON.stringify(shown.ending)).not.toContain('$');
+    const hidden = say(true);
+    expect(hidden.tokens!.facts).toEqual([]);
+    expect(hidden.tokens!.describe(tokens!.weeks.flat().find((day) => day?.tokens)!)).toBe(
+      'December 22'
+    );
+    expect(hidden.ending.tokens).toBeNull();
   });
 });
 

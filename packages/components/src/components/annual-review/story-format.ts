@@ -1,5 +1,5 @@
 import { parseDateKey } from '@/lib/annual-review';
-import { formatCompactNumber } from '@/lib/format-compact-number';
+import { formatCompactNumber, formatUsdCompact } from '@/lib/format-compact-number';
 
 /** Dates and hours as someone would say them, in the product language. */
 export type StoryFormat = ReturnType<typeof createStoryFormat>;
@@ -42,6 +42,9 @@ export function createStoryFormat(locale: string) {
   return {
     number: (value: number) => number.format(value),
     compact: (value: number) => formatCompactNumber(value, locale),
+    /** The same, for a word in Latin letters to follow: “4.2 亿 token”. */
+    amount: (value: number) => set(formatCompactNumber(value, locale)),
+    dollars: (value: number) => formatUsdCompact(value, locale),
     /** “7 万行”, not “7万 行”. */
     tidy: (text: string) => (chinese ? text.replace(/(\d)(\p{Script=Han}) /u, '$1 $2') : text),
     /** A name goes in front of Chinese words with a space only when it ends in Latin or a figure. */

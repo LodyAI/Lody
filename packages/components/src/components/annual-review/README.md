@@ -58,7 +58,8 @@ Someone who is shown a picture has to see whose it is without being told.
 - What leaves the device is signed `lody.ai` (`sign-picture.ts`): under the card, under the
   whole picture, at the end of the film and in the white of the postcard. Wallpapers are not.
 - The page ends by saying that all of it was made on the device and none of it uploaded. That
-  sentence has to stay true: nothing here may send what it shows anywhere.
+  sentence has to stay true: nothing here may send what it shows anywhere. When the token
+  page is there it also says where those figures were read.
 
 ## What the numbers mean
 
@@ -104,12 +105,30 @@ The random rolls are taken in a fixed order: moving one repaints everyone's past
 Without WebGL2 the same places and colors are laid with
 plain canvas layers (`paint/plain-wash.ts`).
 
+## The tokens
+
+Between the painting and the postcard one page says what the days cost: a drop of ink for
+every day, the total, the estimated cost and the heaviest day (`tokens-section.tsx`).
+
+- It is an ordinary section, not a scene of the film. It is drawn once and never moves, so it
+  costs nothing to scroll past.
+- The numbers are the person's own, never the workspace's. They come from the same record as
+  AI Usage in settings (`src/lib/annual-review/tokens.ts`), whose days are UTC days and do
+  not turn over at 5am like the rest of the story.
+- That record is read once a visit. Where it cannot be read, is empty or is late, the page and
+  its place in the ending are simply not there, and nothing waits for them.
+- Depth of ink is set against a heavy day, not the heaviest, so one huge day does not leave
+  the others blank. A stay longer than a year shows its last 53 weeks and counts all of it.
+- Cost stays on this page and in the copied text. The ending and the pictures are made to be
+  sent on, so they say tokens at most.
+
 ## The ending
 
 The last scene is one screen that sums the days up (`ending/`): the card, and around it
 the things met along the way, each with the number it stands for. The cups are who helped,
 the boats are pull requests, the window shows the usual hour, the coral is the deepest day.
-A number with no thing of its own stays with the title. Nothing to say means no thing,
+A number with no thing of its own stays with the title, except the tokens, which stand among
+the things and are left out where those would be pushed together. Nothing to say means no thing,
 never an empty place. On a phone they lie in two columns under the card.
 
 It is always night here, whatever the app's theme. `dusk.ts` turns the paper dark once the
@@ -151,8 +170,8 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 ## Privacy
 
 One switch hides the workspace, the person's name, quotes, session titles, project names,
-machine names and line counts in the page, the copied text, the postcard, the ending and the
-card. What is printed on the card changes in place, so it keeps its breath and its lean. The
+machine names, line counts, token amounts and cost in the page, the copied text, the postcard,
+the ending and the card. What is printed on the card changes in place, so it keeps its breath and its lean. The
 painting and wallpapers hold no words, and the card never names a project. The note to next year
 stays in this device's local storage. It arrives when the next season opens, on December 1, and
 writing a new one never replaces one that has arrived.
@@ -164,5 +183,6 @@ writing a new one never replaces one that has arrived.
 - The jellyfish is present in every scene, in the water, the tea or the paper.
 - Coral is kept for the peak day. The Lody name appears once in the opening line and
   once as a small signature at the end.
-- No charts, tables, progress bars, star shapes, serif type or accent bars.
+- No charts except the token page's drops, and no tables, progress bars, star shapes, serif type
+  or accent bars.
 - Things on one line are set apart by room, never by a middle dot, in every language.
