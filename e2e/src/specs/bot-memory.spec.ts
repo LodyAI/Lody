@@ -113,15 +113,18 @@ test(
         { timeout: 15_000, intervals: [50, 100, 200] }
       )
       .toEqual({ providerId: 'lody-memory', memoryId: expect.any(String) });
-    const memoryId = (await desktop.getBridgeState()).bots.find((bot) => bot.id === primaryBot.id)
-      ?.memory?.memoryId;
+    const bridgeState = await desktop.getBridgeState();
+    const workspaceId = bridgeState.workspaceId;
+    expect(workspaceId).toBeTruthy();
+    if (!workspaceId) throw new Error('Expected active workspaceId on E2E bridge state');
+    const memoryId = bridgeState.bots.find((bot) => bot.id === primaryBot.id)?.memory?.memoryId;
     expect(memoryId).toBeTruthy();
     if (!memoryId) throw new Error('Expected Lody Memory binding on seeded primary Bot');
     const dataDir = harness.dataDir;
     expect(dataDir).toBeTruthy();
     if (!dataDir) throw new Error('Expected isolated Lody data directory on ElectronHarness');
 
-    const repoDir = join(dataDir, 'memories', memoryId);
+    const repoDir = join(dataDir, 'memories', workspaceId, memoryId);
     const soulPath = join(repoDir, 'SOUL.md');
     const releaseNoteFile = join(repoDir, 'notes', 'release.md');
 
