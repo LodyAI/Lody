@@ -46,9 +46,8 @@ the left of the page, and the water begins where they end.
 
 Someone who is shown a picture has to see whose it is without being told.
 
-- The workspace is named the whole way: in the first scene's last line, then on a plate in the
-  corner across from the close button, then over the title of the ending. The plate rests
-  while either of the other two is on screen.
+- The workspace is named at both ends: in the first scene's last line and over the title of the
+  ending. In between nothing repeats it; a name kept in a corner over every scene was taken out.
 - The card has the workspace's icon and name where a pass has them, and under them the dates,
   with their years, and the person's name. An account that was never named gets none.
 - `workspace-tile.ts` draws the icon for pictures as the sidebar has it. It only takes a logo
