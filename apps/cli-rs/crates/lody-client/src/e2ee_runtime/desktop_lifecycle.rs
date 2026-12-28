@@ -20,7 +20,9 @@ use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::ClientE2eeEngine;
 use crate::util::{decode_hex_32, optional_str, random_bytes, random_uuid_v4, require_str};
 use lody_core::GenesisHash;
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use lody_ports::{
+    E2eeAction, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
@@ -1937,236 +1939,278 @@ impl LoroE2eeRuntimeEngine {
     pub(super) async fn handle_desktop_e2ee_action(
         &self,
         workspace_id: &WorkspaceId,
-        action: &str,
+        action: E2eeAction,
         payload: &Value,
     ) -> PortResult<Value> {
         match action {
-            "desktop_prepare_creation" => self.handle_desktop_prepare_creation(payload).await,
-            "desktop_record_created" => {
+            E2eeAction::DesktopPrepareCreation => {
+                self.handle_desktop_prepare_creation(payload).await
+            }
+            E2eeAction::DesktopRecordCreated => {
                 Box::pin(self.handle_desktop_record_created(workspace_id, payload)).await
             }
-            "desktop_open" => self.handle_desktop_open(workspace_id, payload).await,
-            "desktop_close" => self.handle_desktop_close(workspace_id, payload).await,
-            "desktop_status" => self.handle_desktop_status(workspace_id, payload).await,
-            "desktop_refresh" => self.handle_desktop_refresh(workspace_id, payload).await,
-            "desktop_read_identity" => {
+            E2eeAction::DesktopOpen => self.handle_desktop_open(workspace_id, payload).await,
+            E2eeAction::DesktopClose => self.handle_desktop_close(workspace_id, payload).await,
+            E2eeAction::DesktopStatus => self.handle_desktop_status(workspace_id, payload).await,
+            E2eeAction::DesktopRefresh => self.handle_desktop_refresh(workspace_id, payload).await,
+            E2eeAction::DesktopReadIdentity => {
                 self.handle_desktop_read_identity(workspace_id, payload)
                     .await
             }
-            "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await,
-            "desktop_ingest_ledger_records" => {
+            E2eeAction::DesktopUpgradeHalt => self.handle_desktop_upgrade_halt(workspace_id).await,
+            E2eeAction::DesktopIngestLedgerRecords => {
                 Box::pin(self.handle_desktop_ingest_ledger_records(workspace_id, payload)).await
             }
-            "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await,
-            "desktop_reset_identity" => {
+            E2eeAction::DesktopLedgerView => self.handle_desktop_ledger_view(workspace_id).await,
+            E2eeAction::DesktopResetIdentity => {
                 self.handle_desktop_reset_identity(workspace_id, payload)
                     .await
             }
-            "desktop_content_streams_token" => {
+            E2eeAction::DesktopContentStreamsToken => {
                 self.handle_desktop_content_streams_token(workspace_id, payload)
                     .await
             }
-            "desktop_private" => Box::pin(self.desktop_private(workspace_id, payload)).await,
-            "desktop_seal" => self.handle_desktop_seal(workspace_id, payload).await,
-            "desktop_open_content" => {
+            E2eeAction::DesktopPrivate => {
+                Box::pin(self.desktop_private(workspace_id, payload)).await
+            }
+            E2eeAction::DesktopSeal => self.handle_desktop_seal(workspace_id, payload).await,
+            E2eeAction::DesktopOpenContent => {
                 self.handle_desktop_open_content(workspace_id, payload)
                     .await
             }
-            "desktop_prepare_dispatch" => {
+            E2eeAction::DesktopPrepareDispatch => {
                 self.handle_desktop_prepare_dispatch(workspace_id, payload)
                     .await
             }
-            "desktop_accept_dispatch_response" => {
+            E2eeAction::DesktopAcceptDispatchResponse => {
                 self.handle_desktop_accept_dispatch_response(workspace_id, payload)
                     .await
             }
-            "desktop_prepare_feature_rpc" => {
+            E2eeAction::DesktopPrepareFeatureRpc => {
                 self.handle_desktop_prepare_feature_rpc(workspace_id, payload)
                     .await
             }
-            "desktop_accept_feature_rpc_response" => {
+            E2eeAction::DesktopAcceptFeatureRpcResponse => {
                 self.handle_desktop_accept_feature_rpc_response(workspace_id, payload)
                     .await
             }
-            "desktop_sign_permission_response" => {
+            E2eeAction::DesktopSignPermissionResponse => {
                 self.handle_desktop_sign_permission_response(workspace_id, payload)
                     .await
             }
-            "desktop_sign_schedule_declaration" => {
+            E2eeAction::DesktopSignScheduleDeclaration => {
                 self.handle_desktop_sign_schedule_declaration(workspace_id, payload)
                     .await
             }
-            "desktop_sign_fork_claim_resolution" => {
+            E2eeAction::DesktopSignForkClaimResolution => {
                 self.handle_desktop_sign_fork_claim_resolution(workspace_id, payload)
                     .await
             }
-            "desktop_prepare_local_agent" => {
+            E2eeAction::DesktopPrepareLocalAgent => {
                 self.handle_desktop_prepare_local_agent(workspace_id).await
             }
-            "desktop_admit_local_agent" => {
+            E2eeAction::DesktopAdmitLocalAgent => {
                 self.handle_desktop_admit_local_agent(workspace_id, payload)
                     .await
             }
-            "desktop_reset_local_agent" => {
+            E2eeAction::DesktopResetLocalAgent => {
                 self.handle_desktop_reset_local_agent(workspace_id, payload)
                     .await
             }
-            "desktop_request_account_pairing" => {
+            E2eeAction::DesktopRequestAccountPairing => {
                 self.handle_desktop_request_account_pairing(payload).await
             }
-            "desktop_account_pairing_request" => {
+            E2eeAction::DesktopAccountPairingRequest => {
                 self.handle_desktop_account_pairing_request(payload).await
             }
-            "desktop_cancel_account_pairing" => {
+            E2eeAction::DesktopCancelAccountPairing => {
                 self.handle_desktop_cancel_account_pairing(payload).await
             }
-            "desktop_account_pairing_code" => self.handle_desktop_account_pairing_code().await,
-            "desktop_inspect_account_pairing" => {
+            E2eeAction::DesktopAccountPairingCode => {
+                self.handle_desktop_account_pairing_code().await
+            }
+            E2eeAction::DesktopInspectAccountPairing => {
                 self.handle_desktop_inspect_account_pairing(payload).await
             }
-            "desktop_approve_account_pairing" => {
+            E2eeAction::DesktopApproveAccountPairing => {
                 self.handle_desktop_approve_account_pairing(payload).await
             }
-            "desktop_decline_account_pairing" => {
+            E2eeAction::DesktopDeclineAccountPairing => {
                 self.handle_desktop_decline_account_pairing(payload).await
             }
-            "desktop_management_state" => self.handle_desktop_management_state(workspace_id).await,
-            "desktop_update_keys" => self.handle_desktop_update_keys(workspace_id).await,
-            "desktop_revoke_device" => {
+            E2eeAction::DesktopManagementState => {
+                self.handle_desktop_management_state(workspace_id).await
+            }
+            E2eeAction::DesktopUpdateKeys => self.handle_desktop_update_keys(workspace_id).await,
+            E2eeAction::DesktopRevokeDevice => {
                 self.handle_desktop_revoke_device(workspace_id, payload)
                     .await
             }
-            "desktop_revoke_device_and_rotate" => {
+            E2eeAction::DesktopRevokeDeviceAndRotate => {
                 self.handle_desktop_revoke_device_and_rotate(workspace_id, payload)
                     .await
             }
-            "desktop_create_member_invitation" => {
+            E2eeAction::DesktopCreateMemberInvitation => {
                 Box::pin(self.handle_desktop_create_member_invitation(workspace_id, payload)).await
             }
-            "desktop_revoke_member_invitation" => {
+            E2eeAction::DesktopRevokeMemberInvitation => {
                 Box::pin(self.handle_desktop_revoke_member_invitation(workspace_id, payload)).await
             }
-            "desktop_prepare_member_join" => {
+            E2eeAction::DesktopPrepareMemberJoin => {
                 Box::pin(self.handle_desktop_prepare_member_join(workspace_id, payload)).await
             }
-            "desktop_claim_member_join" => {
+            E2eeAction::DesktopClaimMemberJoin => {
                 Box::pin(self.handle_desktop_claim_member_join(workspace_id, payload)).await
             }
-            "desktop_cancel_pending_member_join" => {
+            E2eeAction::DesktopCancelPendingMemberJoin => {
                 Box::pin(self.handle_desktop_cancel_pending_member_join(workspace_id, payload))
                     .await
             }
-            "desktop_approve_member_join" => {
+            E2eeAction::DesktopApproveMemberJoin => {
                 Box::pin(self.handle_desktop_approve_member_join(workspace_id, payload)).await
             }
-            "desktop_reject_member_join" => {
+            E2eeAction::DesktopRejectMemberJoin => {
                 Box::pin(self.handle_desktop_reject_member_join(workspace_id, payload)).await
             }
-            "desktop_retry_member_key_delivery" => {
+            E2eeAction::DesktopRetryMemberKeyDelivery => {
                 Box::pin(self.handle_desktop_retry_member_key_delivery(workspace_id, payload)).await
             }
-            "desktop_remove_member" => {
+            E2eeAction::DesktopRemoveMember => {
                 Box::pin(self.handle_desktop_remove_member(workspace_id, payload)).await
             }
-            "desktop_set_member_role" => {
+            E2eeAction::DesktopSetMemberRole => {
                 Box::pin(self.handle_desktop_set_member_role(workspace_id, payload)).await
             }
-            "desktop_transfer_ownership" => {
+            E2eeAction::DesktopTransferOwnership => {
                 Box::pin(self.handle_desktop_transfer_ownership(workspace_id, payload)).await
             }
-            "desktop_read_machine_sharing" => {
+            E2eeAction::DesktopReadMachineSharing => {
                 Box::pin(self.handle_desktop_read_machine_sharing(workspace_id, payload)).await
             }
-            "desktop_update_machine_sharing" => {
+            E2eeAction::DesktopUpdateMachineSharing => {
                 Box::pin(self.handle_desktop_update_machine_sharing(workspace_id, payload)).await
             }
-            "desktop_begin_remote_machine_pairing" => {
+            E2eeAction::DesktopBeginRemoteMachinePairing => {
                 Box::pin(self.handle_desktop_begin_remote_machine_pairing(workspace_id, payload))
                     .await
             }
-            "desktop_inspect_remote_machine_pairing" => {
+            E2eeAction::DesktopInspectRemoteMachinePairing => {
                 Box::pin(self.handle_desktop_inspect_remote_machine_pairing(workspace_id, payload))
                     .await
             }
-            "desktop_approve_remote_machine_pairing" => {
+            E2eeAction::DesktopApproveRemoteMachinePairing => {
                 Box::pin(self.handle_desktop_approve_remote_machine_pairing(workspace_id, payload))
                     .await
             }
-            "desktop_cancel_remote_machine_pairing" => {
+            E2eeAction::DesktopCancelRemoteMachinePairing => {
                 Box::pin(self.handle_desktop_cancel_remote_machine_pairing(workspace_id, payload))
                     .await
             }
-            "desktop_pending_member_join" => {
+            E2eeAction::DesktopPendingMemberJoin => {
                 Box::pin(self.handle_desktop_pending_member_join(workspace_id)).await
             }
-            "desktop_member_join_requests" => {
+            E2eeAction::DesktopMemberJoinRequests => {
                 Box::pin(self.handle_desktop_member_join_requests(workspace_id)).await
             }
-            "desktop_member_key_deliveries" => {
+            E2eeAction::DesktopMemberKeyDeliveries => {
                 Box::pin(self.handle_desktop_member_key_deliveries(workspace_id)).await
             }
-            "desktop_recovery_replacement_plan" => {
+            E2eeAction::DesktopRecoveryReplacementPlan => {
                 self.handle_desktop_recovery_replacement_plan().await
             }
-            "desktop_recent_account_security_events" => {
+            E2eeAction::DesktopRecentAccountSecurityEvents => {
                 self.handle_desktop_recent_account_security_events().await
             }
-            "desktop_recovery_passkey_available" => {
+            E2eeAction::DesktopRecoveryPasskeyAvailable => {
                 self.handle_desktop_recovery_passkey_available().await
             }
-            "desktop_recovery_passkey_default_label" => {
+            E2eeAction::DesktopRecoveryPasskeyDefaultLabel => {
                 self.handle_desktop_recovery_passkey_default_label().await
             }
-            "desktop_create_recovery_vault" => {
+            E2eeAction::DesktopCreateRecoveryVault => {
                 self.handle_desktop_create_recovery_vault(payload).await
             }
-            "desktop_save_recovery_vault_file" => {
+            E2eeAction::DesktopSaveRecoveryVaultFile => {
                 self.handle_desktop_save_recovery_vault_file(payload).await
             }
-            "desktop_set_recovery_password" => {
+            E2eeAction::DesktopSetRecoveryPassword => {
                 self.handle_desktop_set_recovery_password(payload).await
             }
-            "desktop_remove_recovery_password" => {
+            E2eeAction::DesktopRemoveRecoveryPassword => {
                 self.handle_desktop_remove_recovery_password(payload).await
             }
-            "desktop_setup_workspace_recovery" => {
+            E2eeAction::DesktopSetupWorkspaceRecovery => {
                 self.handle_desktop_setup_workspace_recovery(workspace_id, payload)
                     .await
             }
-            "desktop_setup_recovery_for_workspaces" => {
+            E2eeAction::DesktopSetupRecoveryForWorkspaces => {
                 self.handle_desktop_setup_recovery_for_workspaces(payload)
                     .await
             }
-            "desktop_list_recovery_passkeys" => {
+            E2eeAction::DesktopListRecoveryPasskeys => {
                 self.handle_desktop_list_recovery_passkeys(payload).await
             }
-            "desktop_add_recovery_passkey" => {
+            E2eeAction::DesktopAddRecoveryPasskey => {
                 self.handle_desktop_add_recovery_passkey(payload).await
             }
-            "desktop_remove_recovery_passkey" => {
+            E2eeAction::DesktopRemoveRecoveryPasskey => {
                 self.handle_desktop_remove_recovery_passkey(payload).await
             }
-            "desktop_begin_recovery_replacement" => {
+            E2eeAction::DesktopBeginRecoveryReplacement => {
                 self.handle_desktop_begin_recovery_replacement().await
             }
-            "desktop_replace_recovery_vault" => {
+            E2eeAction::DesktopReplaceRecoveryVault => {
                 self.handle_desktop_replace_recovery_vault(payload).await
             }
-            "desktop_continue_recovery_replacement" => {
+            E2eeAction::DesktopContinueRecoveryReplacement => {
                 self.handle_desktop_continue_recovery_replacement(payload)
                     .await
             }
-            "desktop_abandon_recovery_replacement" => {
+            E2eeAction::DesktopAbandonRecoveryReplacement => {
                 self.handle_desktop_abandon_recovery_replacement().await
             }
-            "desktop_inspect_recovery_file" => self.handle_desktop_inspect_recovery_file().await,
-            "desktop_restore_from_recovery_file" => {
+            E2eeAction::DesktopInspectRecoveryFile => {
+                self.handle_desktop_inspect_recovery_file().await
+            }
+            E2eeAction::DesktopRestoreFromRecoveryFile => {
                 self.handle_desktop_restore_from_recovery_file(payload)
                     .await
             }
-            other => Err(PortError::new(
+            E2eeAction::PinSecurityMode
+            | E2eeAction::Status
+            | E2eeAction::GetState
+            | E2eeAction::CreateGroup
+            | E2eeAction::SyncLedger
+            | E2eeAction::SyncEnvelopes
+            | E2eeAction::PairInitiate
+            | E2eeAction::PairApprove
+            | E2eeAction::PairComplete
+            | E2eeAction::PairListPending
+            | E2eeAction::PairWithdraw
+            | E2eeAction::PairDecline
+            | E2eeAction::InviteMember
+            | E2eeAction::AdmitMember
+            | E2eeAction::RotateEpoch
+            | E2eeAction::ResumePendingRotations
+            | E2eeAction::RevokeDevice
+            | E2eeAction::RemoveMember
+            | E2eeAction::ListDevices
+            | E2eeAction::WriteDeviceNote
+            | E2eeAction::ExportNotificationKeys
+            | E2eeAction::RpcSecretSend
+            | E2eeAction::AgentConfig
+            | E2eeAction::VaultCreate
+            | E2eeAction::VaultUnlock
+            | E2eeAction::VaultAddSlot
+            | E2eeAction::VaultRemoveSlot
+            | E2eeAction::RewrapKek
+            | E2eeAction::Lock
+            | E2eeAction::Unlock
+            | E2eeAction::CompletePendingWipe
+            | E2eeAction::ResetRevokedIdentity
+            | E2eeAction::SecurityCode => Err(PortError::new(
                 PortErrorKind::InvalidInput,
-                format!("unsupported e2ee action '{other}'"),
+                format!("unsupported e2ee action '{}'", action.as_str()),
             )),
         }
     }

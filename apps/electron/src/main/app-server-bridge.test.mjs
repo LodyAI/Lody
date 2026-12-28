@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import net from 'node:net'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -33,6 +33,7 @@ import {
 } from '@lody/shared/app-server-wire'
 import { LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION } from '@lody/shared/local-loro-data-plane'
 import {
+  UI_CLIENT_ALLOWED_E2EE_ACTIONS,
   authorizeUiClientRpc,
   isWorkspaceAuthorizedForScope,
   startAppServerBridgeRuntime
@@ -1527,12 +1528,20 @@ void test('authorizeUiClientRpc permits zero-key desktop signing and recovery pa
   }
 
   for (const forbiddenAction of [
+    'read_kek',
     'unwrap_kek',
+    'wrap_kek',
     'export_private_key',
+    'export_notification_keys',
     'sign_raw_bytes',
     'local_only_custody_read',
     'get_state',
-    'rewrap_kek'
+    'unlock',
+    'rewrap_kek',
+    'desktop_export_private_key',
+    'desktop_unknown_future_action',
+    '',
+    '   '
   ]) {
     assert.equal(
       authorizeUiClientRpc(
@@ -1581,6 +1590,31 @@ void test('authorizeUiClientRpc permits zero-key desktop signing and recovery pa
     ).ok,
     true
   )
+})
+
+void test('UI_CLIENT_ALLOWED_E2EE_ACTIONS matches lody-app-protocol ui-allowed-e2ee-actions.json 1:1', () => {
+  const contractPath = new URL(
+    '../../../cli-rs/crates/lody-app-protocol/contracts/ui-allowed-e2ee-actions.json',
+    import.meta.url
+  )
+  const contractActions = JSON.parse(readFileSync(contractPath, 'utf8'))
+  assert.ok(Array.isArray(contractActions))
+  const sortedContract = [...contractActions].sort()
+  assert.deepEqual(contractActions, sortedContract)
+  assert.deepEqual([...UI_CLIENT_ALLOWED_E2EE_ACTIONS].sort(), contractActions)
+
+  const scope = { accountId: 'acct-1', workspaceIds: ['ws-a'], accountEpoch: 1, workspaceEpoch: 1 }
+  for (const action of contractActions) {
+    assert.deepEqual(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        { command: { domain: 'e2ee', action, workspace_id: 'ws-a', payload: {} } },
+        scope
+      ),
+      { ok: true, workspaceId: 'ws-a' },
+      `expected contract action '${action}' to be authorized`
+    )
+  }
 })
 
 void test('terminal and read-only project files bypass Main over per-window MessagePort sockets, isolate windows, release on reload, and fall back when Rust mode is off', async (t) => {

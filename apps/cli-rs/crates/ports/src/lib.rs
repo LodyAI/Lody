@@ -10,6 +10,7 @@ pub mod code_collab_v3;
 pub mod code_collab_v3_diff;
 pub mod code_collab_v3_files;
 pub mod data_plane;
+pub mod e2ee_action;
 pub mod effects;
 pub mod error;
 pub mod error_map;
@@ -158,6 +159,7 @@ pub use data_plane::{
     read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
     validate_schedule_rule, validate_schedule_title,
 };
+pub use e2ee_action::E2eeAction;
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SERVER_CLOCK_DISCONTINUITY_MS,
     SequentialIdGenerator, ServerClockCalibration, VirtualClock, encode_uri_component,
