@@ -416,6 +416,7 @@ import {
   formatSilenceCompact,
   formatTurnClockTime,
   formatWorkedDuration,
+  resolveAssistantTurnOutputDurationMs,
   resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
@@ -7691,16 +7692,21 @@ type AssistantTurnUsageRow = {
 /** Tokens, average output rate, and estimated cost this turn consumed. */
 const AssistantTurnUsageRows = ({
   usage,
-  durationMs,
+  finishedTurn,
 }: {
   usage: SessionTurnTokenUsage;
-  durationMs?: number | null;
+  finishedTurn: SessionHistoryParsed | null;
 }) => {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const exact = new Intl.NumberFormat(locale);
   const costUSD = usage.costUSD;
-  const outputTps = resolveAssistantTurnOutputTps(usage, durationMs);
+  const outputTokens = usage.outputTokens + usage.reasoningOutputTokens;
+  const outputMs = useMemo(
+    () => (finishedTurn ? resolveAssistantTurnOutputDurationMs(finishedTurn) : null),
+    [finishedTurn]
+  );
+  const outputTps = resolveAssistantTurnOutputTps(usage, outputMs);
   const outputTpsRate =
     outputTps === null ? '' : formatAssistantTurnOutputTpsNumber(outputTps, locale);
   /* Per-turn costs are small enough that cents hide the number; keep two
@@ -7723,7 +7729,7 @@ const AssistantTurnUsageRows = ({
       key: 'output',
       label: t('sessions.turnConfig.outputTokens', 'Output'),
       // Stored output excludes reasoning; the turn's output is both.
-      value: usage.outputTokens + usage.reasoningOutputTokens,
+      value: outputTokens,
       detail:
         usage.reasoningOutputTokens > 0
           ? t('sessions.turnConfig.outputDetail', 'Reasoning {{reasoning}}', {
@@ -7740,7 +7746,7 @@ const AssistantTurnUsageRows = ({
         write: exact.format(usage.cacheCreationInputTokens),
       }),
     },
-    ...(outputTps !== null && outputTpsRate
+    ...(outputMs !== null && outputTps !== null && outputTpsRate
       ? [
           {
             key: 'speed',
@@ -7751,7 +7757,8 @@ const AssistantTurnUsageRows = ({
             }),
             title: t(
               'sessions.turnConfig.outputSpeedHint',
-              "Average output tokens per second over the turn's effective duration, including reasoning and tool calls."
+              '{{tokens}} output tokens (including reasoning) ÷ {{seconds}} s. The estimate excludes known tool, retry and approval waits. It includes time to first token at each step.',
+              { tokens: exact.format(outputTokens), seconds: exact.format(outputMs / 1_000) }
             ),
           },
         ]
@@ -8231,10 +8238,7 @@ const AssistantTurnConfigInfoButton = ({
         </dl>
         <AssistantTurnTimingRows message={message} isLive={isLive} />
         {tokenUsage ? (
-          <AssistantTurnUsageRows
-            usage={tokenUsage}
-            durationMs={isLive ? null : resolveSessionHistoryDurationMs(message)}
-          />
+          <AssistantTurnUsageRows usage={tokenUsage} finishedTurn={isLive ? null : message} />
         ) : null}
       </Popover.Content>
     </Popover.Root>

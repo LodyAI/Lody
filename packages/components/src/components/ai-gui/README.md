@@ -128,6 +128,16 @@ the reasoning behind those rules.
   syncing, disconnected, or waiting on the user. `view.tsx` passes all of this
   through `LiveTurnContext`. Thresholds are constants in the module.
   [Decision](../../../../../.agents/notes/implemented/feature/2026-10-15-turn-timing-liveness.md).
+- Output speed estimates output and reasoning tokens per second for the open
+  turn popover. It merges completed and failed tool intervals and explicit retry
+  waits within the turn. Thinking and compaction stay in the denominator.
+  An approval can overlap a running tool, and history stores only the total
+  approval time. Deduct the larger of that total and the merged intervals once.
+  Separate waits can therefore leave the estimate low. Duration stays unchanged.
+  [DSH](https://cdn.jsdelivr.net/npm/@deepseek-ai/dsh-experimental-client-ui-stats@0.3.0-rc.4/src/client/stats-fold.ts)
+  times each step from its first token. Lody lacks those timestamps, so its
+  estimate includes first-token latency. Samples under one second after
+  deductions, live turns and turns with no output omit the rate.
 - The stream and `SessionChatInterface` derive the last completed assistant id
   directly from the same `resolveLastAssistantTurnIds` index query. The parent
   uses its existing conversation-version subscription; the stream does not copy

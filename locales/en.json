@@ -6189,7 +6189,7 @@
   "sessions.turnConfig.cacheDetail": "Read {{read}} · Write {{write}}",
   "sessions.turnConfig.outputSpeed": "Output speed",
   "sessions.turnConfig.outputSpeedValue": "{{rate}} tok/s",
-  "sessions.turnConfig.outputSpeedHint": "Average output tokens per second over the turn's effective duration, including reasoning and tool calls.",
+  "sessions.turnConfig.outputSpeedHint": "{{tokens}} output tokens (including reasoning) ÷ {{seconds}} s. The estimate excludes known tool, retry and approval waits. It includes time to first token at each step.",
   "sessions.turnConfig.costEstimate": "Cost estimate",
   "sessions.turnConfig.costHint": "Estimated from the provider's reported usage, not an invoice.",
   "sessions.turnTiming.title": "Timing",

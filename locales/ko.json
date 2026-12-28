@@ -5899,7 +5899,7 @@
   "sessions.turnConfig.cacheDetail": "읽기 {{read}} · 쓰기 {{write}}",
   "sessions.turnConfig.outputSpeed": "출력 속도",
   "sessions.turnConfig.outputSpeedValue": "{{rate}} tok/s",
-  "sessions.turnConfig.outputSpeedHint": "추론 및 도구 호출 시간을 포함한 턴의 유효 소요 시간 기준 초당 평균 출력 토큰 수입니다.",
+  "sessions.turnConfig.outputSpeedHint": "출력 토큰 {{tokens}}개(추론 포함) ÷ {{seconds}}초. 확인된 도구 실행 시간과 재시도 및 승인 대기 시간은 제외하고 각 단계의 첫 토큰까지 걸린 시간은 포함한 추정치입니다.",
   "sessions.turnConfig.costEstimate": "예상 비용",
   "sessions.turnConfig.costHint": "청구서가 아닌 제공업체가 보고한 사용량을 기준으로 추정한 금액입니다.",
   "sessions.turnTiming.title": "시간 정보",

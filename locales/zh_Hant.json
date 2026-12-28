@@ -6186,7 +6186,7 @@
   "sessions.turnConfig.cacheDetail": "讀取 {{read}} · 寫入 {{write}}",
   "sessions.turnConfig.outputSpeed": "輸出速率",
   "sessions.turnConfig.outputSpeedValue": "{{rate}} tok/s",
-  "sessions.turnConfig.outputSpeedHint": "依整個回合的有效時間計算的每秒輸出 token 數，包含推理與工具呼叫耗時。",
+  "sessions.turnConfig.outputSpeedHint": "{{tokens}} 個輸出 token（含推理）÷ {{seconds}} 秒。估算時扣除可確認的工具執行時間、重試等待和審批等待，仍包含每步的首 token 延遲。",
   "sessions.turnConfig.costEstimate": "預估費用",
   "sessions.turnConfig.costHint": "依據提供方回報的使用量估算，並非實際帳單。",
   "sessions.turnTiming.title": "時間",

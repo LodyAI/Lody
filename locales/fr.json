@@ -5900,7 +5900,7 @@
   "sessions.turnConfig.cacheDetail": "Lecture {{read}} · Écriture {{write}}",
   "sessions.turnConfig.outputSpeed": "Débit de sortie",
   "sessions.turnConfig.outputSpeedValue": "{{rate}} tok/s",
-  "sessions.turnConfig.outputSpeedHint": "Nombre moyen de tokens de sortie par seconde sur la durée effective du tour, raisonnement et appels d'outils inclus.",
+  "sessions.turnConfig.outputSpeedHint": "{{tokens}} tokens de sortie (raisonnement compris) ÷ {{seconds}} s. L’estimation déduit les durées connues d’exécution des outils et d’attente avant une nouvelle tentative ou une approbation. Elle inclut le délai avant le premier token de chaque étape.",
   "sessions.turnConfig.costEstimate": "Coût estimé",
   "sessions.turnConfig.costHint": "Estimé d'après l'utilisation signalée par le fournisseur ; ceci n'est pas une facture.",
   "sessions.turnTiming.title": "Chronologie",
