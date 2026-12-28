@@ -109,7 +109,7 @@ import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import type { CloudAccessSnapshot, CloudPort } from '@lody/platform';
 import {
-  CliType,
+  type AutoRegisteredBuiltinAgentType,
   MachineId,
   WorkspaceId,
   getServerNow,
@@ -228,7 +228,7 @@ export class LodyFleet {
   private pluginWorkspaceId?: string;
   private plugins?: PluginRuntime;
   private readonly logger: Logger;
-  private readonly builtinAgentConfigCliTypes: CliType[];
+  private readonly builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[];
   private readonly supportRegistryAgentTypes: string[];
   private readonly cliToken: string;
   private readonly userId: string;
@@ -330,7 +330,7 @@ export class LodyFleet {
   constructor(options: {
     resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
     logger: Logger;
-    builtinAgentConfigCliTypes: CliType[];
+    builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[];
     supportRegistryAgentTypes?: string[];
     cliToken: string;
     userId: string;
