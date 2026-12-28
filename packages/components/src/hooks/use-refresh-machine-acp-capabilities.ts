@@ -59,6 +59,7 @@ export function useRefreshMachineAcpCapabilities() {
       runtimeOverrides?: BuiltinRuntimeOverrides;
       readModelOptions?: boolean;
       onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void;
+      onBinaryProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
     }) => {
       if (!runtime || !workspaceId) {
         throw new Error(t('chat.validation.missingContext', 'Missing workspace context'));
@@ -78,7 +79,11 @@ export function useRefreshMachineAcpCapabilities() {
           onProgress: (progress) => {
             if (progress.configId !== undefined && progress.configId !== args.configId) return;
             const modelProgress = toAcpModelOptionsRefreshProgress(progress);
-            if (modelProgress) args.onModelOptionsProgress?.(modelProgress);
+            if (modelProgress) {
+              args.onModelOptionsProgress?.(modelProgress);
+              return;
+            }
+            args.onBinaryProgress?.(progress);
           },
         }
       );

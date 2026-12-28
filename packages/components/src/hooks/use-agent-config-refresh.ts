@@ -27,6 +27,7 @@ export function useAgentConfigRefresh(config: AgentConfigMeta | null | undefined
         runtimeOverrides: target.runtimeOverrides,
         readModelOptions: true,
         onModelOptionsProgress: options?.onModelOptionsProgress,
+        onBinaryProgress: options?.onBinaryProgress,
       }),
     [refreshCapabilities]
   );

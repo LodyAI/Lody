@@ -1066,6 +1066,7 @@ type InFlightAcpRefreshEntry = {
   controller: AbortController;
   promise: Promise<MachineAcpCapabilitiesRefreshResponse>;
   settled: boolean;
+  lastProgress?: MachineAcpBinaryProgressMessage;
 };
 
 type InFlightAcpBinaryInstallEntry = {
@@ -11419,6 +11420,23 @@ export class SessionExecutionService {
         return buildAcpCapabilitiesRefreshResponseFromCache(this.deps.machineId, message, cached);
       }
     }
+    if (options.signal?.aborted) {
+      throw createAcpRefreshAbortError();
+    }
+
+    const invokeProgressSink = (
+      sink: AcpBinaryProgressSink | undefined,
+      progress: MachineAcpBinaryProgressMessage
+    ): void => {
+      if (!sink) return;
+      try {
+        sink(progress);
+      } catch (error) {
+        this.deps.logger.debug(
+          `[acp-capabilities] Ignoring failing progress listener: ${formatErrorMessage(error)}`
+        );
+      }
+    };
 
     let entry = this.inFlightAcpRefresh.get(dedupeKey);
     if (entry?.controller.signal.aborted) {
@@ -11430,12 +11448,15 @@ export class SessionExecutionService {
     if (!entry) {
       const controller = new AbortController();
       const consumers = new Map<object, AcpBinaryProgressSink | undefined>();
+      let lastProgress: MachineAcpBinaryProgressMessage | undefined;
       let nextEntry!: InFlightAcpRefreshEntry;
       const promise = this.executeAcpRefresh(message, {
         signal: controller.signal,
         onAcpBinaryProgress: (progress) => {
-          for (const sink of consumers.values()) {
-            sink?.(progress);
+          lastProgress = progress;
+          if (nextEntry) nextEntry.lastProgress = progress;
+          for (const sink of Array.from(consumers.values())) {
+            invokeProgressSink(sink, progress);
           }
         },
       }).finally(() => {
@@ -11449,15 +11470,15 @@ export class SessionExecutionService {
         controller,
         promise,
         settled: false,
+        lastProgress,
       };
       this.inFlightAcpRefresh.set(dedupeKey, nextEntry);
       entry = nextEntry;
     }
 
-    const consumer = {};
-    entry.consumers.set(consumer, options.onAcpBinaryProgress);
     return await new Promise<MachineAcpCapabilitiesRefreshResponse>((resolve, reject) => {
       let finished = false;
+      const consumer = {};
       const release = (): void => {
         options.signal?.removeEventListener('abort', handleAbort);
         entry.consumers.delete(consumer);
@@ -11473,7 +11494,15 @@ export class SessionExecutionService {
       };
       const handleAbort = (): void => finish(() => reject(createAcpRefreshAbortError()));
 
+      if (options.signal?.aborted) {
+        reject(createAcpRefreshAbortError());
+        return;
+      }
+      entry.consumers.set(consumer, options.onAcpBinaryProgress);
       options.signal?.addEventListener('abort', handleAbort, { once: true });
+      if (entry.lastProgress) {
+        invokeProgressSink(options.onAcpBinaryProgress, entry.lastProgress);
+      }
       if (options.signal?.aborted) {
         handleAbort();
         return;
@@ -11541,6 +11570,7 @@ export class SessionExecutionService {
     message: ResolvedMachineAcpCapabilitiesRefreshRequest,
     options: AcpBinaryProgressOptions = {}
   ): Promise<MachineAcpCapabilitiesRefreshResponse> {
+    let activeNpxDownload: { version: string } | undefined;
     try {
       options.signal?.throwIfAborted();
       let managedProfile: ResolvedManagedProfile | undefined;
@@ -11611,6 +11641,19 @@ export class SessionExecutionService {
             options.onAcpBinaryProgress?.(
               toManagedRuntimeProgressMessage(this.deps.machineId, event)
             );
+          },
+          onNpxRuntimeProgress: (event) => {
+            if (options.signal?.aborted) return;
+            activeNpxDownload =
+              event.phase === 'downloading' ? { version: event.version } : undefined;
+            options.onAcpBinaryProgress?.({
+              type: 'machine/acp-binary-progress',
+              machineId: this.deps.machineId,
+              agentType: message.agentType,
+              configId: message.configId,
+              status: event.phase,
+              version: event.version,
+            });
           },
           // Built-in adapters only switch models in-session. A registry or
           // custom agent may persist each switch (registry Cursor rewrites
@@ -11727,6 +11770,19 @@ export class SessionExecutionService {
         ...(advertisedAuthMethods ? { authMethods: advertisedAuthMethods } : {}),
       };
     } catch (error) {
+      if (activeNpxDownload) {
+        const errorMessage = formatErrorMessage(error);
+        options.onAcpBinaryProgress?.({
+          type: 'machine/acp-binary-progress',
+          machineId: this.deps.machineId,
+          agentType: message.agentType,
+          configId: message.configId,
+          status: 'error',
+          version: activeNpxDownload.version,
+          error: errorMessage,
+        });
+        activeNpxDownload = undefined;
+      }
       return this.buildFailedAcpRefreshResponse(message, error);
     }
   }

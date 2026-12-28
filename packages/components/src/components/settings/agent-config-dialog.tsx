@@ -50,6 +50,7 @@ import {
   type CodexAuthProfile,
   machineSupportsPiExtensions,
   machineSupportsAntigravitySkipPermissions,
+  type MachineAcpBinaryProgressMessage,
   type MachinePiExtensionsResponse,
   isAcpCapabilityCacheEntryCurrent,
   parseCustomAcpCommandLine,
@@ -1364,6 +1365,7 @@ type RefreshArgs = {
   machineId: MachineId;
   configId: AgentConfigId;
   onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void;
+  onBinaryProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
 };
 
 export type AgentBinaryInstallStatus = Exclude<MachineAcpBinaryStatusResponse['status'], 'error'>;
@@ -1921,6 +1923,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const [saveError, setSaveError] = useState<{ detail?: string } | null>(null);
   const [probing, setProbing] = useState(false);
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
+  const [runtimeProgress, setRuntimeProgress] = useState<MachineAcpBinaryProgressMessage | null>(
+    null
+  );
   const [probeError, setProbeError] = useState<string | null>(null);
   const [manuallyTested, setManuallyTested] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
@@ -2405,6 +2410,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           onModelOptionsProgress: (progress) => {
             if (!cancelled) setModelProgress(progress);
           },
+          onBinaryProgress: (progress) => {
+            if (!cancelled) setRuntimeProgress(progress);
+          },
         });
         if (cancelled) return;
         if (response.authRequired) {
@@ -2451,6 +2459,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         if (!cancelled) {
           setProbing(false);
           setModelProgress(null);
+          setRuntimeProgress(null);
         }
       }
     })();
@@ -2458,6 +2467,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       cancelled = true;
       setProbing(false);
       setModelProgress(null);
+      setRuntimeProgress(null);
     };
   }, [
     open,
@@ -2490,6 +2500,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         machineId: machine.id,
         configId: agentConfigId,
         onModelOptionsProgress: setModelProgress,
+        onBinaryProgress: setRuntimeProgress,
       });
       if (response.authRequired) {
         setAuthRequired(true);
@@ -2519,6 +2530,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     } finally {
       setProbing(false);
       setModelProgress(null);
+      setRuntimeProgress(null);
     }
   };
 
@@ -3176,7 +3188,15 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 isPreset={isPreset}
                 probing={probing}
                 probingText={
-                  modelProgress ? formatModelOptionsProgressText(t, modelProgress) : undefined
+                  modelProgress
+                    ? formatModelOptionsProgressText(t, modelProgress)
+                    : runtimeProgress &&
+                        (runtimeProgress.status === 'downloading' ||
+                          runtimeProgress.status === 'verifying' ||
+                          runtimeProgress.status === 'extracting' ||
+                          runtimeProgress.status === 'publishing')
+                      ? formatBinaryStatusText(t, runtimeProgress.status, runtimeProgress.percent)
+                      : undefined
                 }
                 probeError={probeError}
                 ready={capabilitiesReady && !builtinNeedsCredentialCheck && !authRequired}
@@ -3841,7 +3861,13 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                   disabled={!capabilitiesReady}
                   disabledHint={
                     probing
-                      ? t('settings.agent.dialog.probing', 'Probing capabilities…')
+                      ? runtimeProgress &&
+                        (runtimeProgress.status === 'downloading' ||
+                          runtimeProgress.status === 'verifying' ||
+                          runtimeProgress.status === 'extracting' ||
+                          runtimeProgress.status === 'publishing')
+                        ? formatBinaryStatusText(t, runtimeProgress.status, runtimeProgress.percent)
+                        : t('settings.agent.dialog.probing', 'Probing capabilities…')
                       : t(
                           'settings.agent.dialog.testToRefreshCapabilities',
                           'Click Test to refresh available options.'
