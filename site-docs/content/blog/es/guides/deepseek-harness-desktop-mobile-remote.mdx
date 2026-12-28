@@ -1,60 +1,145 @@
 ---
 title: "DeepSeek Harness en escritorio, móvil y hosts compartidos"
 date: 2026-12-28
-description: "DeepSeek Harness incluye un CLI y una interfaz web local en 127.0.0.1:3080, sin app oficial de escritorio ni móvil. Comparativa entre SSH/Tailscale, herramientas de la comunidad para dsh, Liveshare experimental y Lody sobre ACP."
+description: "Descarga la aplicación oficial de escritorio de DeepSeek Harness, conecta tu móvil a dsh web con Tailscale y emparejamiento por QR, o compara ds-harness-remote, Liveshare y Lody."
 image: /_docs-assets/deepseek-harness-remote/cover.jpg
-imageAlt: "Un portátil mostrando diffs de código conectado mediante arcos punteados a un móvil con una confirmación de aprobación, una segunda estación de trabajo y dos compañeros viendo una sesión compartida."
+imageAlt: "Diagrama de una estación de trabajo ejecutando DeepSeek Harness conectada a un móvil, un segundo ordenador y un compañero de equipo."
 tag: Guía
 ---
 
 *Nota de transparencia: desarrollamos Lody.*
 
-DeepSeek Harness (`@deepseek-ai/dsh`) no tiene una aplicación oficial de escritorio ni móvil. Viene como CLI, una interfaz web local (`npx @deepseek-ai/dsh web`) ligada a `127.0.0.1:3080` y un plugin experimental opcional de Liveshare. Si solo quieres conectarte a un servidor de desarrollo desde tu portátil, reenvía el puerto `3080` por SSH (`ssh -N -L 3080:127.0.0.1:3080 user@host`) o usa Tailscale siguiendo la sección 1 y puedes saltarte el resto.
+¿Necesitas DeepSeek Harness (`@deepseek-ai/dsh`) en local en un solo equipo? Instala la **aplicación oficial de escritorio** desde la [página de descargas de DeepSeek](https://www.deepseek.com/en/download/) (macOS, Windows y Linux x64 AppImage; los enlaces de iOS y Android de esa página son para la app de chat de DeepSeek, no para un cliente remoto de Harness).
 
-Si buscas capas móviles, apps móviles de terceros, instantáneas compartibles, wrappers remotos para un solo usuario o compartición en vivo de un único host, la sección 2 repasa herramientas de la comunidad como `ericleoo/dsh-mobile`, `zljr/dsh-share` y `ds-harness-remote`, además del plugin Liveshare de DeepSeek. Si necesitas apps nativas de iOS y Android con notificaciones push de aprobación, una barra lateral multihost o hosts compartidos en equipo, la sección 3 explica cómo ejecutar `dsh` dentro de Lody. En todas las opciones siguientes `dsh` sigue corriendo en tu propio hardware, así que la máquina host debe permanecer encendida y conectada.
+Para todo lo que va más allá de un único escritorio local:
+
+- **Acceder a tu propia máquina de desarrollo desde un portátil o móvil:** SSH, Tailscale Serve y emparejamiento oficial por QR (sección 1).
+- **Compartir una transcripción o probar plugins remotos comunitarios:** herramientas de la comunidad y Liveshare experimental (sección 2).
+- **Añadir notificaciones push de aprobación en el móvil, espacios de trabajo multihost o traspaso de sesiones en equipo:** ejecutar DeepSeek Harness en Lody (sección 3).
+
+Cualquier sesión en vivo ejecuta `dsh` en la máquina host (portátil, estación de trabajo o servidor Linux en la nube), por lo que ese host debe permanecer en línea mientras haya ejecuciones activas. Las exportaciones estáticas en PNG o ZIP funcionan sin conexión.
 
 ## 1. Acceder a `dsh web` por SSH o Tailscale
 
-En un servidor Linux remoto o una estación de trabajo, arranca `dsh web` con `--no-open` para evitar que intente abrir un navegador en el host:
+**Requisitos previos y alcance de la verificación:** Los comandos de `dsh web` de la sección 1 se ejecutaron directamente en **Node `v26.15.1`** con **`@deepseek-ai/dsh@0.3.0-rc.4`** (upstream también ha etiquetado `v0.4.0-rc.1`; probamos `0.3.0-rc.4` porque el adaptador `acp-extension-dsh` de Lody fija esa versión). El `package.json` de upstream declara **Node `^24.22.3 || >=26.13.1`** (Node 22 muestra `npm warn EBADENGINE`).
+
+### Por SSH (un solo host, navegador del portátil)
+
+Inicia `dsh web` en el host remoto dentro de `tmux` o de un servicio `systemd --user`:
 
 ```bash
-# En el host remoto (dentro de tmux o una unidad systemd de usuario)
-npx @deepseek-ai/dsh web --no-open
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open
 ```
 
-Reenvía el puerto de loopback desde tu portátil:
+`dsh` imprime una URL de loopback con un token de sesión:
+
+```text
+dsh web: http://127.0.0.1:3080/?token=<printed-token>
+```
+
+Reenvía el puerto `3080` desde tu portátil:
 
 ```bash
 ssh -N -L 3080:127.0.0.1:3080 user@your-dev-box
 ```
 
-Abre `http://127.0.0.1:3080` en local. El tráfico viaja íntegramente dentro de SSH, sin cuentas adicionales ni relays. Si ambas máquinas ya están en la misma tailnet de Tailscale, ejecuta `tailscale serve --bg http://127.0.0.1:3080` para exponer la interfaz de loopback de forma privada a tu tailnet sin gestionar túneles a mano. No expongas `dsh web` directamente en `0.0.0.0` sobre una interfaz accesible: `dsh` ejecuta herramientas de shell y archivos con tu usuario del sistema operativo y asume confianza en loopback salvo que pongas autenticación por delante.
+Abre la **URL completa con `?token=...`** en tu navegador local. En un navegador nuevo sin cookie de sesión, `http://127.0.0.1:3080/` a secas devuelve `HTTP 401` con una pantalla de inicio de sesión. Si reenviaste a otro puerto local como `3081`, conserva `?token=...` y cambia solo el puerto. Nunca pegues una URL activa con token en capturas de pantalla ni en registros compartidos.
 
-Las limitaciones son sobre todo de UX y colaboración. `dsh web` está diseñada para navegadores de escritorio, por lo que revisar diffs o aprobar comandos desde el móvil obliga a hacer zoom constantemente a menos que combines SSH o Tailscale Serve con un plugin de CSS móvil, y además no hay notificaciones push cuando una ejecución se detiene esperando confirmación. Con SSH, cada host adicional necesita su propio puerto reenviado (`3080`, `3081`, `3082`) y una pestaña aparte; Tailscale Serve asigna a cada host su propia URL de MagicDNS, pero sigues saltando entre pestañas distintas. Tampoco hay una forma integrada de dejar que un compañero continúe una sesión en vivo sin darle acceso SSH o montar un proxy inverso con autenticación delante del puerto `3080`.
+En una instalación nueva, añade un modelo en **Settings → Models**, elige un directorio de trabajo y ejecuta un prompt de solo lectura para confirmar que el túnel funciona. SSH cifra únicamente el salto del navegador a `dsh web`; las peticiones a la API del modelo siguen saliendo directamente desde el host remoto. `0.3.0-rc.4` aplica de forma nativa comprobaciones de Host/Origin y token, y rechaza `--host 0.0.0.0`.
 
-## 2. Herramientas de la comunidad para `dsh`, plugins y el Liveshare experimental de DeepSeek
+### Por Tailscale Serve + emparejamiento oficial por QR (portátil o móvil)
 
-Como `dsh` carga la mayor parte de su funcionalidad mediante plugins de Cordis, la comunidad ha creado tanto plugins nativos para `dsh` como apps independientes para compartir transcripciones y acceder en remoto. No hemos operado todas estas opciones en producción; las notas siguientes salen de revisar sus repositorios y documentación, así que comprueba los flags de instalación antes de usarlas.
+Activa HTTPS en tu consola de administración de Tailscale y ejecuta estos dos comandos en el **host de desarrollo** en terminales separadas (porque `dsh web` permanece en primer plano):
 
-Los plugins de Cordis para `dsh` (como `zljr/dsh-share`, `quicksandznzn/dsh-session-share` y `ericleoo/dsh-mobile`) se instalan por perfil en `dsh` standalone y se cargan al reiniciar `dsh web`:
+Terminal A (host de desarrollo) — autoriza tu hostname MagicDNS para que `/api` no devuelva `HTTP 403`:
 
 ```bash
-dsh plugin --profile web add <npm-package-or-github-url>
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open \
+  --trusted-host your-box.your-tailnet.ts.net \
+  --public-url https://your-box.your-tailnet.ts.net
 ```
 
-Las apps complementarias independientes y los wrappers remotos multiagente (como `ds-harness-remote`, `pavel-logachev/dsh-mobile` y `SimonMedy/DSH-Mobile`) se instalan aparte siguiendo las instrucciones de cada repositorio, no mediante `dsh plugin`.
+Terminal B (host de desarrollo) — redirige el tráfico HTTPS de tu tailnet al loopback `3080`:
 
-### Instantáneas de solo lectura y archivos sin conexión
+```bash
+tailscale serve --bg http://127.0.0.1:3080
+```
 
-- [`zljr/dsh-share`](https://github.com/zljr/dsh-share) (plugin de Cordis): añade un botón **Share** a la cabecera de sesión de `dsh` que congela la conversación en una instantánea HTML autocontenida servida en tu LAN con acceso por token y caducidad opcional.
-- [`omdsh-dev/dsh-conversation-share`](https://github.com/omdsh-dev/dsh-conversation-share) (plugin de Cordis): renderiza los turnos seleccionados como un PNG largo.
-- [`quicksandznzn/dsh-session-share`](https://github.com/quicksandznzn/dsh-session-share) (plugin de Cordis): exporta e importa árboles completos de sesiones de `dsh`, historial de subagentes y adjuntos en un único archivo `.zip` sin conexión. Práctico para mover historial a otra máquina o a un equipo aislado sin relay de red.
+Pasar `--trusted-host` es obligatorio; `--public-url` solo define la dirección anunciada y no concede confianza. Inicia sesión primero en `dsh web` desde tu ordenador usando la URL con `?token=...` que imprimió el servidor. Después abre **Settings → Remote connection** (disponible en `dsh web`, no en la ventana de la aplicación oficial de escritorio; además, el inicio por QR permanece oculto si la dirección de acceso es `127.0.0.1`, motivo por el que `--public-url` es necesario):
 
-Ninguna de estas opciones da a un compañero acceso en vivo a la sesión en curso ni al árbol de trabajo.
+- Haz clic en **Create QR code** para obtener un código QR de inicio de sesión de un solo uso válido durante 120 segundos y escanéalo con tu móvil conectado a la misma tailnet.
+- O abre la URL de Tailscale en tu móvil para enviar una **solicitud de emparejamiento** (**pairing request**), compara los códigos de verificación y apruébala en tu ordenador.
+- Revoca cualquier navegador más adelante en **Device management**.
+
+El emparejamiento por QR no sustituye la conectividad de red: tu móvil sigue necesitando alcanzar la dirección de Tailscale o LAN. Cada navegador emparejado obtiene **acceso completo de propietario**, así que empareja solo tus propios dispositivos. Ten en cuenta también que el inicio de sesión con cuenta de DeepSeek es independiente del emparejamiento del navegador y está restringido detrás de proxies inversos no locales.
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/dsh-web-remote-connection.webp"
+      width="824"
+      height="752"
+      alt="Panel Settings → Remote connection de DeepSeek Harness dsh web mostrando la dirección de acceso censurada, el botón Create QR code, Pairing requests y Device management."
+    />
+    <figcaption>
+      Panel oficial <strong>Settings → Remote connection</strong> de <code>dsh web</code> (<code>0.3.0-rc.4</code>) con <code>--public-url</code> y <code>--trusted-host</code>.
+    </figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/dsh-web-mobile.webp"
+      width="390"
+      height="844"
+      alt="Interfaz oficial sin modificar de DeepSeek Harness dsh web renderizada en un navegador móvil de 390 px mostrando botones de barra lateral desplegable, selector de espacio de trabajo, selector de modo Standard y compositor de prompts."
+    />
+    <figcaption>
+      <code>dsh web</code> oficial sin modificar en un navegador móvil de 390 px (diseño adaptable con paneles laterales desplegables).
+    </figcaption>
+  </figure>
+</div>
+
+Comprueba los mapeos activos con `tailscale serve status` y desactívalo al terminar:
+
+```bash
+tailscale serve --https=443 off
+```
+
+El `dsh web` oficial ya se adapta a pantallas móviles estrechas con barras laterales desplegables. Lo que SSH o Tailscale Serve no ofrecen por sí solos son alertas push del sistema operativo cuando una ejecución se bloquea esperando aprobación, una única barra lateral para varias máquinas y traspaso de sesiones en equipo por usuario.
+
+## 2. Herramientas de la comunidad, plugins y Liveshare experimental
+
+A diferencia de la sección 1, **no** instalamos ni ejecutamos de extremo a extremo estos proyectos de terceros; las notas siguientes proceden de leer el README y el código fuente de cada repositorio en diciembre de 2026.
+
+**Regla general para compartir:** si solo quieres que alguien lea lo ocurrido, envía una instantánea estática (`@zljr/dsh-share`, PNG/ZIP o **Public link…** de Lody). Activa el uso compartido en vivo (Liveshare o el uso compartido en equipo de Lody) únicamente con personas a las que confiarías acceso por shell.
+
+### Compartir una transcripción de solo lectura en tu LAN (`@zljr/dsh-share`)
+
+Instala [`zljr/dsh-share`](https://github.com/zljr/dsh-share) (plugin de Cordis) en el perfil `web` y reinicia `dsh web`:
+
+```bash
+# Con dsh instalado globalmente:
+dsh plugin --profile web add @zljr/dsh-share
+
+# Sin instalación global:
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 plugin --profile web add @zljr/dsh-share
+```
+
+Pulsa **Share** en la cabecera de la sesión, elige una caducidad, abre el enlace protegido por token en otro dispositivo de la LAN y revócalo cuando termines (la revocación no puede retirar copias que alguien ya haya guardado). `@zljr/dsh-share` ejecuta un servidor HTTP independiente en texto plano en `0.0.0.0:3081` para las instantáneas —aislado de la ejecución de comandos de Harness, pero sin cifrar en la LAN y con todo el código, rutas o salidas de herramientas que aparezcan en la transcripción.
+
+Otros plugins estáticos:
+- [`omdsh-dev/dsh-conversation-share`](https://github.com/omdsh-dev/dsh-conversation-share) (`dsh plugin --profile web add github:omdsh-dev/dsh-conversation-share`): exporta los turnos seleccionados como un PNG largo.
+- [`quicksandznzn/dsh-session-share`](https://github.com/quicksandznzn/dsh-session-share): exporta e importa árboles completos de sesión, historial de subagentes y adjuntos como un archivo `.zip` sin conexión.
+
+### Plugins remotos comunitarios y clientes móviles
+
+- [`liguobao/ds-harness-remote`](https://github.com/liguobao/ds-harness-remote): plugin comunitario para la aplicación oficial de escritorio de DeepSeek Harness (o instalación independiente). Se instala en la aplicación oficial de escritorio desde **Extensions / Plugin management → Install from npm → `ds-harness-remote` → Restart**. Según su README, admite varios clientes en un mismo host, cambio personal entre múltiples hosts, visor nativo de Git diff y terminal remoto en Android (además de una beta de iOS en TestFlight), relay LAN/P2P/TURN/WebSocket cifrado con opción de servidor mínimo autoalojado, y compatibilidad con `dsh`, Claude Code, Codex, Cursor, además de soporte experimental para Kimi, Antigravity, Pi y OpenCode (declara cifrado de extremo a extremo; no lo hemos auditado). **Si ya usas la aplicación oficial de escritorio y solo buscas acceso personal multihost desde el móvil, prueba `ds-harness-remote` antes de cambiar de plataforma.**
+- [`ericleoo/dsh-mobile`](https://github.com/ericleoo/dsh-mobile) (plugin de Cordis): CSS móvil alternativo y diseño con panel desplegable para `dsh web` (se instala enlazando perfiles localmente; consulta el repositorio).
+- [`pavel-logachev/dsh-mobile`](https://github.com/pavel-logachev/dsh-mobile) (cliente independiente para Android con dictado por voz) y [`SimonMedy/DSH-Mobile`](https://github.com/SimonMedy/DSH-Mobile) (envoltorio móvil independiente basado en WebView).
+- [`lixun910/dsh-share`](https://github.com/lixun910/dsh-share) (herramienta independiente): expone un espacio de trabajo local de `dsh` mediante un túnel temporal de `trycloudflare` (las credenciales persisten en local hasta que las regeneras). Úsalo para acceso remoto personal, **no** como enlace compartido de solo lectura.
 
 ### Liveshare experimental oficial (`@deepseek-ai/dsh-experimental-liveshare`)
 
-DeepSeek mantiene un plugin opcional de Liveshare en [`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deepseek-harness) ([`docs/subsystems/liveshare.md`](https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/subsystems/liveshare.md)). No viene habilitado en los perfiles por defecto, así que hay que declararlo en `~/.dsh/profiles/<name>/cordis.patch.yml`:
+Montar el plugin opcional de DeepSeek ([README de Liveshare en `dsh-v0.3.0-rc.4`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/liveshare/README.md)) en `~/.dsh/profiles/<name>/cordis.patch.yml` habilita únicamente el lado del host:
 
 ```yaml
 - insert:
@@ -62,14 +147,9 @@ DeepSeek mantiene un plugin opcional de Liveshare en [`deepseek-ai/deepseek-harn
       name: '@deepseek-ai/dsh-experimental-liveshare'
 ```
 
-El plugin solo cubre el lado del host. Aún necesitas desplegar o apuntar a un servidor relay de Liveshare independiente para el inicio de sesión del propietario, permisos de lectura frente a escritura acotada y forks.
-
-### Capas móviles, apps complementarias y túneles remotos
-
-- [`ericleoo/dsh-mobile`](https://github.com/ericleoo/dsh-mobile) (plugin de Cordis): capa de CSS y cajón móvil para `dsh web` (funciona sobre túneles SSH o Tailscale Serve).
-- [`lixun910/dsh-share`](https://github.com/lixun910/dsh-share) (herramienta independiente): expone un espacio de trabajo local de `dsh` mediante un túnel temporal de `trycloudflare`.
-- [`pavel-logachev/dsh-mobile`](https://github.com/pavel-logachev/dsh-mobile) (app Android independiente con dictado por voz) y [`SimonMedy/DSH-Mobile`](https://github.com/SimonMedy/DSH-Mobile) (wrapper móvil WebView independiente).
-- [`liguobao/ds-harness-remote`](https://github.com/liguobao/ds-harness-remote) (wrapper multiagente independiente): acceso remoto P2P con cifrado de extremo a extremo (E2EE) para un solo usuario en web, escritorio y móvil para `dsh`, Claude Code, Codex y Cursor, sin IP pública ni servidor central de transcripciones (usa TURN como respaldo cuando falla el P2P directo, manteniendo los payloads cifrados E2EE), aunque está pensado para uso individual y no para sesiones en equipo.
+Dos advertencias importantes del README de `0.3.0-rc.4`:
+1. **El servidor relay es independiente.** Necesitas un servicio relay compatible y configurar la identidad del propietario: estas tres líneas por sí solas no completan una compartición.
+2. **`view` NO es un sandbox seguro de solo lectura.** Incluso los participantes con permiso `view` pueden enviar prompts y detener turnos activos. Las herramientas normales de archivos siguen en modo de solo lectura, **pero los programas PTC compartidos siguen la política del propietario y no quedan confinados al espacio compartido**: pueden leer o escribir archivos fuera del directorio compartido. Upstream advierte explícitamente compartir solo con personas de confianza.
 
 ### Comparativa rápida
 
@@ -78,103 +158,99 @@ El plugin solo cubre el lado del host. Aún necesitas desplegar o apuntar a un s
     <tr>
       <th>Opción</th>
       <th>Clientes</th>
-      <th>Multihost y colaboración</th>
-      <th>Tráfico y coste</th>
+      <th>Alcance de acceso y uso compartido</th>
+      <th>Red y coste</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td><code>dsh web</code> + SSH / Tailscale</td>
-      <td data-label="Clientes">Navegador de escritorio (incómodo en móvil sin <code>ericleoo/dsh-mobile</code>)</td>
-      <td data-label="Multihost y colaboración">Un túnel/pestaña por host; sin compartición en vivo; solo <code>dsh</code></td>
-      <td data-label="Tráfico y coste">SSH directo o WireGuard; gratis</td>
+      <td><a href="https://www.deepseek.com/en/download/">App oficial de escritorio</a></td>
+      <td data-label="Clientes">macOS, Windows, Linux x64 AppImage</td>
+      <td data-label="Alcance de acceso y uso compartido">Solo máquina local; sin acceso remoto ni traspaso en equipo</td>
+      <td data-label="Red y coste">Solo local; gratis (API BYOK)</td>
     </tr>
     <tr>
-      <td><code>zljr/dsh-share</code> / <code>dsh-session-share</code></td>
+      <td><code>dsh web</code> + SSH / Tailscale</td>
+      <td data-label="Clientes">Navegador de escritorio y móvil + emparejamiento QR integrado</td>
+      <td data-label="Alcance de acceso y uso compartido">Acceso completo solo para el propietario por host; puerto/pestaña independiente por máquina; sin traspaso en equipo</td>
+      <td data-label="Red y coste">SSH o Tailscale (directo/DERP); planes personales gratuitos</td>
+    </tr>
+    <tr>
+      <td><code>@zljr/dsh-share</code> / <code>dsh-session-share</code></td>
       <td data-label="Clientes">Navegador o ZIP sin conexión</td>
-      <td data-label="Multihost y colaboración">Instantánea HTML estática o exportación/importación ZIP; solo <code>dsh</code></td>
-      <td data-label="Tráfico y coste">LAN o archivo local; gratis</td>
+      <td data-label="Alcance de acceso y uso compartido">Instantánea o archivo de solo lectura; sin prompts en vivo ni acceso a archivos</td>
+      <td data-label="Red y coste">HTTP en texto plano en LAN (<code>0.0.0.0:3081</code>) o archivo local; gratis</td>
     </tr>
     <tr>
       <td><code>ds-harness-remote</code></td>
-      <td data-label="Clientes">Web, escritorio, móvil</td>
-      <td data-label="Multihost y colaboración">Acceso remoto para un solo usuario en <code>dsh</code>, Claude Code, Codex y Cursor; sin traspaso en equipo integrado</td>
-      <td data-label="Tráfico y coste">P2P E2EE (+ respaldo TURN); gratis</td>
+      <td data-label="Clientes">Web, escritorio (plugin comunitario), Android, iOS TestFlight</td>
+      <td data-label="Alcance de acceso y uso compartido">Multihost personal + varios clientes hacia un mismo host; sin traspaso en equipo al estilo Lody documentado</td>
+      <td data-label="Red y coste">Relay LAN/P2P/TURN/WS + servidor por defecto o mínimo autoalojado (declara E2EE); código abierto</td>
     </tr>
     <tr>
       <td>Liveshare experimental</td>
-      <td data-label="Clientes">Navegador (vía relay de Liveshare)</td>
-      <td data-label="Multihost y colaboración">Un solo host; vista en vivo, escritura acotada y fork; solo <code>dsh</code></td>
-      <td data-label="Tráfico y coste">Relay autoalojado; gratis (+ alojamiento del relay)</td>
+      <td data-label="Clientes">Navegador (vía relay aparte)</td>
+      <td data-label="Alcance de acceso y uso compartido">Un solo host; <code>view</code> puede enviar prompts/detener y los programas PTC no están aislados al directorio compartido</td>
+      <td data-label="Red y coste">Requiere servidor relay y alojamiento aparte</td>
     </tr>
     <tr>
       <td>Lody</td>
-      <td data-label="Clientes">Electron local + CLI (compilado desde el código fuente); escritorio precompilado, web móvil e <a href="/es/docs/mobile/">iOS/Android</a> (alojado)</td>
-      <td data-label="Multihost y colaboración">Barra lateral multihost y sesiones compartidas en vivo (alojado); alterna entre <code>dsh</code>, Claude Code, Codex, Kimi Code y Antigravity</td>
-      <td data-label="Tráfico y coste">Solo local (sin backend de sincronización) o backend de sincronización alojado sobre TLS (legible por el servidor); clientes Apache 2.0, plan alojado Free o <a href="/es/price/">Plus</a></td>
+      <td data-label="Clientes">Escritorio, CLI, web móvil, <a href="/es/docs/mobile/">iOS/Android</a></td>
+      <td data-label="Alcance de acceso y uso compartido">Barra lateral multihost y traspaso en vivo en equipo (alojado); los compañeros ejecutan como el usuario OS del host</td>
+      <td data-label="Red y coste">Compilación solo local o sincronización alojada por TLS (legible por el servidor en espacios estándar); Free o <a href="/es/price/">Plus</a></td>
     </tr>
   </tbody>
 </table>
 
 ## 3. Ejecutar DeepSeek Harness en Lody
 
-Lody se comunica con `dsh` a través del [Agent Client Protocol (ACP)](/es/docs/acp-feature-support/) mediante un adaptador Cordis incluido ([`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh)). No hace falta editar `cordis.patch.yml`: Lody genera un perfil aislado `lody-acp` por proveedor para su versión fijada de `@deepseek-ai/dsh` y consulta los modelos y modos disponibles al arrancar una sesión.
+Lody se conecta a `dsh` mediante el [Agent Client Protocol (ACP)](/es/docs/acp-feature-support/) a través de [`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh), sin editar `cordis.patch.yml`.
 
-Algunos detalles prácticos sobre cómo interactúa ese perfil aislado con tu configuración previa en `~/.dsh`:
-- Lody no reescribe ni migra `~/.dsh/settings.yaml`, y desactiva los plugins de telemetría de `dsh` (`session-telemetry-otel`, `plugin-package-inventory-deepseek`, `session-log-deepseek`).
-- En el host lee `llm-deepseek`, `llm-pi-ai` y `agent-presets.default` desde `$DSH_HOME/settings.yaml` (con respaldo en `~/.dsh/settings.yaml`) y carga los presets personalizados de `$DSH_HOME/.agent-presets` junto con tu repositorio local y `DEEPSEEK_API_KEY`.
-- Las instrucciones del proyecto (`AGENTS.md`) y las skills del espacio de trabajo se cargan en **Standard mode** (`standard`), **PTC mode** (`ptc`) y **Creator mode** (`cordis`). Los servidores MCP configurados en `~/.dsh` no se heredan automáticamente porque `lody-acp` monta en cada sesión los configurados en **Settings → MCP** de Lody (`stdio` y Streamable HTTP).
-- Los plugins personalizados de Cordis de tu perfil por defecto de `dsh` no se heredan en `lody-acp`; tienes que añadirlos aparte en ese perfil (consulta la sección 5).
-- Los registros de sesión se mantienen en `$DSH_HOME/sessions`. La sincronización manual desde **Settings → Projects** lee las transcripciones locales existentes de `dsh` sin adquirir bloqueos de escritura ni reescribir `~/.dsh`; al enviar un nuevo turno más adelante se reanuda ese ID de sesión bajo el perfil gestionado por Lody, así que conviene mantener los hilos activos en un solo cliente en lugar de alternar entre ambos.
-- Ejecutar `dsh` standalone a la vez que Lody en sesiones distintas funciona sin problemas porque Harness bloquea por sesión y Lody aísla su directorio de perfil. Solo evita modificar el perfil de Lody con `dsh plugin` desde fuera mientras Lody esté en ejecución.
-- Lody fija una versión probada de `@deepseek-ai/dsh` en cada lanzamiento y valida el manifiesto del paquete al arrancar; no existe un flag de usuario para sobrescribirla, así que actualizar `dsh` depende de una nueva versión de Lody.
+### Espacio de trabajo de escritorio y vista de diffs
 
-### Interfaz de escritorio y diffs
-
-Tras añadir DeepSeek Harness a una máquina, selecciona el host, la carpeta del proyecto (o el worktree de Git) y **DeepSeek Harness** en el cuadro de mensaje.
-
-La captura siguiente muestra una prueba corta con `@deepseek-ai/dsh@0.3.0-rc.4` (`DeepSeek-V4.1-Flash`) sobre un pequeño limitador de tasa en Node.js (`acme-api`). Le pedimos corregir el desvío negativo de tokens cuando `cost > capacity` y devolver `retryAfterMs`. Con el preset por defecto **Workspace write**, las ediciones dentro del espacio de trabajo y los comandos de pruebas locales se ejecutaron sin pedir permiso, mientras que cualquier acceso fuera del espacio de trabajo sigue pidiendo aprobación puntual.
+Una vez añadido DeepSeek Harness a una máquina, selecciona el host, la carpeta del proyecto (o worktree de Git) y **DeepSeek Harness** en el compositor.
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/deepseek-harness-remote/desktop-dsh-session.webp"
     width="1440"
     height="900"
-    alt="Espacio de trabajo de Lody Desktop ejecutando una sesión en vivo de DeepSeek-V4.1-Flash iniciada por Alex Chen en dev-macbook para el proyecto de ejemplo acme-api, mostrando archivos editados, la salida correcta de npm test y el panel Conversation Diff de src/rate-limiter.mjs."
+    alt="Interfaz de escritorio de Lody mostrando una sesión de DeepSeek-V4.1-Flash de Alex Chen en dev-macbook para el repositorio de ejemplo acme-api, con el resumen de cambios a la izquierda y Conversation Diff de src/rate-limiter.mjs a la derecha."
   />
   <figcaption>
-    DeepSeek Harness (<code>DeepSeek-V4.1-Flash</code>) ejecutándose en <code>dev-macbook</code> sobre un repositorio Node.js de ejemplo, con los cambios de archivos y el visor <strong>Conversation Diff</strong> abierto a la derecha.
+    Interfaz de escritorio de Lody ejecutando <code>DeepSeek-V4.1-Flash</code> (<code>@deepseek-ai/dsh@0.3.0-rc.4</code>) en <code>dev-macbook</code>, con <strong>Conversation Diff</strong> para <code>src/rate-limiter.mjs</code> abierto a la derecha.
   </figcaption>
 </figure>
 
-### Varios hosts y sesiones compartidas en equipo
+### Traspaso en equipo y hosts compartidos
 
-Las máquinas emparejadas en **Settings → Machines** empiezan siendo privadas por defecto ([Funciones de equipo](/es/docs/team/)). Emparejar tanto un portátil como un servidor Linux coloca ambos hosts en el mismo selector del espacio de trabajo, sin tener que mantener túneles SSH separados.
+**Léelo antes de compartir:**
+1. **Comparte un host únicamente con compañeros a los que darías acceso SSH.** Lody oculta `DEEPSEEK_API_KEY` y las variables de entorno en la interfaz, pero las herramientas de shell se ejecutan como el usuario del sistema operativo del host. Como los compañeros en una sesión compartida pueden aprobar solicitudes por sí mismos, ningún preset de permisos —incluido **Read-only**— constituye una frontera multiusuario. Usa un contenedor o una cuenta dedicada del sistema operativo si necesitas aislamiento real.
+2. **Comprueba qué más pasa a ser visible.** Activar el uso compartido para una máquina o un proyecto privados puede exponer **otras sesiones de esa misma máquina o proyecto** a los miembros del espacio de trabajo ([Compartir y traspasar una sesión](/es/docs/session-handoff/)). Para una transcripción puntual de solo lectura, usa el menú `⋯` de la sesión → **Public link…** o **Copy as Markdown**.
 
-Para que un compañero continúe una sesión activa de DeepSeek Harness en el mismo árbol de trabajo ([Compartir y traspasar una sesión](/es/docs/session-handoff/)):
-
-1. Activa **Share machine** en el host desde **Settings → Machines**, y activa **Share project with team** en la carpeta local desde **Settings → Projects**.
-2. Pide a tu compañero que abra la sesión desde **Chats** (filtrado por **All Tasks**) para revisar **Conversation Diff** o **All Changes** en el panel de diffs y enviar el siguiente prompt en el mismo hilo.
-
-Lody no expone tu `DEEPSEEK_API_KEY` ni tus variables de entorno en la interfaz, pero eso no constituye una frontera real de secretos en cuanto un agente tiene herramientas de shell. Como los compañeros en una sesión compartida pueden responder por sí mismos a las solicitudes de aprobación de herramientas, ninguno de los presets de permisos —incluido **Read-only**— actúa como una barrera multiusuario frente a comandos que modifican el sistema o frente al acceso a archivos y variables de entorno del usuario del sistema operativo. **Read-only** solo añade un aviso de aprobación para escrituras y comandos mutantes, y sigue permitiendo lecturas accesibles para el usuario del SO en el host salvo que lo aísles en un contenedor o en una cuenta restringida del sistema. Ejecuta los hosts compartidos bajo un usuario del SO dedicado o un contenedor, o compártelos únicamente con compañeros a los que darías acceso SSH.
+Para traspasar una sesión en vivo:
+1. Invita a tu compañero al espacio de trabajo.
+2. Abre el menú `⋯` de la sesión → **Share with team…** (o activa el uso compartido en **Settings → Machines** y **Settings → Projects**).
+3. Tu compañero abre el hilo en **Chats** filtrado por **All Tasks** (en móvil, **Team Tasks**), revisa **Conversation Diff** o **All Changes** y envía el siguiente prompt.
+4. Revoca el acceso en cualquier momento en **Settings → Machines** / **Settings → Projects** (o **Settings → Shared links** para instantáneas públicas).
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/deepseek-harness-remote/team-shared-session.webp"
     width="1440"
     height="900"
-    alt="Espacio de trabajo de Maya Patel en Lody viendo la sesión compartida de DeepSeek Harness en dev-macbook, mostrando el turno anterior de Alex Chen seguido del turno de Maya Patel añadiendo createLimiter, con Conversation Diff abierto a la derecha."
+    alt="Espacio de trabajo de Lody de Maya Patel viendo la sesión compartida de DeepSeek Harness en dev-macbook, mostrando el turno anterior de Alex Chen seguido del turno de Maya Patel y el panel Conversation Diff a la derecha."
   />
   <figcaption>
-    Maya Patel continuando en vivo la sesión de DeepSeek Harness de Alex Chen en el host compartido <code>dev-macbook</code>, con el diff en tiempo real abierto a la derecha.
+    Vista de espacio de trabajo compartido: Maya Patel continuando el hilo en vivo de DeepSeek Harness de Alex Chen en <code>dev-macbook</code>.
   </figcaption>
 </figure>
 
-### Revisar diffs y continuar desde el móvil
+### Aprobaciones y diffs desde el móvil
 
-El acceso móvil pasa por los espacios de trabajo alojados (todavía no hay emparejamiento directo por LAN ni por Tailscale). La web móvil ofrece el hilo, los diffs y el cuadro de mensaje; las apps nativas de [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) y [Android](https://play.google.com/store/apps/details?id=ai.lody.android) añaden notificaciones push de aprobación y estado en vivo en la pantalla de bloqueo ([Acceso móvil](/es/docs/mobile/)). Como `dsh` se ejecuta en el daemon del host y no en el teléfono, perder cobertura no corta el turno. Al reconectar se reproducen los eventos perdidos y las aprobaciones pendientes esperan en el host hasta que respondas o canceles.
+El acceso móvil utiliza espacios de trabajo alojados (todavía no hay emparejamiento directo por LAN ni Tailscale). La web móvil te da el hilo, el visor de diffs y el compositor; las apps de [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) y [Android](https://play.google.com/store/apps/details?id=ai.lody.android) añaden alertas push de aprobación y estado en pantalla de bloqueo (**iOS Live Activities** en iOS; **Android 16 Live Updates** en Android; consulta [Acceso móvil](/es/docs/mobile/)).
 
-Debajo se ve la interfaz web móvil conectada a esa misma sesión compartida en `dev-macbook`, mostrando el visor de diffs y el turno posterior de Maya.
+Como `dsh` se ejecuta en el daemon del host, una pérdida de señal en el móvil no mata un turno activo. Al reconectar se reproducen los eventos perdidos y las aprobaciones pendientes siguen abiertas mientras el daemon siga en marcha (salvo que caduquen o las responda otro miembro). Si no llegan los avisos push de aprobación, comprueba **Settings → Preferences** en el móvil y asegúrate de que la pausa de notificaciones de escritorio no esté silenciando las alertas del móvil mientras estás activo en el escritorio ([Notificaciones](/es/docs/notification/)).
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -182,118 +258,72 @@ Debajo se ve la interfaz web móvil conectada a esa misma sesión compartida en 
       src="/_docs-assets/deepseek-harness-remote/mobile-dsh-diff.webp"
       width="780"
       height="1688"
-      alt="Vista web móvil de Lody mostrando Conversation Diff en vivo de DeepSeek Harness para src/rate-limiter.mjs con líneas añadidas y eliminadas."
+      alt="Vista web móvil de Lody de Conversation Diff para src/rate-limiter.mjs mostrando líneas añadidas y eliminadas."
     />
-    <figcaption>Visor de diffs en web móvil mostrando los cambios en vivo en <code>src/rate-limiter.mjs</code>.</figcaption>
+    <figcaption>Visor de diffs en web móvil para <code>src/rate-limiter.mjs</code>.</figcaption>
   </figure>
   <figure className="guide-media">
     <img
       src="/_docs-assets/deepseek-harness-remote/mobile-dsh-chat.webp"
       width="780"
       height="1688"
-      alt="Vista web móvil de Lody de la misma sesión de DeepSeek Harness mostrando el turno de seguimiento de Maya Patel, los archivos editados, la salida correcta de npm test y la barra de mensaje móvil."
+      alt="Vista web móvil de Lody del hilo compartido de DeepSeek Harness mostrando el turno de Maya Patel, la lista de archivos editados y el compositor móvil."
     />
-    <figcaption>Siguiendo el hilo y la respuesta de Maya desde la web móvil en la misma sesión en vivo ejecutándose en <code>dev-macbook</code>.</figcaption>
+    <figcaption>Vista del hilo en web móvil conectada a <code>dev-macbook</code>.</figcaption>
   </figure>
 </div>
 
-## 4. Controles ACP de DeepSeek Harness frente a Claude Code y Codex
+## 4. Cambiar de agente y diferencias ACP
 
-Lody ejecuta `dsh`, Claude Code, Codex, Kimi Code y Antigravity sobre la misma capa ACP, así que puedes cambiar de agente a mitad de sesión sobre el mismo árbol de trabajo ([cómo funciona el cambio a mitad de sesión](/es/blog/guides/switch-claude-code-codex-antigravity/)).
+Como Lody ejecuta `dsh`, Claude Code, Codex, Kimi Code y Antigravity sobre la misma capa ACP, puedes cambiar de agente **entre turnos** en el mismo árbol de trabajo ([cambiar de agente a mitad de sesión](/es/blog/guides/switch-claude-code-codex-antigravity/)). **Agent preset** (**Standard**, **PTC**, **Minimal**, **Creator**) se bloquea tras el turno 1, mientras que **Agent**, **Model** y **Reasoning** siguen pudiendo cambiarse.
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/deepseek-harness-remote/desktop-dsh-switcher.webp"
     width="1440"
     height="900"
-    alt="Menú de configuración de ejecución en Lody Desktop dentro de la sesión activa de DeepSeek Harness mostrando Agent preset (Standard mode, bloqueado a mitad de sesión), Model (DeepSeek-V4.1-Flash), Reasoning (Max) y el submenú Agent con Claude Code, Kimi Code, Codex y DeepSeek Harness."
+    alt="Menú de configuración de ejecución en Lody Desktop dentro de una sesión activa de DeepSeek Harness mostrando Agent preset (Standard mode, bloqueado a mitad de sesión), Model (DeepSeek-V4.1-Flash), Reasoning (Max) y el submenú Agent."
   />
   <figcaption>
-    Controles de DeepSeek Harness junto al selector de agente a mitad de sesión. <strong>Agent preset</strong> (<strong>Standard mode</strong>) queda bloqueado al iniciar la sesión, mientras que <strong>Agent</strong>, <strong>Model</strong> y <strong>Reasoning</strong> pueden cambiarse entre turnos.
+    <strong>Agent preset</strong> (<strong>Standard mode</strong>) se bloquea tras el turno 1; <strong>Agent</strong>, <strong>Model</strong> y <strong>Reasoning</strong> pueden cambiar entre turnos.
   </figcaption>
 </figure>
 
-Dentro de Lody, DeepSeek Harness expone cuatro grupos nativos de selectores:
-- **Modelos:** descubiertos en vivo desde Harness (`DeepSeek-V4.1-Flash` / `deepseek-flash` y `DeepSeek-V4-Pro` / `deepseek-v4-pro` en las rutas oficiales, o rutas personalizadas desde `DEEPSEEK_BASE_URL` y `~/.dsh/settings.yaml`).
-- **Presets de agente:** **Standard mode** (`standard`, agente de código completo), **PTC mode** (`ptc`, herramientas expuestas mediante el SDK TypeScript PTC), **Minimal mode** (`minimal`, una única shell persistente) y **Creator mode** (`cordis`, inspección en tiempo de ejecución y desarrollo de plugins). Elige el preset antes de enviar el primer prompt: Harness lo fija en cuanto arranca la sesión.
-- **Presets de permisos:** **Read-only** (bloquea ediciones de archivos y comandos mutantes sin aprobación puntual, aunque sigue permitiendo lecturas de archivos locales), **Workspace write** (por defecto; permite leer y escribir dentro del espacio de trabajo y pide permiso para accesos más amplios) y **Full access** (sin avisos de aprobación).
-- **Esfuerzo de razonamiento:** **Off**, **Low**, **High** y **Max**.
+Diferencias clave frente a Claude Code y Codex sobre ACP (matriz completa en [Soporte de funciones ACP](/es/docs/acp-feature-support/)):
+- **Controles de subagentes:** `dsh` expone controles completos (ciclo de vida, listado, cancelación y salida); Claude Code y Codex solo reportan el ciclo de vida.
+- **AskUserQuestion y entrada de imágenes:** AskUserQuestion funciona en `dsh` **Standard**, **PTC** y **Creator** (no en **Minimal**); la entrada de imágenes solo se activa en modelos con visión como `DeepSeek-V4.1-Flash`.
+- **Transportes MCP:** `dsh` y Codex soportan `stdio` + Streamable HTTP; Claude Code también soporta SSE heredado.
+- **No expuesto por `dsh` sobre ACP:** ventanas de cuota 5h/7d (facturación por clave API), directorios adicionales y contexto incrustado. Las estimaciones de coste en USD en `acp-extension-dsh` solo se calculan para modelos y endpoints oficiales reconocidos de DeepSeek.
 
-Reanudar sesiones, redirigir un turno en curso, hacer fork desde turnos anteriores, ejecutar tareas en segundo plano y registrar tokens/coste funcionan igual en `dsh`, Claude Code y Codex. Las diferencias reales de `dsh` se resumen abajo (tabla completa en [Soporte de funciones ACP](/es/docs/acp-feature-support/)):
+## 5. Configuración rápida, problemas conocidos y precios
 
-| Capacidad | DSH | Claude | Codex |
-| --- | --- | --- | --- |
-| **Controles de subagentes** | **Completos** (ciclo de vida + listar, cancelar, salida) | Parcial (solo ciclo de vida) | Parcial (solo ciclo de vida) |
-| **AskUserQuestion** | Standard, PTC, Creator (no Minimal) | Sí | Sí |
-| **Transportes MCP** | `stdio` + Streamable HTTP | `stdio` + Streamable HTTP + SSE | `stdio` + Streamable HTTP |
-| **Entrada de imágenes** | Solo modelos de visión (`DeepSeek-V4.1-Flash`) | Sí | Sí |
-| **Ventanas de cuota 5h/7d** | No (claves API de pago por uso) | Sí | Sí |
-| **Directorios adicionales** | No | Sí | Sí |
-| **Contexto incrustado** | No | Sí | Sí |
-| **Tareas programadas** | Mediante [Tareas programadas](/es/docs/scheduled-tasks/) de Lody (las programaciones internas de `dsh` no se exponen por ACP) | Mediante Tareas programadas de Lody | Mediante Tareas programadas de Lody |
+### Configuración
 
-## 5. Configuración y aristas a tener en cuenta
-
-### Requisitos previos
-
-El host que ejecuta `dsh` necesita Node.js independiente `v22.23.4+`, `v24.22.1+` o `v26.12.1+` con Node-API 10+. Lody Desktop lanza directamente ese binario `node` del host en lugar del runtime embebido de Electron. En Windows nativo, Lody invoca `npx-cli.js` mediante el `node` del host para mantenerse por debajo del límite de 8.191 caracteres de línea de comandos de `cmd.exe`; si trabajas dentro de WSL2, instala Lody Desktop nativo en Windows o empareja WSL2 como un host Linux sin interfaz gráfica (`systemd=true` en `/etc/wsl.conf`).
-
-Para ejecuciones desatendidas en macOS, mantén el Mac enchufado con un monitor externo en modo clamshell o ejecuta `caffeinate -i` con la tapa abierta: cerrar la tapa de un MacBook con batería suspende macOS y pausa los turnos activos. Para ejecuciones nocturnas, un servidor Linux headless suele dar menos problemas.
-
-Exporta `DEEPSEEK_API_KEY` en el shell de tu host, introdúcela en la sección de solo escritura **Environment Variables** del proveedor en Lody, o mantenla en `~/.dsh/settings.yaml`.
-
-### Proxies personalizados y gateways compatibles con OpenAI
-
-Para enrutar a través de OpenRouter, un proxy corporativo o un servidor local de Ollama/vLLM, define `DEEPSEEK_BASE_URL` (para endpoints compatibles con Anthropic Messages que también sirvan `GET /models`), o añade un bloque de proveedor `llm-pi-ai` en `~/.dsh/settings.yaml` y actualiza las capacidades:
-
-```yaml
-llm-pi-ai:
-  providers:
-    local-gateway:
-      displayName: Local Gateway
-      apiKeyEnv: LOCAL_GATEWAY_API_KEY
-      api: openai-completions
-      baseURL: https://gateway.example/v1
-      models:
-        - id: deepseek-v4-flash
-          name: DeepSeek V4 Flash
-          contextWindow: 131072
-          maxTokens: 8192
-```
-
-### Conectar un host de escritorio o headless
-
-1. Instala [Lody Desktop](/es/download/) en macOS, Windows o Linux. Para un servidor Linux headless, copia el comando de emparejamiento de una línea en **Settings → Machines → Add machine** y activa lingering con `loginctl enable-linger "$USER"`. El script se autentica sin navegador usando un token de emparejamiento de corta duración e instala `lody` como servicio `systemd --user`.
-2. Abre **Settings → AI Providers**, selecciona la máquina, haz clic en **Add → DeepSeek Harness**, añade `DEEPSEEK_API_KEY` si no está ya en el entorno del host y pulsa **Test**. Si prefieres configurarlo desde el CLI, ejecuta:
+1. Asegúrate de que el host tenga Node.js independiente instalado (`24.22.3+` o `26.13.1+` coincide con `0.3.0-rc.4` de upstream; el lanzador de Lody comprueba Node-API 10+ y ejecuta directamente el binario `node` del host). En Linux headless, instala [Lody](/es/download/) desde **Settings → Machines → Add machine** y ejecuta `loginctl enable-linger "$USER"` para que `systemd --user` permanezca activo al cerrar sesión. Para tareas nocturnas en portátiles macOS, mantenlo conectado a la corriente con un monitor externo en modo clamshell o ejecuta `caffeinate -i`.
+2. Añade el proveedor en **Settings → AI Providers → Add → DeepSeek Harness**, introduce `DEEPSEEK_API_KEY` en el panel de solo escritura **Environment Variables** (más fiable que un `export` en una shell interactiva, y mantiene las credenciales separadas de `$DSH_HOME/.credentials.yaml`) y pulsa **Test**. Desde el CLI, `agent-config create` acepta `--machine <machineId>` para máquinas remotas, mientras que `refresh-capabilities` debe ejecutarse **en la máquina de destino** (pasa el `<configId>` devuelto por `create` para evitar errores de nombre duplicado en espacios de trabajo multihost):
 
    ```bash
+   # Crear proveedor (añade --machine <machineId> al apuntar a otra máquina)
    lody agent-config create \
      --workspace my-team \
      --agent-type deepseek \
      --name "DeepSeek Harness" \
      --env "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY"
 
-   lody agent-config refresh-capabilities "DeepSeek Harness" --workspace my-team
+   # Ejecutar directamente en la máquina de destino usando el <configId> devuelto
+   lody agent-config refresh-capabilities <configId> --workspace my-team
    ```
 
-3. Para añadir plugins adicionales de Cordis en el perfil vinculado al proveedor dentro de Lody, ejecuta [`lody dsh`](/es/docs/cli-automation/) de forma interactiva o pasa el ID de configuración obtenido con `lody agent-config list`. Omite `--profile`; Lody lo asocia automáticamente al proveedor:
+3. Para gateways personalizados (`DEEPSEEK_BASE_URL` / `llm-pi-ai`), aislamiento de perfiles de `~/.dsh` o instalar plugins extra de Cordis mediante `lody dsh plugin add <package>`, consulta [Proveedores de IA](/es/docs/ai-providers/) y [Automatización CLI](/es/docs/cli-automation/).
 
-   ```bash
-   lody dsh plugin add <package> --agent-config <configId>
-   ```
+### Convivencia con `~/.dsh` y problemas conocidos
 
-4. En iOS o Android, inicia sesión en el mismo espacio de trabajo y activa las notificaciones push en **Settings → Preferences**.
+- **Perfil aislado, registros compartidos:** Lody crea un perfil aislado `lody-acp` por proveedor sin reescribir `~/.dsh/settings.yaml`, y fija una versión probada de `@deepseek-ai/dsh` por lanzamiento. La sincronización manual en **Settings → Projects** lee el historial existente de `$DSH_HOME/sessions`; en cuanto envíes un nuevo turno en Lody, mantén ese hilo activo en un único cliente en lugar de alternar entre ambos.
+- **Timeout en la primera sonda o configuración manual del proveedor:** Si un `npm-cache` vacío alcanza el timeout de 30 segundos (`Local CLI daemon did not answer in time`), espera a que `npx` termine de descargar Harness y vuelve a pulsar **Test**. El registro automático de DeepSeek Harness (`#5488`) y el manejo de timeout/progreso de `npx` en frío (`#5489`) están en el lanzamiento de GitHub [`lody-cli-v0.126.1`](https://github.com/LodyAI/Lody/releases/tag/lody-cli-v0.126.1), aunque `npm` y los canales del instalador estable pueden ir brevemente por detrás de la etiqueta de GitHub: ejecuta `lody --version` para comprobar qué compilación tienes.
+- **Error de compresión mixta:** Harness requiere un único formato por directorio raíz de sesiones (`zstd` o `.jsonl`); mezclar ambos bajo `~/.dsh/sessions` falla con `DSH_MIXED_SESSION_COMPRESSION` hasta que separes o migres el directorio.
 
-### Aristas conocidas
+### Alcance local vs. alojado y precios
 
-- Al emparejar una máquina nueva, Lody registra automáticamente los CLI detectados de Claude Code, Codex y Kimi Code, pero no crea automáticamente un proveedor de DeepSeek Harness. Tienes que añadirlo una vez por máquina en **Settings → AI Providers** o mediante `lody agent-config create --agent-type deepseek`.
-- En un directorio de datos limpio de Lody, la primera comprobación de capacidades descarga los paquetes fijados de `@deepseek-ai/dsh` y Cordis en el `npm-cache` aislado de Lody. Con una conexión lenta o inestable al registro de npm, `lody agent-config refresh-capabilities` puede agotar su timeout RPC de 30 segundos (`Local CLI daemon did not answer in time`) mientras `npx` termina de descargar en segundo plano. Espera un minuto y vuelve a ejecutar **Test** o `refresh-capabilities`; una vez en caché, la comprobación tarda unos segundos.
-- Los directorios raíz de sesiones de Harness esperan una única codificación de almacenamiento (`zstd` por defecto, o `.jsonl` sin comprimir en directorios antiguos). Si `~/.dsh/sessions` mezcla archivos `.jsonl` y `.jsonl.zstd`, el arranque falla con `DSH_MIXED_SESSION_COMPRESSION` en lugar de reescribir el historial en silencio. Separa o migra el directorio antes.
-
-### Qué es local, qué es alojado y cuánto cuesta
-
-Los clientes de Lody para escritorio, CLI, iOS y Android tienen licencia Apache 2.0. Los instaladores precompilados de escritorio se conectan a espacios de trabajo alojados; si quieres una configuración exclusivamente local de escritorio y CLI sin cuenta y sin límites de sesiones, compila o ejecuta el target `local` desde [LodyAI/Lody](https://github.com/LodyAI/Lody).
-
-El emparejamiento multihost, el acceso móvil y las sesiones compartidas en vivo pasan por espacios de trabajo alojados, donde las transcripciones sincronizadas y los diffs obtenidos viajan sobre TLS y permanecen legibles para el servidor en los servidores de Lody ([Política de privacidad](/es/privacy/)). El backend de sincronización aún no está empaquetado para que los clientes puedan autoalojarlo.
-
-Lody añade cero recargo a los tokens de la API de DeepSeek. El plan alojado **Free** incluye 2 espacios de trabajo, hasta 200 sesiones por espacio de trabajo, turnos ilimitados por sesión, acceso móvil y hasta 3 miembros de equipo; así un compañero puede unirse a una sesión compartida sin asiento de pago, y un desarrollador individual puede conectar varias máquinas bajo un solo asiento. **Plus** (8 $/asiento/mes con facturación anual o 10 $/asiento/mes) elimina los límites de sesiones y de miembros ([Precios](/es/price/)).
+- **Clientes y modo solo local:** Los clientes de escritorio, CLI, iOS y Android tienen licencia Apache 2.0. Los instaladores precompilados de escritorio usan espacios de trabajo alojados; compilar el target `local` desde [LodyAI/Lody](https://github.com/LodyAI/Lody) funciona en local sin cuenta en la nube y sin límites de sesiones.
+- **Privacidad de la sincronización alojada:** El emparejamiento multihost, el acceso móvil y el uso compartido en vivo en equipo usan espacios de trabajo alojados. En los **espacios de trabajo alojados estándar** (usados en esta guía), las transcripciones sincronizadas y los diffs viajan por TLS y se almacenan de forma legible por el servidor en los servidores de Lody ([Política de privacidad](/es/privacy/)). Los espacios de trabajo cifrados son independientes y Plus no los activa automáticamente ([Precios](/es/price/)). El backend de sincronización aún no se puede autoalojar.
+- **Precios:** Los tokens de API del modelo los factura directamente tu proveedor (BYOK). El plan alojado **Free** incluye 2 espacios de trabajo, 200 sesiones por espacio de trabajo, turnos ilimitados, acceso móvil y hasta 3 miembros. **Plus** cuesta 8 $/asiento/mes con facturación anual (10 $/asiento/mes mensual) y elimina los límites de sesiones y miembros; los compañeros adicionales en Plus se facturan por asiento ([Precios](/es/price/)).

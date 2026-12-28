@@ -17,6 +17,12 @@
   border-radius: 0 10px 10px 0;
   color: hsl(var(--landing-ink));
 }
+.blog-guide .blog-prose figure.shiki {
+  padding-top: 2.35rem;
+}
+.blog-guide .blog-prose figure.shiki pre {
+  padding-inline-end: 1rem;
+}
 .blog-guide .guide-media {
   margin-block: 26px 34px;
 }
