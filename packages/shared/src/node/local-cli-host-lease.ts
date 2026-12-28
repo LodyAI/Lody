@@ -11,13 +11,13 @@ import path from 'node:path';
 import {
   ensureLocalDaemonRunDir,
   getInstallationProfile,
-  getLocalDaemonRunDir,
+  getLodyDataDir,
 } from './installation-profile';
+import { resolveUnixSocketPath } from './local-socket-paths';
 import type { PlatformKind } from '../platform-kind';
 
 const HOST_TCP_ADDRESS = '127.0.0.1';
 const HOST_REQUEST_TIMEOUT_MS = 800;
-const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 const HOST_SOCKET_LOCK_STALE_MS = 30_000;
 const E2E_HOST_PORT_ENV = 'LODY_E2E_LOCAL_CLI_HOST_PORT';
 const E2E_HOST_PIPE_ENV = 'LODY_E2E_LOCAL_CLI_HOST_PIPE';
@@ -114,14 +114,11 @@ export function getE2eHostPipe(nodePlatform = process.platform): string | null {
 
 function getPosixHostSocketPath(platform?: PlatformKind): string {
   const profile = getInstallationProfile(platform);
-  const socketPath = path.join(
-    getLocalDaemonRunDir(platform),
-    `${profile.namespace}-agent-host.sock`
+  return resolveUnixSocketPath(
+    getLodyDataDir(platform),
+    `${profile.namespace}-agent-host.sock`,
+    'h.sock'
   );
-  if (Buffer.byteLength(socketPath, 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
-    throw new Error(`local_ipc_socket_path_too_long:${socketPath}`);
-  }
-  return socketPath;
 }
 
 export function getLocalCliHostEndpoint(platform?: PlatformKind): LocalCliHostEndpoint {
