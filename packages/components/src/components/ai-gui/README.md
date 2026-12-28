@@ -555,3 +555,11 @@ already represented by progress. Hide their entire batch row when every member i
 present and hidden. Preserve concrete session cards, failure/cancellation details,
 unknown delivery and headers for omitted preview members. This is presentation-only;
 history and model delivery retain the original results.
+
+## Connector setup cards
+
+The CLI persists the preset GenUI template and connection context. Each client
+resolves `lody.connectorCopy` lazily from [its label map](./genui/connector-card-copy.ts)
+in the current language. Only strings enter the evaluation scope. Language changes
+refresh derived labels without replacing form state. Editable defaults use a null
+state until the first edit so user input survives language changes.
