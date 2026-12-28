@@ -12,7 +12,7 @@ use lody_core::{
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId as PortUserId, VirtualClock,
 };
-use loro_e2ee::MemE2eeStore;
+use loro_e2ee::{MemE2eeStore, SimControlCloud};
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, FlockReadPage, KEYRING_SECRET_FRAME_TAG, RpcResult,
     ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,

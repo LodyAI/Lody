@@ -1,5 +1,8 @@
-use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
+use crate::e2ee::ClientE2eeEngine;
+#[cfg(test)]
+use crate::e2ee::E2eeStateV2;
 use crate::error::map_client_err;
+use crate::rpc::roost_access::classify_terminal_e2ee_state_v2;
 use crate::today::outline::TodayOutline;
 use crate::today::rich_text::{
     configure_today_text_styles, diff_minimal_rich_text, hydrate_session_links_in_fragments,
@@ -263,20 +266,6 @@ enum TodayE2eeRefreshOutcome {
     Refreshed(Option<PortError>),
     PeerRefreshed,
     CooldownSkipped,
-}
-
-fn is_terminal_e2ee_state(state: Option<&E2eeStateV2>) -> bool {
-    matches!(
-        state,
-        Some(
-            E2eeStateV2::UpgradeRequired { .. }
-                | E2eeStateV2::PendingWipe { .. }
-                | E2eeStateV2::Wiped { .. }
-                | E2eeStateV2::Locked { .. }
-                | E2eeStateV2::AwaitingApproval { .. }
-                | E2eeStateV2::LocalDataIncompatible { .. }
-        )
-    )
 }
 
 fn is_refreshable_today_protection_block(
@@ -1746,7 +1735,7 @@ impl TodayManager {
         let needs_e2ee_refresh = if let Some(e2ee) = encrypted_e2ee {
             if matches!(
                 e2ee.state_v2(ws).await,
-                Ok(Some(ref st)) if is_terminal_e2ee_state(Some(st))
+                Ok(Some(ref st)) if classify_terminal_e2ee_state_v2(st).is_some()
             ) {
                 drop(e2ee.open_inbound_bytes(ws, &[]).await?);
             }
@@ -2145,7 +2134,7 @@ impl TodayManager {
                         )
                         && !matches!(
                             e2ee.state_v2(&ws_st).await,
-                            Ok(Some(ref st)) if is_terminal_e2ee_state(Some(st))
+                            Ok(Some(ref st)) if classify_terminal_e2ee_state_v2(st).is_some()
                         )
                     {
                         let outcome = mgr_st

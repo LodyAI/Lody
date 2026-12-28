@@ -21,6 +21,7 @@ use lody_ports::{
     ErrorCode, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::cbor::{CborLimits, CborValue, decode_bounded};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::LedgerView;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
     KeyBundle, LedgerTip, MembershipId, UserId,
@@ -28,8 +29,8 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
     BackendError, E2eeRuntime, E2eeRuntimeConfig, KekError, KeyringError, LedgerCheckpointPayload,
-    LedgerVerifier, PendingPairingSession, RotationKind, RuntimeError, RuntimeStatusSnapshot,
-    StoreError, WipeReason,
+    PendingPairingSession, RotationKind, RuntimeError, RuntimeStatusSnapshot, StoreError,
+    WipeReason,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -995,6 +996,8 @@ impl LoroE2eeRuntimeEngine {
             self.desktop_readers.write().clear();
             self.desktop_rpc_originals.write().clear();
             self.desktop_local_pairings.write().clear();
+            self.desktop_account_pairing.write().clear();
+            self.pairing_sessions.clear();
             *self.cached_recovery_vault.lock().await = None;
             let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
                 .workspaces
@@ -1346,7 +1349,7 @@ impl LoroE2eeRuntimeEngine {
             .collect();
 
         let comparison = if let Some(scanned) = optional_str(payload, "scannedCode") {
-            Some(compare_security_code(&ckpt, scanned, &self.verifier)?)
+            Some(self.compare_security_code(&ckpt, scanned)?)
         } else {
             None
         };
@@ -1495,87 +1498,98 @@ pub(super) fn parse_key_bundle(payload: &Value) -> PortResult<KeyBundle> {
         .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))
 }
 
-fn compare_security_code(
-    ckpt: &LedgerCheckpointPayload,
-    scanned: &str,
-    verifier: &Arc<dyn LedgerVerifier>,
-) -> PortResult<Value> {
-    let trimmed = scanned.trim().to_ascii_lowercase();
-    let mine_head = hex::encode(ckpt.head);
-    let mine_digest = hex::encode(ckpt.state_digest);
-
-    let (their_version, their_head, their_digest) =
-        if let Some(rest) = trimmed.strip_prefix("lody-ledger:1:") {
-            let parts: Vec<&str> = rest.split(':').collect();
-            if parts.len() != 3 {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "invalid lody-ledger QR payload format",
-                ));
-            }
-            let ver = parts[0].parse::<u64>().map_err(|_| {
-                PortError::new(PortErrorKind::InvalidInput, "invalid version in QR payload")
-            })?;
-            (Some(ver), Some(parts[1].to_string()), parts[2].to_string())
-        } else {
-            let hex_only: String = trimmed.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            if hex_only.len() != 64 {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "scannedCode must be a lody-ledger QR payload or 64-hex digest",
-                ));
-            }
-            (None, None, hex_only)
+impl LoroE2eeRuntimeEngine {
+    pub(super) fn restore_retained_runtime(
+        &self,
+        ckpt: &LedgerCheckpointPayload,
+    ) -> PortResult<LedgerView> {
+        let expected = RetainedStateExpectation {
+            genesis: ckpt.genesis,
+            position: ckpt.length.saturating_sub(1),
+            head: ckpt.head,
+            state_digest: Some(ckpt.state_digest),
+            supported_capabilities: None,
         };
+        self.verifier
+            .restore_retained_state(
+                &ckpt.retained_state_v7,
+                &expected,
+                &ProtocolProfile::LODY_V1,
+            )
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+    }
 
-    let result = match their_version {
-        None => {
-            if their_digest == mine_digest {
-                json!({ "kind": "match", "version": ckpt.length })
+    fn compare_security_code(
+        &self,
+        ckpt: &LedgerCheckpointPayload,
+        scanned: &str,
+    ) -> PortResult<Value> {
+        let trimmed = scanned.trim().to_ascii_lowercase();
+        let mine_head = hex::encode(ckpt.head);
+        let mine_digest = hex::encode(ckpt.state_digest);
+
+        let (their_version, their_head, their_digest) =
+            if let Some(rest) = trimmed.strip_prefix("lody-ledger:1:") {
+                let parts: Vec<&str> = rest.split(':').collect();
+                if parts.len() != 3 {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid lody-ledger QR payload format",
+                    ));
+                }
+                let ver = parts[0].parse::<u64>().map_err(|_| {
+                    PortError::new(PortErrorKind::InvalidInput, "invalid version in QR payload")
+                })?;
+                (Some(ver), Some(parts[1].to_string()), parts[2].to_string())
             } else {
-                json!({ "kind": "unknown" })
-            }
-        }
-        Some(v) if v > ckpt.length => json!({ "kind": "theirs-newer", "version": v }),
-        Some(v) if v == ckpt.length => {
-            if their_digest == mine_digest && their_head.as_deref().is_none_or(|h| h == mine_head) {
-                json!({ "kind": "match", "version": v })
-            } else {
-                json!({ "kind": "mismatch" })
-            }
-        }
-        Some(v) => {
-            let Some(head_str) = their_head else {
-                return Ok(
-                    json!({ "kind": "theirs-older", "version": v, "prefixConfirmed": false }),
-                );
+                let hex_only: String = trimmed.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                if hex_only.len() != 64 {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "scannedCode must be a lody-ledger QR payload or 64-hex digest",
+                    ));
+                }
+                (None, None, hex_only)
             };
-            let head_bytes = decode_hex_32(&head_str, "scannedCode.headHash")?;
-            let expected = RetainedStateExpectation {
-                genesis: ckpt.genesis,
-                position: ckpt.length.saturating_sub(1),
-                head: ckpt.head,
-                state_digest: Some(ckpt.state_digest),
-                supported_capabilities: None,
-            };
-            let view = verifier
-                .restore_retained_state(
-                    &ckpt.retained_state_v7,
-                    &expected,
-                    &ProtocolProfile::LODY_V1,
-                )
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            if view.has_verified_tip(LedgerTip {
-                head: head_bytes,
-                length: v,
-            }) {
-                json!({ "kind": "theirs-older", "version": v, "prefixConfirmed": true })
-            } else {
-                json!({ "kind": "mismatch" })
+
+        let result = match their_version {
+            None => {
+                if their_digest == mine_digest {
+                    json!({ "kind": "match", "version": ckpt.length })
+                } else {
+                    json!({ "kind": "unknown" })
+                }
             }
-        }
-    };
-    Ok(result)
+            Some(v) if v > ckpt.length => json!({ "kind": "theirs-newer", "version": v }),
+            Some(v) if v == ckpt.length => {
+                if their_digest == mine_digest
+                    && their_head.as_deref().is_none_or(|h| h == mine_head)
+                {
+                    json!({ "kind": "match", "version": v })
+                } else {
+                    json!({ "kind": "mismatch" })
+                }
+            }
+            Some(v) => {
+                let Some(head_str) = their_head else {
+                    return Ok(
+                        json!({ "kind": "theirs-older", "version": v, "prefixConfirmed": false }),
+                    );
+                };
+                let head_bytes = decode_hex_32(&head_str, "scannedCode.headHash")?;
+                let view = self.restore_retained_runtime(ckpt)?;
+                if view.has_verified_tip(LedgerTip {
+                    head: head_bytes,
+                    length: v,
+                }) {
+                    json!({ "kind": "theirs-older", "version": v, "prefixConfirmed": true })
+                } else {
+                    json!({ "kind": "mismatch" })
+                }
+            }
+        };
+        Ok(result)
+    }
 }
 
 async fn has_empty_custody_blob(rt: &E2eeRuntime, store: &Arc<dyn loro_e2ee::E2eeStore>) -> bool {

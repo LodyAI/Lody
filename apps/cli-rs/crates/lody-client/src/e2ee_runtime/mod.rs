@@ -65,7 +65,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Mutex as AsyncMutex;
-use zeroize::Zeroizing;
 
 pub(super) const REPLY_SCHEMA_VERSION: u32 = 1;
 pub(super) const DEFAULT_KEK_ID: &str = "e2ee-dek-v1";
@@ -188,8 +187,7 @@ pub struct LoroE2eeRuntimeEngine {
         AsyncMutex<BTreeMap<String, pairing::PendingMachineOfferState>>,
     pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, ops::StoredLinkSecret>>,
     pub(super) pending_auto_pairs: AsyncMutex<BTreeMap<String, E2eeAutoPairRecord>>,
-    pending_pairing_codes: AsyncMutex<BTreeMap<String, Zeroizing<String>>>,
-    pending_pairing_workspaces: AsyncMutex<BTreeMap<String, WorkspaceId>>,
+    pairing_sessions: pairing::PairingSessionStore,
     pending_member_joins: AsyncMutex<BTreeMap<String, custody::PersistedPendingJoin>>,
     cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
@@ -266,8 +264,7 @@ impl LoroE2eeRuntimeEngine {
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
             pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
             pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
-            pending_pairing_codes: AsyncMutex::new(BTreeMap::new()),
-            pending_pairing_workspaces: AsyncMutex::new(BTreeMap::new()),
+            pairing_sessions: pairing::PairingSessionStore::default(),
             pending_member_joins: AsyncMutex::new(BTreeMap::new()),
             cached_vault_state: AsyncMutex::new(None),
             cached_recovery_vault: AsyncMutex::new(None),
@@ -542,6 +539,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.desktop_rpc_originals.write().clear();
         self.desktop_local_pairings.write().clear();
         self.desktop_account_pairing.write().clear();
+        self.pairing_sessions.clear();
         *self.last_bound_account_id.write() = None;
         self.clear_slot_content_remotes();
         if let Some(ring) = self.at_rest_keys.as_ref() {
