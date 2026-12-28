@@ -381,7 +381,7 @@ describe('quotes', () => {
 describe('a note to next year', () => {
   beforeEach(() => window.localStorage.clear());
 
-  it('stays sealed for a year, then arrives and is kept when a new one is written', () => {
+  it('stays sealed until the next season, then arrives and is kept when a new one is written', () => {
     expect(writeYearNote('me', '  别太晚睡  ', FIXTURE_NOW)).toBe(true);
     expect(readYearNotes('me', FIXTURE_NOW).sealed?.text).toBe('别太晚睡');
     expect(readYearNotes('someone-else', FIXTURE_NOW).sealed).toBeNull();
@@ -396,6 +396,28 @@ describe('a note to next year', () => {
     expect(readYearNotes('me', nextYear)).toMatchObject({
       arrived: { text: '别太晚睡' },
       sealed: null,
+    });
+  });
+
+  it.each([
+    ['late December', new Date(2026, 11, 28)],
+    ['the end of January', new Date(2027, 0, 31)],
+  ])('written in %s, arrives as the next season opens and is not overwritten', (_, written) => {
+    writeYearNote('me', '去年的话', written.getTime());
+    expect(readYearNotes('me', new Date(2027, 0, 31, 23).getTime())).toMatchObject({
+      sealed: { text: '去年的话' },
+      arrived: null,
+    });
+
+    const opening = new Date(2027, 11, 1).getTime();
+    expect(readYearNotes('me', opening)).toMatchObject({
+      sealed: null,
+      arrived: { text: '去年的话' },
+    });
+    writeYearNote('me', '今年的话', opening);
+    expect(readYearNotes('me', opening)).toMatchObject({
+      sealed: { text: '今年的话' },
+      arrived: { text: '去年的话' },
     });
   });
 

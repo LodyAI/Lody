@@ -1,14 +1,17 @@
+import { resolveFeaturedReviewYear } from './policy';
+
 const STORAGE_KEY = 'lody:since-you-came:notes:v1';
 export const NOTE_MAX_LENGTH = 60;
 
 export type YearNote = { readonly text: string; readonly writtenAt: number };
 type Notes = Record<string, readonly YearNote[]>;
 
-const oneYearAfter = (ms: number): number => {
-  const at = new Date(ms);
-  at.setFullYear(at.getFullYear() + 1);
-  return at.getTime();
-};
+/**
+ * By season, not by 365 days: the story is only open in December and January, so next year's
+ * visit can fall days short of a full year, and an unarrived note is there to be overwritten.
+ */
+const hasArrived = (note: YearNote, now: number): boolean =>
+  resolveFeaturedReviewYear(new Date(note.writtenAt)) < resolveFeaturedReviewYear(new Date(now));
 
 function readAll(): Notes {
   try {
@@ -27,21 +30,21 @@ function readFor(owner: string): YearNote[] {
   );
 }
 
-/** What is still sealed, and what a past self wrote at least a year ago. */
+/** What is still sealed, and what a past self wrote in an earlier season. */
 export function readYearNotes(
   owner: string,
   now: number
 ): { readonly sealed: YearNote | null; readonly arrived: YearNote | null } {
   const notes = readFor(owner);
   return {
-    sealed: notes.findLast((note) => oneYearAfter(note.writtenAt) > now) ?? null,
-    arrived: notes.findLast((note) => oneYearAfter(note.writtenAt) <= now) ?? null,
+    sealed: notes.findLast((note) => !hasArrived(note, now)) ?? null,
+    arrived: notes.findLast((note) => hasArrived(note, now)) ?? null,
   };
 }
 
 /** Keeps every note that has arrived; the sealed one is replaced, or taken back when empty. */
 export function writeYearNote(owner: string, text: string, now: number): boolean {
-  const arrived = readFor(owner).filter((note) => oneYearAfter(note.writtenAt) <= now);
+  const arrived = readFor(owner).filter((note) => hasArrived(note, now));
   const words = text.trim().slice(0, NOTE_MAX_LENGTH);
   const next = words ? [...arrived, { text: words, writtenAt: now }] : arrived;
   try {

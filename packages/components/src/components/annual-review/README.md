@@ -153,7 +153,9 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 One switch hides the workspace, the person's name, quotes, session titles, project names,
 machine names and line counts in the page, the copied text, the postcard, the ending and the
 card. What is printed on the card changes in place, so it keeps its breath and its lean. The
-painting and wallpapers hold no words, and the card never names a project. The note to next year stays in this device's local storage.
+painting and wallpapers hold no words, and the card never names a project. The note to next year
+stays in this device's local storage. It arrives when the next season opens, on December 1, and
+writing a new one never replaces one that has arrived.
 
 ## The look
 
