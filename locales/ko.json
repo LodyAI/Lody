@@ -10956,7 +10956,7 @@
   "sidebar.rail.label": "기본 탐색",
   "sidebar.rail.sessions": "세션",
   "bot.navigation.backToBot": "{{name}}(으)로 돌아가기",
-  "bot.navigation.personal": "개인 Bot",
+  "bot.navigation.personal": "내 Bot",
   "bot.navigation.team": "팀 Bot",
   "bot.navigation.conversations": "{{name}}의 대화",
   "bot.navigation.needsYou": "확인 필요 {{count}}개",

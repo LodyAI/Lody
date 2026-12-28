@@ -25,6 +25,7 @@ import type {
   LoroSidebarChatScope,
   LoroSidebarNavKey,
   LoroSidebarOrganizeMode,
+  LoroSidebarProps,
 } from '@/components/loro-sidebar';
 import { LoroSidebar } from '@/components/loro-sidebar';
 import { SidebarUpdateBanner } from '@/components/sidebar-update-banner';
@@ -981,6 +982,50 @@ export const ElectronMacOSCollapseToggle: Story = {
     // see `trafficLightPosition` in apps/electron/src/main/window.ts).
     isElectronMacOS: true,
   },
+};
+
+/** The navigation rail beside the list; the discs stand where macOS draws the window buttons. */
+function WithNavigationRail(args: LoroSidebarProps) {
+  const [container, setContainer] = useState<HTMLDivElement | null>(null);
+  return (
+    <div style={{ position: 'relative', display: 'flex', height: 640, width: 336 }}>
+      <div ref={setContainer} style={{ height: '100%' }} />
+      {container ? (
+        <LoroSidebar
+          {...args}
+          rail={{
+            container,
+            section: 'session',
+            sectionIsCurrent: true,
+            onSectionClicked: () => {},
+            botBadge: 0,
+            botList: null,
+          }}
+        />
+      ) : null}
+      {[16, 39, 62].map((left) => (
+        <span
+          key={left}
+          data-story-window-button=""
+          style={{
+            position: 'absolute',
+            top: 16,
+            left,
+            zIndex: 20,
+            width: 14,
+            height: 14,
+            borderRadius: '50%',
+            background: 'hsl(var(--status-warning, 40 90% 55%))',
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+export const NavigationRailOnMacOS: Story = {
+  render: (args) => <WithNavigationRail {...args} />,
+  args: { ...Default.args!, isElectron: true, isElectronMacOS: true },
 };
 
 /**

@@ -96,10 +96,18 @@ test(
     await crumb.click();
     await expect(desktop.page).toHaveURL(botUrlPattern(bot.id), { timeout: 15_000 });
 
-    // Beside Today the Bot unfolds, so its conversations can still be dragged into the notes.
-    await desktop.page.locator('[data-navigation-rail-item="today"]').click();
+    // Only beside Today the Bot unfolds, so its conversations can be dragged into the notes.
     const botEntry = desktop.page.locator(`[data-bot-navigation-row="${bot.id}"]`);
-    await botEntry.getByRole('button', { name: 'Conversations of Atlas Bot' }).click();
+    const unfold = botEntry.getByRole('button', { name: 'Conversations of Atlas Bot' });
+    await desktop.page.locator('[data-navigation-rail-item="prs"]').click();
+    await expect(desktop.page.locator('[data-navigation-rail-item="prs"]')).toHaveAttribute(
+      'aria-current',
+      'page'
+    );
+    await expect(botEntry).toBeVisible();
+    await expect(unfold).toHaveCount(0);
+    await desktop.page.locator('[data-navigation-rail-item="today"]').click();
+    await unfold.click();
     await botEntry
       .locator(`[data-bot-navigation-conversation="${childSessionId}"]`)
       .dragTo(desktop.page.locator('[data-today-scroller]').first());

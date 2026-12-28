@@ -10956,7 +10956,7 @@
   "sidebar.rail.label": "メインナビゲーション",
   "sidebar.rail.sessions": "セッション",
   "bot.navigation.backToBot": "{{name}} に戻る",
-  "bot.navigation.personal": "個人の Bot",
+  "bot.navigation.personal": "あなたの Bot",
   "bot.navigation.team": "チームの Bot",
   "bot.navigation.conversations": "{{name}} の会話",
   "bot.navigation.needsYou": "対応待ち {{count}} 件",

@@ -10951,7 +10951,7 @@
   "sidebar.rail.label": "主导航",
   "sidebar.rail.sessions": "会话",
   "bot.navigation.backToBot": "返回 {{name}}",
-  "bot.navigation.personal": "个人 Bot",
+  "bot.navigation.personal": "你的 Bot",
   "bot.navigation.team": "团队 Bot",
   "bot.navigation.conversations": "{{name}} 的对话",
   "bot.navigation.needsYou": "{{count}} 个等你处理",

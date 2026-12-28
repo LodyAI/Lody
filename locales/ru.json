@@ -11126,7 +11126,7 @@
   "sidebar.rail.label": "Основная навигация",
   "sidebar.rail.sessions": "Сессии",
   "bot.navigation.backToBot": "Назад к {{name}}",
-  "bot.navigation.personal": "Личные боты",
+  "bot.navigation.personal": "Ваши боты",
   "bot.navigation.team": "Боты команды",
   "bot.navigation.conversations": "Беседы: {{name}}",
   "bot.navigation.needsYou": "Ждут вас: {{count}}",

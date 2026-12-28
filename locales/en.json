@@ -10955,7 +10955,7 @@
   "sidebar.rail.label": "Main navigation",
   "sidebar.rail.sessions": "Sessions",
   "bot.navigation.backToBot": "Back to {{name}}",
-  "bot.navigation.personal": "Personal Bots",
+  "bot.navigation.personal": "Your Bots",
   "bot.navigation.team": "Team Bots",
   "bot.navigation.conversations": "Conversations of {{name}}",
   "bot.navigation.needsYou": "{{count}} waiting for you",
