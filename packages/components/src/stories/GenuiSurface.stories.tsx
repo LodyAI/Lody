@@ -1,6 +1,8 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import { useEffect, useState } from 'react';
 import { GenuiCapabilitiesContext } from '@/components/ai-gui/genui/genui-capabilities-context';
+import { createGenuiHtmlActiveRegistry } from '@/components/ai-gui/genui/genui-html-document';
+import { GenuiHtmlSurface } from '@/components/ai-gui/genui/genui-html-surface';
 import { GenuiSurface } from '@/components/ai-gui/genui/genui-surface';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 
@@ -434,4 +436,32 @@ const inlineTableVisualsDoc = `普通 Markdown 表格中直接内嵌 \`Mock\`、
 export const InlineTableVisuals: Story = {
   args: { code: inlineTableVisualsDoc },
   render: () => <MarkdownRenderer text={inlineTableVisualsDoc} />,
+};
+
+/** Widgets that size themselves from the viewport, and ones that are shorter than the default. */
+const htmlSizingDocs = [
+  '<title>Short</title><div style="height:150px">Short content</div>',
+  '<title>Full height stage</title><header style="height:40px">Title</header><main style="height:100vh">Stage</main>',
+  '<title>Padded page</title><style>body{padding:16px}main{min-height:100dvh}</style><main>Page</main>',
+  '<title>Percentage height</title><style>html,body{height:100%}</style><header style="height:40px">Title</header><main style="height:100%">Stage</main>',
+  '<title>Window canvas</title><canvas id="c"></canvas><script>const fit = () => { c.height = innerHeight; }; fit(); addEventListener("resize", fit);</script>',
+  '<title>Fixed canvas</title><canvas style="position:fixed;inset:0"></canvas>',
+  '<title>Collapsible</title><button onclick="d.hidden = !d.hidden">Details</button><div id="d" style="height:500px">Details</div>',
+];
+const htmlSizingRegistry = createGenuiHtmlActiveRegistry(htmlSizingDocs.length);
+
+export const HtmlSizing: Story = {
+  args: { code: '' },
+  render: () => (
+    <>
+      {htmlSizingDocs.map((code) => (
+        <GenuiHtmlSurface
+          key={code}
+          code={code}
+          supportOverride="automatic"
+          registry={htmlSizingRegistry}
+        />
+      ))}
+    </>
+  ),
 };
