@@ -50,28 +50,28 @@ Claude Code・Codex・Antigravity の実行ごとに独立した Git ワーク�
 | **同期・プライバシー** | Meta / Conductor Cloud | 直接接続 / 自己管理 | 直接 LAN/Tailscale（プライベート）；T3 Connect は Cloudflare Tunnels 使用（非 E2EE） | ホスト型 TLS リレー（サーバー側で可読；モデル学習には不使用） |
 | **料金** | ローカル Mac 無料；Cloud VM・iOS は Pro（月額約 $50） | 無料（BYOK） | 無料（BYOK） | 無料（ワークスペースあたり最大 200 セッション、モバイル込み）；Plus 年払 $8/月 または 月払 $10/月 |
 
-### Claude Code Remote Control（`--spawn worktree`）はどうなのか？
+### Claude Code Remote Control（`--spawn worktree`）で足りるケース
 
 有料の `claude.ai` サブスクリプションで Claude Code のみを使っている場合、Anthropic 組み込みの `claude remote-control --spawn worktree` だけで、スマホから起動した各セッションを独立した Git ワークツリーに分離し、公式の Claude iOS/Android アプリに接続できます。Codex や Antigravity も併用する、API キーを使う（`/rc` では非対応）、あるいは Dynamic Island での進捗追跡・クォータウィジェット・インライン Diff コメントを備えたマルチワークツリー対応デスクトップ＋モバイルダッシュボードが欲しくなったときに初めて別の選択肢が必要になります。
 
-### Lody 以外のツールを選ぶべきケース
+### ほかのツールを選ぶべきケース
 
 - **T3 Code を選ぶ場合**：MIT ライセンスのフルスタック構成で、LAN / Tailscale による直接接続（サードパーティプロキシなし）と組み込みのモバイル Diff・承認機能を使いたい場合。なお通信上のトレードオフとして、ゼロ設定の **T3 Connect** レイヤーは Cloudflare Tunnels（`cloudflared`）を経由し、TLS が Cloudflare エッジで終端する（非 E2EE）ため、プライバシー要件が厳しいユーザーは代わりに **Tailscale** 直結と組み合わせています。
 - **Orca を選ぶ場合**：DOM 要素をクリックしてプロンプトに渡せる組み込み Chromium ビュー付きの本格的なデスクトップ IDE が欲しく、スマホ側はホスト型同期サービスを挟まないターミナルミラーリングで十分な場合。
 - **Conductor に留まる場合**：Mac のみを使っており、MacBook を閉じてバックパックに入れたままでも動き続けるマネージド Cloud microVM が必要な場合。
 
-### Lody のリレーにおけるトレードオフ（率直な説明）
+### Lody のリレー構成とトレードオフ
 
 Lody では、コード、Git チェックアウト、プロバイダーの API キー、OAuth トークンはすべて自分のマシン上に留まり、ローカルデーモンがエージェント CLI を直接実行します。Tailscale なしで自宅 NAT やオフィス Wi-Fi 越しに構造化 Diff・プッシュ通知・Dynamic Island のライブアクティビティを届けるため、会話状態は TLS 経由で同期され、Lody のホストサーバー上に**サーバー側で可読な状態**として保存されます（現時点でセルフホストには非対応です）。Lody は**あなたの会話・コード・出力をモデルの学習に使用しません**（[プライバシーポリシー](/ja/privacy/)）。セキュリティポリシー上、サーバー側で可読なリレーが一切許可されない場合は、**Tailscale 経由の T3 Code** または **Orca** をお選びください。
 
 ## iOS と Android からブランチの詰まりを解消する
 
-ネイティブのモバイルアプリを作る前、私たちはスマホから Blink と Mosh で `tmux` に繋ぐ方法も試しました。エージェントの TUI が 48 カラム幅で折り返され続ける中、タッチ画面で `tmux` のコピーモードと格闘したことで、本当の要件がはっきり見えました。6 インチの画面で 1,000 行のリファクタリングをレビューする人はいませんし、コマンド承認のポップアップが絶え間なく出るのも誰も望んでいません。席を離れているときにやりたいのは、どの並列ブランチが実行中か完了したかをひと目で確認し、ちょっとした設計の質問に答え、ピンポイントで Diff コメントを残し、残りのエージェント制限を確認するか、新しいワークツリーを立ち上げることです。
+ネイティブのモバイルアプリを作る前、私たちはスマホから Blink と Mosh で `tmux` に繋ぐ方法も試しました。エージェントの TUI が 48 カラム幅で折り返され続ける中、タッチ画面で `tmux` のコピーモードと格闘したことで、本当の要件がはっきり見えました。6 インチの画面で 1,000 行のリファクタリングをレビューする人はいませんし、コマンド承認のポップアップが絶え間なく出るのも誰も望んでいません。席を離れているときにやりたいのは、どの並列ブランチが実行中か完了したかをひと目で確認し、ちょっとした設計の質問に答え、ピンポイントで Diff コメントを残し、残りのクォータ（利用枠）を確認するか、新しいワークツリーを立ち上げることです。
 
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/_docs-assets/conductor-alternative/dynamic-island-compact.webp"
+      src="/_docs-assets/conductor-alternative/dynamic-island-compact-ja.webp"
       width="1600"
       height="950"
       alt="3 つのアクティブなワークツリーを示す Lody のコンパクトな Dynamic Island ピルと、iOS の Conversation progress ホーム画面ウィジェットを並べた UI レイアウトプレビュー。"
@@ -80,7 +80,7 @@ Lody では、コード、Git チェックアウト、プロバイダーの API 
   </figure>
   <figure className="guide-media">
     <img
-      src="/_docs-assets/conductor-alternative/dynamic-island-parallel.webp"
+      src="/_docs-assets/conductor-alternative/dynamic-island-parallel-ja.webp"
       width="1600"
       height="950"
       alt="展開された iPhone Dynamic Island の UI レイアウトプレビュー。Claude Code、Codex、Antigravity にまたがる 3 つの Lody ワークツリースレッドを表示。"
@@ -89,13 +89,13 @@ Lody では、コード、Git チェックアウト、プロバイダーの API 
   </figure>
 </div>
 
-- **iOS ウィジェット・Dynamic Island・Android ライブアップデート：** iOS では稼働中のワークツリーが Dynamic Island のコンパクトピルに控えめに表示され、タップで **Question**・**Running**・**Completed** の行を展開でき、さらにホーム画面ウィジェットの **Conversation progress** や **Agent limits**（Codex・Claude などの 5 時間/7 日間の残りクォータ）と連携します。Android 16 ではライブアップデート（Live Updates）が使われ、Android 14 / 15 では標準通知が届きます（[モバイルアクセス](/ja/docs/mobile/)）。
+- **iOS ウィジェット・Dynamic Island・Android ライブアップデート：** iOS では稼働中のワークツリーが Dynamic Island のコンパクトピルに控えめに表示され、長押しで **Question**・**Running**・**Completed** の行を展開でき、さらにホーム画面ウィジェットの **Conversation progress** や **Agent limits**（Codex・Claude などの 5 時間/7 日間の残りクォータ）と連携します。Android 16 ではライブアップデート（Live Updates）が使われ、Android 14 / 15 では標準通知が届きます（[モバイルアクセス](/ja/docs/mobile/)）。
 - **スマホから新しい並列ワークツリーを開始：** 既存セッションの承認だけにとどまりません。iOS または Android アプリで **+ New** をタップし、オンラインの Mac/Windows/Linux ホスト、リポジトリ、エージェントを選ぶだけで、Lody が隔離されたワークツリーブランチを自動作成します。
 - **行コメントとセッション途中の引き継ぎ：** モバイルの [Diff ビューアー](/ja/docs/diff-viewer/)で変更ファイルを開き、該当行に直接コメントを付けてエージェントへ差し戻せます。修正の途中で Claude Code が 5 時間制限に達したら、同じマシン上で[スレッドを Codex や Antigravity へ切り替え](/ja/blog/guides/switch-claude-code-codex-antigravity/)られます。Lody は元の依頼内容の抜粋・直近のやり取り・変更パスを引き継ぎつつディスク上の未コミットファイルをそのまま保持するため、落ちているテストの仕上げには有用ですが、Claude がリポジトリ全体を把握し終えた 20 ターン規模のアーキテクチャ変更の途中で切り替える用途には向きません。
 
 <figure className="guide-media">
   <img
-    src="/_docs-assets/conductor-alternative/ios-android-live-updates.webp"
+    src="/_docs-assets/conductor-alternative/ios-android-live-updates-ja.webp"
     width="2400"
     height="688"
     alt="左側に Question・Running・Completed のワークツリーを示す Lody のロック画面と Android 16 ライブアップデート、右側に Codex・Claude・Kimi の 5 時間および 7 日間の残りクォータを示す iOS Agent limits ウィジェットを配置した UI レイアウトプレビュー。"
@@ -130,9 +130,9 @@ pnpm install --frozen-lockfile && pnpm db:push
   <figcaption>デスクに戻った状態：隔離ワークツリーブランチ（ここでは名前変更済み）と組み込みターミナル・構造化 Diff パネルを並列表示。</figcaption>
 </figure>
 
-### ループを閉じる：PR・CI チェック・マージ・ディスク回収
+### 出荷から後片付けまで：PR・CI チェック・マージ・ディスク回収
 
-並列ワークツリーが本当に時短になるのは、出荷と後片付けまで手間なく完結するときだけです。
+並列ワークツリーが本当に効いてくるのは、出荷から後片付けまでを一気通貫で回せるときです。
 
 - **PR・レビューコメント・マージ（デスクトップ＆モバイル）：** GitHub または GitLab 連携済みリポジトリでは、デスクトップとモバイルのどちらからでも **Pull Requests** パネルを開いて PR/MR を作成し、Lody のインライン Diff コメントを同期（**Sync to GitHub**）し、CI チェックや Merge Queue の状況を監視し、ドラフトを Ready にして条件を満たした PR をマージできます（オプションでリモートブランチの削除も可能。[GitHub 連携](/ja/docs/github/)を参照）。
 - **アーカイブと後始末（GitHub・GitLab・ローカルワークツリー）：** ブランチごとの Postgres スキーマ削除やコンテナ停止などの外部クリーンアップは **Worktree cleanup** に記述します。セッションをアーカイブすると、無視対象以外の未コミット変更がローカルブランチへコミットされ、ワークツリーフォルダが削除されます。
