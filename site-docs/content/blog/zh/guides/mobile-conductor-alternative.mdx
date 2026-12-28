@@ -9,7 +9,7 @@ tag: 指南
 
 如果你正在寻找既能并行运行 Git worktree、**又**能通过手机随时解除阻塞的 Conductor 替代方案，可以直接按场景这样选：
 
-- **[Lody](https://github.com/LodyAI/Lody)**（我们的客户端；Apache 2.0 开源应用 + 托管同步）：适合想要免 VPN 的原生 iOS 灵动岛与 Android 实时更新审批、手机端行级评论 Diff 审阅、内置 PR/CI 管理，以及在 macOS、Windows 和 Linux 上调度 40+ Agent 的开发者。
+- **[Lody](https://github.com/LodyAI/Lody)**（我们的客户端；Apache 2.0 开源应用 + 托管同步）：适合想要免 VPN 的原生 iOS 灵动岛与主屏幕进度/额度小组件、Android 16 实时更新、手机端行级评论 Diff 审阅、内置 PR/CI 管理，以及在 macOS、Windows 和 Linux 上调度 40+ Agent 的开发者。
 - **[T3 Code](https://github.com/pingdotgg/t3code)**（MIT）：适合想要完全开源的技术栈，支持直连局域网 / Tailscale（或零配置的 T3 Connect）、原生移动端 Diff 与审批视图，以及在桌面端、Web 和移动端之间中途切换 Agent 的用户。
 - **[Orca](https://github.com/stablyai/orca)**（MIT）：适合想要完整桌面端 IDE（内置 Chromium DOM 选择器）并在手机端使用终端镜像、且不依赖托管中继服务的用户。
 - **Claude Code Remote Control (`claude remote-control --spawn worktree`)**：适合只使用付费版 Claude Code、且不想安装任何额外工具的用户。
@@ -20,7 +20,7 @@ tag: 指南
 
 为每次 Claude Code、Codex 或 Antigravity 运行分配独立的 Git worktree，可以避免 `.git/index.lock` 冲突，也能防止一个 Agent 在另一个 Agent 跑测试时执行 `git checkout` 切走分支。人坐在键盘前时，这一切都很顺畅。
 
-但在真实的 monorepo 中，三个并行分支很少能全程不需要人工决策就跑完。除非你在存有真实 Token 和 SSH 密钥的机器上开启 `--dangerously-skip-permissions`，否则 Agent 迟早会在数据库迁移、未授权的 `git push` 或集成测试执行时停下来等待确认。如果你的 worktree 管理器只活在桌面窗口里，这条分支就会一直空等，直到你回到电脑前。
+但在真实的 monorepo 中，三个并行分支很少能全程不需要人工决策就跑完：Agent 可能会停下来确认某个 Schema 权衡、完成分支并等待审阅，或在任务中途撞上 5 小时限额。如果你的 worktree 管理器只活在桌面窗口里，这些分支就会一直空等，直到你回到键盘前。
 
 <figure className="guide-media">
   <img
@@ -44,7 +44,7 @@ tag: 指南
 | **宿主系统** | 仅 macOS（+ 云端 VM） | macOS、Windows、Linux、远程主机 | macOS、Windows、Linux、Web | macOS、Windows、Linux、Web、无头 CLI |
 | **合盖运行** | 支持（云端 microVM） | 需要宿主在线 | 需要宿主在线 | 需要宿主在线 |
 | **移动端传输** | 仅 iOS（通过 Conductor Cloud，无 Android） | iOS 与 Android（配对桌面端） | iOS、Android、`app.t3.codes`（LAN、Tailscale 或 T3 Connect） | 原生 iOS 与 Android（通过出站 TLS 中继） |
-| **移动端体验** | 监控云端运行、审批、审阅 | 终端镜像（无结构化行内 Diff 评论） | 行内 Diff 查看器、审批、PR/合并操作 | 锁屏 / 灵动岛与 Android 16 实时更新、行级评论 Diff、新建 worktree、PR/CI 检查 |
+| **移动端体验** | 监控云端运行、审批、审阅 | 终端镜像（无结构化行内 Diff 评论） | 行内 Diff 查看器、审批、PR/合并操作 | 灵动岛与 iOS 进度/额度小组件、Android 16 实时更新、行级评论 Diff、新建 worktree、PR/CI 检查 |
 | **Worktree 管理** | 按工作区隔离 | 按任务隔离 | 按线程隔离或使用当前目录 | GitHub/GitLab 自动隔离；本地目录按需开启 |
 | **支持 Agent** | Claude Code、Codex、Antigravity、Cursor、OpenCode | Claude Code、Codex、OpenCode、Grok、Gemini CLI | Claude Code、Codex、Cursor、Copilot、Antigravity（支持线程中途切换） | Claude Code、Codex、Antigravity、40+ [ACP Agent](/zh/docs/ai-providers/)（支持会话中途切换） |
 | **同步与隐私** | Meta / Conductor Cloud | 直连 / 自管理 | 直连 LAN/Tailscale（私密）；T3 Connect 经由 Cloudflare Tunnels（非端到端加密） | 托管 TLS 中继（服务端可读；不用于模型训练） |
@@ -52,7 +52,7 @@ tag: 指南
 
 ### Claude Code Remote Control (`--spawn worktree`) 怎么样？
 
-如果你只使用付费 `claude.ai` 订阅下的 Claude Code，Anthropic 内置的 `claude remote-control --spawn worktree` 已经能将手机发起的每个会话隔离到独立的 Git worktree 中，并直接连接到官方 Claude iOS/Android App。只有当你同时运行 Codex 或 Antigravity、依赖 API Key（`/rc` 不支持）、需要带行内 Diff 评论的多 worktree 桌面+移动端控制台，或需要原生锁屏审批时，才需要更进一步的方案。
+如果你只使用付费 `claude.ai` 订阅下的 Claude Code，Anthropic 内置的 `claude remote-control --spawn worktree` 已经能将手机发起的每个会话隔离到独立的 Git worktree 中，并直接连接到官方 Claude iOS/Android App。只有当你同时运行 Codex 或 Antigravity、依赖 API Key（`/rc` 不支持），或需要带灵动岛进度追踪、额度小组件与行内 Diff 评论的多 worktree 桌面+移动端控制台时，才需要更进一步的方案。
 
 ### 什么时候该选其他工具而不是 Lody
 
@@ -62,21 +62,21 @@ tag: 指南
 
 ### 坦诚说明 Lody 的中继权衡
 
-在 Lody 中，你的代码、Git 检出目录、模型提供商 API Key 以及 OAuth Token 都留在你自己的机器上，本地守护进程直接运行各 Agent CLI。为了在不配置 Tailscale 的情况下，穿透家庭 NAT 或公司 Wi-Fi 实时推送结构化 Diff、通知和灵动岛审批，对话状态会通过 TLS 同步并以**服务端可读**的形式存储在 Lody 托管服务器上（目前暂不支持自托管）。Lody **不会使用你的对话、代码或输出去训练模型**（详见[隐私政策](/zh/privacy/)）。如果你的安全策略禁止任何服务端可读的中继，请选择 **T3 Code（配合 Tailscale）** 或 **Orca**。
+在 Lody 中，你的代码、Git 检出目录、模型提供商 API Key 以及 OAuth Token 都留在你自己的机器上，本地守护进程直接运行各 Agent CLI。为了在不配置 Tailscale 的情况下，穿透家庭 NAT 或公司 Wi-Fi 实时推送结构化 Diff、推送通知和灵动岛实时活动，对话状态会通过 TLS 同步并以**服务端可读**的形式存储在 Lody 托管服务器上（目前暂不支持自托管）。Lody **不会使用你的对话、代码或输出去训练模型**（详见[隐私政策](/zh/privacy/)）。如果你的安全策略禁止任何服务端可读的中继，请选择 **T3 Code（配合 Tailscale）** 或 **Orca**。
 
 ## 在 iOS 和 Android 上解除分支阻塞
 
-在开发原生移动端 App 之前，我们曾试过在手机上用 Blink 加 Mosh 连进 `tmux`。在触屏上折腾 `tmux` 的 copy-mode，同时看着 Agent TUI 在 48 列宽的屏幕里反复重排，让我们彻底看清了真正的需求：没人会在 6 英寸屏幕上 Review 一千行的重构，你真正需要的是在离开工位时一眼看清并行分支状态、放行或叫停某条命令、留一条精准的 Diff 评论，或者顺手拉起一个新的 worktree。
+在开发原生移动端 App 之前，我们曾试过在手机上用 Blink 加 Mosh 连进 `tmux`。在触屏上折腾 `tmux` 的 copy-mode，同时看着 Agent TUI 在 48 列宽的屏幕里反复重排，让我们彻底看清了真正的需求：没人会在 6 英寸屏幕上 Review 一千行的重构，也没人想不停点命令审批弹窗。离开工位时，你真正需要的是看一眼哪些并行分支正在运行或已完成、回答一个简短的设计问题、留一条精准的 Diff 评论、查看剩余 Agent 额度，或者顺手拉起一个新的 worktree。
 
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/conductor-alternative/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="iPhone 灵动岛显示 Lody 文件编辑权限请求，带有拒绝和允许按钮。"
+      alt="Lody 收起态灵动岛胶囊的 UI 布局预览，展示 3 个活跃 worktree，旁侧配有 iOS 对话进度主屏幕小组件。"
     />
-    <figcaption>iOS 灵动岛工具调用审批（实机界面布局）。</figcaption>
+    <figcaption>UI 布局预览：收起态灵动岛胶囊（3 个线程）与 iOS 对话进度小组件。</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -85,11 +85,11 @@ tag: 指南
       height="950"
       alt="展开后的 iPhone 灵动岛 UI 布局预览，显示跨越 Claude Code、Codex 和 Antigravity 的三个 Lody worktree 线程。"
     />
-    <figcaption>UI 布局预览：展开后的灵动岛同时追踪等待中、运行中与已完成的 worktree。</figcaption>
+    <figcaption>UI 布局预览：展开后的灵动岛同时追踪等待提问（Question）、运行中（Running）与已完成（Completed）的 worktree。</figcaption>
   </figure>
 </div>
 
-- **iOS 与 Android 体验对齐：** 在 iOS 上，活跃的 worktree 会实时停留在灵动岛与锁屏实时活动中；在 Android 16 上使用实时更新（Live Updates），Android 14 与 15 则会收到带“允许/拒绝”按钮的标准可操作通知（详见[移动端访问](/zh/docs/mobile/)）。
+- **iOS 小组件、灵动岛与 Android 实时更新：** 在 iOS 上，活跃的 worktree 会安静地停留在灵动岛收起胶囊中，轻点即可展开查看 **Question**、**Running** 和 **Completed** 状态行，并可搭配主屏幕的 **Conversation progress** 与 **Agent limits**（Codex、Claude 等提供商的 5 小时/7 天剩余额度）小组件。在 Android 16 上使用实时更新（Live Updates），Android 14 与 15 则会收到标准通知（详见[移动端访问](/zh/docs/mobile/)）。
 - **从手机发起新的并行 worktree：** 你不仅能审批已有会话——在 iOS 或 Android App 中点击 **+ New**，选择在线的 Mac/Windows/Linux 主机、仓库与 Agent，Lody 就会自动创建隔离的 worktree 分支。
 - **行级评论与会话中途交接：** 在移动端 [Diff 查看器](/zh/docs/diff-viewer/)中打开任意修改过的文件，即可直接针对某一行发表评论并退回给 Agent 处理。如果 Claude Code 在修复中途撞上了 5 小时限额，可以在同一台机器上[将当前线程切换到 Codex 或 Antigravity](/zh/blog/guides/switch-claude-code-codex-antigravity/)。Lody 会传递你的需求摘要、近期对话轮次以及触及的文件路径，同时完整保留磁盘上的未提交改动——这非常适合用来收尾一个失败的测试，但不太适合在 Claude 已经梳理完整个仓库的 20 轮大型架构重构中途切换。
 
@@ -97,10 +97,10 @@ tag: 指南
   <img
     src="/_docs-assets/conductor-alternative/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="Lody iOS 锁屏实时活动与 Android 16 实时更新通知预览图，展示一个等待中、一个运行中与一个已完成的 worktree 会话。"
+    height="688"
+    alt="UI 布局预览：左侧为 Lody iOS 锁屏实时活动与 Android 16 实时更新，展示等待提问（Question）、运行中（Running）与已完成（Completed）的 worktree；右侧为 iOS Agent limits 小组件，展示 Codex、Claude 与 Kimi 的 5 小时和 7 天剩余额度。"
   />
-  <figcaption>UI 布局预览：iOS 锁屏实时活动与 Android 16 实时更新上的多 worktree 进度展示。</figcaption>
+  <figcaption>UI 布局预览：锁屏与 Android 16 实时更新（左）以及追踪 5h/7d 额度的 iOS Agent limits 小组件（右）。</figcaption>
 </figure>
 
 ## Worktree 实战：端口、数据库、PR 与清理

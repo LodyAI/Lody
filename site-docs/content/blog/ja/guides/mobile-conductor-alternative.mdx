@@ -9,7 +9,7 @@ tag: ガイド
 
 Git ワークツリーを並列実行**しつつ**、スマホからもブロックを解除できる Conductor 代替を探しているなら、選び方はシンプルに 4 つに分かれます。
 
-- **[Lody](https://github.com/LodyAI/Lody)**（自社クライアント／Apache 2.0 アプリ＋ホスト型同期）：VPN なしでネイティブ iOS の Dynamic Island や Android ライブアップデートによる承認、モバイルでの行コメント付き Diff レビュー、組み込み PR/CI 管理、そして macOS・Windows・Linux 上での 40 以上のエージェント連携を求める場合に最適です。
+- **[Lody](https://github.com/LodyAI/Lody)**（自社クライアント／Apache 2.0 アプリ＋ホスト型同期）：VPN なしでネイティブ iOS の Dynamic Island やホーム画面の進捗・クォータウィジェット、Android 16 ライブアップデート、モバイルでの行コメント付き Diff レビュー、組み込み PR/CI 管理、そして macOS・Windows・Linux 上での 40 以上のエージェント連携を求める場合に最適です。
 - **[T3 Code](https://github.com/pingdotgg/t3code)**（MIT）：LAN / Tailscale 直結（またはゼロ設定の T3 Connect）、ネイティブのモバイル Diff・承認ビュー、デスクトップ・Web・モバイル間でのスレッド途中でのエージェント切り替えを備えた完全オープンソース構成を好む場合に最適です。
 - **[Orca](https://github.com/stablyai/orca)**（MIT）：組み込み Chromium DOM ピッカーを備えた本格的なデスクトップ IDE と、ホスト型リレーを介さないモバイル向けターミナルミラーリングを求める場合に最適です。
 - **Claude Code Remote Control（`claude remote-control --spawn worktree`）**：有料プランの Claude Code のみを使い、追加ツールを一切入れたくない場合に最適です。
@@ -20,7 +20,7 @@ Git ワークツリーを並列実行**しつつ**、スマホからもブロッ
 
 Claude Code・Codex・Antigravity の実行ごとに独立した Git ワークツリーを割り当てれば、`.git/index.lock` の競合や、あるエージェントのテスト実行中に別のエージェントが `git checkout` を叩いてしまう事故を防げます。デスクのキーボード前にいる間はこれで快適に回ります。
 
-しかし実際のモノレポでは、3 本のブランチを並列実行して人の判断なしに最後まで走り切ることはほとんどありません。本番トークンや SSH 鍵が入ったマシンで `--dangerously-skip-permissions` を付けない限り、DB マイグレーションや未承認の `git push`、統合テストの実行でエージェントは必ず一度止まります。ワークツリー管理がデスクトップウィンドウの中だけに閉じていると、席に戻るまでそのブランチはアイドル状態のまま止まり続けます。
+しかし実際のモノレポでは、3 本のブランチを並列実行して人の判断なしに最後まで走り切ることはほとんどありません。エージェントはスキーマのトレードオフを確認するために一時停止したり、ブランチを終えてレビュー待ちになったり、タスクの途中で 5 時間クォータに達したりします。ワークツリー管理がデスクトップウィンドウの中だけに閉じていると、キーボードの前に戻るまでそれらのブランチはアイドル状態のまま止まり続けます。
 
 <figure className="guide-media">
   <img
@@ -44,7 +44,7 @@ Claude Code・Codex・Antigravity の実行ごとに独立した Git ワーク�
 | **ホスト OS** | macOS のみ（＋Cloud VM） | macOS、Windows、Linux、リモートホスト | macOS、Windows、Linux、Web | macOS、Windows、Linux、Web、ヘッドレス CLI |
 | **ノート PC 閉蓋時** | 可（Cloud microVM） | オンラインのホストが必要 | オンラインのホストが必要 | オンラインのホストが必要 |
 | **モバイル通信** | iOS（Conductor Cloud 経由、Android なし） | iOS・Android（デスクトップとペアリング） | iOS・Android・`app.t3.codes`（LAN / Tailscale / T3 Connect） | ネイティブ iOS・Android（アウトバウンド TLS リレー経由） |
-| **モバイル UX** | クラウド実行の監視・承認・レビュー | ターミナルミラーリング（構造化されたインライン Diff コメントなし） | インライン Diff ビューアー、承認、PR/マージ操作 | ロック画面 / Dynamic Island・Android 16 ライブアップデート、行コメント付き Diff、新規ワークツリー開始、PR/CI チェック |
+| **モバイル UX** | クラウド実行の監視・承認・レビュー | ターミナルミラーリング（構造化されたインライン Diff コメントなし） | インライン Diff ビューアー、承認、PR/マージ操作 | Dynamic Island・iOS 進捗/クォータウィジェット、Android 16 ライブアップデート、行コメント付き Diff、新規ワークツリー開始、PR/CI チェック |
 | **ワークツリー** | ワークスペースごと | タスクごと | スレッドごと、または現在のチェックアウト | GitHub/GitLab で自動作成；ローカルフォルダはオプトイン |
 | **エージェント** | Claude Code、Codex、Antigravity、Cursor、OpenCode | Claude Code、Codex、OpenCode、Grok、Gemini CLI | Claude Code、Codex、Cursor、Copilot、Antigravity（スレッド途中切り替え可） | Claude Code、Codex、Antigravity、40 以上の [ACP エージェント](/ja/docs/ai-providers/)（セッション途中切り替え可） |
 | **同期・プライバシー** | Meta / Conductor Cloud | 直接接続 / 自己管理 | 直接 LAN/Tailscale（プライベート）；T3 Connect は Cloudflare Tunnels 使用（非 E2EE） | ホスト型 TLS リレー（サーバー側で可読；モデル学習には不使用） |
@@ -52,7 +52,7 @@ Claude Code・Codex・Antigravity の実行ごとに独立した Git ワーク�
 
 ### Claude Code Remote Control（`--spawn worktree`）はどうなのか？
 
-有料の `claude.ai` サブスクリプションで Claude Code のみを使っている場合、Anthropic 組み込みの `claude remote-control --spawn worktree` だけで、スマホから起動した各セッションを独立した Git ワークツリーに分離し、公式の Claude iOS/Android アプリに接続できます。Codex や Antigravity も併用する、API キーを使う（`/rc` では非対応）、インライン Diff コメント付きのマルチワークツリー対応デスクトップ＋モバイルダッシュボードが欲しい、あるいはネイティブのロック画面承認が必要になったときに初めて別の選択肢が必要になります。
+有料の `claude.ai` サブスクリプションで Claude Code のみを使っている場合、Anthropic 組み込みの `claude remote-control --spawn worktree` だけで、スマホから起動した各セッションを独立した Git ワークツリーに分離し、公式の Claude iOS/Android アプリに接続できます。Codex や Antigravity も併用する、API キーを使う（`/rc` では非対応）、あるいは Dynamic Island での進捗追跡・クォータウィジェット・インライン Diff コメントを備えたマルチワークツリー対応デスクトップ＋モバイルダッシュボードが欲しくなったときに初めて別の選択肢が必要になります。
 
 ### Lody 以外のツールを選ぶべきケース
 
@@ -62,21 +62,21 @@ Claude Code・Codex・Antigravity の実行ごとに独立した Git ワーク�
 
 ### Lody のリレーにおけるトレードオフ（率直な説明）
 
-Lody では、コード、Git チェックアウト、プロバイダーの API キー、OAuth トークンはすべて自分のマシン上に留まり、ローカルデーモンがエージェント CLI を直接実行します。Tailscale なしで自宅 NAT やオフィス Wi-Fi 越しに構造化 Diff・プッシュ通知・Dynamic Island 承認を届けるため、会話状態は TLS 経由で同期され、Lody のホストサーバー上に**サーバー側で可読な状態**として保存されます（現時点でセルフホストには非対応です）。Lody は**あなたの会話・コード・出力をモデルの学習に使用しません**（[プライバシーポリシー](/ja/privacy/)）。セキュリティポリシー上、サーバー側で可読なリレーが一切許可されない場合は、**Tailscale 経由の T3 Code** または **Orca** をお選びください。
+Lody では、コード、Git チェックアウト、プロバイダーの API キー、OAuth トークンはすべて自分のマシン上に留まり、ローカルデーモンがエージェント CLI を直接実行します。Tailscale なしで自宅 NAT やオフィス Wi-Fi 越しに構造化 Diff・プッシュ通知・Dynamic Island のライブアクティビティを届けるため、会話状態は TLS 経由で同期され、Lody のホストサーバー上に**サーバー側で可読な状態**として保存されます（現時点でセルフホストには非対応です）。Lody は**あなたの会話・コード・出力をモデルの学習に使用しません**（[プライバシーポリシー](/ja/privacy/)）。セキュリティポリシー上、サーバー側で可読なリレーが一切許可されない場合は、**Tailscale 経由の T3 Code** または **Orca** をお選びください。
 
 ## iOS と Android からブランチの詰まりを解消する
 
-ネイティブのモバイルアプリを作る前、私たちはスマホから Blink と Mosh で `tmux` に繋ぐ方法も試しました。エージェントの TUI が 48 カラム幅で折り返され続ける中、タッチ画面で `tmux` のコピーモードと格闘したことで、本当の要件がはっきり見えました。6 インチの画面で 1,000 行のリファクタリングをレビューする人はいません。席を離れているときにやりたいのは、並列ブランチの状態をひと目で確認し、コマンドを承認または停止し、ピンポイントで Diff コメントを残すか、新しいワークツリーを立ち上げることだけです。
+ネイティブのモバイルアプリを作る前、私たちはスマホから Blink と Mosh で `tmux` に繋ぐ方法も試しました。エージェントの TUI が 48 カラム幅で折り返され続ける中、タッチ画面で `tmux` のコピーモードと格闘したことで、本当の要件がはっきり見えました。6 インチの画面で 1,000 行のリファクタリングをレビューする人はいませんし、コマンド承認のポップアップが絶え間なく出るのも誰も望んでいません。席を離れているときにやりたいのは、どの並列ブランチが実行中か完了したかをひと目で確認し、ちょっとした設計の質問に答え、ピンポイントで Diff コメントを残し、残りのエージェント制限を確認するか、新しいワークツリーを立ち上げることです。
 
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/conductor-alternative/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="iPhone の Dynamic Island に Deny と Allow ボタン付きで Lody のファイル編集権限リクエストが表示されている画面。"
+      alt="3 つのアクティブなワークツリーを示す Lody のコンパクトな Dynamic Island ピルと、iOS の Conversation progress ホーム画面ウィジェットを並べた UI レイアウトプレビュー。"
     />
-    <figcaption>iOS の Dynamic Island でのツール呼び出し承認（実機レイアウト）。</figcaption>
+    <figcaption>UI レイアウトプレビュー：コンパクトな Dynamic Island ピル（3 スレッド）と iOS Conversation progress ウィジェット。</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -85,11 +85,11 @@ Lody では、コード、Git チェックアウト、プロバイダーの API 
       height="950"
       alt="展開された iPhone Dynamic Island の UI レイアウトプレビュー。Claude Code、Codex、Antigravity にまたがる 3 つの Lody ワークツリースレッドを表示。"
     />
-    <figcaption>UI レイアウトプレビュー：待機中・実行中・完了済みのワークツリーを追跡する展開時の Dynamic Island。</figcaption>
+    <figcaption>UI レイアウトプレビュー：Question・Running・Completed のワークツリーを追跡する展開時の Dynamic Island。</figcaption>
   </figure>
 </div>
 
-- **iOS と Android の機能差なし：** iOS では稼働中のワークツリーが Dynamic Island とロック画面のライブアクティビティに常駐します。Android 16 ではライブアップデート（Live Updates）が使われ、Android 14 / 15 では「許可 / 拒否」ボタン付きの標準アクション通知が届きます（[モバイルアクセス](/ja/docs/mobile/)）。
+- **iOS ウィジェット・Dynamic Island・Android ライブアップデート：** iOS では稼働中のワークツリーが Dynamic Island のコンパクトピルに控えめに表示され、タップで **Question**・**Running**・**Completed** の行を展開でき、さらにホーム画面ウィジェットの **Conversation progress** や **Agent limits**（Codex・Claude などの 5 時間/7 日間の残りクォータ）と連携します。Android 16 ではライブアップデート（Live Updates）が使われ、Android 14 / 15 では標準通知が届きます（[モバイルアクセス](/ja/docs/mobile/)）。
 - **スマホから新しい並列ワークツリーを開始：** 既存セッションの承認だけにとどまりません。iOS または Android アプリで **+ New** をタップし、オンラインの Mac/Windows/Linux ホスト、リポジトリ、エージェントを選ぶだけで、Lody が隔離されたワークツリーブランチを自動作成します。
 - **行コメントとセッション途中の引き継ぎ：** モバイルの [Diff ビューアー](/ja/docs/diff-viewer/)で変更ファイルを開き、該当行に直接コメントを付けてエージェントへ差し戻せます。修正の途中で Claude Code が 5 時間制限に達したら、同じマシン上で[スレッドを Codex や Antigravity へ切り替え](/ja/blog/guides/switch-claude-code-codex-antigravity/)られます。Lody は元の依頼内容の抜粋・直近のやり取り・変更パスを引き継ぎつつディスク上の未コミットファイルをそのまま保持するため、落ちているテストの仕上げには有用ですが、Claude がリポジトリ全体を把握し終えた 20 ターン規模のアーキテクチャ変更の途中で切り替える用途には向きません。
 
@@ -97,10 +97,10 @@ Lody では、コード、Git チェックアウト、プロバイダーの API 
   <img
     src="/_docs-assets/conductor-alternative/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="待機中・実行中・完了済みのワークツリーセッションを 1 つずつ表示する Lody iOS ロック画面ライブアクティビティと Android 16 ライブアップデート通知のプレビュー図。"
+    height="688"
+    alt="左側に Question・Running・Completed のワークツリーを示す Lody のロック画面と Android 16 ライブアップデート、右側に Codex・Claude・Kimi の 5 時間および 7 日間の残りクォータを示す iOS Agent limits ウィジェットを配置した UI レイアウトプレビュー。"
   />
-  <figcaption>UI レイアウトプレビュー：iOS ロック画面ライブアクティビティと Android 16 ライブアップデートでのマルチワークツリー進捗表示。</figcaption>
+  <figcaption>UI レイアウトプレビュー：ロック画面と Android 16 ライブアップデート（左）、および 5h/7d クォータを追跡する iOS Agent limits ウィジェット（右）。</figcaption>
 </figure>
 
 ## ワークツリー実践：ポート・DB・PR・クリーンアップ

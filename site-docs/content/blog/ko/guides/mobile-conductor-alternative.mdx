@@ -9,7 +9,7 @@ tag: 가이드
 
 Git 워크트리를 병렬로 실행하면서**도** 휴대폰에서 바로 막힌 작업을 풀어 줄 Conductor 대안을 찾고 있다면, 선택지는 크게 네 가지로 나뉩니다.
 
-- **[Lody](https://github.com/LodyAI/Lody)**(자사 클라이언트, Apache 2.0 앱 + 호스팅 동기화): VPN 없이 네이티브 iOS Dynamic Island 및 Android 실시간 업데이트 승인, 모바일 줄 단위 댓글 Diff 리뷰, 내장 PR/CI 관리, 그리고 macOS·Windows·Linux 전반에서 40개 이상의 에이전트 연동을 원할 때 가장 적합합니다.
+- **[Lody](https://github.com/LodyAI/Lody)**(자사 클라이언트, Apache 2.0 앱 + 호스팅 동기화): VPN 없이 네이티브 iOS Dynamic Island 및 홈 화면 진행률/할당량 위젯, Android 16 실시간 업데이트, 모바일 줄 단위 댓글 Diff 리뷰, 내장 PR/CI 관리, 그리고 macOS·Windows·Linux 전반에서 40개 이상의 에이전트 연동을 원할 때 가장 적합합니다.
 - **[T3 Code](https://github.com/pingdotgg/t3code)**(MIT): 직접 LAN/Tailscale 연결(또는 별도 설정 없는 T3 Connect), 네이티브 모바일 Diff·승인 뷰, 데스크톱·웹·모바일 간 스레드 도중 에이전트 전환까지 갖춘 완전 오픈소스 스택을 원할 때 적합합니다.
 - **[Orca](https://github.com/stablyai/orca)**(MIT): 내장 Chromium DOM 피커가 포함된 풀 데스크톱 IDE와 호스팅 릴레이 없는 모바일 터미널 미러링을 원할 때 적합합니다.
 - **Claude Code Remote Control(`claude remote-control --spawn worktree`)**: 유료 플랜의 Claude Code만 단독으로 쓰면서 추가 도구를 전혀 설치하고 싶지 않을 때 가장 적합합니다.
@@ -20,7 +20,7 @@ Git 워크트리를 병렬로 실행하면서**도** 휴대폰에서 바로 막�
 
 Claude Code, Codex, Antigravity 실행마다 독립된 Git 워크트리를 주면 `.git/index.lock` 충돌을 막고, 한 에이전트가 테스트를 돌리는 사이 다른 에이전트가 `git checkout`을 실행해 버리는 사고를 예방할 수 있습니다. 책상 앞 키보드에 앉아 있을 때는 이 흐름이 매우 매끄럽습니다.
 
-하지만 실제 모노레포에서 브랜치 세 개를 동시에 돌리면 사람 판단 없이 끝까지 완주하는 경우가 드뭅니다. 실제 토큰과 SSH 키가 들어 있는 머신에서 `--dangerously-skip-permissions`를 넘기지 않는 한, 에이전트는 DB 마이그레이션, 미승인 `git push`, 또는 통합 테스트 실행 앞에서 반드시 멈춥니다. 워크트리 관리자가 데스크톱 창 안에만 머물러 있으면, 자리로 돌아올 때까지 그 브랜치는 그대로 놀고 있게 됩니다.
+하지만 실제 모노레포에서 브랜치 세 개를 동시에 돌리면 사람 판단 없이 끝까지 완주하는 경우가 드뭅니다. 에이전트는 스키마 트레이드오프를 확인하기 위해 잠시 멈추거나, 브랜치 작업을 마치고 리뷰를 기다리거나, 작업 도중 5시간 할당량에 도달하곤 합니다. 워크트리 관리자가 데스크톱 창 안에만 머물러 있으면, 키보드 앞으로 돌아올 때까지 그 브랜치들은 그대로 놀고 있게 됩니다.
 
 <figure className="guide-media">
   <img
@@ -44,7 +44,7 @@ Claude Code, Codex, Antigravity 실행마다 독립된 Git 워크트리를 주�
 | **호스트 OS** | macOS 전용 (+ Cloud VM) | macOS, Windows, Linux, 원격 호스트 | macOS, Windows, Linux, 웹 | macOS, Windows, Linux, 웹, 헤드리스 CLI |
 | **노트북 덮음** | 가능 (Cloud microVM) | 온라인 호스트 필요 | 온라인 호스트 필요 | 온라인 호스트 필요 |
 | **모바일 전송** | iOS (Conductor Cloud 경유, Android 없음) | iOS·Android (데스크톱 페어링) | iOS, Android, `app.t3.codes` (LAN, Tailscale 또는 T3 Connect) | 네이티브 iOS·Android (아웃바운드 TLS 릴레이) |
-| **모바일 UX** | 클라우드 실행 모니터링, 승인, 리뷰 | 터미널 미러링 (구조화된 인라인 Diff 댓글 없음) | 인라인 Diff 뷰어, 승인, PR/병합 작업 | 잠금 화면 / Dynamic Island 및 Android 16 실시간 업데이트, 인라인 줄 댓글 Diff, 새 워크트리 시작, PR/CI 체크 |
+| **모바일 UX** | 클라우드 실행 모니터링, 승인, 리뷰 | 터미널 미러링 (구조화된 인라인 Diff 댓글 없음) | 인라인 Diff 뷰어, 승인, PR/병합 작업 | Dynamic Island 및 iOS 진행률/할당량 위젯, Android 16 실시간 업데이트, 인라인 줄 댓글 Diff, 새 워크트리 시작, PR/CI 체크 |
 | **워크트리** | 워크스페이스별 | 작업별 | 스레드별 또는 현재 체크아웃 | GitHub/GitLab 자동 생성, 로컬 폴더는 선택 활성화 |
 | **에이전트** | Claude Code, Codex, Antigravity, Cursor, OpenCode | Claude Code, Codex, OpenCode, Grok, Gemini CLI | Claude Code, Codex, Cursor, Copilot, Antigravity (스레드 중간 전환) | Claude Code, Codex, Antigravity, 40+ [ACP 에이전트](/ko/docs/ai-providers/) (세션 중간 전환) |
 | **동기화 / 프라이버시** | Meta / Conductor Cloud | 직접 연결 / 자체 관리 | 직접 LAN/Tailscale (비공개); T3 Connect는 Cloudflare Tunnels 사용 (비 E2EE) | 호스팅 TLS 릴레이 (서버 판독 가능, 모델 학습 미사용) |
@@ -52,7 +52,7 @@ Claude Code, Codex, Antigravity 실행마다 독립된 Git 워크트리를 주�
 
 ### Claude Code Remote Control(`--spawn worktree`)은 어떨까요?
 
-유료 `claude.ai` 구독으로 Claude Code만 사용한다면 Anthropic 내장 명령인 `claude remote-control --spawn worktree`만으로도 휴대폰에서 시작한 세션을 각자의 Git 워크트리로 격리해 공식 Claude iOS/Android 앱과 연결할 수 있습니다. Codex나 Antigravity도 함께 돌리거나, API 키를 쓰거나(`/rc`는 미지원), 인라인 Diff 댓글이 포함된 멀티 워크트리 데스크톱+모바일 대시보드나 네이티브 잠금 화면 승인이 필요해지는 시점에 다른 도구가 필요해집니다.
+유료 `claude.ai` 구독으로 Claude Code만 사용한다면 Anthropic 내장 명령인 `claude remote-control --spawn worktree`만으로도 휴대폰에서 시작한 세션을 각자의 Git 워크트리로 격리해 공식 Claude iOS/Android 앱과 연결할 수 있습니다. Codex나 Antigravity도 함께 돌리거나, API 키를 쓰거나(`/rc`는 미지원), Dynamic Island 진행률 추적, 할당량 위젯, 인라인 Diff 댓글이 포함된 멀티 워크트리 데스크톱+모바일 대시보드가 필요해지는 시점에 다른 도구가 필요해집니다.
 
 ### Lody 대신 다른 도구를 선택해야 할 때
 
@@ -62,21 +62,21 @@ Claude Code, Codex, Antigravity 실행마다 독립된 Git 워크트리를 주�
 
 ### Lody의 릴레이 트레이드오프(솔직한 설명)
 
-Lody에서는 코드, Git 체크아웃, 프로바이더 API 키, OAuth 토큰이 모두 사용자 본인 머신에 남고, 로컬 데몬이 에이전트 CLI를 직접 실행합니다. Tailscale 없이 가정용 NAT나 사내 Wi-Fi 뒤에서도 구조화된 Diff, 푸시 알림, Dynamic Island 승인을 전달하기 위해 대화 상태는 TLS로 동기화되며 Lody 호스팅 서버에 **서버에서 판독 가능한 형태**로 저장됩니다(현재 자체 호스팅은 미지원). Lody는 **사용자의 대화, 코드, 출력 결과를 모델 학습에 사용하지 않습니다**([개인정보 처리방침](/ko/privacy/)). 보안 정책상 서버에서 판독 가능한 릴레이 자체를 허용할 수 없다면 **Tailscale 기반 T3 Code**나 **Orca**를 선택하세요.
+Lody에서는 코드, Git 체크아웃, 프로바이더 API 키, OAuth 토큰이 모두 사용자 본인 머신에 남고, 로컬 데몬이 에이전트 CLI를 직접 실행합니다. Tailscale 없이 가정용 NAT나 사내 Wi-Fi 뒤에서도 구조화된 Diff, 푸시 알림, Dynamic Island 실시간 현황(Live Activities)을 전달하기 위해 대화 상태는 TLS로 동기화되며 Lody 호스팅 서버에 **서버에서 판독 가능한 형태**로 저장됩니다(현재 자체 호스팅은 미지원). Lody는 **사용자의 대화, 코드, 출력 결과를 모델 학습에 사용하지 않습니다**([개인정보 처리방침](/ko/privacy/)). 보안 정책상 서버에서 판독 가능한 릴레이 자체를 허용할 수 없다면 **Tailscale 기반 T3 Code**나 **Orca**를 선택하세요.
 
 ## iOS와 Android에서 막힌 브랜치 풀어 주기
 
-네이티브 모바일 앱을 만들기 전에는 우리도 휴대폰에서 Blink와 Mosh로 `tmux`에 붙어 쓰는 방법을 시도해 봤습니다. 에이전트 TUI가 48컬럼 폭에서 계속 줄바꿈되는 동안 터치 화면으로 `tmux` 복사 모드와 씨름하다 보니 진짜 요구 사항이 명확해졌습니다. 6인치 화면에서 1,000줄짜리 리팩터링을 리뷰할 사람은 없습니다. 자리를 비웠을 때 필요한 것은 병렬 브랜치 상태를 한눈에 보고, 명령을 승인하거나 중단하고, 꼭 필요한 Diff 댓글을 남기거나, 새 워크트리를 바로 띄우는 일입니다.
+네이티브 모바일 앱을 만들기 전에는 우리도 휴대폰에서 Blink와 Mosh로 `tmux`에 붙어 쓰는 방법을 시도해 봤습니다. 에이전트 TUI가 48컬럼 폭에서 계속 줄바꿈되는 동안 터치 화면으로 `tmux` 복사 모드와 씨름하다 보니 진짜 요구 사항이 명확해졌습니다. 6인치 화면에서 1,000줄짜리 리팩터링을 리뷰할 사람은 없고, 계속 뜨는 명령 승인 팝업을 반길 사람도 없습니다. 자리를 비웠을 때 필요한 것은 어떤 병렬 브랜치가 실행 중이거나 완료되었는지 한눈에 보고, 간단한 설계 질문에 답하고, 꼭 필요한 Diff 댓글을 남기고, 남은 에이전트 한도를 확인하거나 새 워크트리를 바로 띄우는 일입니다.
 
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/conductor-alternative/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="iPhone Dynamic Island에 Lody 파일 편집 권한 요청이 Deny 및 Allow 버튼과 함께 표시된 화면."
+      alt="활성 워크트리 3개를 표시하는 Lody의 축소된 Dynamic Island 알약 UI와 iOS Conversation progress 홈 화면 위젯이 나란히 배치된 UI 레이아웃 미리보기."
     />
-    <figcaption>iOS Dynamic Island 도구 호출 승인(실제 기기 레이아웃).</figcaption>
+    <figcaption>UI 레이아웃 미리보기: 축소된 Dynamic Island 알약(스레드 3개)과 iOS Conversation progress 위젯.</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -85,11 +85,11 @@ Lody에서는 코드, Git 체크아웃, 프로바이더 API 키, OAuth 토큰이
       height="950"
       alt="확장된 iPhone Dynamic Island UI 레이아웃 미리보기. Claude Code, Codex, Antigravity에 걸친 3개의 Lody 워크트리 스레드를 표시."
     />
-    <figcaption>UI 레이아웃 미리보기: 대기 중·실행 중·완료된 워크트리를 추적하는 확장된 Dynamic Island.</figcaption>
+    <figcaption>UI 레이아웃 미리보기: Question·Running·Completed 워크트리를 추적하는 확장된 Dynamic Island.</figcaption>
   </figure>
 </div>
 
-- **iOS·Android 동일 지원:** iOS에서는 활성 워크트리가 Dynamic Island와 잠금 화면 실시간 현황에 계속 표시됩니다. Android 16에서는 실시간 업데이트(Live Updates)를 사용하며, Android 14 및 15에서는 허용/거부 버튼이 달린 표준 실행 가능 알림을 받습니다([모바일 액세스](/ko/docs/mobile/)).
+- **iOS 위젯, Dynamic Island 및 Android 실시간 업데이트:** iOS에서는 활성 워크트리가 Dynamic Island 축소 알약에 조용히 자리 잡았다가 탭하면 **Question**, **Running**, **Completed** 행으로 확장되며, 홈 화면의 **Conversation progress** 및 **Agent limits**(Codex, Claude 등 프로바이더별 5시간/7일 잔여 할당량) 위젯과 함께 동작합니다. Android 16에서는 실시간 업데이트(Live Updates)를 사용하며, Android 14 및 15에서는 표준 알림을 받습니다([모바일 액세스](/ko/docs/mobile/)).
 - **휴대폰에서 새 병렬 워크트리 시작:** 기존 세션 승인만 가능한 것이 아닙니다. iOS 또는 Android 앱에서 **+ New**를 탭하고 온라인 상태인 Mac/Windows/Linux 호스트, 저장소, 에이전트를 선택하면 Lody가 격리된 워크트리 브랜치를 자동으로 생성합니다.
 - **줄 댓글 및 세션 중간 전환:** 모바일 [Diff 뷰어](/ko/docs/diff-viewer/)에서 수정된 파일을 열어 특정 줄에 바로 댓글을 남기고 에이전트에게 돌려보낼 수 있습니다. 수정 도중 Claude Code가 5시간 한도에 걸렸다면 같은 머신에서 [스레드를 Codex나 Antigravity로 전환](/ko/blog/guides/switch-claude-code-codex-antigravity/)하세요. Lody는 요청 요약, 최근 대화 턴, 수정된 파일 경로를 전달하면서 디스크의 미커밋 파일은 그대로 유지합니다. 실패한 테스트를 마무리하는 데는 유용하지만, Claude가 저장소 전체를 이미 파악해 둔 20턴짜리 대형 아키텍처 리팩터링 한가운데에서 전환하는 용도로는 적합하지 않습니다.
 
@@ -97,10 +97,10 @@ Lody에서는 코드, Git 체크아웃, 프로바이더 API 키, OAuth 토큰이
   <img
     src="/_docs-assets/conductor-alternative/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="대기 중 1개, 실행 중 1개, 완료 1개의 워크트리 세션을 표시하는 Lody iOS 잠금 화면 실시간 현황 및 Android 16 실시간 업데이트 알림 미리보기 다이어그램."
+    height="688"
+    alt="왼쪽에는 Question·Running·Completed 워크트리를 표시하는 Lody 잠금 화면 및 Android 16 실시간 업데이트, 오른쪽에는 Codex·Claude·Kimi의 5시간 및 7일 잔여 할당량을 표시하는 iOS Agent limits 위젯이 배치된 UI 레이아웃 미리보기."
   />
-  <figcaption>UI 레이아웃 미리보기: iOS 잠금 화면 실시간 현황과 Android 16 실시간 업데이트의 멀티 워크트리 진행 상태.</figcaption>
+  <figcaption>UI 레이아웃 미리보기: 잠금 화면 및 Android 16 실시간 업데이트(왼쪽)와 5h/7d 할당량을 추적하는 iOS Agent limits 위젯(오른쪽).</figcaption>
 </figure>
 
 ## 실전 워크트리: 포트, DB, PR, 정리

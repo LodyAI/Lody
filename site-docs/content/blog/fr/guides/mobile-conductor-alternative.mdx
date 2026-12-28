@@ -9,7 +9,7 @@ tag: Guide
 
 Si vous cherchez une alternative à Conductor qui exécute des worktrees Git en parallèle **et** vous permet de les débloquer depuis un téléphone, voici la répartition directe :
 
-- **[Lody](https://github.com/LodyAI/Lody)** (notre client ; applications Apache 2.0 + synchronisation hébergée) : idéal si vous voulez des approbations natives sans VPN via la Dynamic Island d'iOS et les Live Updates d'Android, la revue de diff mobile avec commentaires par ligne, la gestion intégrée des PR/CI et plus de 40 agents sur macOS, Windows et Linux.
+- **[Lody](https://github.com/LodyAI/Lody)** (notre client ; applications Apache 2.0 + synchronisation hébergée) : idéal si vous voulez une Dynamic Island iOS native et des widgets de progression/quota sur l'écran d'accueil sans VPN, les Live Updates d'Android 16, la revue de diff mobile avec commentaires par ligne, la gestion intégrée des PR/CI et plus de 40 agents sur macOS, Windows et Linux.
 - **[T3 Code](https://github.com/pingdotgg/t3code)** (MIT) : idéal si vous voulez une pile entièrement open source avec accès direct LAN/Tailscale (ou T3 Connect sans configuration), des vues mobiles natives de diff et d'approbation, et le changement d'agent en cours de fil entre bureau, web et mobile.
 - **[Orca](https://github.com/stablyai/orca)** (MIT) : idéal si vous voulez un IDE de bureau complet avec un sélecteur DOM Chromium intégré et la mise en miroir de terminal sur mobile sans relais hébergé.
 - **Claude Code Remote Control (`claude remote-control --spawn worktree`)** : idéal si vous utilisez uniquement Claude Code avec un abonnement payant et ne voulez aucun outil supplémentaire.
@@ -20,7 +20,7 @@ Une contrainte d'architecture s'applique aux quatre alternatives sur hôte local
 
 Donner à chaque exécution de Claude Code, Codex ou Antigravity son propre worktree Git évite les collisions sur `.git/index.lock` et empêche un agent d'exécuter `git checkout` sous la suite de tests d'un autre agent. Cela semble fluide tant que vous êtes devant votre clavier.
 
-Dans un vrai monorepo, trois branches parallèles aboutissent rarement sans une décision humaine. À moins de passer `--dangerously-skip-permissions` sur une machine contenant de vrais jetons et clés SSH, un agent s'arrêtera sur une migration de base de données, un `git push` non approuvé ou une exécution de tests d'intégration. Si votre gestionnaire de worktrees ne vit que dans une fenêtre de bureau, cette branche reste bloquée jusqu'à votre retour.
+Dans un vrai monorepo, trois branches parallèles aboutissent rarement de bout en bout sans une décision humaine : un agent s'arrête pour clarifier un compromis de schéma, termine une branche et attend une relecture, ou atteint un quota de 5 heures en pleine tâche. Si votre gestionnaire de worktrees ne vit que dans une fenêtre de bureau, ces branches restent en attente jusqu'à votre retour devant votre clavier.
 
 <figure className="guide-media">
   <img
@@ -44,7 +44,7 @@ Les outils de worktree orientés terminal ou limités au bureau comme **[Claude 
 | **OS hôte** | macOS uniquement (+ VM Cloud) | macOS, Windows, Linux, hôte distant | macOS, Windows, Linux, web | macOS, Windows, Linux, web, CLI headless |
 | **Ordinateur fermé** | Oui (microVM Cloud) | Nécessite un hôte en ligne | Nécessite un hôte en ligne | Nécessite un hôte en ligne |
 | **Transport mobile** | iOS via Conductor Cloud (pas d'Android) | iOS et Android (bureau appairé) | iOS, Android, `app.t3.codes` via LAN, Tailscale ou T3 Connect | iOS et Android natifs via relais TLS sortant |
-| **UX mobile** | Suivre les exécutions cloud, approuver, relire | Mise en miroir de terminal (pas de commentaires de diff structurés par ligne) | Visualiseur de diff en ligne, approbations, actions PR/merge | Écran verrouillé / Dynamic Island et Live Updates Android 16, diffs avec commentaires par ligne, lancer de nouveaux worktrees, vérifications PR/CI |
+| **UX mobile** | Suivre les exécutions cloud, approuver, relire | Mise en miroir de terminal (pas de commentaires de diff structurés par ligne) | Visualiseur de diff en ligne, approbations, actions PR/merge | Dynamic Island et widgets iOS de progression/quota, Live Updates Android 16, diffs avec commentaires par ligne, lancer de nouveaux worktrees, vérifications PR/CI |
 | **Worktrees** | Par espace de travail | Par tâche | Par fil ou checkout courant | Automatique sur GitHub/GitLab ; optionnel sur les dossiers locaux |
 | **Agents** | Claude Code, Codex, Antigravity, Cursor, OpenCode | Claude Code, Codex, OpenCode, Grok, Gemini CLI | Claude Code, Codex, Cursor, Copilot, Antigravity (changement en cours de fil) | Claude Code, Codex, Antigravity, 40+ [agents ACP](/fr/docs/ai-providers/) (changement en cours de session) |
 | **Sync / confidentialité** | Meta / Conductor Cloud | Direct / autogéré | LAN/Tailscale direct (privé) ; T3 Connect utilise Cloudflare Tunnels (non E2EE) | Relais TLS hébergé (lisible par le serveur ; pas d'entraînement de modèles) |
@@ -52,7 +52,7 @@ Les outils de worktree orientés terminal ou limités au bureau comme **[Claude 
 
 ### Qu'en est-il de Claude Code Remote Control (`--spawn worktree`) ?
 
-Si vous utilisez exclusivement Claude Code avec un abonnement payant `claude.ai`, la commande intégrée d'Anthropic `claude remote-control --spawn worktree` isole déjà chaque session lancée depuis le téléphone dans son propre worktree Git et se connecte à l'application officielle Claude iOS/Android. Vous ne la dépassez que lorsque vous exécutez aussi Codex ou Antigravity, utilisez des clés API (que `/rc` refuse), souhaitez un tableau de bord multi-worktree bureau + mobile avec commentaires de diff en ligne, ou avez besoin d'approbations natives sur l'écran verrouillé.
+Si vous utilisez exclusivement Claude Code avec un abonnement payant `claude.ai`, la commande intégrée d'Anthropic `claude remote-control --spawn worktree` isole déjà chaque session lancée depuis le téléphone dans son propre worktree Git et se connecte à l'application officielle Claude iOS/Android. Vous ne la dépassez que lorsque vous exécutez aussi Codex ou Antigravity, utilisez des clés API (que `/rc` refuse), ou souhaitez un tableau de bord multi-worktree bureau + mobile avec suivi de progression dans la Dynamic Island, widgets de quota et commentaires de diff en ligne.
 
 ### Quand choisir un autre outil que Lody
 
@@ -62,21 +62,21 @@ Si vous utilisez exclusivement Claude Code avec un abonnement payant `claude.ai`
 
 ### Le compromis du relais de Lody (énoncé clairement)
 
-Dans Lody, votre code, vos checkouts Git, vos clés API fournisseur et vos jetons OAuth restent sur votre propre machine, et le daemon local exécute directement les CLI des agents. Pour fournir des diffs structurés, des alertes push et des approbations dans la Dynamic Island derrière un NAT domestique ou un Wi-Fi de bureau sans Tailscale, l'état de la conversation est synchronisé sur TLS et stocké **lisible par le serveur** sur les serveurs hébergés de Lody (non auto-hébergeable aujourd'hui). Lody **n'utilise pas vos conversations, votre code ni vos sorties pour entraîner des modèles** ([Politique de confidentialité](/fr/privacy/)). Si votre politique de sécurité interdit tout relais lisible par le serveur, choisissez **T3 Code sur Tailscale** ou **Orca**.
+Dans Lody, votre code, vos checkouts Git, vos clés API fournisseur et vos jetons OAuth restent sur votre propre machine, et le daemon local exécute directement les CLI des agents. Pour fournir des diffs structurés, des alertes push et des Live Activities dans la Dynamic Island derrière un NAT domestique ou un Wi-Fi de bureau sans Tailscale, l'état de la conversation est synchronisé sur TLS et stocké **lisible par le serveur** sur les serveurs hébergés de Lody (non auto-hébergeable aujourd'hui). Lody **n'utilise pas vos conversations, votre code ni vos sorties pour entraîner des modèles** ([Politique de confidentialité](/fr/privacy/)). Si votre politique de sécurité interdit tout relais lisible par le serveur, choisissez **T3 Code sur Tailscale** ou **Orca**.
 
 ## Débloquer des branches depuis iOS et Android
 
-Avant de créer des applications mobiles natives, nous avons essayé Blink et Mosh vers `tmux` sur téléphone. Lutter avec le mode copie de `tmux` sur un écran tactile pendant que le TUI d'un agent se reformatait sur 48 colonnes a rendu le vrai besoin évident : personne ne relit un refactoring de 1 000 lignes sur un écran de 6 pouces, mais vous voulez *vraiment* jeter un œil au statut des branches parallèles, approuver ou arrêter une commande, laisser un commentaire précis sur un diff ou lancer un nouveau worktree loin de votre bureau.
+Avant de créer des applications mobiles natives, nous avons essayé Blink et Mosh vers `tmux` sur téléphone. Lutter avec le mode copie de `tmux` sur un écran tactile pendant que le TUI d'un agent se reformatait sur 48 colonnes a rendu le vrai besoin évident : personne ne relit un refactoring de 1 000 lignes sur un écran de 6 pouces, et personne ne veut non plus de fenêtres contextuelles incessantes pour approuver des commandes. Loin de votre bureau, vous voulez jeter un œil aux branches parallèles en cours ou terminées, répondre à une rapide question de conception, laisser un commentaire précis sur un diff, vérifier les limites restantes des agents ou lancer un nouveau worktree.
 
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/conductor-alternative/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="Dynamic Island d'iPhone affichant une demande d'autorisation de modification de fichier Lody avec les boutons Deny et Allow."
+      alt="Aperçu de mise en page UI de la pilule compacte Dynamic Island de Lody montrant 3 worktrees actifs à côté du widget d'écran d'accueil iOS Conversation progress."
     />
-    <figcaption>Approbation d'appel d'outil dans la Dynamic Island sur iOS (disposition réelle sur appareil).</figcaption>
+    <figcaption>Aperçu de mise en page UI : pilule compacte Dynamic Island (3 fils) et widget iOS Conversation progress.</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -85,11 +85,11 @@ Avant de créer des applications mobiles natives, nous avons essayé Blink et Mo
       height="950"
       alt="Aperçu de mise en page UI de la Dynamic Island étendue sur iPhone montrant trois fils worktree Lody entre Claude Code, Codex et Antigravity."
     />
-    <figcaption>Aperçu de mise en page UI : Dynamic Island étendue suivant les worktrees en attente, en cours et terminés.</figcaption>
+    <figcaption>Aperçu de mise en page UI : Dynamic Island étendue suivant les worktrees Question, Running et Completed.</figcaption>
   </figure>
 </div>
 
-- **Parité iOS et Android :** Sur iOS, les worktrees actifs restent en direct dans la Dynamic Island et les Live Activities de l'écran verrouillé. Sur Android 16, ils utilisent les Live Updates ; Android 14 et 15 reçoivent des notifications actionnables standard avec les boutons Allow/Deny ([Accès mobile](/fr/docs/mobile/)).
+- **Widgets iOS, Dynamic Island et Live Updates Android :** Sur iOS, les worktrees actifs restent discrètement dans la pilule compacte de la Dynamic Island, s'étendent d'un toucher pour afficher les lignes **Question**, **Running** et **Completed**, et s'associent aux widgets de l'écran d'accueil **Conversation progress** et **Agent limits** (quotas restants sur 5 h/7 j pour Codex, Claude et d'autres fournisseurs). Sur Android 16, ils utilisent les Live Updates ; Android 14 et 15 reçoivent des notifications standard ([Accès mobile](/fr/docs/mobile/)).
 - **Lancer de nouveaux worktrees parallèles depuis votre téléphone :** Vous n'êtes pas limité à l'approbation de sessions existantes : appuyez sur **+ New** dans l'application iOS ou Android, choisissez votre hôte Mac/Windows/Linux en ligne, le dépôt et l'agent, et Lody crée automatiquement une branche worktree isolée.
 - **Commentaires par ligne et relais en cours de session :** Ouvrez n'importe quel fichier modifié dans le [visualiseur de diff](/fr/docs/diff-viewer/) mobile pour commenter directement sur une ligne et renvoyer le tout à l'agent. Si Claude Code atteint son plafond de 5 heures en plein correctif, [basculez le fil vers Codex ou Antigravity](/fr/blog/guides/switch-claude-code-codex-antigravity/) sur la même machine. Lody transmet un extrait de votre demande, les tours récents et les chemins touchés tout en conservant les fichiers non validés sur le disque — pratique pour terminer un test qui échoue, mais moins adapté au milieu d'un refactoring architectural de 20 tours où Claude a déjà cartographié tout le dépôt.
 
@@ -97,10 +97,10 @@ Avant de créer des applications mobiles natives, nous avons essayé Blink et Mo
   <img
     src="/_docs-assets/conductor-alternative/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="Schéma d'aperçu de Live Activity sur l'écran verrouillé iOS et des notifications Live Updates Android 16 montrant une session worktree en attente, une en cours et une terminée."
+    height="688"
+    alt="Aperçu de mise en page UI de l'écran verrouillé iOS et des Live Updates Android 16 de Lody à gauche montrant les worktrees Question, Running et Completed, et du widget iOS Agent limits à droite montrant les quotas restants de 5 h et 7 j pour Codex, Claude et Kimi."
   />
-  <figcaption>Aperçu de mise en page UI : progression multi-worktree sur les Live Activities de l'écran verrouillé iOS et les Live Updates d'Android 16.</figcaption>
+  <figcaption>Aperçu de mise en page UI : écran verrouillé et Live Updates Android 16 (à gauche) et le widget iOS Agent limits suivant les quotas 5h/7d (à droite).</figcaption>
 </figure>
 
 ## Les worktrees en pratique : ports, bases de données, PR et nettoyage

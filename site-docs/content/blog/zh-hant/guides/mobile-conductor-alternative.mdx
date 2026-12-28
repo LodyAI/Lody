@@ -9,7 +9,7 @@ tag: 指南
 
 如果你正在尋找既能平行執行 Git worktree、**又**能從手機隨時解除阻塞的 Conductor 替代方案，可以直接依需求這樣選：
 
-- **[Lody](https://github.com/LodyAI/Lody)**（我們的用戶端；Apache 2.0 開源應用 + 託管同步）：適合想要免 VPN 的原生 iOS 動態島與 Android 即時更新審批、手機端逐行留言 Diff 審查、內建 PR/CI 管理，以及在 macOS、Windows 與 Linux 上調度 40+ Agent 的開發者。
+- **[Lody](https://github.com/LodyAI/Lody)**（我們的用戶端；Apache 2.0 開源應用 + 託管同步）：適合想要免 VPN 的原生 iOS 動態島與主畫面進度/額度小工具、Android 16 即時更新、手機端逐行留言 Diff 審查、內建 PR/CI 管理，以及在 macOS、Windows 與 Linux 上調度 40+ Agent 的開發者。
 - **[T3 Code](https://github.com/pingdotgg/t3code)**（MIT）：適合想要完全開源技術棧，支援區域網路 / Tailscale 直連（或零設定的 T3 Connect）、原生行動端 Diff 與審批檢視，以及在桌面端、Web 與行動端之間中途切換 Agent 的使用者。
 - **[Orca](https://github.com/stablyai/orca)**（MIT）：適合想要完整桌面端 IDE（內建 Chromium DOM 選取器）並在手機上使用終端機鏡像、且不依賴託管中繼服務的使用者。
 - **Claude Code Remote Control (`claude remote-control --spawn worktree`)**：適合只使用付費版 Claude Code、且不想安裝任何額外工具的使用者。
@@ -20,7 +20,7 @@ tag: 指南
 
 替每次 Claude Code、Codex 或 Antigravity 執行分配獨立的 Git worktree，可以避免 `.git/index.lock` 衝突，也能防止一個 Agent 在另一個 Agent 跑測試時執行 `git checkout` 切走分支。人坐在鍵盤前時，這一切都很順暢。
 
-但在真實的 monorepo 裡，三個平行分支很少能全程不需要人工決策就跑完。除非你在存有真實 Token 與 SSH 金鑰的機器上開啟 `--dangerously-skip-permissions`，否則 Agent 遲早會在資料庫遷移、未經核准的 `git push` 或整合測試執行時停下來等待確認。如果你的 worktree 管理工具只存在於桌面視窗裡，這條分支就會一直空等，直到你回到電腦前。
+但在真實的 monorepo 裡，三個平行分支很少能全程不需要人工決策就跑完：Agent 可能會停下來釐清某個 Schema 取捨、完成分支並等待審查，或在任務中途撞上 5 小時額度。如果你的 worktree 管理工具只存在於桌面視窗裡，這些分支就會一直空等，直到你回到鍵盤前。
 
 <figure className="guide-media">
   <img
@@ -44,7 +44,7 @@ tag: 指南
 | **主機系統** | 僅 macOS（+ 雲端 VM） | macOS、Windows、Linux、遠端主機 | macOS、Windows、Linux、Web | macOS、Windows、Linux、Web、無頭 CLI |
 | **筆電合蓋** | 支援（雲端 microVM） | 需要主機在線 | 需要主機在線 | 需要主機在線 |
 | **行動端傳輸** | 僅 iOS（透過 Conductor Cloud，無 Android） | iOS 與 Android（配對桌面端） | iOS、Android、`app.t3.codes`（LAN、Tailscale 或 T3 Connect） | 原生 iOS 與 Android（透過出站 TLS 中繼） |
-| **行動端體驗** | 監控雲端執行、審批、審查 | 終端機鏡像（無結構化行內 Diff 留言） | 行內 Diff 檢視器、審批、PR/合併操作 | 鎖定畫面 / 動態島與 Android 16 即時更新、逐行留言 Diff、啟動新 worktree、PR/CI 檢查 |
+| **行動端體驗** | 監控雲端執行、審批、審查 | 終端機鏡像（無結構化行內 Diff 留言） | 行內 Diff 檢視器、審批、PR/合併操作 | 動態島與 iOS 進度/額度小工具、Android 16 即時更新、逐行留言 Diff、啟動新 worktree、PR/CI 檢查 |
 | **Worktree 管理** | 依工作區隔離 | 依任務隔離 | 依執行緒隔離或使用目前目錄 | GitHub/GitLab 自動隔離；本機資料夾依需求開啟 |
 | **支援 Agent** | Claude Code、Codex、Antigravity、Cursor、OpenCode | Claude Code、Codex、OpenCode、Grok、Gemini CLI | Claude Code、Codex、Cursor、Copilot、Antigravity（支援執行緒中途切換） | Claude Code、Codex、Antigravity、40+ [ACP Agent](/zh-hant/docs/ai-providers/)（支援工作階段中途切換） |
 | **同步與隱私** | Meta / Conductor Cloud | 直連 / 自行管理 | 直連 LAN/Tailscale（私密）；T3 Connect 經由 Cloudflare Tunnels（非端對端加密） | 託管 TLS 中繼（伺服器端可讀；不用於模型訓練） |
@@ -52,7 +52,7 @@ tag: 指南
 
 ### Claude Code Remote Control (`--spawn worktree`) 如何？
 
-如果你只使用付費 `claude.ai` 訂閱下的 Claude Code，Anthropic 內建的 `claude remote-control --spawn worktree` 已經能把手機啟動的每個工作階段隔離到獨立的 Git worktree 中，並直接連上官方 Claude iOS/Android App。只有當你同時執行 Codex 或 Antigravity、依賴 API Key（`/rc` 不支援）、需要附帶行內 Diff 留言的多 worktree 桌面+行動端控制台，或需要原生鎖定畫面審批時，才需要更進一步的方案。
+如果你只使用付費 `claude.ai` 訂閱下的 Claude Code，Anthropic 內建的 `claude remote-control --spawn worktree` 已經能把手機啟動的每個工作階段隔離到獨立的 Git worktree 中，並直接連上官方 Claude iOS/Android App。只有當你同時執行 Codex 或 Antigravity、依賴 API Key（`/rc` 不支援），或需要附帶動態島進度追蹤、額度小工具與行內 Diff 留言的多 worktree 桌面+行動端控制台時，才需要更進一步的方案。
 
 ### 何時該選其他工具而非 Lody
 
@@ -62,21 +62,21 @@ tag: 指南
 
 ### 坦白說明 Lody 的中繼權衡
 
-在 Lody 中，你的程式碼、Git 簽出目錄、模型供應商 API Key 與 OAuth Token 都留在你自己的機器上，本機背景服務直接執行各 Agent CLI。為了在不設定 Tailscale 的情況下，穿透家用 NAT 或辦公室 Wi-Fi 即時傳送結構化 Diff、推播通知與動態島審批，對話狀態會透過 TLS 同步並以**伺服器端可讀**的形式儲存在 Lody 託管伺服器上（目前暫不支援自託管）。Lody **不會使用你的對話、程式碼或輸出去訓練模型**（詳見[隱私權政策](/zh-hant/privacy/)）。如果你的安全政策禁止任何伺服器端可讀的中繼，請選擇 **T3 Code（搭配 Tailscale）** 或 **Orca**。
+在 Lody 中，你的程式碼、Git 簽出目錄、模型供應商 API Key 與 OAuth Token 都留在你自己的機器上，本機背景服務直接執行各 Agent CLI。為了在不設定 Tailscale 的情況下，穿透家用 NAT 或辦公室 Wi-Fi 即時傳送結構化 Diff、推播通知與動態島即時動態，對話狀態會透過 TLS 同步並以**伺服器端可讀**的形式儲存在 Lody 託管伺服器上（目前暫不支援自託管）。Lody **不會使用你的對話、程式碼或輸出去訓練模型**（詳見[隱私權政策](/zh-hant/privacy/)）。如果你的安全政策禁止任何伺服器端可讀的中繼，請選擇 **T3 Code（搭配 Tailscale）** 或 **Orca**。
 
 ## 在 iOS 與 Android 上解除分支阻塞
 
-在開發原生行動端 App 之前，我們曾試過在手機上用 Blink 加 Mosh 連進 `tmux`。在觸控螢幕上折騰 `tmux` 的 copy-mode，同時看著 Agent TUI 在 48 欄寬度裡反覆斷行重繪，讓我們徹底看清了真正的需求：沒人會在 6 吋螢幕上 Review 一千行的重構，你真正需要的是在離開座位時一眼掌握平行分支狀態、核准或中止某條指令、留下一則精準的 Diff 留言，或者順手啟動一個新的 worktree。
+在開發原生行動端 App 之前，我們曾試過在手機上用 Blink 加 Mosh 連進 `tmux`。在觸控螢幕上折騰 `tmux` 的 copy-mode，同時看著 Agent TUI 在 48 欄寬度裡反覆斷行重繪，讓我們徹底看清了真正的需求：沒人會在 6 吋螢幕上 Review 一千行的重構，也沒人想一直點指令審批彈窗。離開座位時，你真正需要的是看一眼哪些平行分支正在執行或已完成、回答一個簡短的設計問題、留下一則精準的 Diff 留言、查看剩餘 Agent 額度，或者順手啟動一個新的 worktree。
 
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/landing/dynamic-island.webp"
+      src="/_docs-assets/conductor-alternative/dynamic-island-compact.webp"
       width="1600"
       height="950"
-      alt="iPhone 動態島顯示 Lody 的檔案編輯權限請求，附帶拒絕與允許按鈕。"
+      alt="Lody 收合態動態島膠囊的 UI 版面預覽，顯示 3 個活躍 worktree，旁側配有 iOS 對話進度主畫面小工具。"
     />
-    <figcaption>iOS 動態島工具呼叫審批（實機介面版面）。</figcaption>
+    <figcaption>UI 版面預覽：收合態動態島膠囊（3 個執行緒）與 iOS 對話進度小工具。</figcaption>
   </figure>
   <figure className="guide-media">
     <img
@@ -85,11 +85,11 @@ tag: 指南
       height="950"
       alt="展開後的 iPhone 動態島 UI 版面預覽，顯示跨越 Claude Code、Codex 與 Antigravity 的三個 Lody worktree 執行緒。"
     />
-    <figcaption>UI 版面預覽：展開後的動態島同時追蹤等待中、執行中與已完成的 worktree。</figcaption>
+    <figcaption>UI 版面預覽：展開後的動態島同時追蹤待提問（Question）、執行中（Running）與已完成（Completed）的 worktree。</figcaption>
   </figure>
 </div>
 
-- **iOS 與 Android 體驗對齊：** 在 iOS 上，活躍的 worktree 會即時停留在動態島與鎖定畫面即時動態中；在 Android 16 上使用即時更新（Live Updates），Android 14 與 15 則會收到附帶「允許/拒絕」按鈕的標準可操作通知（詳見[行動端存取](/zh-hant/docs/mobile/)）。
+- **iOS 小工具、動態島與 Android 即時更新：** 在 iOS 上，活躍的 worktree 會安靜地停留在動態島收合膠囊中，輕點即可展開顯示 **Question**、**Running** 與 **Completed** 狀態列，並可搭配主畫面的 **Conversation progress** 與 **Agent limits**（Codex、Claude 等供應商的 5 小時/7 天剩餘額度）小工具。在 Android 16 上使用即時更新（Live Updates），Android 14 與 15 則會收到標準通知（詳見[行動端存取](/zh-hant/docs/mobile/)）。
 - **從手機啟動新的平行 worktree：** 你不只能審批既有工作階段——在 iOS 或 Android App 中點擊 **+ New**，選擇在線的 Mac/Windows/Linux 主機、儲存庫與 Agent，Lody 就會自動建立隔離的 worktree 分支。
 - **逐行留言與工作階段中途交接：** 在行動端 [Diff 檢視器](/zh-hant/docs/diff-viewer/)中打開任意修改過的檔案，即可直接針對特定行留言並送回給 Agent 處理。如果 Claude Code 在修復中途撞上 5 小時限額，可以在同一台機器上[將目前執行緒切換到 Codex 或 Antigravity](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。Lody 會傳遞你的需求摘要、近期對話輪次與觸及的檔案路徑，同時完整保留磁碟上的未提交變更——這非常適合用來收尾失敗的測試，但不太適合在 Claude 已經摸清整個儲存庫的 20 輪大型架構重構中途切換。
 
@@ -97,10 +97,10 @@ tag: 指南
   <img
     src="/_docs-assets/conductor-alternative/ios-android-live-updates.webp"
     width="2400"
-    height="712"
-    alt="Lody iOS 鎖定畫面即時動態與 Android 16 即時更新通知預覽圖，顯示一個等待中、一個執行中與一個已完成的 worktree 工作階段。"
+    height="688"
+    alt="UI 版面預覽：左側為 Lody iOS 鎖定畫面與 Android 16 即時更新，顯示待提問（Question）、執行中（Running）與已完成（Completed）的 worktree；右側為 iOS Agent limits 小工具，顯示 Codex、Claude 與 Kimi 的 5 小時與 7 天剩餘額度。"
   />
-  <figcaption>UI 版面預覽：iOS 鎖定畫面即時動態與 Android 16 即時更新上的多 worktree 進度顯示。</figcaption>
+  <figcaption>UI 版面預覽：鎖定畫面與 Android 16 即時更新（左）以及追蹤 5h/7d 額度的 iOS Agent limits 小工具（右）。</figcaption>
 </figure>
 
 ## Worktree 實戰：連接埠、資料庫、PR 與清理
