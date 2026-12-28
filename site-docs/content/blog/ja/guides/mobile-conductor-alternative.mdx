@@ -1,152 +1,141 @@
 ---
 title: "スマホから操作できる Conductor 代替：Git ワークツリー並列実行ガイド"
 date: 2026-12-28
-description: "Lody・T3 Code・Orca・Claude Code Remote Control を比較。macOS・Windows・Linux で Git ワークツリーを並列実行し、iOS / Android から操作できる Conductor 代替を解説します。"
+description: "Conductor・T3 Code・Orca・Claude Squad・Paradev・Lody を比較。macOS・Windows・Linux で Git worktree を並列実行し、iOS / Android 操作やローカル退避パスまで含めた Conductor 代替を整理します。"
 image: /_docs-assets/conductor-alternative/cover.jpg
 imageAlt: "並列する複数の Git worktree ブランチが点線でスマートフォンにつながっているイラスト。"
 tag: ガイド
 ---
 
-Git ワークツリーを並列実行**しつつ**、スマホからもブロックを解除できる Conductor 代替を探しているなら、選び方はシンプルに 4 つに分かれます。
+*最終確認: 2026 年 12 月。私たちは Lody を開発しているため、そのバイアスを差し引いて読んでください。*
 
-- **[Lody](https://github.com/LodyAI/Lody)**（自社クライアント／Apache 2.0 アプリ＋ホスト型同期）：VPN なしでネイティブ iOS の Dynamic Island やホーム画面の進捗・クォータウィジェット、Android 16 ライブアップデート、モバイルでの行コメント付き Diff レビュー、組み込み PR/CI 管理、そして macOS・Windows・Linux 上での 40 以上のエージェント連携を求める場合に最適です。
-- **[T3 Code](https://github.com/pingdotgg/t3code)**（MIT）：LAN / Tailscale 直結（またはゼロ設定の T3 Connect）、ネイティブのモバイル Diff・承認ビュー、デスクトップ・Web・モバイル間でのスレッド途中でのエージェント切り替えを備えた完全オープンソース構成を好む場合に最適です。
-- **[Orca](https://github.com/stablyai/orca)**（MIT）：組み込み Chromium DOM ピッカーを備えた本格的なデスクトップ IDE と、ホスト型リレーを介さないモバイル向けターミナルミラーリングを求める場合に最適です。
-- **Claude Code Remote Control（`claude remote-control --spawn worktree`）**：有料プランの Claude Code のみを使い、追加ツールを一切入れたくない場合に最適です。
+ローカル Mac 版の Conductor は無料ですが、月約 $50 の Pro プランはマネージド Cloud microVM と iOS モニタリングのための課金です。Meta による買収と 2026 年 11 月 4 日〜12 日のサービス終了発表・撤回の一件を経て、Linux や Windows でも動きつつスマホからブランチの詰まりを解除できる並列 worktree ランナーを探すエンジニアが増えました。
 
-ローカルホスト型の 4 つの代替手段には共通のアーキテクチャ上の前提があります。Conductor Cloud のマネージドクラウド VM とは異なり、**エージェントは自分の Mac・Windows PC・Linux サーバー上で動作する**ため、ホストマシンがスリープせずオンラインである必要があります。実際には、Linux・Windows・Android の開発者は、常時稼働のデスクマシンや小型の Linux VPS（`loginctl enable-linger` を有効化）を組み合わせるか、Codex Cloud や Web 版 Claude Code などのクラウドサンドボックスへフォールバックすることで、ノート PC を閉じた状態での実行に対応しています。（Conductor 自体は 2026 年 11 月 4 日〜12 日の Meta による買収と 8 日後の終了撤回を経て現在も稼働しており、月額約 50 ドルの Cloud プランは単なるスマホ閲覧ではなくマネージドリモート VM の利用料です。）
+現時点での主な選択肢は次の 4 つです。
+- [T3 Code](https://github.com/pingdotgg/t3code)（MIT）：Claude Code・Codex に加えて Cursor・Copilot にも対応する軽快なデスクトップ／Web／モバイル構成。LAN や Tailscale で直結できます。
+- [Orca](https://github.com/stablyai/orca)（MIT）：組み込み Chromium DOM ピッカーを備えたフル IDE 寄りのデスクトップ環境。ホスト型リレーなしでスマホへターミナルをミラーリングします。
+- Claude Code Remote Control（`claude remote-control --spawn worktree`）：有料プランの Claude Code のみを使うなら、公式 CLI にそのまま入っています。
+- [Lody](https://github.com/LodyAI/Lody)（自社クライアント。アプリは Apache 2.0 + ホスト型同期）：Mac / Windows / Linux に跨がるローカルマルチマシンデーモンとネイティブ iOS / Android アプリの組み合わせです。
 
-## デスクトップだけのワークツリー並列実行が止まる理由
+Conductor Cloud のマネージド microVM と違い、上記 4 つのローカルホスト型ツールはいずれも自分のハードウェア上でエージェントを実行します。MacBook の蓋を閉じてバッグに入れれば macOS はスリープし、ローカル実行も止まります。デスク機なしで閉蓋実行したい場合は、小型の Linux VPS を組むか、Conductor Cloud・Codex Cloud・Claude Code on the web といったクラウドサンドボックスを使ってください。
 
-Claude Code・Codex・Antigravity の実行ごとに独立した Git ワークツリーを割り当てれば、`.git/index.lock` の競合や、あるエージェントのテスト実行中に別のエージェントが `git checkout` を叩いてしまう事故を防げます。デスクのキーボード前にいる間はこれで快適に回ります。
+## ワークツリー管理ツールの比較
 
-しかし実際のモノレポでは、3 本のブランチを並列実行して人の判断なしに最後まで走り切ることはほとんどありません。エージェントはスキーマのトレードオフを確認するために一時停止したり、ブランチを終えてレビュー待ちになったり、タスクの途中で 5 時間クォータに達したりします。ワークツリー管理がデスクトップウィンドウの中だけに閉じていると、キーボードの前に戻るまでそれらのブランチはアイドル状態のまま止まり続けます。
+スマホからエージェントを見る必要がないなら、モバイル対応ツール自体を選ぶ必要はありません。[Claude Squad](https://github.com/smtg-ai/claude-squad) は軽快な Go / `tmux` 製 TUI ですし、[Paradev](https://github.com/paradevai/paradev)（旧 Superset）は MCP 対応のデスクトップ指令画面としてよくできています。
 
-<figure className="guide-media">
-  <img
-    src="/_docs-assets/conductor-alternative/ios-session-and-diff-en.webp"
-    width="2560"
-    height="1840"
-    alt="2 枚の iPhone 画面：左は fix/windows-startup ブランチで Codex を実行中の実際の Lody iOS セッション、右は 15 行目へのインラインコメントと PR ステータスを備えたモバイル Diff ビューアーのレイアウト。"
-  />
-  <figcaption>
-    左：稼働中のワークツリーブランチ上の Lody iOS セッション（iOS 実機スクリーンショット）。右：行コメントと PR ステータス付きのモバイル Diff ビューアーレイアウト。
-  </figcaption>
-</figure>
-
-## Conductor vs. Orca vs. T3 Code vs. Lody
-
-**[Claude Squad](https://github.com/smtg-ai/claude-squad)**（Go/tmux TUI）や **[Paradev](https://github.com/paradevai/paradev)**（旧 Superset、MCP 対応デスクトップコマンドセンター）のようなターミナル中心またはデスクトップ専用のワークツリーツールは、デスクにいる間は強力ですが、ネイティブモバイルクライアントがありません。以下の表では、実際にスマホでのワークフローに対応しているツールを比較しています。
+iOS / Android からの操作を含む構成で比較すると次の通りです。
 
 | | [**Conductor**](https://conductor.build) | [**Orca**](https://github.com/stablyai/orca) | [**T3 Code**](https://github.com/pingdotgg/t3code) | [**Lody**](https://github.com/LodyAI/Lody) |
 | --- | --- | --- | --- | --- |
-| **ライセンス** | プロプライエタリ（Meta） | MIT | MIT | Apache 2.0（クライアント・CLI）／ホスト型同期 |
-| **ホスト OS** | macOS のみ（＋Cloud VM） | macOS、Windows、Linux、リモートホスト | macOS、Windows、Linux、Web | macOS、Windows、Linux、Web、ヘッドレス CLI |
-| **ノート PC 閉蓋時** | 可（Cloud microVM） | オンラインのホストが必要 | オンラインのホストが必要 | オンラインのホストが必要 |
-| **モバイル通信** | iOS（Conductor Cloud 経由、Android なし） | iOS・Android（デスクトップとペアリング） | iOS・Android・`app.t3.codes`（LAN / Tailscale / T3 Connect） | ネイティブ iOS・Android（アウトバウンド TLS リレー経由） |
-| **モバイル UX** | クラウド実行の監視・承認・レビュー | ターミナルミラーリング（構造化されたインライン Diff コメントなし） | インライン Diff ビューアー、承認、PR/マージ操作 | Dynamic Island・iOS 進捗/クォータウィジェット、Android 16 ライブアップデート、行コメント付き Diff、新規ワークツリー開始、PR/CI チェック |
-| **ワークツリー** | ワークスペースごと | タスクごと | スレッドごと、または現在のチェックアウト | GitHub/GitLab で自動作成；ローカルフォルダはオプトイン |
-| **エージェント** | Claude Code、Codex、Antigravity、Cursor、OpenCode | Claude Code、Codex、OpenCode、Grok、Gemini CLI | Claude Code、Codex、Cursor、Copilot、Antigravity（スレッド途中切り替え可） | Claude Code、Codex、Antigravity、40 以上の [ACP エージェント](/ja/docs/ai-providers/)（セッション途中切り替え可） |
-| **同期・プライバシー** | Meta / Conductor Cloud | 直接接続 / 自己管理 | 直接 LAN/Tailscale（プライベート）；T3 Connect は Cloudflare Tunnels 使用（非 E2EE） | ホスト型 TLS リレー（サーバー側で可読；モデル学習には不使用） |
-| **料金** | ローカル Mac 無料；Cloud VM・iOS は Pro（月額約 $50） | 無料（BYOK） | 無料（BYOK） | 無料（ワークスペースあたり最大 200 セッション、モバイル込み）；Plus 年払 $8/月 または 月払 $10/月 |
+| **ライセンス** | プロプライエタリ（Meta） | MIT | MIT | アプリ & CLI は Apache 2.0／ホスト型同期 |
+| **ホスト OS** | macOS + Cloud VM | Mac、Win、Linux、リモート | Mac、Win、Linux、Web | Mac、Win、Linux、Web、ヘッドレス CLI |
+| **閉蓋実行** | 可（Cloud VM） | オンラインのホストが必要 | オンラインのホストが必要 | オンラインのホストが必要 |
+| **モバイル接続** | Cloud 経由の iOS（Android なし） | デスクトップとペアリング（iOS / Android） | iOS / Android / `app.t3.codes`（LAN / Tailscale / T3 Connect） | アウトバウンド TLS 経由のネイティブ iOS / Android |
+| **モバイル UX** | Cloud ステータス、承認、レビュー | ターミナルミラーリング | インライン Diff、承認、PR / マージ | ライブアクティビティ、承認、インライン Diff コメント、PR / CI、新規 worktree |
+| **Worktree** | ワークスペースごと | タスクごと | スレッドごと、またはインプレース | GitHub / GitLab は自動作成、ローカルフォルダはオプトイン |
+| **対応エージェント** | Claude Code、Codex、Antigravity、Cursor、OpenCode | Claude Code、Codex、OpenCode、Grok、Gemini CLI | Claude Code、Codex、Cursor、Copilot、Antigravity | Claude Code、Codex、Antigravity、[ACP エージェント](/ja/docs/ai-providers/) |
+| **リレー / プライバシー** | Meta / Conductor Cloud | 直結 / 自己管理 | LAN / Tailscale 直結。T3 Connect は Cloudflare Tunnels（非 E2EE） | ホスト型 TLS リレー（サーバー側で可読、モデル学習には不使用） |
+| **料金** | ローカル Mac 無料、Cloud & iOS は月約 $50 | 無料（BYOK） | 無料（BYOK） | Free（200 セッション、1 セッションあたり 30 ユーザープロンプト）または [Plus](/ja/price/)（月 $8〜10） |
 
-### Claude Code Remote Control（`--spawn worktree`）で足りるケース
+### T3 Code・Orca・Conductor・Lody の選び分け
 
-有料の `claude.ai` サブスクリプションで Claude Code のみを使っている場合、Anthropic 組み込みの `claude remote-control --spawn worktree` だけで、スマホから起動した各セッションを独立した Git ワークツリーに分離し、公式の Claude iOS/Android アプリに接続できます。Codex や Antigravity も併用する、API キーを使う（`/rc` では非対応）、あるいは Dynamic Island での進捗追跡・クォータウィジェット・インライン Diff コメントを備えたマルチワークツリー対応デスクトップ＋モバイルダッシュボードが欲しくなったときに初めて別の選択肢が必要になります。
+すでに全端末で Tailscale を回しているか、Cursor や Copilot が必須なら、**Tailscale 直結の T3 Code** を使ってください。MIT ライセンスで無料、モバイルのインライン Diff や PR マージもすでに揃っています。
 
-### ほかのツールを選ぶべきケース
+通信プライバシーの面では、T3 Connect（`cloudflared` でトンネルを張り Cloudflare エッジで TLS を終端する）も Lody のホスト型同期も非 E2EE です。違いは、T3 Code なら T3 Connect を使わず Tailscale 直結へ逃げられる点です。Lody のスマホ向けリモート同期は現状クローズドソースのホスト型バックエンドのみを通る構成で、セルフホストにはまだ対応していません。
 
-- **T3 Code を選ぶ場合**：MIT ライセンスのフルスタック構成で、LAN / Tailscale による直接接続（サードパーティプロキシなし）と組み込みのモバイル Diff・承認機能を使いたい場合。なお通信上のトレードオフとして、ゼロ設定の **T3 Connect** レイヤーは Cloudflare Tunnels（`cloudflared`）を経由し、TLS が Cloudflare エッジで終端する（非 E2EE）ため、プライバシー要件が厳しいユーザーは代わりに **Tailscale** 直結と組み合わせています。
-- **Orca を選ぶ場合**：DOM 要素をクリックしてプロンプトに渡せる組み込み Chromium ビュー付きの本格的なデスクトップ IDE が欲しく、スマホ側はホスト型同期サービスを挟まないターミナルミラーリングで十分な場合。
-- **Conductor に留まる場合**：Mac のみを使っており、MacBook を閉じてバックパックに入れたままでも動き続けるマネージド Cloud microVM が必要な場合。
+Lody Desktop を Electron にしているのは、私たちのチーム規模で macOS / Windows / Linux 向けに別々のネイティブアプリを維持するのが現実的ではなかったためです。また、オフィス Wi-Fi の裏にある仕事用 Mac へ VPN 設定なしでスマホから繋げるよう、モバイル同期はアウトバウンド TLS リレーを採用しています。そのぶんネイティブの Swift / Kotlin モバイルアプリ、確実なプッシュ通知、GitHub PR レビュー同期に開発リソースを振れましたが、引き換えにデスクトップ側のメモリ消費はネイティブ Swift アプリより大きく、E2EE とセルフホストが出るまではサーバー可読リレーという制約が残ります。
 
-### Lody のリレー構成とトレードオフ
+フロントエンド UI の作業が半分を占めていて、重めのデスクトップ IDE の中にブラウザ DOM ピッカーが欲しいなら **Orca** が合います。モバイル側は構造化 Diff ではなくターミナルミラーリングですが、ホスト型リレーは挟みません。Mac のみでマネージドのリモート microVM 自体が欲しいなら **Conductor** のままで問題ありません。有料プランの Claude Code しか使わないなら `claude remote-control --spawn worktree` で外部クライアントすら不要ですが、Codex・Antigravity・API キー認証には対応しません。
 
-Lody では、コード、Git チェックアウト、プロバイダーの API キー、OAuth トークンはすべて自分のマシン上に留まり、ローカルデーモンがエージェント CLI を直接実行します。Tailscale なしで自宅 NAT やオフィス Wi-Fi 越しに構造化 Diff・プッシュ通知・Dynamic Island のライブアクティビティを届けるため、会話状態は TLS 経由で同期され、Lody のホストサーバー上に**サーバー側で可読な状態**として保存されます（現時点でセルフホストには非対応です）。Lody は**あなたの会話・コード・出力をモデルの学習に使用しません**（[プライバシーポリシー](/ja/privacy/)）。セキュリティポリシー上、サーバー側で可読なリレーが一切許可されない場合は、**Tailscale 経由の T3 Code** または **Orca** をお選びください。
+## 退避コスト・オフライン利用・データ境界
 
-## iOS と Android からブランチの詰まりを解消する
+Lody は `~/.lody/repos/<repoId>/worktrees/<sessionId>` 配下に普通のローカル Git worktree を切り、手元の `claude` / `codex` バイナリをそのまま実行します。明日 Lody を使うのをやめても、すべてのブランチとローカル CLI の履歴はディスク上にそのまま残ります。
 
-ネイティブのモバイルアプリを作る前、私たちはスマホから Blink と Mosh で `tmux` に繋ぐ方法も試しました。エージェントの TUI が 48 カラム幅で折り返され続ける中、タッチ画面で `tmux` のコピーモードと格闘したことで、本当の要件がはっきり見えました。6 インチの画面で 1,000 行のリファクタリングをレビューする人はいませんし、コマンド承認のポップアップが絶え間なく出るのも誰も望んでいません。席を離れているときにやりたいのは、どの並列ブランチが実行中か完了したかをひと目で確認し、ちょっとした設計の質問に答え、ピンポイントで Diff コメントを残し、残りのクォータ（利用枠）を確認するか、新しいワークツリーを立ち上げることです。
+クラウドを完全に切り離したい場合、公開 Apache 2.0 リポジトリ（[LodyAI/Lody](https://github.com/LodyAI/Lody)）にはクラウドアカウント不要・Free 枠の上限なしで動くローカル専用デスクトップ／CLI モード（`local` プラットフォーム）が入っています。ホスト型バックエンドが必要なのは、スマホとデスクトップ間のリモート同期だけです。
+
+ホスト型ワークスペースでも、ソースツリー・API キー・OAuth トークンは自分のマシンに留まります。モバイルから開いた会話ログと Diff は TLS で転送され、スマホアプリがいつでも履歴を読めるよう Lody のサーバー上にサーバー側で可読な状態で保持されます。モデル学習には使用せず、ワークスペースやアカウントデータはいつでも削除できます（[プライバシーポリシー](/ja/privacy/)）。会社のポリシーでサーバー可読リレーが全面禁止なら、Tailscale 経由の T3 Code か Orca を選んでください。
+
+ホスト型の Free ワークスペースは、2 ワークスペース、ワークスペースあたり既存セッション最大 200 件、1 セッションあたり 30 ユーザープロンプト、モバイル利用込みです。アーカイブすると履歴を残したまま worktree フォルダを片付けてサイドバーから隠せますが、200 件の上限枠を空けるには古いセッションを**削除**する必要があります。Plus（年払いで $8/シート/月、または月 $10）で両方の制限が解除されます。
+
+## iOS / Android から並列ワークツリーの詰まりを解消する
+
+エージェントごとに独立した Git worktree を与えておけば、`.git/index.lock` の競合や、別のエージェントがテストを走らせている足元で `git checkout` される事故を防げます。席を離れている間に並列ブランチが止まる原因は、だいたい小さな判断待ち（bash コマンドの承認やスキーマの質問）か、修正の途中で Claude の 5 時間制限に当たったかのどちらかです。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/mobile-remote/ios-live-activity-real.webp"
+    width="1600"
+    height="1100"
+    alt="左に 4 つの並列ワークツリーセッションを表示するロック画面の Lody ライブアクティビティ、右に 26 件のアクティブセッションを示すコンパクトな Dynamic Island ピルを並べた iPhone の実機スクリーンショット。"
+  />
+  <figcaption>
+    4 つの並列ワークツリーを追跡するロック画面のライブアクティビティ（左。開発者の中国語ロケール iPhone で撮影：`运行中`＝実行中、`已完成`＝完了）と、26 件のアクティブセッションを表示するコンパクトな Dynamic Island カウンター（右）。
+  </figcaption>
+</figure>
+
+iOS では稼働中の worktree が Dynamic Island とロック画面のライブアクティビティにピン留めされ、ホーム画面ウィジェットで進捗と 5 時間・7 日間のエージェントクォータ残量を確認できます。Android 16 は Live Updates、Android 14 / 15 は標準通知にフォールバックします（[モバイルアクセス](/ja/docs/mobile/)）。
+
+ツール承認で止まったときは、プッシュ通知をタップすればコマンド全文と Diff がそのまま開くので、スマホから承認・却下できます。電車内でスマホの電波が切れてもホストデーモン上の実行は止まらず、キューに積んだ返信は圏内に戻ったタイミングで送信されます。ホスト側がターン途中でオフラインになった場合は、デーモンが再接続するまで実行が一時停止します。
+
+また、モバイルの **+ New** からオンラインの Mac / Windows / Linux ホスト上に新しい worktree を切ったり、[Diff ビューアー](/ja/docs/diff-viewer/)に行コメントを残したり、同じマシン上で[止まったスレッドを Claude Code から Codex へ引き継いだり](/ja/blog/guides/switch-claude-code-codex-antigravity/)できます。引き継ぎ時は元の依頼内容の要約と直近のターンを渡し、ディスク上の未コミット変更をそのまま残します。落ちているテストを仕上げる用途には十分実用的ですが、複数ファイルに跨がる複雑なリファクタリングの深い文脈までは引き継げません。
 
 <div className="guide-media-grid">
   <figure className="guide-media">
     <img
-      src="/_docs-assets/conductor-alternative/dynamic-island-compact-ja.webp"
-      width="1600"
-      height="950"
-      alt="3 つのアクティブなワークツリーを示す Lody のコンパクトな Dynamic Island ピルと、iOS の Conversation progress ホーム画面ウィジェットを並べた UI レイアウトプレビュー。"
+      src="/landing/continuation-en.webp"
+      width="680"
+      height="1479"
+      alt="fix/windows-startup ブランチ上で動作中の Codex ワークツリーセッションを表示する Lody iOS アプリの実機画面。"
     />
-    <figcaption>UI レイアウトプレビュー：コンパクトな Dynamic Island ピル（3 スレッド）と iOS Conversation progress ウィジェット。</figcaption>
+    <figcaption>iOS からテスト出力を確認し、ワークツリーブランチに続けて指示を出す画面。</figcaption>
   </figure>
   <figure className="guide-media">
     <img
-      src="/_docs-assets/conductor-alternative/dynamic-island-parallel-ja.webp"
-      width="1600"
-      height="950"
-      alt="展開された iPhone Dynamic Island の UI レイアウトプレビュー。Claude Code、Codex、Antigravity にまたがる 3 つの Lody ワークツリースレッドを表示。"
+      src="/_docs-assets/PR-panel.webp"
+      width="1440"
+      height="1024"
+      alt="GitHub Worktree サイドバー、会話スレッド、CI チェック通過とマージステータスを表示する Pull Request パネルを並べた Lody デスクトップ画面。"
     />
-    <figcaption>UI レイアウトプレビュー：Question・Running・Completed のワークツリーを追跡する展開時の Dynamic Island。</figcaption>
+    <figcaption>デスクトップ画面：ワークツリーサイドバー、スレッド、PR / CI パネルを並べて表示。</figcaption>
   </figure>
 </div>
 
-- **iOS ウィジェット・Dynamic Island・Android ライブアップデート：** iOS では稼働中のワークツリーが Dynamic Island のコンパクトピルに控えめに表示され、長押しで **Question**・**Running**・**Completed** の行を展開でき、さらにホーム画面ウィジェットの **Conversation progress** や **Agent limits**（Codex・Claude などの 5 時間/7 日間の残りクォータ）と連携します。Android 16 ではライブアップデート（Live Updates）が使われ、Android 14 / 15 では標準通知が届きます（[モバイルアクセス](/ja/docs/mobile/)）。
-- **スマホから新しい並列ワークツリーを開始：** 既存セッションの承認だけにとどまりません。iOS または Android アプリで **+ New** をタップし、オンラインの Mac/Windows/Linux ホスト、リポジトリ、エージェントを選ぶだけで、Lody が隔離されたワークツリーブランチを自動作成します。
-- **行コメントとセッション途中の引き継ぎ：** モバイルの [Diff ビューアー](/ja/docs/diff-viewer/)で変更ファイルを開き、該当行に直接コメントを付けてエージェントへ差し戻せます。修正の途中で Claude Code が 5 時間制限に達したら、同じマシン上で[スレッドを Codex や Antigravity へ切り替え](/ja/blog/guides/switch-claude-code-codex-antigravity/)られます。Lody は元の依頼内容の抜粋・直近のやり取り・変更パスを引き継ぎつつディスク上の未コミットファイルをそのまま保持するため、落ちているテストの仕上げには有用ですが、Claude がリポジトリ全体を把握し終えた 20 ターン規模のアーキテクチャ変更の途中で切り替える用途には向きません。
+## ポート・DB・PR・ディスク回収
 
-<figure className="guide-media">
-  <img
-    src="/_docs-assets/conductor-alternative/ios-android-live-updates-ja.webp"
-    width="2400"
-    height="688"
-    alt="左側に Question・Running・Completed のワークツリーを示す Lody のロック画面と Android 16 ライブアップデート、右側に Codex・Claude・Kimi の 5 時間および 7 日間の残りクォータを示す iOS Agent limits ウィジェットを配置した UI レイアウトプレビュー。"
-  />
-  <figcaption>UI レイアウトプレビュー：ロック画面と Android 16 ライブアップデート（左）、および 5h/7d クォータを追跡する iOS Agent limits ウィジェット（右）。</figcaption>
-</figure>
+GitHub / GitLab 連携済みのリポジトリは、メインのチェックアウトに触れず自動で隔離ブランチ（`session/<shortSessionId>`、いつでも改名可）を作成します。**設定 → プロジェクト** または `lody app .` で開いたローカルフォルダはデフォルトでインプレース編集になるため、ローカルでも並列ブランチを切りたいときはコンポーザーで **Worktree** をオンにしてください。
 
-## ワークツリー実践：ポート・DB・PR・クリーンアップ
-
-Lody の [GitHub](/ja/docs/github/) または [GitLab](/ja/docs/gitlab/) 連携で接続したリポジトリは、自動的に `~/.lody/repos/<repoId>/worktrees/<sessionId>` 配下へ隔離ブランチ（デフォルトは `session/<shortSessionId>`、いつでも名前変更可）をチェックアウトし、メインのチェックアウトには一切触れません。**設定 → プロジェクト** または `lody app .` から開いたローカルフォルダはデフォルトでインプレース編集になるため、ローカルでも並列ブランチを切りたいときはコンポーザーの **Worktree** スイッチをオンにしてください。
-
-Git ワークツリーが隔離するのはファイルだけで、localhost のポートやデータベースは隔離されません。**設定 → プロジェクト** の **Worktree setup** フックはチェックアウト直後に実行され、環境変数 `$LODY_SESSION_ID` と `$LODY_WORKTREE_PATH` が渡されます。以下の Bash フック（macOS / Linux / WSL 用）は、ワークツリーごとに専用のポートと SQLite データベースを割り当てます。
+Git worktree はファイルしか隔離せず localhost のポートやローカル DB は共有されるため、**設定 → プロジェクト** の **Worktree setup** フックで `$LODY_SESSION_ID` と `$LODY_WORKTREE_PATH` を使って分離します。macOS / Linux / WSL（Bash）での例は次の通りです。
 
 ```bash
 [ -f ~/.secrets/myapp.env ] || { echo "missing ~/.secrets/myapp.env" >&2; exit 1; }
-grep -vE '^(PORT|DATABASE_URL)=' ~/.secrets/myapp.env > .env || [ $? -eq 1 ]
+grep -vE '^(PORT|DATABASE_URL)=' ~/.secrets/myapp.env > .env || true
 PORT=$((4100 + $(printf '%s' "$LODY_SESSION_ID" | cksum | awk '{print $1 % 900}')))
 printf '\nPORT=%s\n' "$PORT" >> .env
 printf 'DATABASE_URL="file:%s/dev.db"\n' "$LODY_WORKTREE_PATH" >> .env
 pnpm install --frozen-lockfile && pnpm db:push
 ```
 
-ネイティブ Windows（WSL 外）では、**Worktree setup** は PowerShell で実行され、`$env:LODY_SESSION_ID` と `$env:LODY_WORKTREE_PATH` が使われます（例：`~\.secrets\myapp.env` をコピーし、`Add-Content .env` で `PORT` と `DATABASE_URL` を追記）。
+この `cksum` ベースのポート算出は同時 3〜5 個の dev サーバーなら実用上困りません。数十個を同時に立ち上げるなら空きポートを探索する方式にしてください。WSL 外のネイティブ Windows では **Worktree setup** が PowerShell で実行され、`$env:LODY_SESSION_ID` と `$env:LODY_WORKTREE_PATH` が使えます（既存の `PORT` / `DATABASE_URL` 行を `Select-String -NotMatch` で除いてから `Add-Content .env` で worktree ごとの値を追記します）。
 
-<figure className="guide-media">
-  <img
-    src="/_docs-assets/readme-demos/side-panel.poster.jpg"
-    width="1440"
-    height="922"
-    alt="隔離されたワークツリーブランチ、git diff --stat を実行中の組み込みターミナル、構造化 Diff パネルを並べて表示した Lody デスクトップ画面。"
-  />
-  <figcaption>デスクに戻った状態：隔離ワークツリーブランチ（ここでは名前変更済み）と組み込みターミナル・構造化 Diff パネルを並列表示。</figcaption>
-</figure>
+ブランチが出荷できる状態になったら、デスクトップ・モバイル共通の **Pull Requests** パネルから PR / MR を作成し、Lody のインライン Diff コメントを **Sync to GitHub** で送り、CI と Merge Queue を追ってマージ（任意でリモートブランチ削除）まで完結できます（[GitHub 連携](/ja/docs/github/)）。
 
-### 出荷から後片付けまで：PR・CI チェック・マージ・ディスク回収
+ブランチ単位の Postgres スキーマ削除やコンテナ停止などの後始末は **Worktree cleanup** に書きます。アーカイブ時には GPG パスフレーズ入力でハングしないよう `commit.gpgsign=false` で未コミットの無視対象外変更をバックアップコミットし、ブランチを残したまま worktree フォルダを削除します。このバックアップコミットには `--no-verify` を付けないため、リポジトリの `pre-commit` フックはそのまま走ります。
 
-並列ワークツリーが本当に効いてくるのは、出荷から後片付けまでを一気通貫で回せるときです。
+`node_modules` や Rust の `target/` を抱えた放置 worktree は SSD を一気に食いつぶします。[アイドルワークツリーの回収](/ja/docs/worktrees/)機能は 3 日間動きのないクリーンなチェックアウトを自動削除しつつ `.env` のような小さな無視ファイルを保持し、後からそのセッションにメッセージを送ると自動で worktree を復元します。
 
-- **PR・レビューコメント・マージ（デスクトップ＆モバイル）：** GitHub または GitLab 連携済みリポジトリでは、デスクトップとモバイルのどちらからでも **Pull Requests** パネルを開いて PR/MR を作成し、Lody のインライン Diff コメントを同期（**Sync to GitHub**）し、CI チェックや Merge Queue の状況を監視し、ドラフトを Ready にして条件を満たした PR をマージできます（オプションでリモートブランチの削除も可能。[GitHub 連携](/ja/docs/github/)を参照）。
-- **アーカイブと後始末（GitHub・GitLab・ローカルワークツリー）：** ブランチごとの Postgres スキーマ削除やコンテナ停止などの外部クリーンアップは **Worktree cleanup** に記述します。セッションをアーカイブすると、無視対象以外の未コミット変更がローカルブランチへコミットされ、ワークツリーフォルダが削除されます。
-- **自動ディスク回収：** `node_modules`、`.next`、Rust の `target/` キャッシュが詰まった放置ワークツリーは SSD 容量を急速に圧迫します。[アイドルワークツリーの回収](/ja/docs/worktrees/)機能により、リモート連携とローカルプロジェクト双方のクリーンなアイドル状態のチェックアウトが 3 日後に自動で解放されます。ビルドキャッシュを破棄しつつ `.env` などの小さな無視ファイル（最大 20 MB）は退避し、再度セッションへメッセージを送るとワークツリーが自動復元されます。
+## Conductor からの移行（と割り切る点）
 
-## Conductor やターミナルタブからの移行
+手元の Claude Code・Codex・Antigravity のログインはトークン上乗せなしでそのまま使えます。`CLAUDE.md`、`AGENTS.md`、`.agents/skills`、`.claude/skills` も変更不要で引き継げます（[クイックスタート](/ja/docs/quickstart/)）。
 
-既存の Claude Code、Codex、Antigravity のサブスクリプションはトークンの上乗せなしで手元のマシンにそのまま残り、`CLAUDE.md`、`AGENTS.md`、`.agents/skills`、`.claude/skills` も変更なしで引き継がれます（[クイックスタート](/ja/docs/quickstart/)）。
+そのままは引き継げない点もあります。
+- Conductor の `conductor.json` にある `run` フィールドは worktree ごとの dev サーバーライフサイクルを管理しますが、Lody には管理された `run` ボタンはなく、代わりにセッションごとの組み込みターミナルを使います。
+- Lody が渡すのは `$LODY_WORKTREE_PATH`（`$CONDUCTOR_WORKSPACE_PATH` 相当）のみで `$CONDUCTOR_ROOT_PATH` はないため、共有 `.env` ファイルは絶対パスからコピーします。
+- Lody Desktop はネイティブ Swift ではなく Electron 製で、Conductor のような組み込み Cursor 連携はありません。
 
-- **`conductor.json` スクリプト：** `setup` を **設定 → プロジェクト → Worktree setup** に、`archive` を **Worktree cleanup** にコピーし、`$CONDUCTOR_WORKSPACE_PATH` を `$LODY_WORKTREE_PATH` に置き換えてください。Lody には `$CONDUCTOR_ROOT_PATH` に相当する変数がないため、共有 `.env` ファイルは絶対パスで参照します。`run` コマンドは Lody の組み込みターミナルで実行するか、プロジェクトコマンドとして保存できます。
-- **`.worktreeinclude` ファイル：** 未追跡の `.env` やシークレットファイルを新しいワークツリーへコピーするために `.worktreeinclude` に依存している場合は、**Worktree setup** に 1 行の `cp` を追加してください。
-- **進行中の Conductor ワークツリー：** 移行前に未コミットの Conductor ワークツリーを完了またはコミットしておくか、既存の Conductor ワークツリーフォルダで直接 `lody app .` を実行してそのまま作業を続け、プロジェクトの **Conversations** タブから[過去の Claude Code や Codex CLI スレッドをインポート](/ja/docs/local-project/#既存のエージェント履歴を同期する)してください。
-- **ヘッドレス Linux ホスト：** SSH を閉じた際に `lody daemon` や稼働中のエージェントが終了しないよう、`loginctl enable-linger "$USER"` を実行してください（[マシンと接続](/ja/docs/machines/)）。
+既存プロジェクトの移行自体は数分で終わります。
+- `conductor.json` の `setup` を **設定 → プロジェクト → Worktree setup** に、`archive` を **Worktree cleanup** にコピーし、`$CONDUCTOR_WORKSPACE_PATH` を `$LODY_WORKTREE_PATH` に書き換えます。
+- `.worktreeinclude` の代わりに、未追跡の `.env` やシークレットをコピーする 1 行の `cp` を **Worktree setup** に足します。
+- すでに作業途中の Conductor worktree がある場合は、あちらでコミットして終えるか、worktree フォルダ内で直接 `lody app .` を実行し、**会話 → 同期** から [Claude Code / Codex のスレッドをインポート](/ja/docs/local-project/#既存のエージェント履歴を同期する)します。
+- ヘッドレス Linux ホストでは、SSH 切断後も `lody daemon` が落ちないよう `loginctl enable-linger "$USER"` を実行しておきます（[マシンと接続](/ja/docs/machines/)）。
 
-マシンとローカルフォルダは無料プラン（**ワークスペースあたり既存セッション最大 200 件**、セッションあたりターン数無制限、無料ワークスペース最大 2 つ、モバイル利用込み；無制限セッションの Plus は年払 $8/シート/月 または 月払 $10/シート/月）でプライベートな状態から始められ、後からチームメイトに同じワークツリーを見てもらいたくなったときだけ[ライブセッション引き継ぎ](/ja/docs/session-handoff/)を使えます。
-
-デスクトップ版とモバイル版アプリは[ダウンロードページ](/ja/download/)から入手できます。お使いの環境で不具合が出た場合は [GitHub](https://github.com/LodyAI/Lody) で Issue を立ててください。
+デスクトップ・モバイル・CLI ビルドは[ダウンロードページ](/ja/download/)、ソースコードは [GitHub](https://github.com/LodyAI/Lody) にあります。
