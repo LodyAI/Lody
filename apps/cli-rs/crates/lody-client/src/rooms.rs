@@ -4,8 +4,8 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{
     DocNodeKind, DocRootContainerKind, DocSchema, EphemeralEntryWire, EphemeralOrigin, FlockEntry,
-    FlockKey, FlockOp, RemoteConfig, RepoError, RoomKey, RoomKind, RouteTail, StreamRouteRule,
-    WirePatch, WirePath, WirePatternSeg, WireValue,
+    FlockKey, FlockOp, RemoteConfig, RemoteShardUrls, RepoError, RoomKey, RoomKind, RouteTail,
+    StreamRouteRule, WirePatch, WirePath, WirePatternSeg, WireValue,
 };
 use loro_repo_client::{ClientError, DocHandle, Namespace, Observed};
 use serde_json::Value;
@@ -287,6 +287,30 @@ pub(crate) fn lody_workspace_routes(workspace_id: &str) -> Vec<StreamRouteRule> 
     rules
 }
 
+const LORO_STREAMS_LARGE_POST_SHARD_MIN_BYTES: u64 = 64 * 1024;
+
+/// Builds [`RemoteShardUrls`] from a validated runtime-injected `shardHostSuffix`,
+/// matching TS `getLoroStreamsShardUrls` (`packages/shared/src/loro-streams-routing.ts`).
+pub(crate) fn shard_urls_from_suffix(shard_host_suffix: Option<&str>) -> Option<RemoteShardUrls> {
+    let suffix = shard_host_suffix.and_then(lody_ports::normalize_streams_shard_host_suffix)?;
+    let origins = |class: &str, ids: &[&str]| -> Vec<String> {
+        ids.iter()
+            .map(|id| format!("https://{class}-{id}.{suffix}"))
+            .collect()
+    };
+    let presence = (1..=32)
+        .map(|i| format!("https://presence-{i:02}.{suffix}"))
+        .collect();
+    Some(RemoteShardUrls {
+        bootstrap: origins("control", &["a", "b", "c"]),
+        catchup: origins("control", &["a", "b", "c"]),
+        large_post: origins("write", &["a", "b", "c", "d"]),
+        other: origins("api", &["a", "b"]),
+        presence,
+        large_post_min_bytes: LORO_STREAMS_LARGE_POST_SHARD_MIN_BYTES,
+    })
+}
+
 /// The one engine remote of a cloud workspace, on every client and on the standalone daemon.
 ///
 /// Changing the id, bucket or routes makes the engine upload every room again, and a second
@@ -296,6 +320,7 @@ pub(crate) fn workspace_remote_config(
     security_mode: &WorkspaceSecurityMode,
     base_url: String,
     auth_token: Option<String>,
+    shard_host_suffix: Option<&str>,
 ) -> PortResult<RemoteConfig> {
     let verified = VerifiedNamespaceEncryption::from_security_mode(workspace_id, security_mode)?;
     let (encrypted, bucket, aad_domain) = verified.remote_security_config();
@@ -309,7 +334,7 @@ pub(crate) fn workspace_remote_config(
         paused: false,
         auth_token,
         routes: lody_workspace_routes(&workspace_id.0),
-        shard_urls: None,
+        shard_urls: shard_urls_from_suffix(shard_host_suffix),
         aad_domain,
     })
 }
@@ -429,17 +454,17 @@ impl PresenceRows {
             .collect()
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn apply_entries(
         &mut self,
         event: Observed<Vec<EphemeralEntryWire>, Vec<EphemeralEntryWire>>,
-    ) -> Option<Vec<(String, Value)>> {
+    ) -> bool {
         let entries = match event {
             Observed::Snapshot(entries) => {
                 self.0.clear();
                 entries
             }
             Observed::Delta(entries) => entries,
-            Observed::Invalidated => return None,
+            Observed::Invalidated => return false,
         };
         for entry in entries {
             let key = (entry.origin, entry.key);
@@ -448,6 +473,24 @@ impl PresenceRows {
             } else {
                 self.0.remove(&key);
             }
+        }
+        true
+    }
+
+    pub(crate) fn snapshot_map(&self) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::with_capacity(self.0.len());
+        for ((_, key), value) in &self.0 {
+            map.insert(key.clone(), value.clone());
+        }
+        map
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        event: Observed<Vec<EphemeralEntryWire>, Vec<EphemeralEntryWire>>,
+    ) -> Option<Vec<(String, Value)>> {
+        if !self.apply_entries(event) {
+            return None;
         }
         Some(
             self.0
@@ -491,5 +534,48 @@ mod presence_tests {
         assert_eq!(current.len(), 2);
         assert!(current.contains(&("machine".into(), json!("online"))));
         assert!(rows.apply(Observed::Snapshot(vec![])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn shard_urls_from_suffix_matches_ts_shard_pool_layout() {
+        assert!(shard_urls_from_suffix(None).is_none());
+        assert!(shard_urls_from_suffix(Some("https://invalid.example")).is_none());
+
+        let shards = shard_urls_from_suffix(Some("Streams.Example.Test")).expect("valid shards");
+        assert_eq!(
+            shards.bootstrap,
+            vec![
+                "https://control-a.streams.example.test",
+                "https://control-b.streams.example.test",
+                "https://control-c.streams.example.test",
+            ]
+        );
+        assert_eq!(shards.catchup, shards.bootstrap);
+        assert_eq!(
+            shards.large_post,
+            vec![
+                "https://write-a.streams.example.test",
+                "https://write-b.streams.example.test",
+                "https://write-c.streams.example.test",
+                "https://write-d.streams.example.test",
+            ]
+        );
+        assert_eq!(
+            shards.other,
+            vec![
+                "https://api-a.streams.example.test",
+                "https://api-b.streams.example.test",
+            ]
+        );
+        assert_eq!(shards.large_post_min_bytes, 64 * 1024);
+        assert_eq!(shards.presence.len(), 32);
+        assert_eq!(
+            shards.presence.first().map(String::as_str),
+            Some("https://presence-01.streams.example.test")
+        );
+        assert_eq!(
+            shards.presence.last().map(String::as_str),
+            Some("https://presence-32.streams.example.test")
+        );
     }
 }

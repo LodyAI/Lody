@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useAtom, useAtomValue } from 'jotai';
 import { useRouter } from '@tanstack/react-router';
-import { X } from 'lucide-react';
+import { Volume2, VolumeX, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
@@ -20,6 +20,7 @@ import { useDive } from './opening/use-dive';
 import { WayInContext } from './opening/way-in';
 import { nightPaper, paper } from './paper.stylex';
 import { BlankPaper, EmptyPaper, SinceYouCame } from './since-you-came';
+import { useAnnualReviewAudio } from './use-annual-review-audio';
 
 /** Further than an ordinary dialog: a sheet this large would seem not to move at all. */
 const sheetMotion = stylex.createTheme(dialog, { rise: '28px' });
@@ -49,12 +50,17 @@ const styles = stylex.create({
   leaving: { pointerEvents: 'none' },
   /* What stays behind the sheet is the last of the water. The dive decides how much. */
   water: { position: 'absolute', inset: 0, backgroundColor: 'rgb(6 18 38/.62)', opacity: 0 },
-  /* Its own scrap of paper, so it stays readable over pale paper and deep water alike. */
-  close: {
+  /* Each control is its own scrap of paper, so it stays readable over pale paper and deep water alike. */
+  controls: {
     position: 'absolute',
     insetBlockStart: 'calc(14px + env(safe-area-inset-top, 0px))',
     insetInlineEnd: 'calc(14px + env(safe-area-inset-right, 0px))',
     zIndex: 1,
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+  },
+  control: {
     display: 'flex',
     borderRadius: radius.full,
     backgroundColor: paper.sheet,
@@ -81,6 +87,7 @@ export function AnnualReviewSheet({
   const dark = useResolvedTheme() === 'dark';
   const dimRef = useRef<HTMLDivElement>(null);
   const { stage, wayIn } = useDive({ open, origin, dark, sheetRef, dimRef });
+  const audio = useAnnualReviewAudio({ open });
   const dives = stage !== 'none';
   return (
     <Dialog.Root open={open} onOpenChange={(next) => !next && onClose()}>
@@ -113,20 +120,42 @@ export function AnnualReviewSheet({
       >
         <Dialog.Title visuallyHidden>{t('annualReview.entry', 'Since you came')}</Dialog.Title>
         <WayInContext value={wayIn}>{children}</WayInContext>
-        <div {...stylex.props(dark && nightPaper, styles.close)}>
-          <Dialog.Close
-            render={
-              <Button
-                variant="ghost"
-                size="small"
-                shape="pill"
-                icon
-                aria-label={t('common.close', 'Close')}
-              />
-            }
-          >
-            <X size={16} strokeWidth={1.75} aria-hidden="true" />
-          </Dialog.Close>
+        <div {...stylex.props(dark && nightPaper, styles.controls)}>
+          <div {...stylex.props(styles.control)}>
+            <Button
+              variant="ghost"
+              size="small"
+              shape="pill"
+              icon
+              aria-label={
+                audio.muted
+                  ? t('annualReview.audio.unmute', 'Unmute sound')
+                  : t('annualReview.audio.mute', 'Mute sound')
+              }
+              onClick={audio.toggleMuted}
+            >
+              {audio.muted ? (
+                <VolumeX size={16} strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <Volume2 size={16} strokeWidth={1.75} aria-hidden="true" />
+              )}
+            </Button>
+          </div>
+          <div {...stylex.props(styles.control)}>
+            <Dialog.Close
+              render={
+                <Button
+                  variant="ghost"
+                  size="small"
+                  shape="pill"
+                  icon
+                  aria-label={t('common.close', 'Close')}
+                />
+              }
+            >
+              <X size={16} strokeWidth={1.75} aria-hidden="true" />
+            </Dialog.Close>
+          </div>
         </div>
       </Dialog.Content>
     </Dialog.Root>
@@ -169,6 +198,7 @@ function Story({ onClose }: { readonly onClose: () => void }) {
       <SinceYouCame
         story={state.story}
         quotes={state.quotes}
+        tokens={state.tokens}
         identity={state.identity}
         dark={dark}
         noteOwner={state.owner}

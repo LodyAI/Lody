@@ -21,7 +21,7 @@ Every process that opens control first evaluates `apps/cli/src/agent/sorbet-oaut
 
 Lody pins the bundled ACP runtime (`@sorbetai/acp`) and Control package (`@sorbetai/control`) to the same release (`0.1.0-alpha.55`).
 
-The Sorbet state directory remains owned by Sorbet. Lody passes the same `<LodyDataDir>/sorbet` path to ACP and control; Sorbet owns its format, cross-process mutation leases, atomicity, migration, and cleanup. Lody blocks file-preview reads into `<LodyDataDir>/sorbet` and `~/.sorbet`, and never parses, exports, previews, or claims reset coverage for those files.
+The Sorbet state directory remains owned by Sorbet and lives at Sorbet's own user-level location (`SORBET_DATA_DIR`, then `~/.sorbet`) for every Lody workspace and standalone Sorbet. Lody never sets `SORBET_DATA_DIR` or passes a custom `dataDirectory`; Sorbet owns its format, cross-process mutation leases, atomicity, migration, and cleanup. A temporary one-release migration moves an existing `<LodyDataDir>/sorbet` store into that directory only when the destination has no content; remove the migration in the next release. Lody blocks file-preview reads into `<LodyDataDir>/sorbet` (legacy) and `~/.sorbet`, and never parses, exports, previews, or claims reset coverage for those files.
 
 ## Consequences
 

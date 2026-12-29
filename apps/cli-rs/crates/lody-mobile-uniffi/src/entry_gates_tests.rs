@@ -245,6 +245,8 @@ mod tests {
             Ok(StreamsSyncToken {
                 token: format!("grant-{}", workspace.0),
                 sync_url: "http://127.0.0.1:9/streams".to_string(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_at_epoch_ms: 4_102_444_800_000,
             })
         }

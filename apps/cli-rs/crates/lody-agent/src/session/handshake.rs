@@ -733,10 +733,7 @@ pub(crate) fn open_session_with_policy(
                         err,
                         AcpFailure::SessionNotFound { .. }
                             | AcpFailure::Unsupported(_)
-                            | AcpFailure::AgentRpc {
-                                code: -32001 | -32601,
-                                ..
-                            }
+                            | AcpFailure::AgentRpc { code: -32601, .. }
                     ) =>
             {
                 lody_telemetry::tracing::warn!(
@@ -749,13 +746,9 @@ pub(crate) fn open_session_with_policy(
                 );
                 Ok(None)
             }
-            Err(AcpFailure::AgentRpc {
-                code: -32001,
-                message,
-                ..
-            }) if !allow_resume_fallback => Err(AcpFailure::SessionNotFound {
+            Err(AcpFailure::SessionNotFound { detail, .. }) => Err(AcpFailure::SessionNotFound {
                 session_id: existing_sid.to_string(),
-                detail: message,
+                detail,
             }),
             Err(err) => Err(err),
         }

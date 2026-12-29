@@ -118,19 +118,26 @@ function prepareOpening(): void {
 
 /** How long someone has been here, and how much they have said. */
 function measureStay(sessions: readonly StorySessionInput[], now: number) {
-  let first = Number.POSITIVE_INFINITY;
-  let opened = 0;
+  let firstOwn = Number.POSITIVE_INFINITY;
+  let firstAny = Number.POSITIVE_INFINITY;
+  let own = 0;
+  let any = 0;
   for (const session of sessions) {
-    if (session.parentSessionId || session.openedBySessionId || session.scheduleId) continue;
     const at =
       typeof session.createdAt === 'number' ? session.createdAt : Date.parse(session.createdAt);
     if (!Number.isFinite(at) || at <= 0 || at > now) continue;
-    first = Math.min(first, at);
-    opened += 1;
+    any += 1;
+    firstAny = Math.min(firstAny, at);
+    if (session.parentSessionId || session.openedBySessionId || session.scheduleId) continue;
+    own += 1;
+    firstOwn = Math.min(firstOwn, at);
   }
+  /* Mirrors the story: the sessions someone opened, or every session when agents opened them all. */
+  const first = own > 0 ? firstOwn : firstAny;
+  const count = own > 0 ? own : any;
   return {
-    days: opened > 0 ? dateKeysBetween(storyDayStart(first), storyDayStart(now)).length : 0,
-    sessions: opened,
+    days: count > 0 ? dateKeysBetween(storyDayStart(first), storyDayStart(now)).length : 0,
+    sessions: count,
   };
 }
 

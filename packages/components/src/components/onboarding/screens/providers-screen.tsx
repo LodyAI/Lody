@@ -9,10 +9,8 @@ import {
   REGISTRY_ACP_AGENTS,
   getBuiltinAgentByAgentType,
   hasEmptyModelSelectOption,
-  isManagedBuiltinAgentType,
   type AgentBrandId,
   type BuiltinAgentType,
-  type ManagedBuiltinAgentType,
   type AgentConfigId,
   type AgentConfigMeta,
   type MachineId,
@@ -94,7 +92,6 @@ import {
   type ProviderTestActivity,
   type ProviderWaitEscalation,
 } from '../provider-test-state';
-import { useBuiltinRuntimeReadiness } from '../use-builtin-runtime-readiness';
 import { useOnboardingAnalytics } from '../onboarding-analytics';
 import { onboardingSurface as surface } from './surface';
 
@@ -325,11 +322,6 @@ export interface ProvidersScreenViewProps {
   testActivities?: Record<string, ProviderTestActivity>;
   /** Latest failed probe detail, kept available after its toast disappears. */
   failureReasons?: Record<string, string>;
-  /** Readiness of the managed built-in runtimes the background prefetch warms.
-   * Passed in rather than read from a runtime atom so this half stays
-   * presentational and story-renderable.
-   */
-  runtimeReadiness?: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
   /** Whether the Lody Agent beta surface is enabled. */
   lodyAgentEnabled?: boolean;
   selectedProviderId?: string | null;
@@ -366,7 +358,6 @@ export function ProvidersScreenView({
   testStatuses,
   testActivities = {},
   failureReasons = {},
-  runtimeReadiness = {},
   lodyAgentEnabled = false,
   selectedProviderId,
   noLocalMachine,
@@ -667,7 +658,6 @@ export function ProvidersScreenView({
               ? onSetupLodyAgent()
               : onAdd(pick)
           }
-          runtimeReadiness={runtimeReadiness}
           lodyAgentEnabled={lodyAgentEnabled}
         />
       </div>
@@ -675,40 +665,8 @@ export function ProvidersScreenView({
   );
 }
 
-/**
- * The glyph inside a showcase chip.
- *
- * Only the managed built-in runtimes the background prefetch warms get the
- * readiness treatment, and they light up from monochrome to full brand colour
- * as each one lands. The rest keep the wall's resting monochrome look, because
- * nothing is being prepared for them and a dimmed mark would imply otherwise.
- */
-function ShowcaseChipMark({
-  agent,
-  runtimeReadiness,
-}: {
-  agent: ShowcaseAgent;
-  runtimeReadiness: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
-}) {
-  const warmed =
-    agent.pick.kind === 'builtin' && isManagedBuiltinAgentType(agent.pick.agentType)
-      ? runtimeReadiness[agent.pick.agentType]
-      : undefined;
-
-  if (warmed) {
-    return (
-      <AgentReadinessMark
-        cliType={agent.icon.cliType}
-        agentType={agent.icon.agentType}
-        brandId={agent.icon.cliType === 'builtin' ? agent.icon.brandId : undefined}
-        readiness={warmed.readiness}
-        percent={warmed.percent}
-        size="sm"
-        surface="avatar"
-      />
-    );
-  }
-
+/** The glyph inside a showcase chip, in the wall's resting monochrome look. */
+function ShowcaseChipMark({ agent }: { agent: ShowcaseAgent }) {
   return (
     <span {...stylex.props(styles.chipMark)}>
       <AgentIcon
@@ -730,12 +688,10 @@ function ShowcaseChipMark({
 function AgentShowcase({
   disabled,
   onPick,
-  runtimeReadiness,
   lodyAgentEnabled = false,
 }: {
   disabled: boolean;
   onPick: (pick: ShowcasePick) => void;
-  runtimeReadiness: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
   lodyAgentEnabled?: boolean;
 }) {
   const { t } = useTranslation();
@@ -762,7 +718,7 @@ function AgentShowcase({
             title={agent.label}
             onClick={() => onPick(agent.pick)}
           >
-            <ShowcaseChipMark agent={agent} runtimeReadiness={runtimeReadiness} />
+            <ShowcaseChipMark agent={agent} />
             {agent.label}
           </Button>
         ))}
@@ -799,7 +755,6 @@ interface ProvidersScreenProps {
   onSkip: () => void;
   onNext: (selection: DesktopOnboardingProviderSelection) => void;
   onSetupLodyAgent?: (machineId?: MachineId) => void;
-  onManagedRuntimeSelected: (agentType: ManagedBuiltinAgentType) => void;
 }
 
 export function ProvidersScreen({
@@ -807,7 +762,6 @@ export function ProvidersScreen({
   onSkip,
   onNext,
   onSetupLodyAgent,
-  onManagedRuntimeSelected,
 }: ProvidersScreenProps) {
   const { t } = useTranslation();
   const analytics = useOnboardingAnalytics();
@@ -849,7 +803,6 @@ export function ProvidersScreen({
     [allSetups, localMachineId]
   );
   useProviderSetupRuntimeProgress(runtime, workspaceId, localSetups);
-  const runtimeReadiness = useBuiltinRuntimeReadiness(localMachineId);
 
   const [dialogMode, setDialogMode] = useState<AgentConfigDialogMode | null>(null);
   const dialogOpen = dialogMode !== null;
@@ -1384,7 +1337,6 @@ export function ProvidersScreen({
         testStatuses={testStatuses}
         testActivities={testActivities}
         failureReasons={failureReasons}
-        runtimeReadiness={runtimeReadiness}
         lodyAgentEnabled={lodyAgentEnabled}
         selectedProviderId={selectedProviderId}
         noLocalMachine={!localMachine}
@@ -1468,7 +1420,6 @@ export function ProvidersScreen({
           }
           onCheckBinaryStatus={checkBinaryStatus}
           onInstallBinary={installBinary}
-          onManagedRuntimeSelected={onManagedRuntimeSelected}
         />
       ) : null}
 

@@ -89,7 +89,8 @@ const styles = stylex.create({
     },
   },
   separator: {
-    marginInline: `calc(${popup.inset} * -1)`,
+    marginBlock: 0,
+    marginInline: `calc(${popup.inset} + ${popup.itemPaddingX})`,
     height: 1,
     backgroundColor: popup.separator,
   },

@@ -789,6 +789,8 @@ mod tests {
             Ok(LoroStreamsAuthToken {
                 token: format!("tok_short_ttl_{n}"),
                 gateway_base_url: "https://streams.test".to_string(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_in_secs: self.ttl_secs,
             })
         }
@@ -870,6 +872,8 @@ mod tests {
                 LoroStreamsAuthToken {
                     token: "stale_tok".to_string(),
                     gateway_base_url: "https://streams.test".to_string(),
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_in_secs: 3_600,
                 },
                 false,
@@ -901,6 +905,8 @@ mod tests {
                 vec![Ok(LoroStreamsAuthToken {
                     token: "tok_gen_2".to_string(),
                     gateway_base_url: "https://streams.test".to_string(),
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_in_secs: 3_600,
                 })]
                 .into(),
@@ -960,6 +966,8 @@ mod tests {
                     Ok(LoroStreamsAuthToken {
                         token: "tok_gen_2".to_string(),
                         gateway_base_url: "https://streams.test".to_string(),
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 3_600,
                     }),
                 ]

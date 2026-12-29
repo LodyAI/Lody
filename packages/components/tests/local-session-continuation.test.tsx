@@ -251,6 +251,60 @@ describe('local Session continuation', () => {
       expect(container.querySelector('output')?.textContent).toBe('0:true:false:false');
     }
   );
+  it('matches idle compaction defaults from the detected facts when enabled', async () => {
+    let settings: Record<string, unknown> = {
+      recoverCapacity: false,
+      compactWhenIdle: false,
+      compactWhenIdleDetection: {
+        context: { used: 42_000, size: 200_000 },
+        promptCache: { ttlMs: 300_000, warm: true, compactedSince: false },
+        nativeCompact: 'supported',
+      },
+    };
+    const configured: unknown[] = [];
+    automation.mockImplementation(async ({ command }) => {
+      if (command.type === 'list') return { type: 'list', waits: [] };
+      if (command.type === 'settings') return { type: 'settings', settings };
+      configured.push(command.settings);
+      settings = {
+        ...settings,
+        ...command.settings,
+        compactWhenIdleDetection: settings.compactWhenIdleDetection,
+      };
+      return { type: 'settings', settings };
+    });
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View() {
+      latest = useLocalSessionContinuation(target, true);
+      return (
+        <output>
+          {JSON.stringify({
+            options: latest.compactWhenIdleOptions,
+            detection: latest.compactDetection,
+          })}
+        </output>
+      );
+    }
+    await act(async () => root.render(<View />));
+    expect(JSON.parse(container.textContent ?? '{}')).toMatchObject({
+      options: null,
+      detection: { nativeCompact: 'supported', context: { size: 200_000 } },
+    });
+    let result!: Promise<boolean>;
+    await act(async () => {
+      result = latest.setTweak('compactWhenIdle', true);
+    });
+    await act(async () => {
+      expect(await result).toBe(true);
+    });
+    expect(configured).toEqual([
+      { compactWhenIdle: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 } },
+    ]);
+    expect(JSON.parse(container.textContent ?? '{}')).toMatchObject({
+      options: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 },
+      detection: { nativeCompact: 'supported' },
+    });
+  });
   it('serializes rapid configure updates instead of dropping them and applies settings immediately', async () => {
     let settings: Record<string, unknown> = { autoDeliver: false };
     let releaseFirst!: () => void;

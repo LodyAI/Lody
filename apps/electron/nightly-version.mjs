@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {
   inspectNightlyPublication,
+  validateNightlyBuildIdentity,
   validateNightlyCandidate,
   validateStoredNightlyCandidate
 } from './nightly-candidate.mjs'
@@ -36,6 +37,19 @@ export function validateNightlyVersion(version, baseVersion) {
   if (baseVersion !== undefined && version.split('-')[0] !== nightlyVersionBase(baseVersion))
     throw new Error('LODY_NIGHTLY_VERSION does not match the next minor version')
   return version
+}
+
+/** Shared by Electron and embedded CLI Nightly builds; no third-party dependencies. */
+export function resolveNightlyBuildProfile(env = process.env) {
+  const buildNumber = env.LODY_NIGHTLY_BUILD_NUMBER
+  const sourceSha = env.LODY_SOURCE_SHA
+  const builtAt = env.LODY_BUILD_TIMESTAMP
+  const runId = env.LODY_BUILD_RUN_ID
+  validateNightlyBuildIdentity({ buildNumber, sourceSha, builtAt, runId })
+  const version = validateNightlyVersion(env.LODY_NIGHTLY_VERSION)
+  const number = Number(buildNumber)
+  const nativeVersion = `${1 + Math.floor(number / 10000)}.${Math.floor(number / 100) % 100}.${number % 100}`
+  return { channel: 'nightly', version, buildNumber, nativeVersion, sourceSha, builtAt, runId }
 }
 
 function compareVersions(left, right) {

@@ -2,7 +2,9 @@ import * as stylex from '@stylexjs/stylex';
 import { createRef } from 'react';
 
 import { Button } from '../src/button/button';
+import { button as buttonTokens } from '../src/button/button.tokens.stylex';
 import { type PopoverContentProps } from '../src/popover/popover';
+import { colors } from '../src/tokens/colors.stylex';
 import { useState } from 'react';
 import { afterEach, describe, expect, test } from 'vitest';
 
@@ -35,6 +37,11 @@ const panel = () => panels()[0];
 
 const reference = stylex.create({
   pressShift: { transform: { ':active': 'translateY(1px)' } },
+  secondaryOpen: {
+    backgroundColor: {
+      ':is([aria-expanded="true"])': `color-mix(in oklab, ${buttonTokens.secondaryBackground}, ${colors.label} 4%)`,
+    },
+  },
 });
 
 describe('Popover', () => {
@@ -264,5 +271,8 @@ describe('Popover', () => {
     expect(popoverTrigger.hasAttribute('data-popup-trigger')).toBe(true);
     expect(classesOf(plain)).toEqual(expect.arrayContaining(shift));
     expect(classesOf(popoverTrigger)).not.toEqual(expect.arrayContaining(shift));
+    const openFill = classesFor(reference.secondaryOpen);
+    expect(classesOf(plain)).not.toEqual(expect.arrayContaining(openFill));
+    expect(classesOf(popoverTrigger)).toEqual(expect.arrayContaining(openFill));
   });
 });

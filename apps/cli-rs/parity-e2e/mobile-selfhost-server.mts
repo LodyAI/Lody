@@ -4465,7 +4465,7 @@ export async function startMobileSelfhostServer(
         extraEnv: {
           LODY_AUTH_URL: internalHttpOrigin,
           LODY_AUTH_SITE_URL: enableNativeReads ? siteOrigin : internalHttpOrigin,
-          ...(enableWrites ? { LODY_CODE_COLLAB_V3_STREAMS_SAVE: '1' } : {}),
+          ...(enableWrites ? {} : { LODY_CODE_COLLAB_V3_STREAMS_SAVE: '0' }),
           LODY_SERVER_URL: internalHttpOrigin,
           LODY_LORO_STREAMS_BASE_URL: internalHttpOrigin,
           LODY_LORO_STREAMS_WS_ENABLED: options.enableDaemonStreamsWs ? 'true' : 'false',

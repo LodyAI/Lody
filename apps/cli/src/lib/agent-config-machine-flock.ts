@@ -15,7 +15,7 @@ import {
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentConfigCliType,
-  type ManagedBuiltinAgentType,
+  type AutoRegisteredBuiltinAgentType,
   type MachineId,
   type WorkspaceId,
   writeAgentConfigToFlock,
@@ -28,12 +28,12 @@ export type MachineFlockSyncScheduler = {
   markMachineFlockDocDirty: (machineId: MachineId, options?: { reason?: string }) => void;
 };
 
-/** Managed builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
+/** Auto-registered builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
 export async function readMachineBuiltinAgentOptOuts(
   repo: LoroRepo,
   workspaceId: WorkspaceId,
   machineId: MachineId
-): Promise<Set<ManagedBuiltinAgentType>> {
+): Promise<Set<AutoRegisteredBuiltinAgentType>> {
   const handle = await openMachineAgentRows(repo, workspaceId, machineId);
   return getMachineFlockBuiltinAgentOptOuts(
     readMachineFlockRowsFromFlock(handle.flock, { families: ['builtinAgentOptOut'] })

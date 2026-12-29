@@ -394,6 +394,8 @@ export function MobileAccountSettings({
   memberLimitReached = false,
   billingUiAvailable = true,
   seatPreview,
+  onRefreshSeatPreview,
+  refreshingSeatPreview = false,
   onSignOut,
   onInviteMember,
   onRemoveMember,
@@ -1469,6 +1471,8 @@ export function MobileAccountSettings({
         billingUiAvailable={billingUiAvailable}
         hasAdminPermission={hasAdminPermission}
         seatPreview={seatPreview}
+        onRefreshSeatPreview={onRefreshSeatPreview}
+        refreshingSeatPreview={refreshingSeatPreview}
         initial={failedInvite}
         onInvite={handleInviteMember}
       />

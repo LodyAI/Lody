@@ -678,7 +678,8 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     };
 
     const attemptCreateAgent = async (
-      startupTimeouts?: AcpStartupTimeoutOptions
+      startupTimeouts?: AcpStartupTimeoutOptions,
+      markRuntimeReady?: () => void
     ): Promise<string> => {
       lastStderrTail = '';
       lastAgentProcessHandle = null;
@@ -892,7 +893,12 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           resumeSessionId: callbacks.resumeSessionId,
           forkSessionId: callbacks.forkSessionId,
           forkSessionTurnId: callbacks.forkSessionTurnId,
-          onStartupStage: callbacks.onStartupStage,
+          onStartupStage: (event) => {
+            if (event.type === 'initialize_end') {
+              markRuntimeReady?.();
+            }
+            callbacks.onStartupStage?.(event);
+          },
           onUpdateMessage: callbacks.onUpdateMessage,
           onRequestPermission: callbacks.onRequestPermission,
           onUsageUpdate: (usage, accountingId) => {
@@ -993,7 +999,9 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             env,
             logger: this.logger,
             logPrefix: `[${this.sessionId}]`,
-            attempt: ({ startupTimeouts }) => attemptCreateAgent(startupTimeouts),
+            signal: callbacks.abortSignal,
+            attempt: ({ startupTimeouts, markRuntimeReady }) =>
+              attemptCreateAgent(startupTimeouts, markRuntimeReady),
             cleanupFailedAttempt,
             getStderrTail: () => lastStderrTail,
           });

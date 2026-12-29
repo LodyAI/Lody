@@ -272,9 +272,13 @@ impl LoroE2eeRuntimeEngine {
 
         // 3. Delete custody, pin, ledger records, active readers/runtime, and pending creations.
         for (ws, gh_opt) in &target_workspaces {
-            self.desktop_readers.write().remove(ws);
+            let removed = self.desktop_readers.write().remove(ws);
             self.open_key_rounds.cancel_workspace(ws);
+            if removed.is_some_and(|m| !m.is_empty()) {
+                self.notify_desktop_readers_closed(ws);
+            }
             self.private_rings.lock().reset_workspace(ws);
+            self.unsealed_deks.write().evict_workspace(ws);
             let slot = self.workspaces.write().remove(ws);
             if let Some(WorkspaceE2eeSlot::Encrypted(s)) = slot {
                 drop(s.runtime.lock().await);

@@ -44,9 +44,18 @@ function copyDir(fromDir, toDir) {
 
 function writeCliPackageMetadata(cliPackagePath, destDir) {
   const cliPackage = JSON.parse(fs.readFileSync(cliPackagePath, 'utf8'))
+  const provenancePath = path.join(destDir, 'lody-desktop-build.json')
+  let version = cliPackage.version || '0.0.0'
+  if (fs.existsSync(provenancePath)) {
+    const provenance = JSON.parse(fs.readFileSync(provenancePath, 'utf8'))
+    version = typeof provenance?.version === 'string' ? provenance.version.trim() : ''
+    if (!version) {
+      throw new Error(`Invalid lody-desktop-build.json in ${destDir}: missing version`)
+    }
+  }
   const metadata = {
     name: cliPackage.name || 'lody',
-    version: cliPackage.version || '0.0.0',
+    version,
     private: true,
     type: 'module',
     main: 'index.js'

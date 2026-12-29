@@ -88,8 +88,9 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Config uses its owner signal; fence mutations after interrupt.
 - Resume must REOPEN the in-progress assistant entry, clearing
   `finished`/`endedAt`/`permissionWaitMs` there only; never write `finished=false` from teardown.
-- Keep JSON-RPC/transport matching in `acp-error-classification.ts`: disposed/stale `-32603` =
-  `agent_disconnected`, Harness compression mismatch = `acp_session_storage_incompatible`.
+- Keep JSON-RPC/transport matching in `acp-error-classification.ts`: disposed/stale `-32603` and
+  missing-session `-32002` = `agent_disconnected`, Harness compression mismatch =
+  `acp_session_storage_incompatible`.
 - Stale ACP: retry once before any event; retire, retain cleanup, keep the turn. Never retry submitted
   Inbox inputs (human-plus-batch too).
 - Completion publication follows [notification ownership](../lib/notifications/AGENTS.md).

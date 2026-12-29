@@ -134,4 +134,5 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   it serves local regular files from a random per-preview `lody-html-preview://`
   origin (scripts run when `allowScripts` is set). Preview frames cannot navigate
   off that scheme and receive no permissions, and tokens share the resource owner's
-  lifetime.
+  lifetime. The fixed `lody-html-preview://static/index.html` endpoint serves only
+  the sandboxed bootstrap. It grants no file access or cross-document navigation.

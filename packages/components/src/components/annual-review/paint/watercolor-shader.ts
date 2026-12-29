@@ -7,7 +7,7 @@ in vec2 p;void main(){gl_Position=vec4(p,0,1);}`;
  * the accumulated absorbance into light.
  */
 const WATERCOLOR_FRAGMENT = `precision highp float;precision highp sampler2D;
-uniform sampler2D St,Id;uniform vec2 S;uniform float U,sd,g,idx,dk;uniform vec4 a,b,c,e;uniform vec3 cam;uniform float clr;uniform vec3 paper;
+uniform sampler2D St,Id;uniform vec2 S,off;uniform float U,sd,g,idx,dk;uniform vec4 a,b,c,e;uniform vec3 cam;uniform float clr;uniform vec3 paper;
 #ifdef WASH
 layout(location=0)out vec4 o;layout(location=1)out vec4 oi;
 #else
@@ -72,7 +72,7 @@ void main(){vec2 f=gl_FragCoord.xy,s=(f-.5*S)/U;s.y=-s.y;vec2 s0=s;s=s*cam.z+cam
   float thick=mix(.42,1.05,smoothstep(.15,.8,fract(e.w*7.3)+(e.x<.26?.5:0.)))*(.50+.85*fb(q*1.25+k+140.,4))*mix(1.,.80+.4*(1.-pt),.6);
   oi.a=mix(wi.a,clamp(max(thick,wi.a*.55),0.,1.),in_);}
 #else
-void main(){vec2 f=gl_FragCoord.xy,s=(f-.5*S)/U;s.y=-s.y;vec4 w=texelFetch(St,ivec2(f),0);vec3 A=w.xyz;float Q=w.w;
+void main(){vec2 f=gl_FragCoord.xy+off,s=(f-.5*S)/U;s.y=-s.y;vec4 w=texelFetch(St,ivec2(f),0);vec3 A=w.xyz;float Q=w.w;
  /* A thin edge at night turns transparent, never chalky: it keeps the hue of the puddle it belongs to. */
  vec3 Ad=A/max(Q,.001)*max(Q,.5);
  float pt=tooth(s),lit=pt-tooth(s+vec2(.0016,-.0016));

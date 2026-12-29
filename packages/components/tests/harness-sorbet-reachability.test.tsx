@@ -716,9 +716,15 @@ describe('an unreadable machine store', () => {
     }
   });
 
-  it.each([true, false])(
-    'opens the configured chat without losing an existing chat address (already on chat: %s)',
-    async (alreadyOnChat) => {
+  it.each([
+    { alreadyOnChat: true, step: 4 },
+    { alreadyOnChat: false, step: 4 },
+    // One connected provider is enough: the remaining steps only tune defaults.
+    { alreadyOnChat: true, step: 0 },
+    { alreadyOnChat: false, step: 0 },
+  ])(
+    'opens the configured chat without losing an existing chat address (already on chat: $alreadyOnChat, from step $step)',
+    async ({ alreadyOnChat, step }) => {
       vi.useFakeTimers();
       try {
         mounted.availableModels = [{ id: 'fixture' }];
@@ -751,6 +757,8 @@ describe('an unreadable machine store', () => {
         });
         await router.load();
         await render(<RouterProvider router={router} />);
+        // The wizard stays open once started, back on the providers step too.
+        await act(async () => harness.step(step));
         for (let i = 0; i < 5; i++)
           await act(async () => {
             await vi.advanceTimersByTimeAsync(300);
@@ -1244,8 +1252,8 @@ describe('original provider onboarding', () => {
       )
     );
     expect(container.textContent).toContain('Lody Agent on MyMac');
-    expect(container.textContent).toContain('bubblewrap');
-    expect(container.textContent?.split('bubblewrap').length).toBe(2);
+    expect(container.textContent).toContain('Update Lody on MyMac');
+    expect(container.textContent?.split('Update Lody on MyMac').length).toBe(2);
     expect(container.textContent).toContain('Failure code: runtime-unavailable');
     expect(container.textContent).toContain('Retry after fixing MyMac');
     const remove = Array.from(container.querySelectorAll('button')).find(
@@ -1254,7 +1262,7 @@ describe('original provider onboarding', () => {
     expect(remove).toBeDefined();
     await act(async () => remove?.click());
     expect(removed).toEqual([pending.id]);
-    expect(container.textContent).not.toContain('bubblewrap');
+    expect(container.textContent).not.toContain('Update Lody on MyMac');
   });
 
   it('lets rows retarget while setup is queued instead of spinning every row', async () => {

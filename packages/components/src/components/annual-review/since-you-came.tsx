@@ -2,7 +2,12 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'r
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import type { SinceYouCameStory, StoryIdentity, StoryQuotes } from '@/lib/annual-review';
+import type {
+  SinceYouCameStory,
+  StoryIdentity,
+  StoryQuotes,
+  StoryTokens,
+} from '@/lib/annual-review';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { exportPngBlob } from '@/lib/share-image-export';
@@ -22,7 +27,8 @@ import { PostcardSection } from './postcard';
 import { Reveal } from './reveal';
 import { buildStoryCopy } from './story-copy';
 import { createStoryFormat } from './story-format';
-import { storyLines, storyMarkdown } from './story-lines';
+import { filmLines, storyMarkdown } from './story-lines';
+import { TokensSection } from './tokens-section';
 import { paintWallpaper, type WallpaperKind } from './wallpaper';
 
 const REDUCED = '@media (prefers-reduced-motion: reduce)';
@@ -169,13 +175,23 @@ type SinceYouCameProps = {
   /** Must keep its identity: a new story starts the film over. */
   readonly story: SinceYouCameStory;
   readonly quotes: StoryQuotes;
+  /** Comes later than the story, or never: it is not on the device. */
+  readonly tokens: StoryTokens | null;
   readonly identity: StoryIdentity | null;
   readonly dark: boolean;
   readonly noteOwner: string;
   readonly runExport: RunExport;
 };
 
-function WholeStory({ story, quotes, identity, dark, noteOwner, runExport }: SinceYouCameProps) {
+function WholeStory({
+  story,
+  quotes,
+  tokens,
+  identity,
+  dark,
+  noteOwner,
+  runExport,
+}: SinceYouCameProps) {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -191,8 +207,8 @@ function WholeStory({ story, quotes, identity, dark, noteOwner, runExport }: Sin
   const grid = useMemo(() => buildCalendarGrid(story.dayDates), [story]);
   const frames = useMemo(() => buildDayFrames(story), [story]);
   const copy = useMemo(
-    () => buildStoryCopy({ story, identity, frames, quotes, hidden, locale, t }),
-    [frames, hidden, identity, locale, quotes, story, t]
+    () => buildStoryCopy({ story, identity, frames, quotes, tokens, hidden, locale, t }),
+    [frames, hidden, identity, locale, quotes, story, t, tokens]
   );
   const title = t('annualReview.entry', 'Since you came');
 
@@ -222,11 +238,9 @@ function WholeStory({ story, quotes, identity, dark, noteOwner, runExport }: Sin
   return (
     <PaperPage dark={dark} dusk={dusk} scrollerRef={scrollerRef}>
       <div {...stylex.props(filmStyles.srOnly)}>
-        {storyLines(copy)
-          .slice(0, -2)
-          .map((lines, index) => (
-            <p key={index}>{lines.join(' ')}</p>
-          ))}
+        {filmLines(copy).map((lines, index) => (
+          <p key={index}>{lines.join(' ')}</p>
+        ))}
       </div>
       <FilmView
         scrollerRef={scrollerRef}
@@ -279,6 +293,9 @@ function WholeStory({ story, quotes, identity, dark, noteOwner, runExport }: Sin
           ) : null}
         </Reveal>
       </section>
+      {tokens && copy.tokens ? (
+        <TokensSection tokens={tokens} copy={copy.tokens} format={format} />
+      ) : null}
       <PostcardSection
         copy={copy.postcard}
         jellyfish={story.jellyfish}
@@ -314,10 +331,17 @@ function WholeStory({ story, quotes, identity, dark, noteOwner, runExport }: Sin
           </p>
           <p {...stylex.props(after.local)}>
             <Phrase
-              text={t(
-                'annualReview.local',
-                'All of this was worked out on this device, with local data.|None of it was uploaded, your workspace’s name and icon included.'
-              )}
+              text={
+                tokens
+                  ? t(
+                      'annualReview.localWithTokens',
+                      'All of this was worked out on this device; only the token figures were read from AI Usage.|None of it was uploaded, your workspace’s name and icon included.'
+                    )
+                  : t(
+                      'annualReview.local',
+                      'All of this was worked out on this device, with local data.|None of it was uploaded, your workspace’s name and icon included.'
+                    )
+              }
             />
           </p>
         </Reveal>

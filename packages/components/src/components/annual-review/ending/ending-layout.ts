@@ -69,6 +69,8 @@ const BOAT_PLACES = [
 ] as const;
 /** Between two things in a column that is full, and how large the cups are then. */
 const LEAST_GAP = 14;
+/** Tokens are left out where they would push the things closer together than this. */
+const ROOMY_GAP = 20;
 const CROWDED = 0.76;
 const CUP_PLACES = [
   [0, 10, 146],
@@ -284,6 +286,7 @@ export function layoutEnding(
       ...some(copy.projects, projects),
       ...some(copy.hour, window),
       ...some(copy.opened, (fact) => plain(fact, room)),
+      ...some(copy.tokens, (fact) => plain(fact, room)),
       ...some(copy.peak, peak),
     ];
     /* The last ones fill the row that is left, one of them alone if need be. */
@@ -318,6 +321,12 @@ export function layoutEnding(
     ...some(copy.projects, projects),
     ...some(copy.merged, (fact) => boats(fact)),
   ];
+  if (copy.tokens) {
+    const tokens = plain(copy.tokens, room);
+    const tall = [...right, tokens].reduce((sum, { height }) => sum + height, 0);
+    /* The boats, or whatever is last, stay at the foot of the page. */
+    if (tall + ROOMY_GAP * right.length <= WIDE.height - 44) right.splice(-1, 0, tokens);
+  }
   const left = [opening, ...some(copy.peak, peak)];
   /* Early on there may be nothing else to put on that side. */
   const side = right.length > 0 ? left : right;

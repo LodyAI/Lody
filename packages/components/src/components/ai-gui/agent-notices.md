@@ -41,10 +41,28 @@ starts), which used to leave it at the bottom of the conversation.
   back to the session's `baseBranch`, so an older conversation still names its
   source instead of showing a generic label.
 
+## Machine conditions are not failures
+
+A missing sandbox tool or a plugin that did not load describes the machine, and an
+agent reports it again on every session it opens. As an amber alert in every
+conversation it read as a broken agent, although the agent was running and nobody
+had to act.
+
+- The daemon marks these with `meta.machineCondition` where the agent's notice
+  arrives (`agent-client.ts`) and writes each one into a single conversation per
+  daemon run. A restart tells it again; Settings › Lody Agent › Permissions always
+  shows a missing sandbox.
+- They render as one closed muted line without `role="alert"`. The message opens on
+  demand.
+- The flag decides, never the source. Lody uses `configWarning` too, for a model or
+  setting the agent rejected in this conversation, and that must stay in the open
+  ([why](../../../../../.agents/notes/implemented/bug-fix/2026-10-09-model-rejection-gui-warning.md)).
+
 ## One banner, two tones
 
 - A soft tone well carrying the glyph and label, then the raw error at the
-  well's leading edge — always open, never behind a modal or a disclosure. The
+  well's leading edge — always open, never behind a modal or a disclosure (only a
+  machine condition is quieter, as above). The
   previous `chat_failed` modal put the payload one click away on a surface the
   reader had no reason to expect, and has been removed.
 - Failure detail uses the full raw message once, without prepending its extracted

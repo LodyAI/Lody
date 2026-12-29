@@ -13,9 +13,13 @@ export const CODE_COLLAB_V3_MAX_SAVE_BLOCKS = 640;
 export const CODE_COLLAB_V3_MAX_BITMAP_BYTES = 80;
 export const CODE_COLLAB_V3_MAX_TEXT_BYTES = 10 * 1024 * 1024;
 export const CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES = 5 * 1024 * 1024;
+export const CODE_COLLAB_V3_MAX_FILE_READ_BYTES = 100 * 1024 * 1024;
 export const CODE_COLLAB_V3_MAX_DIFF_BLOB_BYTES = 10 * 1024 * 1024;
 export const CODE_COLLAB_V3_MAX_TEXT_SAVE_BYTES = CODE_COLLAB_V3_MAX_TEXT_BYTES;
 export const CODE_COLLAB_V3_MAX_READ_WINDOWS = 160;
+export const CODE_COLLAB_V3_MAX_FILE_READ_WINDOWS = Math.ceil(
+  CODE_COLLAB_V3_MAX_FILE_READ_BYTES / CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES
+);
 export const CODE_COLLAB_V3_DEFAULT_LIMIT = 64;
 export const CODE_COLLAB_V3_MAX_LIMIT = 128;
 export const CODE_COLLAB_V3_MAX_CHECK_PATHS = 128;
@@ -539,6 +543,11 @@ export function validateCodeCollabV3ReceivedBitmap(
 
 const NonNegativeSafeIntSchema = z.number().int().nonnegative().safe();
 const BoundedTextRawBytesSchema = z.number().int().min(0).max(CODE_COLLAB_V3_MAX_TEXT_BYTES);
+const BoundedFileReadRawBytesSchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(CODE_COLLAB_V3_MAX_FILE_READ_BYTES);
 const BoundedDiffRawBytesSchema = z.number().int().min(0).max(CODE_COLLAB_V3_MAX_DIFF_BLOB_BYTES);
 const PositiveSafeIntSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
@@ -579,7 +588,7 @@ export const CodeCollabV3BlockSchema = z
     version: CodeCollabV3OpaqueTokenSchema,
     offset: NonNegativeSafeIntSchema,
     rawLength: z.number().int().min(1).max(CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES),
-    totalBytes: BoundedTextRawBytesSchema,
+    totalBytes: BoundedFileReadRawBytesSchema,
     encoding: CodeCollabV3BlockEncodingSchema,
     encodedLength: z.number().int().min(1).max(CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES),
     blockDigest: CodeCollabV3Sha256DigestSchema,
@@ -918,7 +927,7 @@ export const CodeCollabV3FileDescriptorSchema = z
   .object({
     handle: CodeCollabV3OpaqueTokenSchema,
     version: CodeCollabV3OpaqueTokenSchema,
-    rawBytes: BoundedTextRawBytesSchema,
+    rawBytes: BoundedFileReadRawBytesSchema,
     kind: z.enum(['text', 'binary']),
     format: CodeCollabV2TextFormatSchema.optional(),
     digest: CodeCollabV3Sha256DigestSchema.optional(),
@@ -926,11 +935,11 @@ export const CodeCollabV3FileDescriptorSchema = z
   })
   .strict()
   .superRefine((val, ctx) => {
-    if (val.kind === 'binary' && val.rawBytes > CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES) {
+    if (val.kind === 'text' && val.rawBytes > CODE_COLLAB_V3_MAX_TEXT_BYTES) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['rawBytes'],
-        message: 'Binary preview rawBytes exceeds 5 MiB limit',
+        message: 'Text preview rawBytes exceeds 10 MiB limit',
       });
     }
   });
@@ -1192,6 +1201,24 @@ export function safeParseCodeCollabV3QueryResponseForRequest(
     }
     if (request.requireDigest === true && data.file.digest === undefined) {
       return zodCustomFailure(['file', 'digest'], 'requireDigest: true requires file.digest');
+    }
+    const allowChunkedBinaryLimit =
+      request.requireDigest === false &&
+      request.knownDigest === undefined &&
+      (request.knownKeys === undefined || request.knownKeys.length === 0);
+    if (
+      data.file.kind === 'binary' &&
+      data.file.rawBytes >
+        (allowChunkedBinaryLimit
+          ? CODE_COLLAB_V3_MAX_FILE_READ_BYTES
+          : CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES)
+    ) {
+      return zodCustomFailure(
+        ['file', 'rawBytes'],
+        allowChunkedBinaryLimit
+          ? 'Binary file rawBytes exceeds 100 MiB chunked read limit'
+          : 'Binary preview rawBytes exceeds 5 MiB limit'
+      );
     }
     const allowedEncodings = request.acceptEncodings ?? (['raw'] as const);
     const inlineAllowed = (request.inlineBudgetBytes ?? 0) > 0;

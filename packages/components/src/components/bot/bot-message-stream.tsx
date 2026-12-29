@@ -3,6 +3,7 @@ import {
   createBotReplyRef,
   DEFAULT_BOT_NAME,
   formatBotAnchorId,
+  hasBotBubbleBody,
   isHumanOrLegacyMessageAuthor,
   parseBotTriggerWakePrompt,
   type AgentRoleProposalMeta,
@@ -973,16 +974,11 @@ function BotProactiveCardRow({
 
   if (!resolvedCard) return null;
 
-  const hasBubbleBody =
-    entry.body.trim().length > 0 ||
-    (entry.images?.length ?? 0) > 0 ||
-    (entry.files?.length ?? 0) > 0;
-
   return (
     <div {...stylex.props(styles.avatarAlignedSlot)}>
       <BotProactiveCard
         card={resolvedCard}
-        hasBubbleBody={hasBubbleBody}
+        hasBubbleBody={hasBotBubbleBody(entry)}
         superseded={isSuperseded}
         onCustomReply={
           coordinator?.onReplyToBubble

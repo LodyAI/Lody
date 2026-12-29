@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   schemaVersion: 1,
-  generatedAt: '2026-12-28T05:39:17.533Z',
+  generatedAt: '2026-12-28T15:47:36.081Z',
   entries: [
     {
       id: 'bundled-theme-ayu',
@@ -2795,7 +2795,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       license: 'AGPL-3.0-only',
       homepage: 'https://www.npmjs.com/package/@loro-dev/flock-wasm',
       description: 'WASM bindings for flock-rs.',
-      versions: ['0.5.0'],
+      versions: ['0.6.1'],
     },
     {
       id: 'pkg-loro-dev-json-patch-unlicensed',
@@ -2806,7 +2806,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       homepage: 'https://www.npmjs.com/package/@loro-dev/json-patch',
       description:
         'Standalone Loro JSON Patch state engine, diff/apply/compact, dual codecs, and optional LoroDoc bridge.',
-      versions: ['0.3.0'],
+      versions: ['0.3.1'],
     },
     {
       id: 'pkg-loro-dev-loro-repo-client-unlicensed',
@@ -2817,7 +2817,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       homepage: 'https://www.npmjs.com/package/@loro-dev/loro-repo-client',
       description:
         'Slim Loro Repo TypeScript client built on @loro-dev/json-patch and monotonic txId causality.',
-      versions: ['0.3.0'],
+      versions: ['0.3.1'],
     },
     {
       id: 'pkg-loro-dev-loro-repo-engine-unlicensed',
@@ -2827,7 +2827,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       license: 'UNLICENSED',
       homepage: 'https://www.npmjs.com/package/@loro-dev/loro-repo-engine',
       description: 'The loro-repo engine, prebuilt as a Node-API addon. Source is not public (D3).',
-      versions: ['0.3.0'],
+      versions: ['0.3.1'],
     },
     {
       id: 'pkg-loro-dev-loro-repo-engine-darwin-arm64-unlicensed',
@@ -2837,7 +2837,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       license: 'UNLICENSED',
       homepage: 'https://www.npmjs.com/package/@loro-dev/loro-repo-engine-darwin-arm64',
       description: 'Prebuilt loro-repo engine for darwin-arm64.',
-      versions: ['0.3.0'],
+      versions: ['0.3.1'],
     },
     {
       id: 'pkg-loro-dev-roost-mit',

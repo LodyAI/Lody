@@ -30,6 +30,7 @@ import { listAliveSessionMetas, sendDesktopSessionControl } from '@/lib/command-
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
 import { retireSorbetAcpService } from '@/lib/sorbet-service-retire';
+import { migrateLegacySorbetDataDirectory } from '@/lib/sorbet-legacy-migration';
 import { watchTonboResume } from '@/lib/tonbo-resume';
 import type { CliE2eeRemoteActivation, CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
@@ -109,7 +110,7 @@ import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import type { CloudAccessSnapshot, CloudPort } from '@lody/platform';
 import {
-  CliType,
+  type AutoRegisteredBuiltinAgentType,
   MachineId,
   WorkspaceId,
   getServerNow,
@@ -228,7 +229,7 @@ export class LodyFleet {
   private pluginWorkspaceId?: string;
   private plugins?: PluginRuntime;
   private readonly logger: Logger;
-  private readonly builtinAgentConfigCliTypes: CliType[];
+  private readonly builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[];
   private readonly supportRegistryAgentTypes: string[];
   private readonly cliToken: string;
   private readonly userId: string;
@@ -330,7 +331,7 @@ export class LodyFleet {
   constructor(options: {
     resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
     logger: Logger;
-    builtinAgentConfigCliTypes: CliType[];
+    builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[];
     supportRegistryAgentTypes?: string[];
     cliToken: string;
     userId: string;
@@ -410,6 +411,16 @@ export class LodyFleet {
 
   async start(): Promise<void> {
     this.tonboHold.markActivity('daemon-start');
+    // MIGRATION: remove with sorbet-legacy-migration.ts in the next release.
+    try {
+      if (await migrateLegacySorbetDataDirectory()) {
+        this.logger.info('[sorbet] Moved the legacy Sorbet store to Sorbet data directory');
+      }
+    } catch (error) {
+      this.logger.warn(
+        `[sorbet] Legacy Sorbet store migration failed: ${formatErrorMessage(error)}`
+      );
+    }
     if (process.platform === 'linux' && process.env.LODY_MACHINE_HOST_TYPE === 'cloud') {
       this.stopTonboResumeWatch ??= watchTonboResume(getLodyDataDir(), () => {
         if (this.stopped || this.invalidTokenReported) return;

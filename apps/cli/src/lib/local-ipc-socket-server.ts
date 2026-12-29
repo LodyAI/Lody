@@ -19,6 +19,7 @@ import {
   writeLocalDaemonRunFile,
   type LocalDaemonRunFile,
 } from '@lody/shared/node/local-ipc';
+import { getLocalTerminalSocketPath } from '@lody/shared/node/local-terminal';
 import { getServerNow } from '@lody/shared';
 import { createLocalProbeRequestHandler, type LocalProbeConfig } from '@/lib/local-probe';
 import {
@@ -51,6 +52,7 @@ type SocketServerState = {
   activeConnections: Set<net.Socket>;
   token: string;
   dataPlaneSocketPath: string;
+  terminalSocketPath: string;
 };
 
 let socketServerState: SocketServerState | null = null;
@@ -200,6 +202,7 @@ async function startLocalIpcSocketServersInner(
 ): Promise<LocalDaemonRunFile> {
   const { token, pipeSuffix } = getLocalIpcServerCredentials();
   const dataPlaneSocketPath = getLocalLoroDataPlaneSocketPath(undefined, pipeSuffix);
+  const terminalSocketPath = getLocalTerminalSocketPath();
   const probeSocketPath =
     config.paths?.probeSocketPath ?? getLocalProbeSocketPath(undefined, pipeSuffix);
   const controlSocketPath =
@@ -229,6 +232,7 @@ async function startLocalIpcSocketServersInner(
       activeConnections,
       token,
       dataPlaneSocketPath,
+      terminalSocketPath,
     };
     // A post-listen server error leaves the server dead; clear the singleton
     // and clean up so a later start actually restarts instead of returning a
@@ -257,6 +261,7 @@ async function startLocalIpcSocketServersInner(
       const runFile: LocalDaemonRunFile = {
         token,
         dataPlaneSocketPath,
+        terminalSocketPath,
         pid: process.pid,
         socketPath: probeSocketPath,
         controlSocketPath,
@@ -289,6 +294,7 @@ export async function startLocalIpcSocketServers(
     return {
       token: socketServerState.token,
       dataPlaneSocketPath: socketServerState.dataPlaneSocketPath,
+      terminalSocketPath: socketServerState.terminalSocketPath,
       pid: process.pid,
       socketPath: socketServerState.probeSocketPath,
       controlSocketPath: socketServerState.controlSocketPath,

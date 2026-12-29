@@ -12,13 +12,18 @@ import { useOrganization } from '@/hooks/useOrganization';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import {
   buildSinceYouCameStory,
+  buildStoryTokens,
   readStoryQuotes,
   type ReadStoryTurns,
   type SinceYouCameStory,
   type StoryIdentity,
   type StoryQuotes,
   type StorySessionInput,
+  type StoryTokens,
 } from '@/lib/annual-review';
+import { useCloudQuery } from '@lody/platform/react';
+import { useUsageWorkspaceId } from '@/hooks/use-usage-workspace-id';
+import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useAppCapability } from '@/lib/app-platform';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { resolveWorkspaceIdentityLogo } from '@/lib/workspace-identity';
@@ -29,6 +34,8 @@ export type SinceYouCameState =
       readonly status: 'ready';
       readonly story: SinceYouCameStory;
       readonly quotes: StoryQuotes;
+      /** `null` until they are read, and where there are none. */
+      readonly tokens: StoryTokens | null;
       /** `null` until the workspace is known by name. */
       readonly identity: StoryIdentity | null;
       /** Whose notes these are; the same on every visit from this device. */
@@ -49,6 +56,27 @@ function useStoryIdentity(workspaceId: string | undefined): StoryIdentity | null
   const called = user?.name.trim();
   const person = called && !UNNAMED.has(called) && !called.includes('@') ? called : null;
   return useMemo(() => (name ? { workspace: { name, logo }, person } : null), [logo, name, person]);
+}
+
+/**
+ * The person's own tokens. Usage is kept by the workspace, not on the device, so this is the one
+ * thing the page asks for, and it does without when there is no answer. Read once per visit.
+ */
+function useStoryTokens(visit: string | null, userId: string | null): StoryTokens | null {
+  const workspaceId = useUsageWorkspaceId();
+  const [read, setRead] = useState<{
+    readonly visit: string;
+    readonly tokens: StoryTokens | null;
+  } | null>(null);
+  const done = read !== null && read.visit === visit;
+  const timeline = useCloudQuery(
+    cloudOperations.usage.getWorkspaceUsageTimeline,
+    visit && workspaceId && !done ? { workspaceId, range: 'total' } : 'skip'
+  );
+  if (visit && userId && workspaceId && timeline?.workspaceId === workspaceId && !done) {
+    setRead({ visit, tokens: buildStoryTokens(timeline, userId, Date.now()) });
+  }
+  return done ? read.tokens : null;
 }
 
 /** The opening line is a quote, so give local history a moment before starting without it. */
@@ -150,8 +178,10 @@ export function useSinceYouCame(): SinceYouCameState {
     };
   }, [runtime, story]);
 
+  const tokens = useStoryTokens(story ? visit : null, userId);
+
   if (!visit) return { status: 'loading' };
   if (!story) return { status: needsNames ? 'loading' : 'empty' };
   if (quotes?.story !== story) return { status: 'loading' };
-  return { status: 'ready', story, quotes: quotes.quotes, identity, owner: visit };
+  return { status: 'ready', story, quotes: quotes.quotes, tokens, identity, owner: visit };
 }

@@ -1,7 +1,15 @@
 import { SCENE_VERTEX } from '../paint/scene-shaders';
 import { mix } from '../film/timeline';
-import { createProgram, releaseContext, type Program } from '../paint/webgl';
-import { CARD_HEIGHT, Fog, FOG_COLUMNS, FOG_ROWS, rimBreath, type CardPoint } from './fog';
+import { createProgram, releaseContext, type Program } from '@/lib/webgl-program';
+import {
+  CARD_HEIGHT,
+  Fog,
+  FOG_COLUMNS,
+  FOG_ROWS,
+  rimBreath,
+  type BreathPlume,
+  type CardPoint,
+} from './fog';
 import type { KeepsakeLayers } from './keepsake-layers';
 import { KEEPSAKE_FRAGMENT } from './keepsake-shader';
 
@@ -37,6 +45,8 @@ export type Shot = {
   /** The depth in focus, in the room, and how wide the lens is open. */
   readonly focus: number;
   readonly lens: number;
+  /** Live airborne vapor plume in front of the glass during an active exhale. */
+  readonly puff?: BreathPlume;
 };
 
 /** As the reader holds it. */
@@ -277,7 +287,19 @@ export class KeepsakeRenderer {
     return { texture, buffer, develop: createProgram(gl, SCENE_VERTEX, DEVELOP_FRAGMENT) };
   }
 
-  private aim({ tilt, roll, seconds, eye, aside, gleam, glare, zoom, centre, focus }: Shot): void {
+  private aim({
+    tilt,
+    roll,
+    seconds,
+    eye,
+    aside,
+    gleam,
+    glare,
+    zoom,
+    centre,
+    focus,
+    puff,
+  }: Shot): void {
     const { canvas, program } = this;
     const gl = this.gl!;
     gl.useProgram(program.handle);
@@ -300,6 +322,8 @@ export class KeepsakeRenderer {
     gl.uniform1f(program.at('focus'), focus);
     gl.uniform2f(program.at('lens'), 0, 0);
     gl.uniform2f(program.at('nudge'), 0, 0);
+    const [px, py, pr, ps] = puff ?? [0, 0, 0, 0];
+    gl.uniform4f(program.at('puff'), px, py, pr, ps);
     gl.viewport(0, 0, canvas.width, canvas.height);
   }
 
@@ -336,7 +360,7 @@ export class LivingKeepsake {
   private seconds = 2;
   private glare = 1;
   private wantedGlare = 1;
-  private sinceDrip = 0;
+  private sinceDrip = DRIP_EVERY - 0.6;
   private frame = 0;
   private before = 0;
   private frameTime = 16;
@@ -426,21 +450,31 @@ export class LivingKeepsake {
     if (!this.still) {
       this.seconds += dt;
       this.lean(dt);
-      this.sinceDrip += dt;
-      if (this.sinceDrip > DRIP_EVERY) {
-        this.sinceDrip = 0;
-        this.fog.drip();
+      if (!this.fog.breathing && this.fog.at(0.5, 0.28) > 0.85) {
+        this.sinceDrip += dt;
+        if (this.sinceDrip > DRIP_EVERY) {
+          this.sinceDrip = 0;
+          this.fog.drip();
+        }
       }
     }
     if (this.fog.changed) this.renderer.soak(this.fog);
-    this.renderer.draw({ ...IN_HAND, tilt: this.tilt, seconds: this.seconds, glare: this.glare });
+    const [px, py, pr, ps] = this.fog.plume;
+    this.renderer.draw({
+      ...IN_HAND,
+      tilt: this.tilt,
+      seconds: this.seconds,
+      glare: this.glare,
+      puff: ps > 0 ? [px - 0.5, py - CARD_HEIGHT / 2, pr, ps] : undefined,
+    });
   };
 
   private lean(dt: number): void {
     const t = this.seconds;
+    const [ix, iy] = this.fog.impulse;
     const wanted = this.hand ?? [
-      REST[0] + Math.sin(t * 0.53) * 0.055,
-      REST[1] + Math.sin(t * 0.37 + 1) * 0.17,
+      REST[0] + Math.sin(t * 0.53) * 0.055 + ix,
+      REST[1] + Math.sin(t * 0.37 + 1) * 0.17 + iy,
     ];
     /* Small steps: a slow frame must not fling the card. */
     for (let left = dt; left > 0; left -= 0.008) {

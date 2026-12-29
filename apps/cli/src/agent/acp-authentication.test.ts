@@ -704,8 +704,13 @@ describe('AcpAuthenticationManager', () => {
                   enum: ['work', 'personal'],
                   default: 'work',
                 },
+                domain: {
+                  type: 'string',
+                  title: 'Domain',
+                  minLength: 0,
+                },
               },
-              required: ['token', 'account'],
+              required: ['token', 'account', 'domain'],
             },
           });
           elicitationReply.resolve(reply);
@@ -741,6 +746,7 @@ describe('AcpAuthenticationManager', () => {
                 ],
                 defaultValue: 'work',
               },
+              { id: 'domain', type: 'text', label: 'Domain', required: false },
             ]);
             formReceived.resolve({ interactionId: event.interactionId });
           }
@@ -761,13 +767,13 @@ describe('AcpAuthenticationManager', () => {
           interactionId,
           JSON.stringify({
             action: 'accept',
-            content: { token: 'secret-value', account: 'work' },
+            content: { token: 'secret-value', account: 'work', domain: '' },
           })
         )
       ).toEqual({ success: true, disposition: 'input-accepted' });
       await expect(elicitationReply.promise).resolves.toEqual({
         action: 'accept',
-        content: { token: 'secret-value', account: 'work' },
+        content: { token: 'secret-value', account: 'work', domain: '' },
       });
       await expect(authentication).resolves.toEqual({
         success: true,
@@ -1691,6 +1697,80 @@ describe('probeBuiltinAuthentication', () => {
   });
 });
 
+it('keeps Sorbet text prompts blank-allowed and forwards their placeholder', async () => {
+  type PromptInteraction = {
+    prompt: (request: { type: 'text'; message: string; placeholder?: string }) => Promise<string>;
+  };
+  const promptAnswered = createDeferred<string>();
+  const formReceived = createDeferred<{
+    interactionId: string;
+    message: string;
+    form: unknown;
+  }>();
+  sorbetControl.open.mockResolvedValue({
+    authentication: {
+      methods: async () => [
+        {
+          providerId: 'github-copilot',
+          providerName: 'GitHub Copilot',
+          type: 'oauth',
+          name: 'GitHub Copilot',
+        },
+      ],
+      login: async ({ interaction }: { interaction: PromptInteraction }) => {
+        promptAnswered.resolve(
+          await interaction.prompt({
+            type: 'text',
+            message: 'GitHub Enterprise URL/domain (blank for github.com)',
+            placeholder: 'company.ghe.com',
+          })
+        );
+      },
+    },
+    close: async () => {},
+  });
+  const manager = new AcpAuthenticationManager(createSilentLogger(), {
+    nodeProcess: fakeNodeProcess(vi.fn()),
+    resolveLoginShellEnv: async () => ({}),
+  });
+  const pending = manager.authenticate({
+    requestId: 'github-copilot-login',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    methodId: 'sorbet:github-copilot:oauth',
+    onProgress: (event) => {
+      if (event.status === 'input-required') {
+        formReceived.resolve(event);
+      }
+    },
+  });
+  const formEvent = await formReceived.promise;
+  expect(formEvent.message).toBe('GitHub Enterprise URL/domain (blank for github.com)');
+  expect(formEvent.form).toEqual({
+    fields: [
+      {
+        id: 'value',
+        type: 'text',
+        label: 'GitHub Enterprise URL/domain (blank for github.com)',
+        placeholder: 'company.ghe.com',
+        required: false,
+      },
+    ],
+  });
+  expect(
+    manager.submitAuthenticationInput(
+      'github-copilot-login',
+      formEvent.interactionId,
+      JSON.stringify({ action: 'accept', content: { value: '' } })
+    )
+  ).toEqual({ success: true, disposition: 'input-accepted' });
+  await expect(pending).resolves.toEqual({
+    success: true,
+    disposition: 'authenticated',
+  });
+  await expect(promptAnswered.promise).resolves.toBe('');
+});
+
 it('rejects an explicit stale Sorbet method instead of choosing another provider', async () => {
   const progress: string[] = [];
   const login = vi.fn();
@@ -2094,5 +2174,70 @@ describe('MiniMax Code bridged ACP authentication', () => {
     await expect(firstRun).resolves.toMatchObject({ disposition: 'cancelled' });
     expect(progressEvents.some((e) => e.status === 'output')).toBe(false);
     expect(JSON.stringify(progressEvents)).not.toContain('sk-live-secret-token-value');
+  });
+
+  it('does not purge npx cache or restart interactive auth when OAuth/login fails with ECONNRESET after ACP initialize', async () => {
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'lody-auth-npx-post-init-'));
+    try {
+      const spawnProcess = vi.fn(() => {
+        const child = createFakeChild();
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        child.stdin = stdin;
+        child.stdout = stdout;
+        child.stderr = stderr;
+        stdin.on('data', (chunk: Buffer) => {
+          for (const line of chunk.toString().split('\n').filter(Boolean)) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === 'initialize') {
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    protocolVersion: 1,
+                    authMethods: [{ id: 'oauth', name: 'OAuth', description: 'Sign in' }],
+                  },
+                })}\n`
+              );
+            } else if (msg.method === 'authenticate') {
+              stderr.write('Error: read ECONNRESET while contacting OAuth endpoint\n');
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: { code: -32000, message: 'read ECONNRESET' },
+                })}\n`
+              );
+            }
+          }
+        });
+        return child;
+      });
+
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({ npm_config_cache: cacheDir }),
+      });
+
+      const result = await manager.authenticate({
+        requestId: 'auth-cold-npx-post-init-econnreset',
+        cliType: 'custom',
+        agentType: 'deepseek',
+        customAcp: {
+          command: 'npx',
+          args: ['-y', '@acme/auth-acp@1.0.0'],
+          env: { npm_config_cache: cacheDir },
+        },
+        methodId: 'oauth',
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.disposition).toBe('error');
+      expect(spawnProcess).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true });
+    }
   });
 });

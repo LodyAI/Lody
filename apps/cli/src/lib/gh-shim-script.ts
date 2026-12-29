@@ -767,11 +767,31 @@ const createdPullRequestUrl = (stdout) => {
 };
 const isIntegrationPermissionDenied = (stderr) =>
   /Resource not accessible by integration|Integration must have\\b/i.test(String(stderr || ''));
+// 401/Bad credentials may arrive as 'HTTP 401: ...' (GraphQL) or
+// 'non-200 OK status code: 401 Unauthorized ...' (go-gh REST).
+const isUnauthorizedFailure = (stderr) =>
+  /HTTP 401\\b|\\b401 Unauthorized\\b|Bad credentials/i.test(String(stderr || ''));
+const isAuthorizationFailure = (stderr) =>
+  /HTTP (401|403)\\b|\\b(401|403) (Unauthorized|Forbidden)\\b|Bad credentials/i.test(String(stderr || ''));
+// A rejected personal token otherwise stays cached for minutes. Best-effort,
+// bounded, and never allowed to mask gh's own failure or log the token.
+const rejectPersonalToken = async (attempt, stderr) => {
+  if (attempt?.source !== 'personal' || !attempt.target?.repo || !isUnauthorizedFailure(stderr)) return;
+  const token = attempt.env?.GH_TOKEN;
+  if (!token) return;
+  try {
+    await requestBroker('/github-token/reject', {
+      repoFullName: attempt.target.repo,
+      contextToken: getContext().contextToken,
+      invalidatedToken: token,
+    }, 2000);
+  } catch {}
+};
 // Failures another GitHub identity could plausibly avoid: missing access,
 // invisible resources, or a per-identity rate limit. Usage errors, absent
 // results and network faults fail identically under every identity.
 const isIdentityScopedFailure = (stderr) =>
-  /HTTP (401|403|404)\\b|Bad credentials|Resource not accessible|Could not resolve to a (Repository|PullRequest|Issue)\\b|rate limit|SAML/i.test(String(stderr || ''));
+  isAuthorizationFailure(stderr) || /HTTP 404\\b|Resource not accessible|Could not resolve to a (Repository|PullRequest|Issue)\\b|rate limit|SAML/i.test(String(stderr || ''));
 const isIntegrationDeniedRestBody = (stdout) => {
   const trimmed = String(stdout || '').trim();
   if (!trimmed) return true;
@@ -814,7 +834,7 @@ const printFailureGuidance = (attempt, stderr) => {
   const managed = attempt.source === 'personal' || attempt.source === 'app';
   if (managed) {
     console.error('[Lody GitHub] Command failed using Lody-managed ' + attempt.source + ' GitHub App token' + targetLabel + '; no replay because effects may have occurred.');
-    if (attempt.allowLocalAuth && (isIntegrationPermissionDenied(stderr) || /HTTP (401|403)\\b/.test(String(stderr || '')))) {
+    if (attempt.allowLocalAuth && (isIntegrationPermissionDenied(stderr) || isAuthorizationFailure(stderr))) {
       console.error('[Lody GitHub] Machine-owner local gh credentials are permitted in this session. To run with your local gh login directly, re-run with: LODY_GITHUB_AUTH=local gh ...');
     }
     return;
@@ -877,6 +897,7 @@ const main = async () => {
         return;
       }
       if (result.error) throw result.error;
+      await rejectPersonalToken(attempt, result.stderr);
       lastFailureCode = result.code ?? 1;
       if (attempt.singleAttempt) {
         process.exitCode = lastFailureCode;
@@ -887,7 +908,7 @@ const main = async () => {
       // provably single-write commands rejected by GitHub App permissions with no output.
       const singleApi = args[0] === 'api' && !args.includes('graphql') && !args.includes('--paginate') && !args.includes('--cache');
       const integrationDenied = isIntegrationPermissionDenied(result.stderr);
-      const rejected = /HTTP (401|403|404)\\b/.test(result.stderr) || integrationDenied;
+      const rejected = isAuthorizationFailure(result.stderr) || /HTTP 404\\b/.test(result.stderr) || integrationDenied;
       const normalized = normalizeRepoArgs(args);
       const readCommands = {
         pr: ['view', 'list', 'status', 'checks', 'diff'],
