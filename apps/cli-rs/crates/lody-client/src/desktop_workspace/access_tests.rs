@@ -709,6 +709,8 @@ impl StreamsTokenPort for MockControlBackend {
                 token: "test-streams-token".to_owned(),
                 expires_at_epoch_ms: 1_800_000_000_000,
                 sync_url: url.clone(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
             });
         }
         Err(PortError::capability_unavailable("offline"))

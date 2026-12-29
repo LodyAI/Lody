@@ -339,6 +339,8 @@ impl WorkspaceTokenRefresher for CountingRefresher {
         Ok(LoroStreamsAuthToken {
             token: format!("tok_gen_{}", count + 1),
             gateway_base_url: "https://streams.test".to_string(),
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_in_secs: 3_600,
         })
     }
@@ -967,6 +969,8 @@ impl WorkspaceTokenRefresher for TransientFailRefresher {
         Ok(LoroStreamsAuthToken {
             token: format!("tok_recovered_{count}"),
             gateway_base_url: "https://streams.test".to_string(),
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_in_secs: 3_600,
         })
     }

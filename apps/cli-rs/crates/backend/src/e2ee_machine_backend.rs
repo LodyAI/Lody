@@ -211,6 +211,8 @@ pub struct E2eeContentTokenReply {
     pub attachment_token: Option<SecretString>,
     pub bucket_id: String,
     pub gateway_base_url: String,
+    pub shard_host_suffix: Option<String>,
+    pub route_candidates: Vec<String>,
     pub expires_in: u64,
     pub expires_at: u64,
 }
@@ -239,6 +241,10 @@ struct ContentTokenWire {
     attachment_token: Option<String>,
     bucket_id: String,
     gateway_base_url: String,
+    #[serde(default)]
+    shard_host_suffix: Option<String>,
+    #[serde(default)]
+    route_candidates: Option<Vec<String>>,
     expires_in: u64,
     expires_at: u64,
 }
@@ -1351,6 +1357,11 @@ impl E2eeMachineBackend {
                 .trim()
                 .trim_end_matches('/')
                 .to_string(),
+            shard_host_suffix: wire
+                .shard_host_suffix
+                .as_deref()
+                .and_then(lody_ports::normalize_streams_shard_host_suffix),
+            route_candidates: lody_ports::sanitize_streams_route_candidates(wire.route_candidates),
             expires_in: wire.expires_in,
             expires_at: wire.expires_at,
         })

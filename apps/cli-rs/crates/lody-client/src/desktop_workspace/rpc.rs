@@ -1461,6 +1461,7 @@ async fn get_plaintext_token(
         ));
     }
     let backend = runtime.control_backend();
+    backend.observe_streams_grant(&format!("rpc:{}", ws.0), &grant);
     let raw_sync_url = if grant.sync_url.trim().is_empty() {
         backend.profile().streams_sync_url().unwrap_or("")
     } else {
