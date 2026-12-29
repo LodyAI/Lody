@@ -1068,7 +1068,7 @@ export const BotChatSurface = memo(
     });
 
     return (
-      <SessionLinkProvider enabled={Boolean(onNavigateSession)} onNavigate={onNavigateSession}>
+      <SessionLinkProvider enabled={Boolean(onNavigateSession)}>
         {toolbarContainer
           ? createPortal(
               <div {...stylex.props(styles.toolbarRow)}>{toolbarEndSlot}</div>,
