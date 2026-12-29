@@ -9901,7 +9901,7 @@
   "bot.board.statusPermission": "Waiting for you to approve a request",
   "bot.board.statusProposed": "Proposed — confirm to start",
   "bot.board.taskCardsTitle": "Task cards",
-  "bot.board.title": "Task cards",
+  "bot.board.title": "Tasks",
   "bot.board.working": "In progress",
   "bot.board.linkedConversation": "Linked conversation",
   "bot.board.linkedConversationsCount": "Linked conversations ({{count}})",

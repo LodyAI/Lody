@@ -9904,7 +9904,7 @@
   "bot.board.statusPermission": "요청 승인을 기다리는 중",
   "bot.board.statusProposed": "제안됨 — 확인하면 시작합니다",
   "bot.board.taskCardsTitle": "작업 카드",
-  "bot.board.title": "작업 카드",
+  "bot.board.title": "작업",
   "bot.board.working": "진행 중",
   "bot.board.linkedConversation": "연결된 대화",
   "bot.board.linkedConversationsCount": "연결된 대화 ({{count}})",

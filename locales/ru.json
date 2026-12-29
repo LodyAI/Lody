@@ -10050,7 +10050,7 @@
   "bot.board.statusPermission": "Ждёт вашего одобрения запроса",
   "bot.board.statusProposed": "Предложено — подтвердите запуск",
   "bot.board.taskCardsTitle": "Карточки задач",
-  "bot.board.title": "Карточки задач",
+  "bot.board.title": "Задачи",
   "bot.board.working": "В работе",
   "bot.board.linkedConversation": "Связанный диалог",
   "bot.board.linkedConversationsCount": "Связанные диалоги ({{count}})",

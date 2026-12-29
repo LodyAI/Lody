@@ -9900,7 +9900,7 @@
   "bot.board.statusPermission": "等你批准一个权限请求",
   "bot.board.statusProposed": "已提议，确认后开始",
   "bot.board.taskCardsTitle": "任务卡片",
-  "bot.board.title": "任务卡片",
+  "bot.board.title": "任务",
   "bot.board.working": "进行中",
   "bot.board.linkedConversation": "关联对话",
   "bot.board.linkedConversationsCount": "关联对话（{{count}}）",

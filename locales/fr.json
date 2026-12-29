@@ -9904,7 +9904,7 @@
   "bot.board.statusPermission": "En attente de votre approbation",
   "bot.board.statusProposed": "Proposée — confirmez pour démarrer",
   "bot.board.taskCardsTitle": "Cartes de tâches",
-  "bot.board.title": "Cartes de tâches",
+  "bot.board.title": "Tâches",
   "bot.board.working": "En cours",
   "bot.board.linkedConversation": "Conversation associée",
   "bot.board.linkedConversationsCount": "Conversations associées ({{count}})",
