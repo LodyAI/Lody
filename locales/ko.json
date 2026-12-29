@@ -1041,6 +1041,7 @@
   "agents.authentication.oneTimeCode": "일회용 코드",
   "agents.authentication.openAuthorization": "인증 페이지 열기",
   "agents.authentication.preparingBrowser": "{{provider}} 로그인 준비 중…",
+  "agents.authentication.prompt.githubEnterpriseUrl": "GitHub Enterprise URL/도메인 (비워 두면 github.com)",
   "agents.authentication.retry": "{{provider}} 로그인 다시 시도",
   "agents.authentication.signIn": "{{provider}}(으)로 로그인",
   "agents.authentication.signInShort": "로그인",

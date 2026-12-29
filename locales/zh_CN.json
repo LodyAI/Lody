@@ -1210,6 +1210,7 @@
   "agents.authentication.oneTimeCode": "一次性代码",
   "agents.authentication.openAuthorization": "打开授权页面",
   "agents.authentication.preparingBrowser": "正在准备 {{provider}} 登录…",
+  "agents.authentication.prompt.githubEnterpriseUrl": "GitHub Enterprise URL/域名（留空则使用 github.com）",
   "agents.authentication.retry": "重试使用 {{provider}} 登录",
   "agents.authentication.signIn": "使用 {{provider}} 登录",
   "agents.authentication.signInShort": "登录",

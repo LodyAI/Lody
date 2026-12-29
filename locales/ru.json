@@ -1041,6 +1041,7 @@
   "agents.authentication.oneTimeCode": "Одноразовый код",
   "agents.authentication.openAuthorization": "Открыть страницу авторизации",
   "agents.authentication.preparingBrowser": "Подготовка входа в {{provider}}…",
+  "agents.authentication.prompt.githubEnterpriseUrl": "URL/домен GitHub Enterprise (пусто для github.com)",
   "agents.authentication.retry": "Повторить вход в {{provider}}",
   "agents.authentication.signIn": "Войти через {{provider}}",
   "agents.authentication.signInShort": "Войти",

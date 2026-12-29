@@ -895,6 +895,40 @@ describe('AcpAuthenticationAuthorizationView', () => {
     });
   });
 
+  it('localizes known provider prompts in the active app language', async () => {
+    await initI18n('zh_CN');
+    const prompt = 'GitHub Enterprise URL/domain (blank for github.com)';
+    await act(async () => {
+      root.render(
+        <AcpAuthenticationInteractionView
+          interaction={{
+            type: 'form',
+            interactionId: 'localized-prompt',
+            message: prompt,
+            form: {
+              fields: [
+                {
+                  id: 'value',
+                  type: 'text',
+                  label: prompt,
+                  placeholder: 'company.ghe.com',
+                  required: false,
+                },
+              ],
+            },
+          }}
+          values={{}}
+          submitting={false}
+          onValuesChange={vi.fn()}
+          onSubmit={vi.fn()}
+        />
+      );
+    });
+
+    expect(container.textContent).toContain('GitHub Enterprise URL/域名（留空则使用 github.com）');
+    expect(container.textContent).not.toContain('blank for github.com');
+  });
+
   function setupClipboardAndStore() {
     const openedPopups: Array<ReturnType<typeof createFakePopup>> = [];
     // Match the HTML spec: window.open returns null whenever noopener/noreferrer is passed.

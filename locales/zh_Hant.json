@@ -1328,6 +1328,7 @@
   "agents.authentication.oneTimeCode": "一次性代碼",
   "agents.authentication.openAuthorization": "開啟授權頁面",
   "agents.authentication.preparingBrowser": "正在準備 {{provider}} 登入…",
+  "agents.authentication.prompt.githubEnterpriseUrl": "GitHub Enterprise URL/網域（留空則使用 github.com）",
   "agents.authentication.retry": "重試 {{provider}} 登入",
   "agents.authentication.signIn": "使用 {{provider}} 登入",
   "agents.authentication.signInShort": "登入",

@@ -49,6 +49,7 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 import { SorbetProviderIcon, sorbetAuthProviderId } from './sorbet-provider-icon';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { localizeAuthPromptText } from '@/lib/auth-prompt-i18n';
 
 const SM = '@media (min-width: 640px)';
 
@@ -1729,18 +1730,21 @@ export function AcpAuthenticationInteractionView({
 
   const fields = interaction.form.fields;
   const invalid = fields.some((field) => field.required && !(values[field.id] ?? '').trim());
+  const localize = (text: string | undefined): string | undefined =>
+    localizeAuthPromptText(text, t);
   const soleField = fields.length === 1 ? fields[0] : undefined;
   const heading =
-    interaction.form.title ??
+    localize(interaction.form.title) ??
     t('agents.authentication.additionalInformation', 'Additional information');
-  const hint = interaction.message || interaction.form.description;
+  const hint = localize(interaction.message) || localize(interaction.form.description);
+  const soleFieldLabel = localize(soleField?.label);
   const sameText = (left: string | undefined, right: string | undefined): boolean =>
     left !== undefined && right !== undefined && left.trim() === right.trim();
   // A single-field prompt carries the same sentence as heading, hint, and field
   // label. Show it once, on the field label, instead of repeating it above.
-  const showHeading = !dialog && !sameText(heading, soleField?.label) && !sameText(heading, hint);
+  const showHeading = !dialog && !sameText(heading, soleFieldLabel) && !sameText(heading, hint);
   const showHint =
-    !!hint && !sameText(hint, soleField?.label) && !(showHeading && sameText(hint, heading));
+    !!hint && !sameText(hint, soleFieldLabel) && !(showHeading && sameText(hint, heading));
   const submit = (): void => {
     if (submitting || invalid) return;
     const content: Record<string, unknown> = {};
@@ -1762,7 +1766,7 @@ export function AcpAuthenticationInteractionView({
       {fields.map((field, index) => (
         <div key={field.id} {...stylex.props(styles.stack)}>
           <UiField.Label>
-            {field.label}
+            {localize(field.label) ?? field.label}
             {!field.required ? ` ${t('common.optional', '(optional)')}` : ''}
           </UiField.Label>
           {field.type === 'select' ? (
@@ -1818,7 +1822,9 @@ export function AcpAuthenticationInteractionView({
               }}
             />
           )}
-          {field.description ? <p {...stylex.props(styles.hint)}>{field.description}</p> : null}
+          {field.description ? (
+            <p {...stylex.props(styles.hint)}>{localize(field.description)}</p>
+          ) : null}
         </div>
       ))}
       {dialog ? (
