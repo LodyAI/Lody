@@ -11,13 +11,11 @@ aside: false
 
 Hoy, **Lody Agent** deja atrás la fase beta y pasa a estar disponible para todos los usuarios, mientras **Sorbet `0.1.0`**, el framework Agent Harness que lo sostiene, se publica como código abierto bajo licencia **MIT** ([GitHub](https://github.com/LodyAI/Sorbet)).
 
-Durante los últimos seis meses hemos utilizado **Lody Agent** a diario en nuestro propio desarrollo para editar código, depurar fallos y avanzar tareas en equipo.
+**Un Agent Harness pensado para el trabajo que trasciende una sola conversación.**
 
-Al principio, pedirle al asistente que lea unos cuantos archivos, ajuste una función pequeña y ejecute una prueba resulta cómodo y directo.
+Durante los últimos seis meses ha impulsado nuestro propio desarrollo diario. En la sesión más larga, una tarea trabajó de forma continua durante más de 15 horas. Las tareas cortas van fluidas, pero cuando el trabajo se prolonga durante horas y necesita coordinarse entre varios dispositivos y agentes, lo que marca la diferencia ya no es la capacidad del modelo: el modelo no ve lo que haces fuera de la conversación, cada función y plugin sigue sus propias reglas, y cambiar de dispositivo significa empezar de cero.
 
-Cuando el trabajo se prolonga durante horas y entran en juego modos de planificación, seguimiento de objetivos, extensiones de la comunidad y varios dispositivos, la experiencia cotidiana se concentra en tres puntos: cómo sigue viendo el modelo los cambios que ocurren fuera de la conversación, cómo conviven funciones cada vez más variadas dentro de un único flujo principal y cómo se adapta un mismo framework desde una terminal individual hasta la colaboración en equipo.
-
-**Sorbet** reúne esas tres cosas en un mismo lugar y desde hoy queda abierto junto con **Lody Agent** para cualquier desarrollador.
+**Sorbet** resuelve estas tres cosas a la vez y desde hoy se abre junto con **Lody Agent** para que cualquier desarrollador lo use directamente.
 
 <img
   src="/_docs-assets/sorbet/01-harness-overview-en.png"
@@ -26,115 +24,100 @@ Cuando el trabajo se prolonga durante horas y entran en juego modos de planifica
 
 ---
 
-## 1. Permitir que el modelo vea lo que ocurre fuera de la conversación
+## 1. El mundo fuera de la conversación ya no es un punto ciego
 
-En el desarrollo real de software, gran parte de los cambios suceden fuera del bucle de conversación.
+Los Agent Harness actuales comparten un punto ciego: el modelo solo ve los mensajes de la conversación. Cambias de rama en tu editor, modificas una configuración, activas una nueva herramienta… todo eso ocurre fuera del bucle de conversación y el modelo lo ignora por completo.
 
-Cambias de rama en Git desde el editor, modificas un archivo de configuración, actualizas una lista de tareas o activas un nuevo grupo de herramientas externas sin enviar necesariamente un nuevo mensaje al modelo.
+La solución habitual es reescribir el estado más reciente en las instrucciones del sistema antes de cada petición, pero cualquier cambio de una sola línea invalida la caché de prefijo del proveedor, aumentando la latencia y el coste. Dispersar el estado en mensajes ordinarios tampoco funciona: desaparece cuando las conversaciones largas se resumen.
 
-Cuando un asistente depende solo de mensajes anteriores, pronto sigue editando código con una imagen desfasada del proyecto.
+Nosotros resolvimos este problema de raíz con un mecanismo llamado **Named State**: el modelo percibe de forma autónoma el entorno externo completo.
 
-Volver a pegar el estado más reciente dentro de las instrucciones iniciales en cada petición invalida la caché de prefijo del proveedor en cuanto cambia una sola línea, aumentando el tiempo de espera y el coste.
-
-Dejar ese estado repartido en mensajes ordinarios hace que se pierda cuando las conversaciones largas se resumen, y modificar las definiciones principales de herramientas a mitad de sesión obliga a recalcular la caché en la mayoría de las API de modelos.
-
-Para que todo funcione en armonía, **Sorbet** divide cada contexto enviado al modelo en tres zonas independientes dedicadas a las instrucciones fijas, al historial de conversación y al estado externo en vivo.
+Por un lado, la percepción del estado del entorno no desaparece con la compactación; por otro, el mecanismo que construimos permite al modelo detectar por sí mismo los cambios en el entorno externo. En una época en la que las fuentes de información externas crecen sin parar, este mecanismo establece los cimientos sólidos de todo el Harness.
 
 <img
   src="/_docs-assets/sorbet/03b-named-state-en.png"
   alt="Three-region context structure in Sorbet and how Named State keeps live workspace changes visible across turns and summaries"
 />
 
-La primera zona conserva sin cambios las instrucciones del sistema y las definiciones básicas de herramientas, manteniendo intacta la reutilización de caché entre turnos.
-
-La zona intermedia guarda el historial cronológico y, al acercarse al límite de longitud o al vencimiento de caché, resume los turnos antiguos dentro de mensajes normales mientras protege el trabajo reciente.
-
-La última zona es **Named State**, un canal pensado para conectar la conversación con el entorno real en el que cada pieza de estado vivo mantiene un nombre estable y separado.
-
-Antes de responder o modificar código, el modelo ve directamente la situación completa actual: el objetivo en curso, las herramientas disponibles y los cambios recientes del espacio de trabajo y del entorno externo, sin reconstruirlo desde decenas de mensajes antiguos. Las nuevas extensiones pueden registrar sus propios estados siguiendo exactamente la misma regla.
-
-Cada vez que cambia el entorno, solo la parte modificada se añade al final del contexto mientras el resto permanece intacto, de modo que la caché inicial continúa funcionando y las cancelaciones o fallos intermedios no dejan cambios sin entregar.
-
-Cuando una conversación larga se resume, el último estado externo vuelve a aparecer automáticamente ante el modelo sin pedir al usuario que lo repita.
+En nuestras propias 70 000 llamadas reales, el 95 % de las peticiones siguió aprovechando la caché del turno anterior cuando el estado externo cambió (con el enfoque tradicional: solo un 5 %). Tras 80 compactaciones de conversación, todo el estado externo sobrevivió con cero pérdidas y cero regresiones. Las extensiones también pueden registrar sus propias entradas de Named State con exactamente las mismas garantías.
 
 ---
 
-## 2. Mantener funciones integradas y plugins externos dentro de un único flujo
+## 2. Los plugins son funciones y las funciones son plugins
 
-A medida que un asistente de código se convierte en una herramienta diaria, los equipos quieren incorporar flujos más completos como planificar antes de editar, revisar el progreso al final de cada turno, agrupar herramientas en un script y reutilizar los plugins de **Pi** existentes en la comunidad.
+Cuando un asistente de programación pasa de una conversación puntual a ser una herramienta diaria de desarrollo, los equipos pronto quieren añadir flujos de trabajo: trazar un plan antes de tocar código, comprobar el progreso tras cada turno, agrupar herramientas en scripts y conectar los diversos plugins que la comunidad ya tiene.
 
-Para ofrecer esa flexibilidad sin fragmentar reglas de aprobación, registros ni gestión de contexto, **Sorbet** aplica un principio claro: las extensiones pueden venir de cualquier lugar y todas se ejecutan dentro del mismo flujo principal de **Sorbet**, donde el núcleo coordina envíos, aprobaciones, registros y armado del contexto.
+**Sorbet** sigue un principio claro: las extensiones pueden venir de cualquier parte, pero todas deben ejecutarse dentro del mismo flujo principal, con el núcleo encargándose de la planificación, los permisos y los registros.
 
 <img
   src="/_docs-assets/sorbet/08-extension-boundary-en.png"
   alt="Sorbet unified plugin structure bringing built-in features, custom extensions, and Pi plugins into one main flow through shared interfaces"
 />
 
-Sobre esas interfaces compartidas, una extensión puede aportar herramientas y comandos, instrucciones fijas y **Named State**, selección de historial y material adicional antes de cada petición, criterios de compactación y resumen, sugerencias para continuar o detenerse al final de un turno, cambios de modo con revisión humana y registros persistentes propios.
+No queremos que las extensiones puedan alterar el flujo central a su antojo: eso afectaría la estabilidad y podría comprometer la integridad de los datos y los contratos de Sorbet.
 
-Cuatro de nuestras funciones principales están construidas íntegramente como plugins ordinarios sobre estas reglas:
+Cuatro de nuestras propias funciones (Plan mode, Goal, Codemode y el canal de equipo Swarm) están construidas íntegramente sobre esta misma interfaz de plugins. Los plugins que tú escribas pueden hacer todo lo que hacen los nuestros.
 
-- **Modo plan (`plan-mode`)**: restringe las herramientas permitidas y exige acceso de solo lectura al espacio de trabajo mientras se redacta la propuesta, esperando aprobación humana antes de implementar, revisar o cancelar; el estado y la propuesta quedan guardados en los registros, de modo que la restricción sigue vigente hasta salir explícitamente incluso si se desactiva el plugin.
-- **Seguimiento de objetivos (`goal`)**: mantiene visible el objetivo y su estado ante el modelo, ejecuta una comprobación ligera de progreso tras cada turno aprovechando la caché existente sin llenar el historial principal, se pausa automáticamente al completar, bloquearse o estancarse y se controla mediante comandos.
-- **Llamadas a herramientas mediante script (`codemode`)**: reúne un conjunto amplio de herramientas en un único punto de entrada por script manteniendo siempre un resumen conciso de firmas y categorías; cada edición de archivo y comando ejecutado desde dentro sigue pasando por la misma validación y aprobación humana.
-- **Canal de equipo (`team-channel`)**: guarda mensajes por tema en registros propios compartidos entre una sesión principal y sus subtareas, resolviendo destinatarios explícitos al enviar e incorporando solo unos pocos avances relevantes en el siguiente turno.
+Gracias a un buen diseño de recarga, cuando un usuario cambia o desactiva un plugin en medio del trabajo, las peticiones en curso terminan con normalidad y las nuevas usan de inmediato la versión actualizada.
 
-Cuando se actualiza, reemplaza o desactiva una extensión en mitad del trabajo, las peticiones en curso terminan con normalidad y las nuevas adoptan al instante la versión reciente sin interrumpir la sesión abierta.
-
-Para el ecosistema existente de **Pi**, **Sorbet** adapta esas capacidades a las mismas interfaces públicas de modo que los plugins externos funcionen directamente dentro del flujo principal de **Sorbet**, permitiendo que quienes ya usan **Pi** migren con sus extensiones de forma muy natural.
-
+También abrazamos el ecosistema existente de plugins open source. Actualmente, la gran cantidad de plugins que la comunidad ha acumulado en torno a **Pi** pueden ejecutarse en Sorbet sin reescribirlos: Sorbet los mapea a las mismas interfaces públicas y los ejecuta como extensiones ordinarias dentro del flujo principal, con exactamente las mismas garantías de planificación, permisos y contexto que las funciones integradas. Ya hay un gran número de plugins Pi de la comunidad adaptados y listos para usar; seguiremos ampliando la compatibilidad.
 ---
 
-## 3. Más allá de una sola terminal: cualquier forma de colaboración
+## 3. Un framework, cualquier topología
 
-Muchos asistentes de programación atan cada sesión a un único proceso local en la terminal, lo que complica dividir el trabajo en subtareas, ejecutar comandos en un servidor remoto o continuar desde el teléfono.
+Sorbet es un framework Agent Harness. Cuando lo usas, ejecutar un asistente en una ventana de terminal funciona. Lanzar cinco agentes en paralelo para avanzar un mismo requisito, funciona. Tener diez máquinas repartidas en tres husos horarios, alternar sin cortes entre escritorio y móvil, que un compañero se una a la misma sesión en cualquier momento, también funciona.
 
-Al separar la sesión activa de la interfaz que la muestra, **Sorbet** deja que la organización superior se adapte libremente a cada escenario:
+**Sorbet** separa el almacenamiento del cómputo y, al mismo tiempo, separa por completo la sesión que ejecuta las tareas de la interfaz que muestra la conversación. No necesitas elegir de antemano una forma de colaboración: la compones sobre la marcha según tu trabajo real:
 
-- **Sesión local individual**: ligera y directa dentro de tu editor o terminal habitual.
-- **Subtareas y canal de equipo**: divide tareas complejas en subtareas con historial, permisos y coste independientes, coordinadas mediante canales compartidos.
-- **Ejecución remota**: mantiene el razonamiento y los registros en tu equipo mientras los cambios de código y las pruebas corren en servidores remotos o entornos en la nube.
-- **Colaboración multidispositivo con Lody**: sincroniza conversaciones activas, diferencias de archivos en tiempo real y Git worktrees aislados entre escritorio, móvil, web y CLI; al reconectar el teléfono recupera automáticamente lo pendiente, cada instrucción nueva lleva un identificador único para evitar duplicados en redes inestables y cualquier compañero puede sumarse a la misma sesión.
+- **Sesión local individual**: ligera y directa dentro de tu editor o terminal habitual para el día a día.
+- **Subtareas y clústeres de agentes**: divide un requisito complejo en subtareas con historial, permisos y conteo de costes independientes, ya sea una persona con varios agentes o todo un equipo colaborando.
+- **Ejecución remota**: mantén los registros de conversación en tu equipo local mientras los cambios de archivos y los tests se ejecutan en servidores remotos o entornos en la nube.
+- **Colaboración multidispositivo y en equipo con Lody**: la misma conversación, las diferencias de archivos en tiempo real y los Git Worktree aislados se sincronizan entre escritorio, móvil, web y CLI. Al reconectar el móvil se recupera automáticamente lo pendiente, cada instrucción lleva un identificador único para evitar duplicados y los compañeros pueden unirse directamente a la misma sesión.
+- ¡Y mucho más!
 
 <img
   src="/_docs-assets/sorbet/05-deployment-topologies-en.png"
-  alt="Four collaboration shapes supported by Sorbet: local single session, sub-tasks with team channel, remote execution, and Lody multi-device sync"
+  alt="Four collaboration shapes supported by Sorbet: local single session, sub-tasks with agent clusters, remote execution, and Lody multi-device sync"
 />
 
-Tú decides cómo conectar cada nodo y **Sorbet** mantiene estable cada sesión.
+Cómo conectar esos nodos depende por completo de tu negocio y tu forma de trabajar; **Sorbet** se centra en que cada sesión individual sea estable y fiable.
 
 ---
 
-## 4. Ejecución segura en tu equipo y visibilidad en todo momento
+## 4. Trabajo seguro en local con visibilidad total del estado interno
 
-Al delegar tareas largas en tu propio ordenador, los límites de lectura y escritura por directorio y las aprobaciones humanas se aplican antes de editar archivos o lanzar comandos, y los subprocesos terminan limpiamente junto con la aplicación principal.
+En tu propio ordenador, dos cosas deben ser fiables: que no se salga de sus límites y que, cuando algo vaya mal, puedas ver con claridad qué ocurrió. Cuando los agentes exploran automáticamente en clústeres en la nube y varias tareas avanzan a la vez, estas dos cosas importan aún más.
 
-Cuando una respuesta tarda más de lo esperado o aparece un fallo, puedes revisar exactamente qué ocurrió sin montar servicios externos abriendo el panel de solo lectura **Observatory**, inspeccionando cada turno en **Session Explorer**, ejecutando `/doctor` en la terminal para consultar latencia, reintentos, aciertos de caché y uso de tokens, o exportando datos **OTLP** hacia tu plataforma de observabilidad.
+Los límites de lectura/escritura por directorio y la confirmación humana antes de operaciones críticas se interponen ante cualquier modificación de archivos o ejecución de comandos. Al cerrar el proceso principal, los subcomandos asociados se limpian junto con él, evitando en lo posible que procesos huérfanos desperdicien recursos del sistema.
+
+Para desarrolladores: cuando las respuestas se ralentizan o aparece un error esporádico, abre directamente el panel de solo lectura **Observatory** para ver el tiempo y resultado de cada llamada a herramienta, revisa en **Session Explorer** el contexto exacto que el modelo vio en cada turno, o escribe `/doctor` en la terminal para consultar latencia, reintentos, aciertos de caché y atribución de costes. También puedes exportar datos **OTLP** estándar hacia tu plataforma de monitorización existente. Todo esto, lo tenemos.
 
 ---
 
-## 5. Tres formas de empezar hoy mismo
+## ¡Empieza ya!
 
 <img
   src="/_docs-assets/sorbet/09-three-ways-to-start-en.png"
   alt="One Sorbet framework powering the Lody multi-device app, any ACP editor, and the Node.js SDK"
 />
 
-### 1. Descargar Lody Agent
+### ① Descarga Lody Agent directamente
 
-Descarga **Lody** para macOS, Windows, Linux, iOS y Android y empieza a usar **Sorbet** al instante, conectando también otros asistentes instalados en tu equipo como Claude Code, Codex u OpenCode mediante **ACP** en un mismo espacio con sincronización multidispositivo, diferencias en vivo, worktrees aislados y trabajo en equipo.
+Lody es actualmente la mejor forma de experimentar Sorbet. Sorbet ha construido una amplia infraestructura para Lody y, al mismo tiempo, aprovecha las capacidades arquitectónicas de Lody para maximizar su potencial.
 
-### 2. Conectar tu editor o terminal con un solo comando
+Descarga **Lody** para macOS, Windows, Linux, iOS y Android para usar directamente el framework **Sorbet** integrado, y conecta también otros asistentes que ya tengas instalados como Claude Code, Codex u OpenCode mediante **ACP** en un mismo espacio con sincronización multidispositivo, diferencias de archivos en vivo, directorios de código aislados y colaboración en equipo.
 
-**Sorbet** implementa de forma nativa el **Agent Client Protocol (ACP)** junto con un conector ligero y un servicio en segundo plano compartido. Con Node.js 22.22 o superior puedes conectarlo desde cualquier editor, IDE o terminal compatible con un solo comando.
+### ② Conecta tu editor o terminal con un solo comando
+
+**Sorbet** implementa de forma nativa el **Agent Client Protocol (ACP)** e incluye un conector ligero con un servicio en segundo plano compartido. En cualquier máquina con Node.js 22.22 o superior, ejecuta este comando para conectar cualquier editor, IDE o terminal compatible con **ACP**.
 
 ```bash
 npx @sorbetai/acp
 ```
 
-### 3. Integrarlo en tu propio producto con el SDK de Node.js
+### ③ Intégralo en tu propio producto con el SDK de Node.js
 
-Importa **`@sorbetai/node-agent`** para añadir la gestión de contexto, **Named State**, el sistema unificado de extensiones y los límites de directorio de **Sorbet** en unas pocas líneas de código.
+Importa **`@sorbetai/node-agent`** para incorporar en unas pocas líneas de código la gestión de contexto de **Sorbet**, **Named State**, el sistema unificado de extensiones y los límites de directorio del espacio de trabajo.
 
 ```ts
 import { createNodeAgent } from '@sorbetai/node-agent';
@@ -161,11 +144,21 @@ try {
 
 ---
 
+## Lo que viene
+
+
+Sorbet `0.1.0` no es perfecto. En sesiones muy largas el modelo a veces olvida restricciones dadas al principio, la calidad del resumen tras la compactación depende de las capacidades del propio modelo, y la sustitución en caliente de plugins tiene un puñado de casos límite que todavía estamos corrigiendo. Y hay muchísimas más funcionalidades en camino, pero nuestra hoja de ruta ya está lista.
+
+`0.1.0` resuelve el trabajo prolongado dentro de una sola conversación. Lo siguiente es resolver la continuidad entre conversaciones: nacido para entregar.
+---
+
 ## Para terminar
 
-Durante los últimos seis meses hemos construido nuestro propio software cada día con **Lody Agent** y **Sorbet**, y desde hoy ambos quedan abiertos para todos.
+Durante los últimos seis meses hemos usado **Lody Agent** y **Sorbet** cada día para construir nuestro propio software, y a partir de hoy están abiertos a todos los usuarios y desarrolladores.
 
-**Sorbet `0.1.0`** está disponible bajo licencia **MIT** junto con su documentación de diseño. Te invitamos a explorar el código, compartir comentarios o incidencias y usarlo como base para tus propios proyectos.
+**Sorbet `0.1.0`** publica íntegramente su código fuente y documentación de diseño bajo licencia **MIT**. Os invitamos a explorar el código, compartir sugerencias o problemas, y a construir vuestras propias aplicaciones con él.
 
-- **Repositorio y documentación de Sorbet**: [`https://github.com/LodyAI/Sorbet`](https://github.com/LodyAI/Sorbet)
-- **Web oficial y descargas de Lody**: [`https://lody.ai`](https://lody.ai/es/)
+- **Repositorio open source y documentación de Sorbet**: [`https://github.com/LodyAI/Sorbet`](https://github.com/LodyAI/Sorbet)
+- **Web oficial de Lody y descargas multiplataforma**: [`https://lody.ai`](https://lody.ai/es/)
+
+¿Preguntas, ideas o has encontrado un bug? Abre un [GitHub Issue](https://github.com/LodyAI/Sorbet/issues) o únete a nuestro [Discord](https://discord.gg/lody) para avanzar junto con la comunidad.
