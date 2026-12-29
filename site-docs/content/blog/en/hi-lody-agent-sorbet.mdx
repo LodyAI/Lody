@@ -61,6 +61,7 @@ Four of our own features (Plan mode, Goal, Codemode, and the team channel Swarm)
 Thanks to good reload design, when users swap or disable plugins mid-session, in-flight requests finish gracefully while new requests immediately use the new version.
 
 We also embrace the existing open-source plugin ecosystem. Currently, the many plugins the community has built around **Pi** can run inside Sorbet without rewriting—Sorbet maps them onto the same public interfaces, running them as ordinary extensions in the main flow with the exact same dispatch, permissions, and context guarantees as built-in features. Many community Pi plugins have already been adapted through analysis and are ready to use; we will continue expanding compatibility.
+
 ---
 
 ## 3. One framework, any topology
@@ -150,6 +151,7 @@ try {
 Sorbet `0.1.0` is not perfect. In very long sessions the model occasionally forgets early constraints, summary quality after compaction depends on the model's own capabilities, and plugin hot-swap has a handful of edge cases we're still fixing. And there are so many more features on the way, but our roadmap is ready!
 
 `0.1.0` addresses long-running work within a single conversation. Next we're tackling cross-conversation continuity—built for delivery.
+
 ---
 
 ## Closing

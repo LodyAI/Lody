@@ -61,6 +61,7 @@ Quatre de nos propres fonctionnalités (Plan mode, Goal, Codemode et le canal d'
 Grâce à une architecture de rechargement bien conçue, lorsqu'un utilisateur remplace ou désactive un plugin en cours de session, les requêtes en vol s'achèvent normalement et les nouvelles utilisent immédiatement la version mise à jour.
 
 Nous embrassons aussi l'écosystème open source existant. Les nombreux plugins que la communauté a développés autour de **Pi** fonctionnent dans Sorbet sans réécriture : Sorbet les projette sur les mêmes interfaces publiques, les exécute en tant qu'extensions ordinaires dans le flux principal avec les mêmes garanties de planification, de permissions et de contexte que les fonctions intégrées. De nombreux plugins communautaires Pi ont déjà été adaptés par analyse et sont prêts à l'emploi ; nous continuons à élargir la compatibilité.
+
 ---
 
 ## 3. Un seul framework, n'importe quelle topologie
@@ -150,6 +151,7 @@ try {
 Sorbet `0.1.0` n'est pas parfait. Dans les sessions très longues, le modèle oublie parfois des contraintes données au début ; la qualité des résumés après compaction dépend des capacités du modèle ; le remplacement à chaud de plugins présente quelques cas limites que nous sommes encore en train de corriger. Et il y a énormément de fonctionnalités encore en chemin, mais notre feuille de route est prête !
 
 `0.1.0` répond au travail de longue durée au sein d'une seule conversation. La prochaine étape : la continuité entre conversations, conçue pour la livraison.
+
 ---
 
 ## Pour conclure

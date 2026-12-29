@@ -61,6 +61,7 @@ Cuatro de nuestras propias funciones (Plan mode, Goal, Codemode y el canal de eq
 Gracias a un buen diseño de recarga, cuando un usuario cambia o desactiva un plugin en medio del trabajo, las peticiones en curso terminan con normalidad y las nuevas usan de inmediato la versión actualizada.
 
 También abrazamos el ecosistema existente de plugins open source. Actualmente, la gran cantidad de plugins que la comunidad ha acumulado en torno a **Pi** pueden ejecutarse en Sorbet sin reescribirlos: Sorbet los mapea a las mismas interfaces públicas y los ejecuta como extensiones ordinarias dentro del flujo principal, con exactamente las mismas garantías de planificación, permisos y contexto que las funciones integradas. Ya hay un gran número de plugins Pi de la comunidad adaptados y listos para usar; seguiremos ampliando la compatibilidad.
+
 ---
 
 ## 3. Un framework, cualquier topología
@@ -150,6 +151,7 @@ try {
 Sorbet `0.1.0` no es perfecto. En sesiones muy largas el modelo a veces olvida restricciones dadas al principio, la calidad del resumen tras la compactación depende de las capacidades del propio modelo, y la sustitución en caliente de plugins tiene un puñado de casos límite que todavía estamos corrigiendo. Y hay muchísimas más funcionalidades en camino, pero nuestra hoja de ruta ya está lista.
 
 `0.1.0` resuelve el trabajo prolongado dentro de una sola conversación. Lo siguiente es resolver la continuidad entre conversaciones: nacido para entregar.
+
 ---
 
 ## Para terminar
