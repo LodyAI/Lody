@@ -319,6 +319,53 @@ export function createConversationViewFromReader(
    */
   const acceptsToken = (id: string, token: { structure: number; turn: number }) =>
     !disposed && structureEpoch === token.structure && (turnEpoch.get(id) ?? 0) === token.turn;
+
+  // Tail hydration, viewport leases and detached readers often ask for the
+  // same just-arrived turn. Share only the pending I/O. Each consumer still
+  // owns its cancellation, pins, epoch checks and decision to retain a body.
+  const pendingBodies = new Map<
+    string,
+    {
+      token: ReturnType<typeof turnToken>;
+      read: Promise<SessionTurnRead>;
+    }
+  >();
+  const batch = displayReader ? undefined : reader.readTurns?.bind(reader);
+  const readBatch =
+    batch &&
+    ((targets: readonly string[]) => {
+      const missing = [...new Set(targets)].filter((id) => {
+        const active = pendingBodies.get(id);
+        return !active || !acceptsToken(id, active.token);
+      });
+      if (missing.length) {
+        const tokens = missing.map(turnToken);
+        const answers = Promise.resolve(batch(missing)).then((results) => {
+          // A partial or reordered reply would publish another turn's body
+          // under this id. Let the caller retry the whole affected batch.
+          if (
+            results.length !== missing.length ||
+            missing.some((id, i) => {
+              const result = results[i];
+              return !result || (result.state === 'ready' && result.turn.id !== id);
+            })
+          )
+            throw new Error('History body batch is incomplete or inconsistent');
+          return results;
+        });
+        missing.forEach((id, i) => {
+          const token = tokens[i]!;
+          const read = answers
+            .then((results) => results[i]!)
+            .finally(() => {
+              if (pendingBodies.get(id)?.token === token) pendingBodies.delete(id);
+            });
+          pendingBodies.set(id, { token, read });
+        });
+      }
+      return Promise.all(targets.map((id) => pendingBodies.get(id)!.read));
+    });
+
   let idleCancel: (() => void) | null = null;
   let idleRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let idleRetryDelayMs = 50;
@@ -338,6 +385,8 @@ export function createConversationViewFromReader(
   /** Structural refresh range: every position after an insert/delete shifted. */
   let dirtyFrom = Infinity;
   let dirtyTo = -1;
+  /** Only available if every structural notification identified all affected turns. */
+  let dirtyStructureIds: Set<string> | undefined;
   /**
    * Content refresh targets, as the ids the reader named. A content
    * notification carries exact ids, so the refresh reads exactly those rows.
@@ -520,10 +569,10 @@ export function createConversationViewFromReader(
         const chunk = pending.slice(start, start + hydrateChunkSize);
         const tokens = chunk.map((id) => turnToken(id));
         let reads: readonly SessionTurnRead[];
-        if (!displayReader && reader.readTurns) {
+        if (readBatch) {
           // Batch Roost/remote turn body reads into one IndexedDB/RPC transaction
           // per chunk instead of N individual `readTurn` calls.
-          reads = await reader.readTurns(chunk);
+          reads = await readBatch(chunk);
         } else {
           const pendingReads: Promise<SessionTurnRead>[] = [];
           let sliceStarted = workNow();
@@ -559,6 +608,7 @@ export function createConversationViewFromReader(
             return;
           }
           const turn = displayBody(read);
+          if (hydrated.get(id) === turn) return;
           const pos = indexById.get(id);
           hydrated.set(id, turn);
           if (pos === undefined) return;
@@ -648,7 +698,20 @@ export function createConversationViewFromReader(
 
   // ---- change application ------------------------------------------------------
 
+  // A failed eager read must not suppress the directory change or immediately
+  // start another idle read while its retry is pending.
+  const hydrateStructuralTail = async (): Promise<boolean> => {
+    try {
+      await ensureTailHydrated(hydrateItemBudget, false);
+      return true;
+    } catch {
+      scheduleIdleRetry();
+      return false;
+    }
+  };
+
   const applyHydratedReplacement = async (idsToReRead: readonly string[]): Promise<void> => {
+    const size = readBatch ? hydrateChunkSize : 1;
     let pending = [...new Set(idsToReRead)];
     let pass = 0;
     // Keep ownership until every identity is current or terminal; yield between retries.
@@ -660,42 +723,40 @@ export function createConversationViewFromReader(
       const nextPending: string[] = [];
       const loPositions: number[] = [];
       let sliceStarted = workNow();
-      let sliceRead = false;
-      for (const id of pending) {
-        if (sliceRead && workNow() - sliceStarted >= workBudgetMs) {
+      for (let start = 0; start < pending.length; start += size) {
+        if (start > 0 && (readBatch || workNow() - sliceStarted >= workBudgetMs)) {
           await yieldToEventLoop();
           if (disposed) return;
           sliceStarted = workNow();
-          sliceRead = false;
         }
-        sliceRead = true;
-        const token = turnToken(id);
-        let read: SessionTurnRead;
+        const chunk = pending.slice(start, start + size);
+        const tokens = chunk.map(turnToken);
+        let reads: readonly SessionTurnRead[];
         try {
-          read = await readBody(id);
+          reads = readBatch ? await readBatch(chunk) : [await readBody(chunk[0]!)];
         } catch {
-          if (indexById.has(id)) dirtyIds.add(id);
+          for (const id of chunk) if (indexById.has(id)) dirtyIds.add(id);
           scheduleFlushRetry();
           continue;
         }
-        if (!acceptsToken(id, token)) {
-          // A newer change to this same turn (or a structural move) landed while
-          // the replacement read was pending: drop it and re-read below.
-          stale.push(id);
-          continue;
-        }
-        if (read.state !== 'ready') {
-          // The turn vanished under us: drop the stale body; the directory row
-          // already reflects the current state.
-          hydrated.delete(id);
-          continue;
-        }
-        const turn = displayBody(read);
-        const pos = indexById.get(id);
-        hydrated.set(id, turn);
-        if (pos !== undefined) {
-          rows[pos] = withBodyFacts(rows[pos]!, turn);
-          loPositions.push(pos);
+        if (disposed) return;
+        for (const [i, id] of chunk.entries()) {
+          if (!acceptsToken(id, tokens[i]!)) {
+            stale.push(id);
+            continue;
+          }
+          const read = reads[i];
+          if (!read || read.state !== 'ready') {
+            hydrated.delete(id);
+            continue;
+          }
+          const turn = displayBody(read);
+          const pos = indexById.get(id);
+          hydrated.set(id, turn);
+          if (pos !== undefined) {
+            rows[pos] = withBodyFacts(rows[pos]!, turn);
+            loPositions.push(pos);
+          }
         }
       }
       if (disposed) return;
@@ -879,13 +940,7 @@ export function createConversationViewFromReader(
     evict();
     // Re-read the hydrated/pinned turns whose membership is still present but
     // whose position may have changed, plus the fresh tail.
-    let tailHydrationFailed = false;
-    try {
-      await ensureTailHydrated(hydrateItemBudget, false);
-    } catch {
-      tailHydrationFailed = true;
-      scheduleIdleRetry();
-    }
+    const tailReady = await hydrateStructuralTail();
     if (disposed) return;
     if (touchedSurvivors.size > 0) {
       await applyHydratedReplacement([...touchedSurvivors]);
@@ -895,10 +950,16 @@ export function createConversationViewFromReader(
     bump();
     emit({ kind: 'structure', from: fromIndex, to: ids.length });
     wakeDirectoryLeases();
-    if (!tailHydrationFailed) scheduleIdlePass();
+    if (tailReady) scheduleIdlePass();
   };
 
-  const mergeDirty = (from: number, to: number) => {
+  const mergeDirty = (from: number, to: number, affected?: readonly string[]) => {
+    if (dirtyFrom > dirtyTo) dirtyStructureIds = new Set();
+    if (!affected?.length) dirtyStructureIds = undefined;
+    else if (dirtyStructureIds) {
+      for (const id of affected) dirtyStructureIds.add(id);
+      if (dirtyStructureIds.size >= SESSION_HISTORY_READ_MAX_PAGE) dirtyStructureIds = undefined;
+    }
     dirtyFrom = Math.min(dirtyFrom, from);
     dirtyTo = Math.max(dirtyTo, to);
   };
@@ -1136,15 +1197,7 @@ export function createConversationViewFromReader(
     rebuildLookups(0);
     evict();
     if (structuralSignal) structureEpoch += 1;
-    let tailHydrationFailed = false;
-    if (structuralSignal) {
-      try {
-        await ensureTailHydrated(hydrateItemBudget, false);
-      } catch {
-        tailHydrationFailed = true;
-        scheduleIdleRetry();
-      }
-    }
+    const tailReady = !structuralSignal || (await hydrateStructuralTail());
     if (disposed) return false;
     if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
     if (disposed) return false;
@@ -1162,7 +1215,7 @@ export function createConversationViewFromReader(
       emit({
         kind: 'changed',
         ids: preStructureEvictedChanges,
-        indexIds: nextIds,
+        indexIds: [...nextIds],
       });
     }
     emit(
@@ -1171,11 +1224,11 @@ export function createConversationViewFromReader(
         : {
             kind: 'changed',
             ids: changedIds,
-            indexIds: nextIds,
+            indexIds: [...nextIds],
           }
     );
     wakeDirectoryLeases();
-    if (!tailHydrationFailed) scheduleIdlePass();
+    if (tailReady) scheduleIdlePass();
     return true;
   };
 
@@ -1329,15 +1382,7 @@ export function createConversationViewFromReader(
     rebuildLookups(0);
     evict();
     if (structuralSignal) structureEpoch += 1;
-    let tailHydrationFailed = false;
-    if (structuralSignal) {
-      try {
-        await ensureTailHydrated(hydrateItemBudget, false);
-      } catch {
-        tailHydrationFailed = true;
-        scheduleIdleRetry();
-      }
-    }
+    const tailReady = !structuralSignal || (await hydrateStructuralTail());
     if (disposed) return false;
     if (touchedSurvivors.length > 0) await applyHydratedReplacement(touchedSurvivors);
     if (disposed) return false;
@@ -1355,11 +1400,53 @@ export function createConversationViewFromReader(
           }
     );
     wakeDirectoryLeases();
-    if (!tailHydrationFailed) scheduleIdlePass();
+    if (tailReady) scheduleIdlePass();
+    return true;
+  };
+
+  // An id-addressed append preserves every earlier row, body, fact and the
+  // previous older cursor. Check the exact suffix against the previous tail:
+  // concurrent insertions and branch changes must still take the full refresh.
+  const applyCursorAppend = async (
+    page: SessionHistoryDirectoryPage,
+    affected: ReadonlySet<string>
+  ): Promise<boolean> => {
+    const from = ids.length;
+    if (
+      isPositionalPage(page) ||
+      page.rows.length !== affected.size + 1 ||
+      page.rows[0]?.state !== 'ready' ||
+      page.rows[0].scalars?.id !== ids[from - 1] ||
+      page.hasMoreOlder !== (from > 1 || hasMoreOlder)
+    )
+      return false;
+    const remaining = new Set(affected);
+    const appended: TurnIndexRow[] = [];
+    for (const entry of page.rows.slice(1)) {
+      if (entry.state !== 'ready' || !entry.scalars || !remaining.delete(entry.scalars.id))
+        return false;
+      appended.push(rowFromDirectory(entry, from + appended.length));
+    }
+    for (const row of appended) {
+      indexById.set(row.id, ids.length);
+      ids.push(row.id);
+      rows.push(row);
+    }
+    structureEpoch++;
+    const tailReady = await hydrateStructuralTail();
+    if (disposed) return true;
+    evict();
+    structuralFlushing = false;
+    bump();
+    emit({ kind: 'structure', from, to: ids.length });
+    wakeDirectoryLeases();
+    if (tailReady) scheduleIdlePass();
     return true;
   };
 
   const flushStructural = async (from: number, to: number): Promise<void> => {
+    const affected = dirtyStructureIds;
+    dirtyStructureIds = undefined;
     if (pagedReader) {
       const structureBefore = structureEpoch;
       try {
@@ -1367,6 +1454,24 @@ export function createConversationViewFromReader(
           const rebasing = rebasePending;
           const rebaseEpochAtStart = rebaseEpoch;
           const retainedCount = ids.length;
+          if (
+            !rebasing &&
+            retainedCount &&
+            affected &&
+            [...affected].every((id) => !indexById.has(id))
+          ) {
+            const suffix = await pagedReader.readLatest(affected.size + 1);
+            validatePage(suffix, true);
+            if (disposed) return;
+            if (structureEpoch !== structureBefore) {
+              mergeDirty(from, to, [...affected]);
+              return;
+            }
+            if (await applyCursorAppend(suffix, affected)) {
+              noteFlushSuccess();
+              return;
+            }
+          }
           const targetCount = rebasing
             ? DIRECTORY_PAGE_SIZE
             : Math.max(DIRECTORY_PAGE_SIZE, retainedCount);
@@ -1494,10 +1599,9 @@ export function createConversationViewFromReader(
       const tokens = targets.map((id) => turnToken(id));
       let reads: readonly SessionTurnRead[];
       try {
-        reads =
-          !displayReader && reader.readTurns
-            ? await reader.readTurns(targets)
-            : await Promise.all(targets.map((id) => readBody(id)));
+        reads = readBatch
+          ? await readBatch(targets)
+          : await Promise.all(targets.map((id) => readBody(id)));
       } catch {
         for (const id of reported) dirtyIds.add(id);
         scheduleFlushRetry();
@@ -1628,7 +1732,11 @@ export function createConversationViewFromReader(
     if (change.kind === 'structure') {
       // Fence pending membership/body reads before the directory refresh starts.
       structureEpoch++;
-      mergeDirty(change.from ?? 0, change.to ?? Math.max(ids.length, DIRECTORY_PAGE_SIZE));
+      mergeDirty(
+        change.from ?? 0,
+        change.to ?? Math.max(ids.length, DIRECTORY_PAGE_SIZE),
+        change.ids
+      );
     } else {
       // Positions are resolved at flush time, not here: an id's position can
       // move between the notification and the refresh.
@@ -1848,9 +1956,9 @@ export function createConversationViewFromReader(
     }
     let reads: readonly SessionTurnRead[];
     const startedIds: { id: string; token: { structure: number; turn: number } }[] = [];
-    if (pending.length > 0 && !(itemTypes && selectItems) && !displayReader && reader.readTurns) {
+    if (pending.length > 0 && !(itemTypes && selectItems) && readBatch) {
       startedIds.push(...pending);
-      reads = await reader.readTurns(pending.map((entry) => entry.id));
+      reads = await readBatch(pending.map((entry) => entry.id));
     } else {
       const started: {
         id: string;
@@ -2118,6 +2226,7 @@ export function createConversationViewFromReader(
       indexById.clear();
       pagedDirectoryRows.clear();
       turnEpoch.clear();
+      pendingBodies.clear();
       hydrated.clear();
       pins.clear();
       listeners.clear();

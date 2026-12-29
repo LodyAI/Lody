@@ -1691,68 +1691,58 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
     // Workspace is NOT opened/available via desktopWorkspace yet, matching global listener startup.
     let window = Arc::new(DesktopWindow::new(Arc::clone(&runtime), sink));
 
-    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
-        crate::port::E2eeState::PinRejected {
-            workspace_id: ws.clone(),
-            reason: format!("{}:revoked", crate::e2ee::E2EE_REASON_REVOKED),
-        },
-    ));
-    let lost_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let ev = ev_rx.recv().await.expect("accessLost ev");
-            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
-                return ev;
+    let mut next_e2ee = async || {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let ev = ev_rx.recv().await.expect("desktop event");
+                if ev.channel == DesktopChannel::E2ee {
+                    return ev.payload;
+                }
             }
-        }
-    })
-    .await
-    .expect("accessLost timeout");
-    assert_eq!(
-        lost_ev.payload,
-        json!({ "kind": "accessLost", "workspaceId": "ws-unopened" })
-    );
+        })
+        .await
+        .expect("E2EE event timeout")
+    };
+    let emit = |state| runtime.event_bus().emit(ClientEventKind::E2ee(state));
+    let revoked = E2eeState::PinRejected {
+        workspace_id: ws.clone(),
+        reason: format!("{}:revoked", crate::e2ee::E2EE_REASON_REVOKED),
+    };
+    let held = E2eeState::PinRejected {
+        workspace_id: ws.clone(),
+        reason: format!("{}:awaiting", crate::e2ee::E2EE_REASON_SEALING_HELD),
+    };
+    let unlocked = E2eeState::Unlocked {
+        workspace_id: ws.clone(),
+        genesis_hash: "aa".repeat(32),
+    };
+    let lost = json!({ "kind": "accessLost", "workspaceId": "ws-unopened" });
+    let waiting = json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": true });
+    let ready = json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": false });
 
-    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
-        crate::port::E2eeState::PinRejected {
-            workspace_id: ws.clone(),
-            reason: format!("{}:awaiting", crate::e2ee::E2EE_REASON_SEALING_HELD),
-        },
-    ));
-    let held_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let ev = ev_rx.recv().await.expect("sealingHeld ev");
-            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
-                return ev;
-            }
-        }
-    })
-    .await
-    .expect("sealingHeld timeout");
-    assert_eq!(
-        held_ev.payload,
-        json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": true })
-    );
-
-    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
-        crate::port::E2eeState::Unlocked {
-            workspace_id: ws.clone(),
-            genesis_hash: "aa".repeat(32),
-        },
-    ));
-    let unlocked_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let ev = ev_rx.recv().await.expect("unlocked ev");
-            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
-                return ev;
-            }
-        }
-    })
-    .await
-    .expect("unlocked timeout");
-    assert_eq!(
-        unlocked_ev.payload,
-        json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": false })
-    );
+    emit(revoked.clone());
+    assert_eq!(next_e2ee().await, lost);
+    // Each refresh republishes the sampled state. Only a transition can
+    // ask the renderer to refresh again.
+    emit(held.clone());
+    emit(held.clone());
+    emit(unlocked.clone());
+    emit(unlocked.clone());
+    emit(held);
+    assert_eq!(next_e2ee().await, waiting);
+    assert_eq!(next_e2ee().await, ready);
+    assert_eq!(next_e2ee().await, waiting);
+    emit(revoked.clone());
+    emit(revoked);
+    emit(unlocked.clone());
+    emit(E2eeState::Locked {
+        workspace_id: ws.clone(),
+    });
+    emit(unlocked);
+    assert_eq!(next_e2ee().await, lost);
+    assert_eq!(next_e2ee().await, lost);
+    assert_eq!(next_e2ee().await, ready);
+    assert_eq!(next_e2ee().await, ready);
 
     // Track workspace touched via e2ee desktop_* actions (never opened in desktopWorkspace),
     // overflow the client broadcast bus (capacity 256), and verify Lagged resync re-emits E2EE state.

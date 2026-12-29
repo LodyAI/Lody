@@ -2324,6 +2324,8 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
   }
 
   function createAuthHarness(dir) {
+    let now = Date.now()
+    let expiresAt
     const conf = new Conf({ cwd: dir, projectName: 'lody-bug020-test' })
     const offlineAuthIdentity = makeOfflineAuthIdentityCache({
       get: (key) => conf.get(key, null),
@@ -2423,7 +2425,7 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
           return Response.json(null, { status: 200 })
         }
         return Response.json(
-          { user: sessionUser, session: { token: activeToken, userId: sessionUser.id } },
+          { user: sessionUser, session: { token: activeToken, userId: sessionUser.id, expiresAt } },
           { status: 200 }
         )
       }
@@ -2550,7 +2552,14 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
           isDevEmailPasswordLoginEnabled: () => true
         }
       },
-      { console: { ...console, warn: () => {} } }
+      {
+        console: { ...console, warn: () => {} },
+        Date: class extends Date {
+          static now() {
+            return now
+          }
+        }
+      }
     )
     const authService = new AuthService()
     const handlers = createHostRequestHandlers({
@@ -2568,6 +2577,15 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
       authService,
       handlers,
       requests,
+      advance(ms) {
+        now += ms
+      },
+      expireIn(ms) {
+        expiresAt = new Date(now + ms).toISOString()
+      },
+      setCookie(value) {
+        writeCookieJar(value ? { 'better-auth.session_token': { value } } : {})
+      },
       setActiveToken: (token) => {
         activeToken = token
       },
@@ -2623,6 +2641,33 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
   assert.equal(getSessionReq.hasBetterAuthCookie, true)
   assert.equal(observed.length, 1)
   assert.equal(observed[0].userId, fresh.sessionUser.id)
+
+  const hostSession = (harness, forceRefresh = false) =>
+    harness.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://convex.lody.example',
+      forceRefresh
+    })
+  // Sequential workspace, directory and body reads share one cookie verification.
+  const signedIn = { token: 'tok-bug020-live', userId: fresh.sessionUser.id }
+  fresh.requests.length = 0
+  for (let i = 0; i < 20; i++) assert.deepEqual(await hostSession(fresh), signedIn)
+  assert.equal(fresh.requests.length, 0)
+  fresh.advance(4_999)
+  assert.deepEqual(await hostSession(fresh), signedIn)
+  assert.equal(fresh.requests.length, 0)
+  fresh.advance(1)
+  assert.deepEqual(await hostSession(fresh), signedIn)
+  assert.deepEqual(
+    fresh.requests.map((r) => r.pathname),
+    ['/api/auth/get-session']
+  )
+  fresh.requests.length = 0
+  assert.deepEqual(await hostSession(fresh, true), signedIn)
+  assert.deepEqual(
+    fresh.requests.map((r) => r.pathname),
+    ['/api/auth/get-session']
+  )
 
   const updateRes = await fresh.authService.updateUser({ name: 'Bug020 Updated' })
   assert.equal(updateRes.error, null)
@@ -2700,6 +2745,37 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
   assert.equal(typeof rawConfig['better-auth']?.cookie, 'string')
   assert.equal(rawConfig[LEGACY_CROSS_DOMAIN_COOKIE_KEY], undefined)
   assert.equal(rawConfig[LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY], undefined)
+
+  // A signed cookie may differ from the session token. Only the exact verified
+  // cookie can reuse that answer, including its user id and expiration.
+  upgraded.setCookie('rotated-other.signature')
+  upgraded.setActiveToken('rotated')
+  const rotated = { token: 'rotated', userId: upgraded.sessionUser.id }
+  // Simulate a response for a different session. The next host lookup must
+  // check again, even if the cookie jar has not changed in the meantime.
+  assert.deepEqual(await hostSession(upgraded), rotated)
+  upgraded.setActiveToken(null)
+  assert.deepEqual(await hostSession(upgraded), { token: 'rotated-other.signature' })
+
+  upgraded.setActiveToken('rotated')
+  upgraded.setCookie('rotated.signature')
+  upgraded.expireIn(100)
+  assert.deepEqual(await hostSession(upgraded), rotated)
+  upgraded.requests.length = 0
+  assert.deepEqual(await hostSession(upgraded), rotated)
+  assert.equal(upgraded.requests.length, 0)
+  upgraded.advance(100)
+  upgraded.setActiveToken(null)
+  assert.deepEqual(await hostSession(upgraded), { token: 'rotated.signature' })
+  assert.equal(upgraded.authService.getCachedSessionIdentity().userId, null)
+  upgraded.setActiveToken('rotated')
+  upgraded.expireIn(60_000)
+  assert.deepEqual(await hostSession(upgraded), rotated)
+  upgraded.setActiveToken(null)
+  assert.deepEqual(await hostSession(upgraded, true), { token: 'rotated.signature' })
+  assert.deepEqual(await hostSession(upgraded), { token: 'rotated.signature' })
+  upgraded.setCookie(null)
+  assert.deepEqual(await hostSession(upgraded), {})
 })
 
 void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently of local-agent auto-start on cold start, sign-out/sign-in, and account switch', async () => {

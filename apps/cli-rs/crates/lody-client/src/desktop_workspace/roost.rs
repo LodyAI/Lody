@@ -45,7 +45,7 @@ use crate::error::{map_client_err, push_rooms};
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
-    McTurnIndex, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
+    MC_IDX_SUPP_TABLE, McTurnIndex, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
     read_biz_entries_batch, resolve_authoritative_primary_turn_ids, scan_all_turn_entries,
     scan_turn_entries,
 };
@@ -554,49 +554,58 @@ async fn classify_roost_events_since(
         return (target_cursor, Some(json!({ "kind": "structure" })));
     };
     let root = val.get("data").unwrap_or(&val);
-    let events = root
+    let Some(events) = root
         .get("events")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if events.is_empty() {
+        .filter(|events| !events.is_empty())
+    else {
         return (target_cursor, Some(json!({ "kind": "structure" })));
-    }
+    };
 
+    let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok());
     let last_loaded_cursor = events
         .last()
         .and_then(|e| e.get("cursor"))
-        .and_then(|c| {
-            c.as_u64()
-                .or_else(|| c.as_str().and_then(|s| s.parse::<u64>().ok()))
-        })
+        .and_then(number)
         .unwrap_or(target_cursor);
     let next_cursor = last_loaded_cursor.max(target_cursor);
 
-    if events.len() >= OBSERVE_EVENTS_LIMIT {
+    if events.len() >= OBSERVE_EVENTS_LIMIT || last_loaded_cursor < target_cursor {
         return (next_cursor, Some(json!({ "kind": "structure" })));
     }
 
     let mut by_turn: HashMap<String, bool> = HashMap::new();
-    for ev in &events {
+    for (i, ev) in events.iter().enumerate() {
+        // Only advertise exact ids when we can account for the entire interval.
+        if ev.get("cursor").and_then(number) != after_cursor.checked_add(i as u64 + 1) {
+            return (next_cursor, Some(json!({ "kind": "structure" })));
+        }
         let change = ev.get("change").unwrap_or(ev);
-        if change.get("kind").and_then(Value::as_str) != Some("changed") {
-            continue;
+        match change.get("kind").and_then(Value::as_str) {
+            Some("changed") => {}
+            Some("rejected") => continue,
+            // Ordinary derived index writes do not edit messages. Suppression
+            // can hide or reveal a primary anywhere in the loaded history.
+            Some("index_changed")
+                if change
+                    .get("table")
+                    .and_then(Value::as_str)
+                    .is_some_and(|table| table != MC_IDX_SUPP_TABLE) =>
+            {
+                continue;
+            }
+            _ => return (next_cursor, Some(json!({ "kind": "structure" }))),
         }
         let Some(turn_id) = change
             .get("turn_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            continue;
+            return (next_cursor, Some(json!({ "kind": "structure" })));
         };
-        let seq = change
-            .get("seq")
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-            })
-            .unwrap_or(0);
+        let Some(seq) = change.get("seq").and_then(number) else {
+            return (next_cursor, Some(json!({ "kind": "structure" })));
+        };
         let entry = by_turn.entry(turn_id.to_ascii_lowercase()).or_insert(false);
         if seq == 0 {
             *entry = true;
@@ -611,6 +620,7 @@ async fn classify_roost_events_since(
         return (next_cursor, Some(json!({ "kind": "structure" })));
     };
 
+    let mut structural = false;
     let mut changed_ids: Vec<String> = Vec::new();
     let mut changed_seen: HashSet<String> = HashSet::new();
     for (tid, has_create) in by_turn {
@@ -626,7 +636,11 @@ async fn classify_roost_events_since(
         let Some(kind) = meta.get("kind").and_then(Value::as_str) else {
             return (next_cursor, Some(json!({ "kind": "structure" })));
         };
-        let Some(business_id) = meta.get("businessId").and_then(Value::as_str) else {
+        let Some(business_id) = meta
+            .get("businessId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             return (next_cursor, Some(json!({ "kind": "structure" })));
         };
         let Some(segment_id) = meta.get("segmentId").and_then(Value::as_str) else {
@@ -637,18 +651,12 @@ async fn classify_roost_events_since(
             "supersession" => return (next_cursor, Some(json!({ "kind": "structure" }))),
             "message" => {
                 if segment_id == "primary" || segment_id.starts_with("primary:") {
-                    if has_create {
-                        return (next_cursor, Some(json!({ "kind": "structure" })));
-                    }
-                    if changed_seen.insert(business_id.to_string()) {
-                        changed_ids.push(business_id.to_string());
-                    }
-                } else if segment_id.starts_with("state:") {
-                    if changed_seen.insert(business_id.to_string()) {
-                        changed_ids.push(business_id.to_string());
-                    }
-                } else {
+                    structural |= has_create;
+                } else if !segment_id.starts_with("state:") {
                     return (next_cursor, Some(json!({ "kind": "structure" })));
+                }
+                if changed_seen.insert(business_id.to_string()) {
+                    changed_ids.push(business_id.to_string());
                 }
             }
             "permission_response" => {
@@ -672,9 +680,10 @@ async fn classify_roost_events_since(
     if changed_ids.is_empty() {
         (next_cursor, None)
     } else {
+        let kind = if structural { "structure" } else { "changed" };
         (
             next_cursor,
-            Some(json!({ "kind": "changed", "ids": changed_ids })),
+            Some(json!({ "kind": kind, "ids": changed_ids })),
         )
     }
 }

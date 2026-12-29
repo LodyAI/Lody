@@ -15,7 +15,7 @@ use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::{DesktopEncryptedMachineSharing, E2eeStateV2};
 use crate::e2ee_runtime::desktop_sharing_policy_epoch;
 use crate::error::map_client_err;
-use crate::port::{CatalogEvent, ClientEventKind};
+use crate::port::{CatalogEvent, ClientEventKind, E2eeState};
 use crate::rooms::{SESSION_DOC_PREFIX, flock_key, session_doc_id};
 use crate::runtime::LodyClientRuntime;
 use lody_mobile_projection::{FlockRow, doc_fields_from_meta, session_present};
@@ -354,12 +354,29 @@ impl DesktopAccessState {
     }
 }
 
-fn emit_v1_e2ee_desktop_event(sink: &DesktopEventSink, state: &crate::port::E2eeState) {
-    match state {
-        crate::port::E2eeState::PinRejected {
+// A sealing hint asks the window to refresh, which samples and publishes the
+// state again. Send transitions, including a new held epoch or a new identity,
+// only once per window. Access invalidation still observes every event.
+fn emit_v1_e2ee_desktop_event(
+    sink: &DesktopEventSink,
+    last_sealing: &mut HashMap<WorkspaceId, E2eeState>,
+    state: &E2eeState,
+) {
+    let (workspace_id, held) = match state {
+        E2eeState::Unlocked { workspace_id, .. } => (workspace_id, false),
+        E2eeState::PinRejected {
+            workspace_id,
+            reason,
+        } if reason.starts_with(crate::e2ee::E2EE_REASON_SEALING_HELD)
+            || reason.starts_with(crate::e2ee::E2EE_REASON_AWAITING_KEYS) =>
+        {
+            (workspace_id, true)
+        }
+        E2eeState::PinRejected {
             workspace_id,
             reason,
         } => {
+            last_sealing.remove(workspace_id);
             if reason.starts_with(crate::e2ee::E2EE_REASON_REVOKED)
                 || reason.starts_with(crate::e2ee::E2EE_REASON_PENDING_WIPE)
             {
@@ -370,31 +387,26 @@ fn emit_v1_e2ee_desktop_event(sink: &DesktopEventSink, state: &crate::port::E2ee
                         "workspaceId": workspace_id.0,
                     }),
                 });
-            } else if reason.starts_with(crate::e2ee::E2EE_REASON_SEALING_HELD)
-                || reason.starts_with(crate::e2ee::E2EE_REASON_AWAITING_KEYS)
-            {
-                sink(DesktopEvent {
-                    channel: DesktopChannel::E2ee,
-                    payload: json!({
-                        "kind": "sealingHeld",
-                        "workspaceId": workspace_id.0,
-                        "held": true,
-                    }),
-                });
             }
+            return;
         }
-        crate::port::E2eeState::Unlocked { workspace_id, .. } => {
-            sink(DesktopEvent {
-                channel: DesktopChannel::E2ee,
-                payload: json!({
-                    "kind": "sealingHeld",
-                    "workspaceId": workspace_id.0,
-                    "held": false,
-                }),
-            });
+        E2eeState::Locked { workspace_id } => {
+            last_sealing.remove(workspace_id);
+            return;
         }
-        crate::port::E2eeState::Locked { .. } => {}
+    };
+    if last_sealing.get(workspace_id) == Some(state) {
+        return;
     }
+    last_sealing.insert(workspace_id.clone(), state.clone());
+    sink(DesktopEvent {
+        channel: DesktopChannel::E2ee,
+        payload: json!({
+            "kind": "sealingHeld",
+            "workspaceId": workspace_id.0,
+            "held": held,
+        }),
+    });
 }
 
 async fn resync_e2ee_states_on_lag(
@@ -510,6 +522,7 @@ pub(super) fn spawn_access_event_watcher(
     let runtime = Arc::clone(runtime);
     let mut rx = runtime.event_bus().subscribe();
     drop(handle.spawn(async move {
+        let mut last_sealing = HashMap::new();
         loop {
             tokio::select! {
                 () = closed.cancelled() => break,
@@ -520,17 +533,19 @@ pub(super) fn spawn_access_event_watcher(
                                 if let Some(ws) = e2ee_state_workspace(&state) {
                                     access.track_e2ee_workspace(ws);
                                 }
-                                emit_v1_e2ee_desktop_event(&sink, &state);
+                                emit_v1_e2ee_desktop_event(&sink, &mut last_sealing, &state);
                             }
                             ClientEventKind::Catalog(
                                 CatalogEvent::WorkspaceAttached { workspace_id, .. }
                                 | CatalogEvent::WorkspaceDetached { workspace_id },
                             ) => {
+                                last_sealing.remove(&workspace_id);
                                 access.track_e2ee_workspace(&workspace_id);
                             }
                             _ => {}
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            last_sealing.clear();
                             resync_e2ee_states_on_lag(&runtime, &access, &sink).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

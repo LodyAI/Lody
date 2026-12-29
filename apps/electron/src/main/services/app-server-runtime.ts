@@ -159,7 +159,8 @@ export interface AuthIdentitySource {
   subscribeCachedSessionIdentity?(listener: () => void): () => void
   getSessionToken?(options?: unknown, signal?: AbortSignal): Promise<string | null>
   getBootstrapSession?(
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { allowRecentCookie: boolean }
   ): Promise<{ token: string; userId: string | null } | null>
 }
 
