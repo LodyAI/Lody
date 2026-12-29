@@ -636,4 +636,98 @@ describe('ContextChip actions', () => {
       container.querySelector('[data-pr-ci-verdict]')?.getAttribute('data-pr-ci-verdict')
     ).toBe('success');
   });
+
+  it('keeps the same button mounted across ready-for-review pending and merge handoff', async () => {
+    const onMarkReady = vi.fn();
+    const onMerge = vi.fn();
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const pr = {
+      url: 'https://github.com/loro-dev/lody/pull/2894',
+      status: 'draft' as const,
+    } as SessionPullRequestMeta;
+
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'loro-dev/lody',
+          pr,
+          actions: [
+            {
+              id: 'ready-for-review',
+              label: 'Ready for review',
+              onClick: onMarkReady,
+            },
+          ],
+        })
+      );
+    });
+
+    const initialButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (button) => button.textContent?.includes('Ready for review')
+    );
+    expect(initialButton).toBeInstanceOf(HTMLButtonElement);
+    expect(initialButton?.disabled).toBe(false);
+
+    // Pending state keeps the exact label in flow, disables clicks, and sets aria-busy.
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'loro-dev/lody',
+          pr,
+          actions: [
+            {
+              id: 'ready-for-review',
+              label: 'Ready for review',
+              onClick: onMarkReady,
+              disabled: true,
+              isPending: true,
+            },
+          ],
+        })
+      );
+    });
+
+    expect(initialButton?.isConnected).toBe(true);
+    expect(initialButton?.textContent).toContain('Ready for review');
+    expect(initialButton?.disabled).toBe(true);
+    expect(initialButton?.getAttribute('aria-busy')).toBe('true');
+
+    await act(async () => initialButton?.click());
+    expect(onMarkReady).not.toHaveBeenCalled();
+
+    // Handoff to Merge reuses the exact same action shell and button element.
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'loro-dev/lody',
+          pr: { ...pr, status: 'open' },
+          actions: [
+            {
+              kind: 'merge',
+              id: 'merge',
+              method: 'squash',
+              onMerge,
+              onSelectMethod: vi.fn(),
+            },
+          ],
+        })
+      );
+    });
+
+    expect(initialButton?.isConnected).toBe(true);
+    expect(container.querySelector('[data-pr-merge-control]')).not.toBeNull();
+    expect(initialButton?.textContent).toContain('Squash and merge');
+    expect(initialButton?.disabled).toBe(false);
+    expect(initialButton?.getAttribute('aria-busy')).toBeNull();
+
+    await act(async () => initialButton?.click());
+    expect(onMerge).toHaveBeenCalledWith('squash');
+  });
 });
