@@ -1604,11 +1604,13 @@ impl LodyClientRuntime {
         };
         let (sync_url, auth_token) = match minted {
             Ok((tok, host_tok_opt)) => {
-                let configured = configured_sync_url.as_str().trim();
-                let url = if !configured.is_empty() {
-                    configured.to_string()
+                // Token-minted `gatewayBaseUrl` is authoritative; `configured_sync_url`
+                // may only be a fallback control-API origin when no Streams URL env is set.
+                let minted_url = tok.sync_url.trim();
+                let url = if !minted_url.is_empty() {
+                    minted_url.to_string()
                 } else {
-                    tok.sync_url
+                    configured_sync_url.as_str().to_string()
                 };
                 let token = tok.token.trim().to_string();
                 let valid = !token.is_empty() && host_tok_opt.is_none_or(|ht| ht != token);

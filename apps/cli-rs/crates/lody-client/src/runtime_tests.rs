@@ -2604,3 +2604,206 @@ async fn ensure_workspace_connected_locks_per_workspace_and_serializes_same_work
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallback() {
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+    let dir = std::env::temp_dir().join(format!(
+        "lody-rt-minted-sync-url-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let (client_io, mut server_io) = duplex(256 * 1024);
+    let configured_urls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let urls_srv = Arc::clone(&configured_urls);
+
+    let srv = tokio::spawn(async move {
+        let mut len_buf = [0u8; 4];
+        while server_io.read_exact(&mut len_buf).await.is_ok() {
+            let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            if server_io.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let env = decode_json_body::<ClientEnvelope>(&body).expect("decode ClientEnvelope");
+            if let ClientRequest::ConfigureRemote {
+                namespace, remote, ..
+            } = &env.request
+            {
+                urls_srv
+                    .lock()
+                    .push((namespace.clone(), remote.base_url.clone()));
+            }
+            let frame = encode_length_prefixed(&ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            })
+            .expect("encode ServerMessage");
+            if server_io.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    struct AlwaysPlaintextE2ee;
+
+    #[async_trait]
+    impl ClientE2eeEngine for AlwaysPlaintextE2ee {
+        fn pinned_mode(&self, _workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            Some(WorkspaceSecurityMode::Plaintext)
+        }
+        fn verify_and_pin_mode(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _next_mode: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        async fn seal_outbound_bytes(
+            &self,
+            _workspace_id: &WorkspaceId,
+            plaintext: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(plaintext.to_vec())
+        }
+        async fn open_inbound_bytes(
+            &self,
+            _workspace_id: &WorkspaceId,
+            payload: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(payload.to_vec())
+        }
+    }
+
+    struct MintedUrlBackend {
+        profile: ServerProfile,
+        minted_by_ws: Mutex<BTreeMap<WorkspaceId, String>>,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for MintedUrlBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn verify_delegated_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(
+            &self,
+            _w: &WorkspaceId,
+            _m: &lody_ports::MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId("u-test".to_string())))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for MintedUrlBackend {
+        async fn mint_streams_sync_token(
+            &self,
+            workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            let sync_url = self
+                .minted_by_ws
+                .lock()
+                .get(workspace_id)
+                .cloned()
+                .unwrap_or_default();
+            Ok(StreamsSyncToken {
+                token: "streams-tok-1".to_string(),
+                sync_url,
+                expires_at_epoch_ms: 1_760_003_600_000,
+            })
+        }
+        async fn mint_streams_sync_token_with_host_auth(
+            &self,
+            workspace_id: &WorkspaceId,
+            _host_auth_token: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            self.mint_streams_sync_token(workspace_id).await
+        }
+    }
+
+    impl LodyControlBackend for MintedUrlBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    let ws_minted = WorkspaceId("ws-minted-gateway".to_string());
+    let ws_fallback = WorkspaceId("ws-fallback-gateway".to_string());
+
+    let mut profile = test_profile();
+    // Mirrors DesktopHost's synthesized profile when `LODY_LORO_STREAMS_BASE_URL` is unset.
+    profile.discovery.streams_sync_url = Some("https://api.lody.ai".to_string());
+
+    let backend = Arc::new(MintedUrlBackend {
+        profile: profile.clone(),
+        minted_by_ws: Mutex::new(BTreeMap::from([
+            (ws_minted.clone(), "https://streams.lody.ai".to_string()),
+            (ws_fallback.clone(), String::new()),
+        ])),
+    });
+
+    let runtime = Arc::new(LodyClientRuntime::new(
+        RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        ),
+        backend,
+        Arc::new(TestBridge),
+        Arc::new(AlwaysPlaintextE2ee),
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    runtime
+        .ensure_workspace_connected(&ws_minted, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect("connect minted workspace");
+    runtime
+        .ensure_workspace_connected(&ws_fallback, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect("connect fallback workspace");
+
+    let recorded = configured_urls.lock().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (ws_minted.0.clone(), "https://streams.lody.ai".to_string()),
+            (ws_fallback.0.clone(), "https://api.lody.ai".to_string()),
+        ],
+        "minted gatewayBaseUrl must override the fallback profile streams_sync_url, falling back only when empty"
+    );
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
