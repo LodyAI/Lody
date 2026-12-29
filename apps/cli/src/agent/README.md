@@ -53,8 +53,11 @@ its first output or exit.
   Desktop packaging stages the target esbuild executable at its declared exact version;
   this is a build-time operation, never a launch-time download. ACP initialization,
   not the connector package version, identifies a reused running service; capabilities
-  are always probed. Execution and Control share `<LodyDataDir>/sorbet`; Sorbet owns
-  its format and migration, so Lody never parses or rewrites its stores.
+  are always probed. Execution and Control share Sorbet's own user-level data directory
+  (`SORBET_DATA_DIR`, then `~/.sorbet`) across Lody workspaces; Sorbet owns its format and
+  migration, so Lody never parses or rewrites its stores. A temporary one-release migration
+  moves a legacy `<LodyDataDir>/sorbet` store when the destination has no content; remove it
+  in the next release.
   The `dimcode acp` builtin is user-installed. Users manage Dimcode installation and versions; Lody disables
   upstream auto-update in its child process and never downloads a fallback. Credentials
   remain in Dimcode's own configuration or provider environment. Refresh capabilities
@@ -65,8 +68,8 @@ its first output or exit.
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
   model catalog reads, Host settings (including `locale`), and external/Pi plugin scanning and
-  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against the same
-  `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
+  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against
+  Sorbet's own data directory. Creates, edits and removals use the shared service’s advertised
   custom Provider extension so its live registry and stored definitions change together. Closing
   the management connection does not stop the service. Authentication prompts and progress use
   the protected Machine RPC interaction stream. The daemon verifies the local Provider identity and ignores

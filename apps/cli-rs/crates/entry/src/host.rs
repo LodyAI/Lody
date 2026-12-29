@@ -302,6 +302,7 @@ macro_rules! open_standard_daemon_host {
                 ::std::sync::Arc::new(lody_agent::sorbet_control::NodeSorbetControl::new(
                     lody_agent::sorbet_control::SorbetControlHost {
                         data_dir: ctx.effective_data_dir.clone(),
+                        sorbet_data_dir: ctx.host_env.sorbet_data_dir(),
                         install_root: ctx.runtimes_root.clone(),
                         artifact_source: ctx.artifact_source.clone(),
                         proxy_url: ctx.https_proxy.clone(),
@@ -481,6 +482,7 @@ macro_rules! open_standard_daemon_host {
                 ids: ctx.ids,
             })
             .with_data_dir(ctx.effective_data_dir)
+            .with_sorbet_data_dir(ctx.host_env.sorbet_data_dir())
             .with_data_plane(::std::sync::Arc::clone(&engine_hub)
                 as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
             .with_local_workspaces(::std::sync::Arc::clone(&engine_hub)

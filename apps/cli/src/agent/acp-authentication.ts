@@ -2,10 +2,8 @@ import { toShared } from '@/platform/process-options';
 import type { ChildProcess } from 'child_process';
 import os from 'os';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { openSorbetControl, type AuthEvent, type AuthPrompt } from '@sorbetai/control';
 import './sorbet-oauth-flows';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AuthMethod } from '@agentclientprotocol/sdk/unstable';
@@ -624,10 +622,7 @@ export class AcpAuthenticationManager {
     },
     running: RunningAuthentication
   ): Promise<AcpAuthenticationResult> {
-    const control = await openSorbetControl({
-      dataDirectory: join(getLodyDataDir(), 'sorbet'),
-      signal: running.abortController.signal,
-    });
+    const control = await openSorbetControl({ signal: running.abortController.signal });
     try {
       const methods = await control.authentication.methods({
         signal: running.abortController.signal,
