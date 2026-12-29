@@ -29,6 +29,75 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+pub(super) struct DuplexRepoServer {
+    pub(super) repo_client: Arc<RepoClient>,
+    pub(super) push_tx: mpsc::UnboundedSender<ServerMessage>,
+    pub(super) server_task: JoinHandle<()>,
+}
+
+pub(super) fn spawn_duplex_repo_server<F>(buf_size: usize, mut handler: F) -> DuplexRepoServer
+where
+    F: FnMut(ClientEnvelope, &mpsc::UnboundedSender<ServerMessage>) + Send + 'static,
+{
+    let (client_io, server_io) = duplex(buf_size);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let push_tx = out_tx.clone();
+    let server_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if let Ok(frame) = encode_length_prefixed(&msg)
+                    && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
+                {
+                    break;
+                }
+            }
+        });
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            handler(env, &out_tx);
+        }
+        writer_task.abort();
+    });
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    DuplexRepoServer {
+        repo_client,
+        push_tx,
+        server_task,
+    }
+}
+
+pub(super) fn spawn_drain_repo_client(buf_size: usize) -> (Arc<RepoClient>, JoinHandle<()>) {
+    let (client_io, mut server_io) = duplex(buf_size);
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match server_io.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    (repo_client, server_task)
+}
 
 pub(super) struct TestAccess {
     user_id: Option<String>,
@@ -166,46 +235,18 @@ impl TestHarness {
 
         let engine = Arc::new(Mutex::new(EngineState::default()));
         let engine_srv = Arc::clone(&engine);
-        let (client_io, server_io) = duplex(128 * 1024);
-
-        let server_task = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let mut len_buf = [0u8; 4];
-            loop {
-                if reader.read_exact(&mut len_buf).await.is_err() {
-                    return;
-                }
-                let len = u32::from_be_bytes(len_buf) as usize;
-                let mut body = vec![0u8; len];
-                if reader.read_exact(&mut body).await.is_err() {
-                    return;
-                }
-                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                    return;
-                };
-                let reply = handle_request(&engine_srv, env);
-                if let Ok(frame) = encode_length_prefixed(&reply)
-                    && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
-                {
-                    return;
-                }
-            }
+        let duplex_srv = spawn_duplex_repo_server(128 * 1024, move |env, out_tx| {
+            let reply = handle_request(&engine_srv, env);
+            drop(out_tx.send(reply));
         });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
         let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
         e2ee.seed_pin(ws.clone(), WorkspaceSecurityMode::Plaintext)
             .expect("seed plaintext pin");
-        let profile = test_profile();
+        let profile = test_server_profile("inst-dw-tests", None);
         let runtime = Arc::new(LodyClientRuntime::new(
-            repo_client,
-            Arc::new(TestBackend {
-                profile: profile.clone(),
-            }),
-            Arc::new(TestBridge),
+            duplex_srv.repo_client,
+            Arc::new(StubControlBackend::new(profile.clone(), "user-1")),
+            Arc::new(StubHostBridge),
             e2ee,
             Arc::new(VirtualClock::new(1_760_000_000_000)),
         ));
@@ -225,7 +266,7 @@ impl TestHarness {
             runtime,
             events: Arc::new(Mutex::new(Vec::new())),
             engine,
-            server_task,
+            server_task: duplex_srv.server_task,
         }
     }
 
@@ -564,18 +605,21 @@ fn handle_request(engine: &Mutex<EngineState>, env: ClientEnvelope) -> ServerMes
     }
 }
 
-fn test_profile() -> ServerProfile {
+pub(super) fn test_server_profile(
+    instance_id: &str,
+    streams_sync_url: Option<&str>,
+) -> ServerProfile {
     ServerProfile {
         server_id: ServerId::official_cloud(),
         server_origin: "https://api.lody.ai".to_owned(),
         discovery: WellKnownDiscoveryDoc {
             schema_version: 1,
-            instance_id: "inst-dw-tests".to_owned(),
+            instance_id: instance_id.to_owned(),
             control_api_url: "https://api.lody.ai/api".to_owned(),
             auth_issuer_url: "https://api.lody.ai".to_owned(),
             site_origin: None,
             auth_methods: Vec::new(),
-            streams_sync_url: None,
+            streams_sync_url: streams_sync_url.map(str::to_owned),
             blob_service_url: None,
             artifact_mirror_url: None,
             preview_tunnel_url: None,
@@ -586,21 +630,28 @@ fn test_profile() -> ServerProfile {
     }
 }
 
-struct TestBridge;
+pub(super) struct StubHostBridge;
 
 #[async_trait]
-impl ClientHostBridge for TestBridge {
+impl ClientHostBridge for StubHostBridge {
     async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
         Ok(None)
     }
 }
 
-struct TestBackend {
+pub(super) struct StubControlBackend {
     profile: ServerProfile,
+    user_id: &'static str,
+}
+
+impl StubControlBackend {
+    pub(super) fn new(profile: ServerProfile, user_id: &'static str) -> Self {
+        Self { profile, user_id }
+    }
 }
 
 #[async_trait]
-impl AuthAndAccessPort for TestBackend {
+impl AuthAndAccessPort for StubControlBackend {
     async fn verify_machine_access(
         &self,
         _check: &MachineAccessCheck,
@@ -624,12 +675,12 @@ impl AuthAndAccessPort for TestBackend {
     }
 
     async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_owned())))
+        Ok(Some(UserId(self.user_id.to_owned())))
     }
 }
 
 #[async_trait]
-impl StreamsTokenPort for TestBackend {
+impl StreamsTokenPort for StubControlBackend {
     async fn mint_streams_sync_token(
         &self,
         _workspace_id: &WorkspaceId,
@@ -646,7 +697,7 @@ impl StreamsTokenPort for TestBackend {
     }
 }
 
-impl LodyControlBackend for TestBackend {
+impl LodyControlBackend for StubControlBackend {
     fn profile(&self) -> &ServerProfile {
         &self.profile
     }

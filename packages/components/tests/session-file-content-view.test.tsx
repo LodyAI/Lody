@@ -1765,7 +1765,7 @@ describe('SessionFileContentView', () => {
     }
   });
 
-  it('opens paged local HTML from disk after consent and returns to paged source', async () => {
+  it('opens paged local HTML directly from disk without consent and returns to paged source', async () => {
     vi.stubGlobal(
       'ResizeObserver',
       class {
@@ -1776,12 +1776,16 @@ describe('SessionFileContentView', () => {
     );
     const path = 'large.html';
     const url = 'lody-html-preview://preview/large.html';
+    let receivedRequest: unknown = null;
     Object.defineProperty(window, '__LODY_ELECTRON__', { configurable: true, value: true });
     Object.defineProperty(window, 'ipc', {
       configurable: true,
       value: {
-        invoke: async (channel: string) => {
-          if (channel === 'machineRpc.openHtmlPreview') return { status: 'ok', url };
+        invoke: async (channel: string, request: unknown) => {
+          if (channel === 'machineRpc.openHtmlPreview') {
+            receivedRequest = request;
+            return { status: 'ok', url };
+          }
           throw new Error(`Unexpected invoke ${channel}`);
         },
         on: () => () => {},
@@ -1808,15 +1812,17 @@ describe('SessionFileContentView', () => {
       { localMachine: true, workspacePath: '/work' }
     );
     expect(view.textContent).toContain('Large file · read-only');
-    const preview = view.querySelector<HTMLButtonElement>('button[aria-label="Preview"]');
+    const preview = view.querySelector<HTMLButtonElement>(
+      'button[aria-label="Preview HTML (runs scripts)"]'
+    );
     expect(preview).not.toBeNull();
     await act(async () => preview!.click());
-    const dialog = document.querySelector('[role="alertdialog"]');
-    expect(dialog?.textContent).toContain('Allow JavaScript');
-    const confirm = Array.from(dialog!.querySelectorAll('button')).find(
-      (b) => b.textContent === 'Preview'
-    );
-    await act(async () => confirm!.click());
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(receivedRequest).toEqual({
+      machineId: session.machineId,
+      path: '/work/large.html',
+      allowScripts: true,
+    });
     expect(view.querySelector('iframe')?.getAttribute('src')).toBe(url);
     expect(view.querySelector('iframe')?.getAttribute('sandbox')).toBe(
       'allow-scripts allow-same-origin allow-forms'

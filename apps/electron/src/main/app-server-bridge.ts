@@ -214,31 +214,85 @@ const ALLOWED_UI_METHODS = new Set<string>([
   METHOD_LORO_SEND
 ])
 
-const FORBIDDEN_E2EE_ACTIONS = [
-  'kek',
-  'private_key',
-  'private-key',
-  'secret',
-  'custody',
-  'credential',
-  'unwrap',
-  'wrap',
-  'passkey',
-  'sign'
-]
-
-// Zero-key desktop E2EE actions whose names contain substrings in
-// FORBIDDEN_E2EE_ACTIONS (`sign`, `passkey`). `lody-app-server` enforces
-// `UI_CLIENT_ALLOWED_E2EE_ACTIONS` and never returns key material from them.
-const ALLOWED_UI_ZERO_KEY_E2EE_ACTIONS = new Set<string>([
-  'desktop_sign_permission_response',
-  'desktop_sign_schedule_declaration',
-  'desktop_sign_fork_claim_resolution',
+// Explicit positive allowlist of zero-key desktop E2EE actions permitted for `UiClient`
+// via `client/execute`. Must match `lody-app-protocol/contracts/ui-allowed-e2ee-actions.json`
+// (`UI_CLIENT_ALLOWED_E2EE_ACTIONS`); unknown, key-custody, and key-exporting actions fail closed.
+export const UI_CLIENT_ALLOWED_E2EE_ACTIONS: ReadonlySet<string> = new Set<string>([
+  'desktop_abandon_recovery_replacement',
+  'desktop_accept_dispatch_response',
+  'desktop_accept_feature_rpc_response',
+  'desktop_account_pairing_code',
+  'desktop_account_pairing_request',
+  'desktop_add_recovery_passkey',
+  'desktop_admit_local_agent',
+  'desktop_approve_account_pairing',
+  'desktop_approve_member_join',
+  'desktop_approve_remote_machine_pairing',
+  'desktop_begin_recovery_replacement',
+  'desktop_begin_remote_machine_pairing',
+  'desktop_cancel_account_pairing',
+  'desktop_cancel_pending_member_join',
+  'desktop_cancel_remote_machine_pairing',
+  'desktop_claim_member_join',
+  'desktop_close',
+  'desktop_content_streams_token',
+  'desktop_continue_recovery_replacement',
+  'desktop_create_member_invitation',
+  'desktop_create_recovery_vault',
+  'desktop_decline_account_pairing',
+  'desktop_ingest_ledger_records',
+  'desktop_inspect_account_pairing',
+  'desktop_inspect_recovery_file',
+  'desktop_inspect_remote_machine_pairing',
+  'desktop_ledger_view',
+  'desktop_list_recovery_passkeys',
+  'desktop_management_state',
+  'desktop_member_join_requests',
+  'desktop_member_key_deliveries',
+  'desktop_open',
+  'desktop_open_content',
+  'desktop_pending_member_join',
+  'desktop_prepare_creation',
+  'desktop_prepare_dispatch',
+  'desktop_prepare_feature_rpc',
+  'desktop_prepare_local_agent',
+  'desktop_prepare_member_join',
+  'desktop_private',
+  'desktop_read_identity',
+  'desktop_read_machine_sharing',
+  'desktop_recent_account_security_events',
+  'desktop_record_created',
   'desktop_recovery_passkey_available',
   'desktop_recovery_passkey_default_label',
-  'desktop_list_recovery_passkeys',
-  'desktop_add_recovery_passkey',
-  'desktop_remove_recovery_passkey'
+  'desktop_recovery_replacement_plan',
+  'desktop_refresh',
+  'desktop_reject_member_join',
+  'desktop_remove_member',
+  'desktop_remove_recovery_passkey',
+  'desktop_remove_recovery_password',
+  'desktop_replace_recovery_vault',
+  'desktop_request_account_pairing',
+  'desktop_reset_identity',
+  'desktop_reset_local_agent',
+  'desktop_restore_from_recovery_file',
+  'desktop_retry_member_key_delivery',
+  'desktop_revoke_device',
+  'desktop_revoke_device_and_rotate',
+  'desktop_revoke_member_invitation',
+  'desktop_save_recovery_vault_file',
+  'desktop_seal',
+  'desktop_set_member_role',
+  'desktop_set_recovery_password',
+  'desktop_setup_recovery_for_workspaces',
+  'desktop_setup_workspace_recovery',
+  'desktop_sign_fork_claim_resolution',
+  'desktop_sign_permission_response',
+  'desktop_sign_schedule_declaration',
+  'desktop_status',
+  'desktop_transfer_ownership',
+  'desktop_update_keys',
+  'desktop_update_machine_sharing',
+  'desktop_upgrade_halt'
 ])
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -356,21 +410,10 @@ export function authorizeUiClientRpc(
     }
     const actionLower = cmd.action.trim().toLowerCase()
     if (cmd.domain === 'e2ee') {
-      if (
-        !ALLOWED_UI_ZERO_KEY_E2EE_ACTIONS.has(actionLower) &&
-        (FORBIDDEN_E2EE_ACTIONS.some((token) => actionLower.includes(token)) ||
-          actionLower.startsWith('local_only') ||
-          actionLower.startsWith('local-only'))
-      ) {
+      if (!UI_CLIENT_ALLOWED_E2EE_ACTIONS.has(actionLower)) {
         return {
           ok: false,
-          message: `UiClient is zero-key and forbidden from E2eeLocalOnlyMethod action '${cmd.action}'`
-        }
-      }
-      if (!actionLower.startsWith('desktop_')) {
-        return {
-          ok: false,
-          message: `UiClient is forbidden from non-desktop E2EE action '${cmd.action}'`
+          message: `UiClient is zero-key and forbidden from E2EE action '${cmd.action}'`
         }
       }
     } else if (cmd.domain === 'extended') {

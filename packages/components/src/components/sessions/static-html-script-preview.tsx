@@ -13,7 +13,7 @@ const styles = stylex.create({
   host: { width: '100%', height: '100%', minHeight: 0, flex: '1 1 0%', backgroundColor: '#fff' },
 });
 
-/** Executable preview of a self-contained HTML file outside a session (mount only after opt-in). */
+/** Self-contained preview without annotation. Callers own engine support and any required opt-in. */
 export function StaticHtmlScriptPreview({
   path,
   text,

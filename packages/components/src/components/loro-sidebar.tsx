@@ -71,6 +71,7 @@ import {
   Archive,
   CircleHelp,
   BookOpen,
+  Droplet,
   Bug,
   CalendarDays,
   ClipboardList,
@@ -870,6 +871,8 @@ export interface LoroSidebarProps {
   /** Opens the workspace's standalone Bot main interface. */
   onBotClicked?: () => void;
   onArchiveClicked?: () => void;
+  /** Shows "Since you came" in the help menu; absent out of its season. */
+  onAnnualReviewClicked?: (from: Element | undefined) => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
   /** Shows the Today entry (specs/today-outline.md). */
@@ -1464,6 +1467,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onHomeClicked,
   onBotClicked,
   onArchiveClicked,
+  onAnnualReviewClicked,
   onSchedulesClicked,
   onTodayClicked,
   onPullRequestsClicked,
@@ -1485,6 +1489,7 @@ export const LoroSidebar = memo(function LoroSidebar({
 }: LoroSidebarProps) {
   const schedulesAllowed = useWorkspaceFeature('schedules');
   const isMobile = useIsMobile();
+  const helpButtonRef = useRef<HTMLButtonElement>(null);
   const isElectronFullscreen = useElectronFullscreen();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({ includeDesktopWeb: true });
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -2693,7 +2698,7 @@ export const LoroSidebar = memo(function LoroSidebar({
               <Menu.Root>
                 <Menu.Trigger
                   render={
-                    <IconButton label={t('menu.help', 'Help')}>
+                    <IconButton ref={helpButtonRef} label={t('menu.help', 'Help')}>
                       <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
                     </IconButton>
                   }
@@ -2714,6 +2719,14 @@ export const LoroSidebar = memo(function LoroSidebar({
                   <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
                     {mergedLabels.bugReport}
                   </Menu.Item>
+                  {onAnnualReviewClicked ? (
+                    <Menu.Item
+                      icon={Droplet}
+                      onClick={() => onAnnualReviewClicked(helpButtonRef.current ?? undefined)}
+                    >
+                      {t('annualReview.entry', 'Since you came')}
+                    </Menu.Item>
+                  ) : null}
                 </Menu.Content>
               </Menu.Root>
             )}

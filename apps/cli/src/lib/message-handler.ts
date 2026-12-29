@@ -2333,8 +2333,9 @@ export class MessageHandler {
       agentConfigId?: AgentConfigId | null;
       skipProviderSessionDefaults?: boolean;
       signal?: AbortSignal;
+      deferPublish?: boolean;
     }
-  ): Promise<void> {
+  ): Promise<(() => void) | void> {
     const targetAgentConfigId =
       context.agentConfigId !== undefined
         ? context.agentConfigId
@@ -2368,42 +2369,52 @@ export class MessageHandler {
       targetAgentConfigId
     );
 
-    if (runtimeConfigPatch && context.basedOnUserTurnId) {
-      const basedOnUserTurnId = context.basedOnUserTurnId;
-      state.configGeneration += 1;
-      const persistRuntimeConfig = async (): Promise<void> => {
-        await this.awaitTurnHistoryGate(session.sessionId);
-        if (context.signal?.aborted) return;
-        const backend = await this.getSessionBackend(context.sessionDoc);
-        // Read commands at write time: one advertised after the run config was applied found
-        // no snapshot for this ACP session yet, so this write is the one that must carry it.
-        const availableCommands = session.agentClient?.getAvailableCommandsForSession(
-          runtimeConfigPatch.acpSessionId
-        );
-        await backend.applyAcpRuntimeConfigPatch(
-          basedOnUserTurnId,
-          availableCommands === undefined
-            ? runtimeConfigPatch
-            : { ...runtimeConfigPatch, availableCommands }
-        );
-      };
-      void persistRuntimeConfig().catch((error) => {
-        this.logger.warn(
-          `[${session.sessionId}] Failed to persist ACP runtime config: ${formatErrorMessage(error)}`
-        );
-      });
-    }
+    let published = false;
+    const publish = (): void => {
+      if (published) return;
+      published = true;
+      if (runtimeConfigPatch && context.basedOnUserTurnId) {
+        const basedOnUserTurnId = context.basedOnUserTurnId;
+        state.configGeneration += 1;
+        const persistRuntimeConfig = async (): Promise<void> => {
+          await this.awaitTurnHistoryGate(session.sessionId);
+          if (context.signal?.aborted) return;
+          const backend = await this.getSessionBackend(context.sessionDoc);
+          // Read commands at write time: one advertised after the run config was applied found
+          // no snapshot for this ACP session yet, so this write is the one that must carry it.
+          const availableCommands = session.agentClient?.getAvailableCommandsForSession(
+            runtimeConfigPatch.acpSessionId
+          );
+          await backend.applyAcpRuntimeConfigPatch(
+            basedOnUserTurnId,
+            availableCommands === undefined
+              ? runtimeConfigPatch
+              : { ...runtimeConfigPatch, availableCommands }
+          );
+        };
+        void persistRuntimeConfig().catch((error) => {
+          this.logger.warn(
+            `[${session.sessionId}] Failed to persist ACP runtime config: ${formatErrorMessage(error)}`
+          );
+        });
+      }
 
-    if (warningSelections.length > 0) {
-      // Not awaited: this is reporting, and the prompt hot path must not block
-      // on a history write.
-      void this.recordAgentWarning(session.sessionId, {
-        message: `The agent rejected part of the requested run configuration (${warningSelections.join(
-          ', '
-        )}) and is using its own values instead. Reasoning effort and fast mode depend on the selected model.`,
-        source: 'configWarning',
-      });
+      if (warningSelections.length > 0) {
+        // Not awaited: this is reporting, and the prompt hot path must not block
+        // on a history write.
+        void this.recordAgentWarning(session.sessionId, {
+          message: `The agent rejected part of the requested run configuration (${warningSelections.join(
+            ', '
+          )}) and is using its own values instead. Reasoning effort and fast mode depend on the selected model.`,
+          source: 'configWarning',
+        });
+      }
+    };
+
+    if (context.deferPublish) {
+      return publish;
     }
+    publish();
   }
 
   private resolveServerBaseUrl(): string {
@@ -4457,6 +4468,7 @@ export class MessageHandler {
       holdSessionActivePresence: (sessionId, phase) =>
         this.sessionActivePresence.native.hold(sessionId, phase),
       clearSessionActivePresence: (sessionId) => this.clearSessionActivePresence(sessionId),
+      outOfTurnPresence: this.sessionActivePresence.native,
       setSessionActivePresencePhase: (sessionId, phase, detail) =>
         this.setSessionActivePresencePhase(sessionId, phase, detail),
       beginACPReplaySuppression: (sessionId) => this.beginACPReplaySuppression(sessionId),
@@ -4848,6 +4860,7 @@ export class MessageHandler {
         writer: this.codeCollabV2Service,
         diffStore: this.diffBlobStoreReader,
         resolveWorkspace: this.resolveEncryptedCodeCollabV2Workspace,
+        canDownloadLargeFiles: this.canDownloadLargeFiles,
       });
     }
     const streamsTokens = config.encryptedWorkspace ? null : this.cloudPort.streamsTokens;
@@ -10074,7 +10087,7 @@ export class MessageHandler {
           const result =
             method === 'code-collab/v3-context'
               ? reader.local
-              : await reader.run(method, params, 'local', target);
+              : await reader.run(method, params, 'local', target, { remote: false });
           if (
             signal?.aborted ||
             this.cleanedUp ||

@@ -24,7 +24,8 @@ import { BugReportDialogContainer } from './bug-report/bug-report-dialog-contain
 import { LodyAgentSpotlightHost } from './feature-spotlight/lody-agent-spotlight-host';
 import { JoinCommunityDialogContainer } from './settings/join-community-dialog-container';
 import { StuckConnectionBannerContainer } from './stuck-connection-banner';
-import { settingsDialogOpenAtom } from '@/atoms';
+import { annualReviewOpenAtom, settingsDialogOpenAtom } from '@/atoms';
+import { loadAnnualReviewDialog } from '@/lib/workspace-route-code';
 import { ProjectEditorHost } from './settings/project-editor-host';
 import { PromptShortcutProvider } from '../providers/prompt-shortcut-provider';
 
@@ -39,6 +40,21 @@ function DeferredDesktopSettingsModal() {
   return open || opened ? (
     <Suspense fallback={null}>
       <DesktopSettingsModal />
+    </Suspense>
+  ) : null;
+}
+
+const AnnualReviewDialog = lazy(loadAnnualReviewDialog);
+
+function DeferredAnnualReviewDialog() {
+  const open = useAtomValue(annualReviewOpenAtom);
+  const [opened, setOpened] = useState(false);
+  useEffect(() => {
+    if (open) setOpened(true);
+  }, [open]);
+  return open || opened ? (
+    <Suspense fallback={null}>
+      <AnnualReviewDialog />
     </Suspense>
   ) : null;
 }
@@ -131,6 +147,7 @@ export function MainLayout({
           <JoinCommunityDialogContainer />
           <StuckConnectionBannerContainer />
           {workspaceReady ? <DeferredDesktopSettingsModal /> : null}
+          {workspaceReady ? <DeferredAnnualReviewDialog /> : null}
           {owner && workspaceReady ? <LodyAgentSpotlightHost /> : null}
           {workspaceReady ? <MagpieImportDialogContainer /> : null}
           {workspaceReady ? <ProjectEditorHost /> : null}

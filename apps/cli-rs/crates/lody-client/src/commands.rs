@@ -15,8 +15,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_core::{PushDeviceRegistration, SessionSharePublishRequest};
 use lody_ports::{
-    LocalProjectId, MachineAccessCheck, MachineId, PortError, PortErrorKind, PortResult, SessionId,
-    TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
+    E2eeAction, LocalProjectId, MachineAccessCheck, MachineId, PortError, PortErrorKind,
+    PortResult, SessionId, TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{
@@ -404,117 +404,6 @@ const ADMITTED_MACHINE_ACTIONS: &[&str] = &[
     "list_state",
     "read_presence",
     "set_presence",
-];
-
-const ADMITTED_E2EE_ACTIONS: &[&str] = &[
-    "pin_security_mode",
-    "status",
-    "get_state",
-    "create_group",
-    "sync_ledger",
-    "sync_envelopes",
-    "pair_initiate",
-    "pair_approve",
-    "pair_complete",
-    "pair_list_pending",
-    "pair_withdraw",
-    "pair_decline",
-    "invite_member",
-    "admit_member",
-    "rotate_epoch",
-    "resume_pending_rotations",
-    "revoke_device",
-    "remove_member",
-    "list_devices",
-    "write_device_note",
-    "export_notification_keys",
-    "rpc_secret_send",
-    "agent_config",
-    "vault_create",
-    "vault_unlock",
-    "vault_add_slot",
-    "vault_remove_slot",
-    "rewrap_kek",
-    "lock",
-    "unlock",
-    "complete_pending_wipe",
-    "reset_revoked_identity",
-    "security_code",
-    "desktop_prepare_creation",
-    "desktop_record_created",
-    "desktop_open",
-    "desktop_close",
-    "desktop_status",
-    "desktop_refresh",
-    "desktop_read_identity",
-    "desktop_upgrade_halt",
-    "desktop_ingest_ledger_records",
-    "desktop_ledger_view",
-    "desktop_reset_identity",
-    "desktop_content_streams_token",
-    "desktop_private",
-    "desktop_seal",
-    "desktop_open_content",
-    "desktop_prepare_dispatch",
-    "desktop_accept_dispatch_response",
-    "desktop_prepare_feature_rpc",
-    "desktop_accept_feature_rpc_response",
-    "desktop_sign_permission_response",
-    "desktop_sign_schedule_declaration",
-    "desktop_sign_fork_claim_resolution",
-    "desktop_prepare_local_agent",
-    "desktop_admit_local_agent",
-    "desktop_reset_local_agent",
-    "desktop_request_account_pairing",
-    "desktop_account_pairing_request",
-    "desktop_cancel_account_pairing",
-    "desktop_account_pairing_code",
-    "desktop_inspect_account_pairing",
-    "desktop_approve_account_pairing",
-    "desktop_decline_account_pairing",
-    "desktop_management_state",
-    "desktop_update_keys",
-    "desktop_revoke_device",
-    "desktop_revoke_device_and_rotate",
-    "desktop_create_member_invitation",
-    "desktop_revoke_member_invitation",
-    "desktop_prepare_member_join",
-    "desktop_claim_member_join",
-    "desktop_pending_member_join",
-    "desktop_cancel_pending_member_join",
-    "desktop_member_join_requests",
-    "desktop_approve_member_join",
-    "desktop_reject_member_join",
-    "desktop_member_key_deliveries",
-    "desktop_retry_member_key_delivery",
-    "desktop_remove_member",
-    "desktop_set_member_role",
-    "desktop_transfer_ownership",
-    "desktop_recovery_replacement_plan",
-    "desktop_recent_account_security_events",
-    "desktop_recovery_passkey_available",
-    "desktop_recovery_passkey_default_label",
-    "desktop_create_recovery_vault",
-    "desktop_save_recovery_vault_file",
-    "desktop_set_recovery_password",
-    "desktop_remove_recovery_password",
-    "desktop_setup_workspace_recovery",
-    "desktop_setup_recovery_for_workspaces",
-    "desktop_list_recovery_passkeys",
-    "desktop_add_recovery_passkey",
-    "desktop_remove_recovery_passkey",
-    "desktop_begin_recovery_replacement",
-    "desktop_replace_recovery_vault",
-    "desktop_continue_recovery_replacement",
-    "desktop_abandon_recovery_replacement",
-    "desktop_inspect_recovery_file",
-    "desktop_restore_from_recovery_file",
-    "desktop_read_machine_sharing",
-    "desktop_update_machine_sharing",
-    "desktop_begin_remote_machine_pairing",
-    "desktop_inspect_remote_machine_pairing",
-    "desktop_approve_remote_machine_pairing",
-    "desktop_cancel_remote_machine_pairing",
 ];
 
 fn authorize_zero_key_action(surface: &str, action: &str, allowlist: &[&str]) -> PortResult<()> {
@@ -2359,17 +2248,22 @@ async fn execute_e2ee(
     workspace_id: WorkspaceId,
     payload: Value,
 ) -> PortResult<ClientReply> {
-    authorize_zero_key_action("e2ee", action, ADMITTED_E2EE_ACTIONS)?;
-    match action {
-        "pin_security_mode" => {
+    let Some(parsed) = E2eeAction::parse_wire(action) else {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!("e2ee action '{action}' is forbidden on zero-key client"),
+        ));
+    };
+    match parsed {
+        E2eeAction::PinSecurityMode => {
             let mode = parse_security_mode(&payload)?;
             runtime.pin_workspace_mode(&workspace_id, &mode)?;
             Ok(ClientReply::Accepted)
         }
-        "status" => {
+        E2eeAction::Status => {
             match runtime
                 .e2ee_engine()
-                .execute_e2ee_command(&workspace_id, action, payload)
+                .execute_e2ee_command(&workspace_id, parsed.as_str(), payload)
                 .await
             {
                 Ok(reply) => Ok(reply),
@@ -2383,10 +2277,115 @@ async fn execute_e2ee(
                 Err(err) => Err(err),
             }
         }
-        _ => {
+        E2eeAction::GetState
+        | E2eeAction::CreateGroup
+        | E2eeAction::SyncLedger
+        | E2eeAction::SyncEnvelopes
+        | E2eeAction::PairInitiate
+        | E2eeAction::PairApprove
+        | E2eeAction::PairComplete
+        | E2eeAction::PairListPending
+        | E2eeAction::PairWithdraw
+        | E2eeAction::PairDecline
+        | E2eeAction::InviteMember
+        | E2eeAction::AdmitMember
+        | E2eeAction::RotateEpoch
+        | E2eeAction::ResumePendingRotations
+        | E2eeAction::RevokeDevice
+        | E2eeAction::RemoveMember
+        | E2eeAction::ListDevices
+        | E2eeAction::WriteDeviceNote
+        | E2eeAction::ExportNotificationKeys
+        | E2eeAction::RpcSecretSend
+        | E2eeAction::AgentConfig
+        | E2eeAction::VaultCreate
+        | E2eeAction::VaultUnlock
+        | E2eeAction::VaultAddSlot
+        | E2eeAction::VaultRemoveSlot
+        | E2eeAction::RewrapKek
+        | E2eeAction::Lock
+        | E2eeAction::Unlock
+        | E2eeAction::CompletePendingWipe
+        | E2eeAction::ResetRevokedIdentity
+        | E2eeAction::SecurityCode
+        | E2eeAction::DesktopPrepareCreation
+        | E2eeAction::DesktopRecordCreated
+        | E2eeAction::DesktopOpen
+        | E2eeAction::DesktopClose
+        | E2eeAction::DesktopStatus
+        | E2eeAction::DesktopRefresh
+        | E2eeAction::DesktopReadIdentity
+        | E2eeAction::DesktopUpgradeHalt
+        | E2eeAction::DesktopIngestLedgerRecords
+        | E2eeAction::DesktopLedgerView
+        | E2eeAction::DesktopResetIdentity
+        | E2eeAction::DesktopContentStreamsToken
+        | E2eeAction::DesktopPrivate
+        | E2eeAction::DesktopSeal
+        | E2eeAction::DesktopOpenContent
+        | E2eeAction::DesktopPrepareDispatch
+        | E2eeAction::DesktopAcceptDispatchResponse
+        | E2eeAction::DesktopPrepareFeatureRpc
+        | E2eeAction::DesktopAcceptFeatureRpcResponse
+        | E2eeAction::DesktopSignPermissionResponse
+        | E2eeAction::DesktopSignScheduleDeclaration
+        | E2eeAction::DesktopSignForkClaimResolution
+        | E2eeAction::DesktopPrepareLocalAgent
+        | E2eeAction::DesktopAdmitLocalAgent
+        | E2eeAction::DesktopResetLocalAgent
+        | E2eeAction::DesktopRequestAccountPairing
+        | E2eeAction::DesktopAccountPairingRequest
+        | E2eeAction::DesktopCancelAccountPairing
+        | E2eeAction::DesktopAccountPairingCode
+        | E2eeAction::DesktopInspectAccountPairing
+        | E2eeAction::DesktopApproveAccountPairing
+        | E2eeAction::DesktopDeclineAccountPairing
+        | E2eeAction::DesktopManagementState
+        | E2eeAction::DesktopUpdateKeys
+        | E2eeAction::DesktopRevokeDevice
+        | E2eeAction::DesktopRevokeDeviceAndRotate
+        | E2eeAction::DesktopCreateMemberInvitation
+        | E2eeAction::DesktopRevokeMemberInvitation
+        | E2eeAction::DesktopPrepareMemberJoin
+        | E2eeAction::DesktopClaimMemberJoin
+        | E2eeAction::DesktopPendingMemberJoin
+        | E2eeAction::DesktopCancelPendingMemberJoin
+        | E2eeAction::DesktopMemberJoinRequests
+        | E2eeAction::DesktopApproveMemberJoin
+        | E2eeAction::DesktopRejectMemberJoin
+        | E2eeAction::DesktopMemberKeyDeliveries
+        | E2eeAction::DesktopRetryMemberKeyDelivery
+        | E2eeAction::DesktopRemoveMember
+        | E2eeAction::DesktopSetMemberRole
+        | E2eeAction::DesktopTransferOwnership
+        | E2eeAction::DesktopRecoveryReplacementPlan
+        | E2eeAction::DesktopRecentAccountSecurityEvents
+        | E2eeAction::DesktopRecoveryPasskeyAvailable
+        | E2eeAction::DesktopRecoveryPasskeyDefaultLabel
+        | E2eeAction::DesktopCreateRecoveryVault
+        | E2eeAction::DesktopSaveRecoveryVaultFile
+        | E2eeAction::DesktopSetRecoveryPassword
+        | E2eeAction::DesktopRemoveRecoveryPassword
+        | E2eeAction::DesktopSetupWorkspaceRecovery
+        | E2eeAction::DesktopSetupRecoveryForWorkspaces
+        | E2eeAction::DesktopListRecoveryPasskeys
+        | E2eeAction::DesktopAddRecoveryPasskey
+        | E2eeAction::DesktopRemoveRecoveryPasskey
+        | E2eeAction::DesktopBeginRecoveryReplacement
+        | E2eeAction::DesktopReplaceRecoveryVault
+        | E2eeAction::DesktopContinueRecoveryReplacement
+        | E2eeAction::DesktopAbandonRecoveryReplacement
+        | E2eeAction::DesktopInspectRecoveryFile
+        | E2eeAction::DesktopRestoreFromRecoveryFile
+        | E2eeAction::DesktopReadMachineSharing
+        | E2eeAction::DesktopUpdateMachineSharing
+        | E2eeAction::DesktopBeginRemoteMachinePairing
+        | E2eeAction::DesktopInspectRemoteMachinePairing
+        | E2eeAction::DesktopApproveRemoteMachinePairing
+        | E2eeAction::DesktopCancelRemoteMachinePairing => {
             match runtime
                 .e2ee_engine()
-                .execute_e2ee_command(&workspace_id, action, payload)
+                .execute_e2ee_command(&workspace_id, parsed.as_str(), payload)
                 .await
             {
                 Ok(reply) => Ok(reply),

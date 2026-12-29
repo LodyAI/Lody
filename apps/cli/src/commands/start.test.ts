@@ -51,18 +51,29 @@ afterEach(() => {
 });
 
 describe('start command cli type selection', () => {
-  it('defaults Kimi and Grok only when their credential files exist', () => {
+  it('defaults Kimi, Grok, and DeepSeek only when their credentials or settings exist', () => {
     const home = mkdtempSync(join(tmpdir(), 'lody-agent-auth-'));
     try {
-      const availability = () => ({
-        kimi: hasBuiltinAgentCredentials('kimi', home, {}) && 'configured',
-        grok: hasBuiltinAgentCredentials('grok', home, {}) && 'configured',
+      const availability = (env: NodeJS.ProcessEnv = {}) => ({
+        kimi: hasBuiltinAgentCredentials('kimi', home, env) && 'configured',
+        grok: hasBuiltinAgentCredentials('grok', home, env) && 'configured',
         claude: false as const,
         codex: false as const,
+        deepseek: hasBuiltinAgentCredentials('deepseek', home, env) && 'configured',
       });
       expect(resolveCliTypesSelection({ availability: availability() }).configuredCliTypes).toEqual(
         []
       );
+      expect(
+        resolveCliTypesSelection({
+          availability: availability({ DEEPSEEK_API_KEY: '   ' }),
+        }).configuredCliTypes
+      ).toEqual([]);
+      expect(
+        resolveCliTypesSelection({
+          availability: availability({ DEEPSEEK_API_KEY: 'sk-test-deepseek' }),
+        }).configuredCliTypes
+      ).toEqual(['deepseek']);
       mkdirSync(join(home, '.kimi-code', 'credentials'), { recursive: true });
       writeFileSync(join(home, '.kimi-code', 'credentials', 'kimi-code.json'), '{}');
       expect(resolveCliTypesSelection({ availability: availability() }).configuredCliTypes).toEqual(
@@ -73,12 +84,26 @@ describe('start command cli type selection', () => {
       expect(resolveCliTypesSelection({ availability: availability() }).configuredCliTypes).toEqual(
         ['kimi', 'grok']
       );
+      mkdirSync(join(home, '.dsh'), { recursive: true });
+      writeFileSync(join(home, '.dsh', 'settings.yaml'), 'llm-deepseek: {}\n');
+      expect(resolveCliTypesSelection({ availability: availability() }).configuredCliTypes).toEqual(
+        ['kimi', 'grok', 'deepseek']
+      );
       expect(
         hasBuiltinAgentCredentials('kimi', home, { KIMI_CODE_HOME: join(home, 'other') })
       ).toBe(false);
       expect(hasBuiltinAgentCredentials('grok', home, { GROK_HOME: join(home, 'other') })).toBe(
         false
       );
+      expect(hasBuiltinAgentCredentials('deepseek', home, { DSH_HOME: join(home, 'other') })).toBe(
+        false
+      );
+      mkdirSync(join(home, 'custom-dsh'), { recursive: true });
+      writeFileSync(join(home, 'custom-dsh', 'settings.yaml'), 'llm-deepseek: {}\n');
+      expect(
+        hasBuiltinAgentCredentials('deepseek', home, { DSH_HOME: join(home, 'custom-dsh') })
+      ).toBe(true);
+      expect(hasBuiltinAgentCredentials('deepseek', home, { DSH_HOME: '~/custom-dsh' })).toBe(true);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -92,6 +117,7 @@ describe('start command cli type selection', () => {
         grok: false,
         claude: '1.0.0',
         codex: false,
+        deepseek: false,
       },
     });
 
@@ -104,20 +130,21 @@ describe('start command cli type selection', () => {
     });
   });
 
-  it('keeps available requested CLI types and skips missing ones', () => {
+  it('keeps available requested CLI types and skips missing ones, including deepseek', () => {
     const result = resolveCliTypesSelection({
-      requestedCliTypes: ['codex', 'claude'],
+      requestedCliTypes: ['codex', 'claude', 'deepseek'],
       availability: {
         kimi: false,
         grok: false,
         claude: '1.0.0',
         codex: false,
+        deepseek: 'configured',
       },
     });
 
     expect(result).toEqual({
-      configuredCliTypes: ['codex', 'claude'],
-      cliTypes: ['claude'],
+      configuredCliTypes: ['codex', 'claude', 'deepseek'],
+      cliTypes: ['claude', 'deepseek'],
       missing: ['codex'],
       invalid: [],
       isDefaultSelection: false,
@@ -132,6 +159,7 @@ describe('start command cli type selection', () => {
         grok: false,
         claude: false,
         codex: false,
+        deepseek: false,
       },
     });
 

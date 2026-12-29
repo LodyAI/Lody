@@ -176,10 +176,7 @@ function providerGroups(t: TFunction): { kind: ProviderKind; label: string; hint
     {
       kind: 'local',
       label: t('harness.providers.groupLocal', 'Local runtimes & gateways'),
-      hint: t(
-        'harness.providers.groupLocalHint',
-        'Local models and gateways on the paired device (Ollama, LM Studio, Magpie, CLIProxy, LiteLLM).'
-      ),
+      hint: t('harness.providers.groupLocalHint', 'Local runtimes and gateways on this device.'),
     },
     {
       kind: 'custom',
@@ -478,18 +475,19 @@ function ProvidersContent() {
   );
   const localCustoms = state.customs.filter((custom) => custom.kind === 'local');
   const remoteCustoms = state.customs.filter((custom) => custom.kind !== 'local');
+  // One detected service is one row: once any of its protocol options is saved
+  // on this machine, the custom row owns it and the probe row disappears.
   const detectedLocal = state.localProbeResults
     .filter((result) => result.status !== 'offline')
-    .map((result) => ({
-      result,
-      availableProtocolOptions: result.protocolOptions.filter(
-        (option) =>
-          !localCustoms.some(
+    .filter(
+      (result) =>
+        !result.protocolOptions.some((option) =>
+          localCustoms.some(
             (custom) => custom.baseUrl === option.baseUrl && custom.protocol === option.protocol
           )
-      ),
-    }))
-    .filter(({ availableProtocolOptions }) => availableProtocolOptions.length > 0);
+        )
+    )
+    .map((result) => ({ result, availableProtocolOptions: result.protocolOptions }));
   const configurableByProviderId = useMemo(
     () => new Map(state.configurableEndpoints.map((entry) => [entry.providerId, entry])),
     [state.configurableEndpoints]

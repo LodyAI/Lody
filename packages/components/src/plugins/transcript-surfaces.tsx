@@ -37,7 +37,10 @@ export function createTranscriptSurfaces(
   entry: Scope,
   signal: AbortSignal,
   bindings: ClientHostBindings
-): { tools: ClientPluginRegistry['tools']; messages: Pick<ClientPluginRegistry['messages'], 'renderBlock'> } {
+): {
+  tools: ClientPluginRegistry['tools'];
+  messages: Pick<ClientPluginRegistry['messages'], 'renderBlock'>;
+} {
   const owned = new Set<Slot>();
   const add = (slot: Slot) => {
     signal.throwIfAborted();
@@ -326,35 +329,64 @@ export function TranscriptTool({
       return false;
     }
   });
-  const replacements = matches.filter(s => s.kind !== 'match' || s.spec.mode !== 'enhance');
-  const enhancements = matches.filter(s => s.kind === 'match' && s.spec.mode === 'enhance');
+  const replacements = matches.filter((s) => s.kind !== 'match' || s.spec.mode !== 'enhance');
+  const enhancements = matches.filter((s) => s.kind === 'match' && s.spec.mode === 'enhance');
   const slot = replacements[0];
   useEffect(() => {
     if (!slot) return;
     for (const loser of replacements.slice(1)) {
-      clientDiagnostics.report(loser.entry, 'matcher_shadowed',
-        `${loser.id}: ${slot.entry.pluginId}:${slot.id} priority ${slot.priority}`);
+      clientDiagnostics.report(
+        loser.entry,
+        'matcher_shadowed',
+        `${loser.id}: ${slot.entry.pluginId}:${slot.id} priority ${slot.priority}`
+      );
     }
   }, [replacements, slot]);
   if (!target || !matches.length) return raw;
-  const key = JSON.stringify([target.session.workspaceId, target.session.sessionId, call.toolCallId]);
-  if (rawKey === key) return <><button onClick={() => setRaw('')}>{t('plugins.transcript.viewRendered', 'View rendered')}</button>{raw}</>;
+  const key = JSON.stringify([
+    target.session.workspaceId,
+    target.session.sessionId,
+    call.toolCallId,
+  ]);
+  if (rawKey === key)
+    return (
+      <>
+        <button onClick={() => setRaw('')}>
+          {t('plugins.transcript.viewRendered', 'View rendered')}
+        </button>
+        {raw}
+      </>
+    );
   const content = (item: Slot, fallback: ReactNode) => (
     <SurfaceErrorBoundary
-      key={JSON.stringify([key, item.entry.sourceKey, item.entry.pluginId, item.id, item.entry.digest])}
+      key={JSON.stringify([
+        key,
+        item.entry.sourceKey,
+        item.entry.pluginId,
+        item.id,
+        item.entry.digest,
+      ])}
       fallback={fallback}
       onCrash={(stack) => clientDiagnostics.report(item.entry, 'surface_render_crashed', stack)}
     >
       <ClientHostProvider value={item.bindings}>
-        <ToolContent slot={item} target={target} call={call} raw={fallback} showRaw={() => setRaw(key)} />
+        <ToolContent
+          slot={item}
+          target={target}
+          call={call}
+          raw={fallback}
+          showRaw={() => setRaw(key)}
+        />
       </ClientHostProvider>
     </SurfaceErrorBoundary>
   );
   return (
     <>
-      <button onClick={() => setRaw(key)}>{t('plugins.transcript.viewRawOutput', 'View Raw Output')}</button>
+      <button onClick={() => setRaw(key)}>
+        {t('plugins.transcript.viewRawOutput', 'View Raw Output')}
+      </button>
       {slot ? content(slot, raw) : raw}
-      {enhancements.map(item => content(item, null))}
+      {enhancements.map((item) => content(item, null))}
     </>
   );
 }

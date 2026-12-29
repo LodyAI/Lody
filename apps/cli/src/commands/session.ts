@@ -7602,13 +7602,16 @@ const sessionArchiveCommand = new Command('archive')
           (targetId) =>
             assertSessionManagementAccess({ auth, workspace, manager, sessionId: targetId })
         );
-        await dispatchLocalControl({
-          type: 'session/settle-after-archive',
-          machineId: auth.machineId,
-          userId: auth.userId,
-          workspaceId: workspace.id,
-          sessionId,
-        }).catch(() => getLogger('session').debug('Archive completion unavailable'));
+        await dispatchLocalControl(
+          {
+            type: 'session/settle-after-archive',
+            machineId: auth.machineId,
+            userId: auth.userId,
+            workspaceId: workspace.id,
+            sessionId,
+          },
+          { timeoutMs: 1500 }
+        ).catch(() => getLogger('session').debug('Archive completion unavailable'));
 
         if (options.json) {
           printJson({ ok: true, sessionId, archivedChildSessionIds: childSessionIds });

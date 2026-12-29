@@ -9,11 +9,14 @@
 //!   identity while leaving desktop personal custody intact.
 
 use super::LoroE2eeRuntimeEngine;
-use super::custody::UnsealedWorkspaceCustody;
+use super::custody::{
+    LedgerAppendMetadata, UnsealedWorkspaceCustody, append_machine_admission_record,
+    append_signed_ledger_record, deliver_machine_epoch_key, find_replaced_machine_device,
+    is_machine_device_admitted, verify_machine_prepare_material,
+};
 use super::desktop_lifecycle::{AccountResolution, map_desktop_runtime_err, validate_workspace_id};
 use super::lifecycle::map_runtime_err;
 use crate::E2eeCloudRpcPort;
-use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::{random_bytes, require_str};
 use async_trait::async_trait;
 use lody_core::e2ee::machine_pairing::{
@@ -22,22 +25,14 @@ use lody_core::e2ee::machine_pairing::{
     LocalE2eeResetRequest, MachineKeyProtection,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
-use loro_e2ee::clock::OsCryptoRng;
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
-use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
-    EpochEnvelopeContext, seal_epoch_envelope_with_rng,
-};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, KeyBundle};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    LedgerStateSnapshot, Operation, hash_record_bytes, sign_ordinary_record_with_rng,
-};
-use loro_e2ee::loro_e2ee_core::protocol::pairing::{
-    AdmissionDeviceKind, decode_and_verify_device_evidence,
+    LedgerStateSnapshot, Operation, hash_record_bytes,
 };
 use loro_e2ee::{E2eeRuntime, LedgerCheckpointPayload, RotationKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 /// Narrow in-process port connecting [`LoroE2eeRuntimeEngine`] to the embedded daemon's
 /// `E2eeMachineLifecycleController` without creating circular crate dependencies.
@@ -119,22 +114,6 @@ fn map_local_agent_err(err: PortError) -> PortError {
     PortError::new(PortErrorKind::Unavailable, "e2ee_local_agent_unavailable")
 }
 
-fn is_machine_admitted(
-    view: &LedgerStateSnapshot,
-    gid: [u8; 32],
-    membership: [u8; 16],
-    target: &LocalE2eePrepareResponseV2,
-    bundle: &KeyBundle,
-) -> bool {
-    view.genesis == gid
-        && view.devices.get(&target.device_id).is_some_and(|d| {
-            d.kind == DeviceKind::Machine
-                && d.membership_id == membership
-                && d.machine_id.as_ref() == Some(&target.machine_id)
-                && &d.key_bundle == bundle
-        })
-}
-
 fn verify_prepared_material(
     gid: [u8; 32],
     membership: [u8; 16],
@@ -142,32 +121,14 @@ fn verify_prepared_material(
     session_hex: &str,
     target: &LocalE2eePrepareResponseV2,
 ) -> PortResult<(KeyBundle, [u8; 32], Vec<u8>)> {
-    let profile = ProtocolProfile::LODY_V1;
-    let (proof, digest) = decode_and_verify_device_evidence(&target.possession_evidence)
-        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
-    let keys = &proof.key_bundle;
-    if proof.kind != AdmissionDeviceKind::Machine
-        || proof.genesis != gid
-        || proof.target_membership_id != membership
-        || proof.machine_id.as_deref() != Some(machine_id)
-        || target.machine_id != machine_id
-        || keys.device_id(&profile) != target.device_id
-        || hex::encode(target.pairing_session_id) != session_hex
-    {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "e2ee_invalid-input",
-        ));
-    }
-    target.verify_binding_signature(gid, &keys.signing_public_key)?;
-    let bundle = KeyBundle::from_parts(
-        &keys.control_public_key,
-        &keys.signing_public_key,
-        &keys.encryption_public_key,
-        &keys.transport_public_key,
+    verify_machine_prepare_material(
+        gid,
+        membership,
+        Some(machine_id),
+        session_hex,
+        target,
+        || PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"),
     )
-    .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
-    Ok((bundle, digest, keys.encryption_public_key.to_vec()))
 }
 
 impl LoroE2eeRuntimeEngine {
@@ -299,7 +260,7 @@ impl LoroE2eeRuntimeEngine {
                         &existing.pairing_session_id,
                         mat,
                     ) {
-                        is_machine_admitted(&view, gid, membership_id, mat, &bundle)
+                        is_machine_device_admitted(&view, gid, membership_id, mat, &bundle)
                     } else {
                         true
                     }
@@ -391,7 +352,7 @@ impl LoroE2eeRuntimeEngine {
         active_entry.material = Some(prepared.clone());
         self.save_local_pairing_entry(workspace_id, Some(active_entry.clone()))?;
 
-        let admitted = is_machine_admitted(&view, gid, membership_id, &prepared, &bundle);
+        let admitted = is_machine_device_admitted(&view, gid, membership_id, &prepared, &bundle);
         let protection = match prepared.protection {
             MachineKeyProtection::OsKeystore => "os-keystore",
             MachineKeyProtection::File => "file",
@@ -439,26 +400,18 @@ impl LoroE2eeRuntimeEngine {
                 return Ok(snapshot);
             };
 
-            let sig_seed = custody.signature_seed();
-            let (record, hash) = sign_ordinary_record_with_rng(
-                &sig_seed,
-                &custody.device_id,
-                &ckpt.head,
-                &op,
-                &mut OsCryptoRng,
-                &ProtocolProfile::LODY_V1,
-            )
-            .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
-            let _append_res = cloud
-                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                    workspace_id: workspace_id.0.clone(),
-                    request_id: hex::encode(hash),
-                    record_hex: hex::encode(&record),
-                    credential_hash: None,
-                    machine_pairing_session_id: None,
-                    evidence_hex: None,
-                })
-                .await?;
+            drop(
+                append_signed_ledger_record(
+                    cloud,
+                    workspace_id,
+                    custody,
+                    &ckpt.head,
+                    &op,
+                    LedgerAppendMetadata::default(),
+                    || PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"),
+                )
+                .await?,
+            );
             let prev_len = ckpt.length;
             snapshot = rt.sync_ledger().await.map_err(|e| map_runtime_err(&e))?;
             custody.refresh_from_store(self.store.as_ref()).await?;
@@ -520,60 +473,38 @@ impl LoroE2eeRuntimeEngine {
             .ensure_desktop_ledger_writer_prefix(workspace_id, cloud.as_ref(), &rt, &mut custody)
             .await?;
 
-        if !is_machine_admitted(&snapshot, gid, membership, &target, &bundle) {
+        if !is_machine_device_admitted(&snapshot, gid, membership, &target, &bundle) {
             if snapshot.devices.contains_key(&target.device_id) {
                 return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
             }
-            let replaces = snapshot
-                .devices
-                .iter()
-                .find(|(did, d)| {
-                    *did != &target.device_id
-                        && d.kind == DeviceKind::Machine
-                        && d.membership_id == membership
-                        && d.machine_id.as_ref() == Some(&target.machine_id)
-                })
-                .map(|(did, _)| *did);
-
-            let op = Operation::AdmitDevice {
-                kind: DeviceKind::Machine,
-                key_bundle: bundle.clone(),
-                possession_digest: digest,
-                machine_id: Some(target.machine_id.clone()),
-                replaces,
-            };
+            let replaces = find_replaced_machine_device(
+                &snapshot,
+                &target.device_id,
+                membership,
+                &target.machine_id,
+            );
             let head = custody
                 .checkpoint
                 .map(|(h, _)| h)
                 .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_invalid-ledger"))?;
-            let sig_seed = custody.signature_seed();
-            let (record, hash) = sign_ordinary_record_with_rng(
-                &sig_seed,
-                &custody.device_id,
+            let _hash = append_machine_admission_record(
+                cloud.as_ref(),
+                workspace_id,
+                &custody,
                 &head,
-                &op,
-                &mut OsCryptoRng,
-                &ProtocolProfile::LODY_V1,
+                &bundle,
+                digest,
+                replaces,
+                &target,
+                None,
+                || PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"),
+                || PortError::new(PortErrorKind::Conflict, "e2ee_conflict"),
             )
-            .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
-            let rec_hash_hex = hex::encode(hash);
-            let append_res = cloud
-                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                    workspace_id: workspace_id.0.clone(),
-                    request_id: rec_hash_hex.clone(),
-                    record_hex: hex::encode(&record),
-                    credential_hash: Some(hex::encode(target.credential_hash)),
-                    machine_pairing_session_id: None,
-                    evidence_hex: Some(hex::encode(&target.possession_evidence)),
-                })
-                .await?;
-            if append_res["status"] != "committed" || append_res["recordHash"] != rec_hash_hex {
-                return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
-            }
+            .await?;
         }
 
         let mut view = rt.sync_ledger().await.map_err(|e| map_runtime_err(&e))?;
-        if !is_machine_admitted(&view, gid, membership, &target, &bundle) {
+        if !is_machine_device_admitted(&view, gid, membership, &target, &bundle) {
             return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
         }
         if view.rotation_required {
@@ -583,7 +514,8 @@ impl LoroE2eeRuntimeEngine {
             view = rt.sync_ledger().await.map_err(|e| map_runtime_err(&e))?;
         }
         custody.refresh_from_store(self.store.as_ref()).await?;
-        if view.rotation_required || !is_machine_admitted(&view, gid, membership, &target, &bundle)
+        if view.rotation_required
+            || !is_machine_device_admitted(&view, gid, membership, &target, &bundle)
         {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
@@ -592,49 +524,19 @@ impl LoroE2eeRuntimeEngine {
         }
 
         // Seal & deliver current epoch key envelope to the machine via mailbox.
-        let epoch_key = custody
-            .open_installed_epoch(view.epoch, &view.epoch_commitment)?
-            .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "e2ee_key-update-required"))?;
-        let ctx = EpochEnvelopeContext {
-            genesis: gid,
-            epoch: view.epoch,
-            sender_device_id: custody.device_id,
-            recipient_device_id: target.device_id,
-        };
-        let sig_seed = custody.signature_seed();
-        let frame = seal_epoch_envelope_with_rng(
-            &ctx,
-            &ProtocolProfile::LODY_V1,
-            &sig_seed,
+        deliver_machine_epoch_key(
+            cloud.as_ref(),
+            workspace_id,
+            &custody,
+            &view,
+            &session_hex,
+            target.device_id,
             &enc_pk,
-            &epoch_key,
-            Some(&view.epoch_commitment),
-            &mut OsCryptoRng,
+            || PortError::new(PortErrorKind::Conflict, "e2ee_key-update-required"),
+            || PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"),
+            || PortError::new(PortErrorKind::Conflict, "e2ee_conflict"),
         )
-        .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
-        let frame_hex = hex::encode(frame);
-        let mut id_hasher = Sha256::new();
-        id_hasher.update(b"lody-e2ee/machine-mailbox-id/v1\0");
-        id_hasher.update(session_hex.as_bytes());
-        id_hasher.update(b"\0");
-        id_hasher.update(target.device_id);
-        id_hasher.update(view.epoch.to_be_bytes());
-        // Each sealing differs, and the mailbox refuses a different one under a used id,
-        // so admitting again after a lost reply needs an id of its own.
-        id_hasher.update(frame_hex.as_bytes());
-        let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
-        let receipt = cloud
-            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
-                workspace_id: workspace_id.0.clone(),
-                credential: custody.credential_hex.clone(),
-                id: mailbox_id,
-                frame_hex: frame_hex.clone(),
-                include_receipt: true,
-            })
-            .await?;
-        if receipt["frameHex"] != frame_hex {
-            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
-        }
+        .await?;
 
         // Activate the embedded daemon so it installs keys, joins Streams, and starts RPC handling.
         let own_dev = view

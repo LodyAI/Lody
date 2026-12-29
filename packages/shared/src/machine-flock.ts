@@ -17,15 +17,15 @@ import {
   getAcpCapabilityCacheKey,
   hasBuiltinRuntimeOverrideValues,
   hasPersistedBuiltinRuntimeOverrides,
+  isAutoRegisteredBuiltinAgentType,
   isBuiltinRuntimeOverrides,
   isBuiltinAgentType,
   isCustomAcpLaunchSpec,
-  isManagedBuiltinAgentType,
   type AcpCapabilityCacheEntry,
   type AgentConfigCliType,
   type AgentType,
+  type AutoRegisteredBuiltinAgentType,
   type CliType,
-  type ManagedBuiltinAgentType,
 } from './ai';
 import { isAcpModelCapabilities, type AcpModelCapabilities } from './acp-model-capabilities';
 import {
@@ -313,7 +313,10 @@ export type MachineFlockProviderRateLimitKey = ['rateLimit', AgentConfigId, stri
 export type MachineFlockRateLimitKey =
   | MachineFlockLegacyRateLimitKey
   | MachineFlockProviderRateLimitKey;
-export type MachineFlockBuiltinAgentOptOutKey = ['builtinAgentOptOut', ManagedBuiltinAgentType];
+export type MachineFlockBuiltinAgentOptOutKey = [
+  'builtinAgentOptOut',
+  AutoRegisteredBuiltinAgentType,
+];
 /** Credential-free MCP observation by this machine's owner; see `mcp-readiness.ts`. */
 export type MachineFlockMcpReadinessKey = ['mcpReadiness', McpServerId];
 /** This machine's default MCP server selection; absent inherits workspace defaults. */
@@ -413,7 +416,7 @@ export type ParsedMachineFlockKey =
   | {
       kind: 'builtinAgentOptOut';
       key: MachineFlockBuiltinAgentOptOutKey;
-      agentType: ManagedBuiltinAgentType;
+      agentType: AutoRegisteredBuiltinAgentType;
     }
   | { kind: 'mcpReadiness'; key: MachineFlockMcpReadinessKey; mcpServerId: McpServerId }
   | { kind: 'mcpDefault'; key: MachineFlockMcpDefaultKey }
@@ -492,10 +495,9 @@ export const machineFlockKeys = {
     cliType,
     limitId,
   ],
-  builtinAgentOptOut: (agentType: ManagedBuiltinAgentType): MachineFlockBuiltinAgentOptOutKey => [
-    'builtinAgentOptOut',
-    agentType,
-  ],
+  builtinAgentOptOut: (
+    agentType: AutoRegisteredBuiltinAgentType
+  ): MachineFlockBuiltinAgentOptOutKey => ['builtinAgentOptOut', agentType],
   mcpReadiness: (mcpServerId: McpServerId): MachineFlockMcpReadinessKey => [
     'mcpReadiness',
     mcpServerId,
@@ -707,7 +709,7 @@ export const parseMachineFlockKey = (
     key.length === 2 &&
     key[0] === 'builtinAgentOptOut' &&
     typeof key[1] === 'string' &&
-    isManagedBuiltinAgentType(key[1])
+    isAutoRegisteredBuiltinAgentType(key[1])
   ) {
     return {
       kind: 'builtinAgentOptOut',
@@ -1209,11 +1211,11 @@ export function getMachineFlockRateLimits(rows: MachineFlockRowMap): Record<stri
   return rateLimits;
 }
 
-/** Managed builtin provider types the user removed on this machine, so they must not be auto-registered again. */
+/** Auto-registered builtin provider types the user removed on this machine, so they must not be auto-registered again. */
 export function getMachineFlockBuiltinAgentOptOuts(
   rows: MachineFlockRowMap
-): Set<ManagedBuiltinAgentType> {
-  const optedOut = new Set<ManagedBuiltinAgentType>();
+): Set<AutoRegisteredBuiltinAgentType> {
+  const optedOut = new Set<AutoRegisteredBuiltinAgentType>();
   for (const row of Object.values(rows)) {
     if (!isMachineFlockBuiltinAgentOptOutRow(row)) {
       continue;
@@ -1223,11 +1225,11 @@ export function getMachineFlockBuiltinAgentOptOuts(
   return optedOut;
 }
 
-/** The managed builtin provider type this config points at; returns null for custom, registry, DeepSeek and anything else outside startup auto-registration. */
+/** The auto-registered builtin provider type this config points at; returns null for custom, registry, and anything else outside startup auto-registration. */
 export function getBuiltinAgentOptOutAgentType(
   config: AgentConfigMeta
-): ManagedBuiltinAgentType | null {
-  if (config.cliType !== 'builtin' || !isManagedBuiltinAgentType(config.agentType)) {
+): AutoRegisteredBuiltinAgentType | null {
+  if (config.cliType !== 'builtin' || !isAutoRegisteredBuiltinAgentType(config.agentType)) {
     return null;
   }
   return config.agentType;

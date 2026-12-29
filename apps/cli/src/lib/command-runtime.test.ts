@@ -4,9 +4,19 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import type { LocalSessionControlRequest } from '@lody/shared';
-import { writeLocalDaemonRunFile } from '@lody/shared/node/local-ipc';
 import {
+  ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS,
+  PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS,
+  type LocalSessionControlRequest,
+  type LocalSessionControlResponse,
+} from '@lody/shared';
+import {
+  LOCAL_SESSION_CONTROL_STREAM_MEDIA_TYPE,
+  writeLocalDaemonRunFile,
+} from '@lody/shared/node/local-ipc';
+import {
+  dispatchLocalControl,
+  resolveCliLocalControlTimeoutMs,
   sendDesktopSessionControl,
   ensureDaemonReachable,
   listAliveRoomIds,
@@ -805,5 +815,98 @@ describe('encrypted one-shot commands', () => {
     } finally {
       await new Promise<void>((resolve) => crashDaemon.close(() => resolve()));
     }
+  });
+});
+
+describe('CLI local control timeout budgets and progress streaming', () => {
+  it('uses the full capability refresh backstop instead of 30s unless overridden by env', () => {
+    const refreshRequest: LocalSessionControlRequest = {
+      type: 'machine/acp-capabilities-refresh',
+      machineId: 'machine-1' as MachineId,
+      workspaceId: 'workspace-1' as WorkspaceId,
+      configId: 'config-1' as never,
+    };
+    const rateLimitsRequest: LocalSessionControlRequest = {
+      type: 'machine/provider-rate-limits-refresh',
+      machineId: 'machine-1' as MachineId,
+      workspaceId: 'workspace-1' as WorkspaceId,
+      configId: 'config-1' as never,
+    };
+
+    expect(resolveCliLocalControlTimeoutMs(refreshRequest, {})).toBe(
+      ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS
+    );
+    expect(resolveCliLocalControlTimeoutMs(refreshRequest, {})).toBeGreaterThan(30_000);
+    expect(resolveCliLocalControlTimeoutMs(rateLimitsRequest, {})).toBe(
+      PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS
+    );
+    expect(resolveCliLocalControlTimeoutMs(createControlRequest(), {})).toBe(30_000);
+    expect(
+      resolveCliLocalControlTimeoutMs(refreshRequest, {
+        LODY_SESSION_LOCAL_CONTROL_TIMEOUT_MS: '45000',
+      })
+    ).toBe(45_000);
+  });
+
+  it('streams binary progress frames via onResponse before resolving capability refresh', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-cli-stream-'));
+    tempDirs.push(dir);
+    const socketPath = path.join(dir, 'control.sock');
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        'Content-Type': `${LOCAL_SESSION_CONTROL_STREAM_MEDIA_TYPE}; charset=utf-8`,
+      });
+      res.write(
+        `${JSON.stringify({
+          kind: 'response',
+          response: {
+            type: 'machine/acp-binary-progress',
+            machineId: 'machine-1',
+            agentType: 'deepseek',
+            configId: 'config-1',
+            status: 'downloading',
+            version: '0.3.0-rc.4',
+          },
+        })}\n`
+      );
+      res.write(
+        `${JSON.stringify({
+          kind: 'response',
+          response: {
+            type: 'machine/acp-capabilities-refresh_response',
+            machineId: 'machine-1',
+            configId: 'config-1',
+            cliType: 'builtin',
+            agentType: 'deepseek',
+            success: true,
+            models: [{ modelId: 'deepseek-chat', name: 'DeepSeek Chat' }],
+          },
+        })}\n`
+      );
+      res.end(`${JSON.stringify({ kind: 'complete' })}\n`);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const streamed: LocalSessionControlResponse[] = [];
+    const responses = await dispatchLocalControl(
+      {
+        type: 'machine/acp-capabilities-refresh',
+        machineId: 'machine-1' as MachineId,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        configId: 'config-1' as never,
+      },
+      {
+        socketPath,
+        token: '',
+        onResponse: (item) => streamed.push(item),
+      }
+    );
+
+    expect(streamed.map((item) => item.type)).toEqual([
+      'machine/acp-binary-progress',
+      'machine/acp-capabilities-refresh_response',
+    ]);
+    expect(responses).toEqual(streamed);
   });
 });

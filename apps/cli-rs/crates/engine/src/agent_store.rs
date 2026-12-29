@@ -114,6 +114,23 @@ fn managed_builtin_agent_type(c: &Value) -> Option<&str> {
     managed_builtin_display_name(agent_type).map(|_| agent_type)
 }
 
+/// Builtin agent types that startup auto-registration and `builtinAgentOptOut` cover.
+/// Matches `isAutoRegisteredBuiltinAgentType` in `packages/shared/src/ai.ts`.
+fn auto_registered_builtin_display_name(agent_type: &str) -> Option<&'static str> {
+    managed_builtin_display_name(agent_type).or(match agent_type {
+        "deepseek" => Some("DeepSeek Harness"),
+        _ => None,
+    })
+}
+
+fn auto_registered_builtin_agent_type(c: &Value) -> Option<&str> {
+    if c["cliType"].as_str() != Some("builtin") {
+        return None;
+    }
+    let agent_type = c["agentType"].as_str()?;
+    auto_registered_builtin_display_name(agent_type).map(|_| agent_type)
+}
+
 fn is_plain_local_agent(c: &Value) -> bool {
     managed_builtin_agent_type(c).is_some()
         && c["env"].as_object().is_some_and(|env| env.is_empty())
@@ -443,7 +460,7 @@ impl AgentStore {
         json!({"ok":true,"configs":configs,"preparing":preparing,"pendingReview":pending})
     }
     fn publish(&mut self, id: &str, c: Value, setup: bool) -> Value {
-        if let Some(agent_type) = managed_builtin_agent_type(&c).map(str::to_owned) {
+        if let Some(agent_type) = auto_registered_builtin_agent_type(&c).map(str::to_owned) {
             self.remove("builtinAgentOptOut", &agent_type);
         }
         self.sequence += 1;
@@ -596,7 +613,7 @@ impl AgentStore {
         }
         let deleted_builtin_type = if action == "delete" {
             self.get("agentConfig", id)
-                .and_then(managed_builtin_agent_type)
+                .and_then(auto_registered_builtin_agent_type)
                 .map(str::to_owned)
         } else {
             None
@@ -621,7 +638,7 @@ impl AgentStore {
         if let Some(agent_type) = deleted_builtin_type {
             let remaining = self.rows.iter().any(|r| {
                 r["key"][0] == "agentConfig"
-                    && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                    && auto_registered_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
             });
             if !remaining && self.get("builtinAgentOptOut", &agent_type).is_none() {
                 self.put(
@@ -1104,14 +1121,15 @@ impl LoroEngineHub {
                 let Some(agent_type) = key.get(1) else {
                     continue;
                 };
-                if managed_builtin_display_name(agent_type).is_none()
+                if auto_registered_builtin_display_name(agent_type).is_none()
                     || store.get("builtinAgentOptOut", agent_type).is_some()
                 {
                     continue;
                 }
                 let has_owner_config = store.rows.iter().any(|r| {
                     r["key"][0] == "agentConfig"
-                        && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                        && auto_registered_builtin_agent_type(&r["value"])
+                            == Some(agent_type.as_str())
                 });
                 if !has_owner_config {
                     store.put("builtinAgentOptOut", agent_type, row);
@@ -1204,7 +1222,8 @@ impl LoroEngineHub {
                         let Some(id) = entry["id"].as_str().filter(|s| !s.trim().is_empty()) else {
                             continue;
                         };
-                        let Some(display_name) = managed_builtin_display_name(cli_type) else {
+                        let Some(display_name) = auto_registered_builtin_display_name(cli_type)
+                        else {
                             continue;
                         };
                         if next.get("builtinAgentOptOut", cli_type).is_some() {
@@ -1408,7 +1427,8 @@ impl LoroEngineHub {
                 None if store.migrated
                     || store.rows.iter().any(|r| {
                         r["key"][0] == "agentConfig"
-                            && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                            && auto_registered_builtin_agent_type(&r["value"])
+                                == Some(agent_type.as_str())
                     }) =>
                 {
                     self.flock_delete(ws, room, &["builtinAgentOptOut", agent_type])?;

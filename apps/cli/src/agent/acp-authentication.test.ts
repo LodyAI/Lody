@@ -2095,4 +2095,69 @@ describe('MiniMax Code bridged ACP authentication', () => {
     expect(progressEvents.some((e) => e.status === 'output')).toBe(false);
     expect(JSON.stringify(progressEvents)).not.toContain('sk-live-secret-token-value');
   });
+
+  it('does not purge npx cache or restart interactive auth when OAuth/login fails with ECONNRESET after ACP initialize', async () => {
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'lody-auth-npx-post-init-'));
+    try {
+      const spawnProcess = vi.fn(() => {
+        const child = createFakeChild();
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        child.stdin = stdin;
+        child.stdout = stdout;
+        child.stderr = stderr;
+        stdin.on('data', (chunk: Buffer) => {
+          for (const line of chunk.toString().split('\n').filter(Boolean)) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === 'initialize') {
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    protocolVersion: 1,
+                    authMethods: [{ id: 'oauth', name: 'OAuth', description: 'Sign in' }],
+                  },
+                })}\n`
+              );
+            } else if (msg.method === 'authenticate') {
+              stderr.write('Error: read ECONNRESET while contacting OAuth endpoint\n');
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: { code: -32000, message: 'read ECONNRESET' },
+                })}\n`
+              );
+            }
+          }
+        });
+        return child;
+      });
+
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({ npm_config_cache: cacheDir }),
+      });
+
+      const result = await manager.authenticate({
+        requestId: 'auth-cold-npx-post-init-econnreset',
+        cliType: 'custom',
+        agentType: 'deepseek',
+        customAcp: {
+          command: 'npx',
+          args: ['-y', '@acme/auth-acp@1.0.0'],
+          env: { npm_config_cache: cacheDir },
+        },
+        methodId: 'oauth',
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.disposition).toBe('error');
+      expect(spawnProcess).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true });
+    }
+  });
 });

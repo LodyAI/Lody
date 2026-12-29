@@ -49,7 +49,7 @@ use lifecycle::WorkspaceE2eeSlot;
 use lody_core::LodyControlBackend;
 use lody_mobile_projection::{E2eeAutoPairRecord, E2eeStateEvent};
 use lody_ports::{
-    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+    ClockPort, E2eeAction, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::GroupId;
 use loro_e2ee::loro_e2ee_core::protocol::vault::RecoveryVault;
@@ -65,13 +65,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Mutex as AsyncMutex;
-use zeroize::Zeroizing;
 
 pub(super) const REPLY_SCHEMA_VERSION: u32 = 1;
 pub(super) const DEFAULT_KEK_ID: &str = "e2ee-dek-v1";
 pub(super) const DEFAULT_WRITER_ID: &str = "default";
 pub(super) const DEFAULT_PAIRING_TTL_MS: u64 = 300_000;
 pub(super) const DEFAULT_OFFER_TTL_MS: u64 = 86_400_000;
+const DESKTOP_READERS_CLOSED_CAPACITY: usize = 64;
 
 const ACCOUNT_ID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ACCOUNT_ID_MAX_CHARS: usize = 49;
@@ -188,8 +188,7 @@ pub struct LoroE2eeRuntimeEngine {
         AsyncMutex<BTreeMap<String, pairing::PendingMachineOfferState>>,
     pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, ops::StoredLinkSecret>>,
     pub(super) pending_auto_pairs: AsyncMutex<BTreeMap<String, E2eeAutoPairRecord>>,
-    pending_pairing_codes: AsyncMutex<BTreeMap<String, Zeroizing<String>>>,
-    pending_pairing_workspaces: AsyncMutex<BTreeMap<String, WorkspaceId>>,
+    pairing_sessions: pairing::PairingSessionStore,
     pending_member_joins: AsyncMutex<BTreeMap<String, custody::PersistedPendingJoin>>,
     cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
@@ -202,6 +201,7 @@ pub struct LoroE2eeRuntimeEngine {
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
     pub(super) desktop_readers: Arc<RwLock<open_key_round::ReadersMap>>,
+    desktop_readers_closed_tx: tokio::sync::broadcast::Sender<WorkspaceId>,
     open_key_rounds: Arc<open_key_round::OpenKeyRoundState>,
     pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub(super) desktop_workspace_locks: RwLock<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
@@ -212,6 +212,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
     private_install: parking_lot::Mutex<()>,
     private_rings: parking_lot::Mutex<desktop_private::LoadedRings>,
+    unsealed_deks: RwLock<custody::UnsealedDekCache>,
     desktop_rpc_originals: RwLock<BTreeMap<WorkspaceId, desktop_content_rpc::DesktopRpcOriginals>>,
     desktop_local_pairings:
         RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
@@ -266,8 +267,7 @@ impl LoroE2eeRuntimeEngine {
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
             pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
             pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
-            pending_pairing_codes: AsyncMutex::new(BTreeMap::new()),
-            pending_pairing_workspaces: AsyncMutex::new(BTreeMap::new()),
+            pairing_sessions: pairing::PairingSessionStore::default(),
             pending_member_joins: AsyncMutex::new(BTreeMap::new()),
             cached_vault_state: AsyncMutex::new(None),
             cached_recovery_vault: AsyncMutex::new(None),
@@ -280,6 +280,10 @@ impl LoroE2eeRuntimeEngine {
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
             desktop_readers: Arc::new(RwLock::new(desktop_lifecycle::desktop_readers_map())),
+            desktop_readers_closed_tx: tokio::sync::broadcast::channel(
+                DESKTOP_READERS_CLOSED_CAPACITY,
+            )
+            .0,
             open_key_rounds: Arc::new(open_key_round::OpenKeyRoundState::new()),
             desktop_creation_locks: RwLock::new(BTreeMap::new()),
             desktop_workspace_locks: RwLock::new(BTreeMap::new()),
@@ -289,6 +293,7 @@ impl LoroE2eeRuntimeEngine {
             desktop_ledger_positions: RwLock::new(BTreeMap::new()),
             private_install: parking_lot::Mutex::new(()),
             private_rings: parking_lot::Mutex::default(),
+            unsealed_deks: RwLock::new(custody::UnsealedDekCache::default()),
             desktop_rpc_originals: RwLock::new(BTreeMap::new()),
             desktop_local_pairings: RwLock::new(BTreeMap::new()),
             desktop_account_pairing: RwLock::new(
@@ -494,6 +499,10 @@ impl LoroE2eeRuntimeEngine {
         lifecycle::resolve_runtime_for_command(self, workspace_id, group_id).await
     }
 
+    pub(super) fn notify_desktop_readers_closed(&self, workspace_id: &WorkspaceId) {
+        drop(self.desktop_readers_closed_tx.send(workspace_id.clone()));
+    }
+
     pub(super) fn active_remote_rpc(&self) -> PortResult<&dyn RemoteMachineRpcPort> {
         self.remote_rpc
             .as_deref()
@@ -516,6 +525,23 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.release_desktop_reader_lease(workspace_id, Some(reader_owner));
     }
 
+    fn has_open_desktop_reader(&self, workspace_id: &WorkspaceId) -> bool {
+        self.desktop_readers
+            .read()
+            .get(workspace_id)
+            .is_some_and(|m| !m.is_empty())
+    }
+
+    fn subscribe_desktop_readers_closed(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<WorkspaceId>> {
+        Some(self.desktop_readers_closed_tx.subscribe())
+    }
+
+    fn is_workspace_unlocked(&self, workspace_id: &WorkspaceId) -> bool {
+        LoroE2eeRuntimeEngine::is_workspace_unlocked(self, workspace_id)
+    }
+
     async fn clear_runtime_secrets(&self) {
         // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
         //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.
@@ -524,6 +550,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.logout_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.private_rings.lock().clear();
+        self.unsealed_deks.write().clear();
         let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
         let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
             .workspaces
@@ -538,10 +565,23 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             self.mark_workspace_unlocked(ws, false);
         }
         self.open_key_rounds.cancel_all();
-        self.desktop_readers.write().clear();
+        let closed_workspaces: Vec<WorkspaceId> = {
+            let mut readers = self.desktop_readers.write();
+            let wss = readers
+                .iter()
+                .filter(|(_, m)| !m.is_empty())
+                .map(|(ws, _)| ws.clone())
+                .collect();
+            readers.clear();
+            wss
+        };
+        for ws in &closed_workspaces {
+            self.notify_desktop_readers_closed(ws);
+        }
         self.desktop_rpc_originals.write().clear();
         self.desktop_local_pairings.write().clear();
         self.desktop_account_pairing.write().clear();
+        self.pairing_sessions.clear();
         *self.last_bound_account_id.write() = None;
         self.clear_slot_content_remotes();
         if let Some(ring) = self.at_rest_keys.as_ref() {
@@ -844,66 +884,164 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         action: &str,
         payload: Value,
     ) -> PortResult<ClientReply> {
-        let data = match action {
-            "status" | "get_state" => self.refresh_and_emit_status(workspace_id).await?,
-            "create_group" => Box::pin(self.handle_create_group(workspace_id, &payload)).await?,
-            "sync_ledger" => {
+        let Some(parsed) = E2eeAction::parse_wire(action) else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("unsupported e2ee action '{action}'"),
+            ));
+        };
+        let data = match parsed {
+            E2eeAction::Status | E2eeAction::GetState => {
+                self.refresh_and_emit_status(workspace_id).await?
+            }
+            E2eeAction::CreateGroup => {
+                Box::pin(self.handle_create_group(workspace_id, &payload)).await?
+            }
+            E2eeAction::SyncLedger => {
                 self.handle_sync_ledger(workspace_id, &payload, true)
                     .await?
             }
-            "sync_envelopes" => self.handle_sync_envelopes(workspace_id).await?,
-            "pair_initiate" => self.handle_pair_initiate(workspace_id, &payload).await?,
-            "pair_approve" => self.handle_pair_approve(workspace_id, &payload).await?,
-            "pair_complete" => Box::pin(self.handle_pair_complete(workspace_id, &payload)).await?,
-            "pair_list_pending" => self.handle_pair_list_pending(workspace_id).await?,
-            "pair_withdraw" => self.handle_pair_withdraw(workspace_id, &payload).await?,
-            "pair_decline" => self.handle_pair_decline(workspace_id, &payload).await?,
-            "invite_member" => self.handle_invite_member(workspace_id, &payload).await?,
-            "admit_member" => self.handle_admit_member(workspace_id, &payload).await?,
-            "rotate_epoch" => Box::pin(self.handle_rotate_epoch(workspace_id, &payload)).await?,
-            "resume_pending_rotations" => {
+            E2eeAction::SyncEnvelopes => self.handle_sync_envelopes(workspace_id).await?,
+            E2eeAction::PairInitiate => self.handle_pair_initiate(workspace_id, &payload).await?,
+            E2eeAction::PairApprove => self.handle_pair_approve(workspace_id, &payload).await?,
+            E2eeAction::PairComplete => {
+                Box::pin(self.handle_pair_complete(workspace_id, &payload)).await?
+            }
+            E2eeAction::PairListPending => self.handle_pair_list_pending(workspace_id).await?,
+            E2eeAction::PairWithdraw => self.handle_pair_withdraw(workspace_id, &payload).await?,
+            E2eeAction::PairDecline => self.handle_pair_decline(workspace_id, &payload).await?,
+            E2eeAction::InviteMember => self.handle_invite_member(workspace_id, &payload).await?,
+            E2eeAction::AdmitMember => self.handle_admit_member(workspace_id, &payload).await?,
+            E2eeAction::RotateEpoch => {
+                Box::pin(self.handle_rotate_epoch(workspace_id, &payload)).await?
+            }
+            E2eeAction::ResumePendingRotations => {
                 self.handle_resume_pending_rotations(workspace_id).await?
             }
-            "revoke_device" => Box::pin(self.handle_revoke_device(workspace_id, &payload)).await?,
-            "remove_member" => Box::pin(self.handle_remove_member(workspace_id, &payload)).await?,
-            "list_devices" => self.handle_list_devices(workspace_id).await?,
-            "write_device_note" => {
+            E2eeAction::RevokeDevice => {
+                Box::pin(self.handle_revoke_device(workspace_id, &payload)).await?
+            }
+            E2eeAction::RemoveMember => {
+                Box::pin(self.handle_remove_member(workspace_id, &payload)).await?
+            }
+            E2eeAction::ListDevices => self.handle_list_devices(workspace_id).await?,
+            E2eeAction::WriteDeviceNote => {
                 self.handle_write_device_note(workspace_id, &payload)
                     .await?
             }
-            "export_notification_keys" => {
+            E2eeAction::ExportNotificationKeys => {
                 self.handle_export_notification_keys(workspace_id, &payload)
                     .await?
             }
-            "rpc_secret_send" => self.handle_rpc_secret_send(workspace_id, &payload).await?,
-            "agent_config" => self.handle_agent_config(workspace_id, &payload).await?,
-            "vault_create" => self.handle_vault_create(workspace_id, &payload).await?,
-            "vault_unlock" => Box::pin(self.handle_vault_unlock(workspace_id, &payload)).await?,
-            "vault_add_slot" => {
+            E2eeAction::RpcSecretSend => {
+                self.handle_rpc_secret_send(workspace_id, &payload).await?
+            }
+            E2eeAction::AgentConfig => self.handle_agent_config(workspace_id, &payload).await?,
+            E2eeAction::VaultCreate => self.handle_vault_create(workspace_id, &payload).await?,
+            E2eeAction::VaultUnlock => {
+                Box::pin(self.handle_vault_unlock(workspace_id, &payload)).await?
+            }
+            E2eeAction::VaultAddSlot => {
                 Box::pin(self.handle_vault_add_slot(workspace_id, &payload)).await?
             }
-            "vault_remove_slot" => {
+            E2eeAction::VaultRemoveSlot => {
                 self.handle_vault_remove_slot(workspace_id, &payload)
                     .await?
             }
-            "rewrap_kek" => self.handle_rewrap_kek(workspace_id, &payload).await?,
-            "lock" => self.handle_lock(workspace_id, &payload).await?,
-            "unlock" => self.handle_unlock(workspace_id, &payload).await?,
-            "complete_pending_wipe" => self.handle_complete_pending_wipe(workspace_id).await?,
-            "reset_revoked_identity" => {
+            E2eeAction::RewrapKek => self.handle_rewrap_kek(workspace_id, &payload).await?,
+            E2eeAction::Lock => self.handle_lock(workspace_id, &payload).await?,
+            E2eeAction::Unlock => self.handle_unlock(workspace_id, &payload).await?,
+            E2eeAction::CompletePendingWipe => {
+                self.handle_complete_pending_wipe(workspace_id).await?
+            }
+            E2eeAction::ResetRevokedIdentity => {
                 self.handle_reset_revoked_identity(workspace_id, &payload)
                     .await?
             }
-            "security_code" => self.handle_security_code(workspace_id, &payload).await?,
-            other if other.starts_with("desktop_") => {
-                self.handle_desktop_e2ee_action(workspace_id, other, &payload)
-                    .await?
-            }
-            other => {
+            E2eeAction::SecurityCode => self.handle_security_code(workspace_id, &payload).await?,
+            E2eeAction::PinSecurityMode => {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
-                    format!("unsupported e2ee action '{other}'"),
+                    format!("unsupported e2ee action '{}'", parsed.as_str()),
                 ));
+            }
+            E2eeAction::DesktopPrepareCreation
+            | E2eeAction::DesktopRecordCreated
+            | E2eeAction::DesktopOpen
+            | E2eeAction::DesktopClose
+            | E2eeAction::DesktopStatus
+            | E2eeAction::DesktopRefresh
+            | E2eeAction::DesktopReadIdentity
+            | E2eeAction::DesktopUpgradeHalt
+            | E2eeAction::DesktopIngestLedgerRecords
+            | E2eeAction::DesktopLedgerView
+            | E2eeAction::DesktopResetIdentity
+            | E2eeAction::DesktopContentStreamsToken
+            | E2eeAction::DesktopPrivate
+            | E2eeAction::DesktopSeal
+            | E2eeAction::DesktopOpenContent
+            | E2eeAction::DesktopPrepareDispatch
+            | E2eeAction::DesktopAcceptDispatchResponse
+            | E2eeAction::DesktopPrepareFeatureRpc
+            | E2eeAction::DesktopAcceptFeatureRpcResponse
+            | E2eeAction::DesktopSignPermissionResponse
+            | E2eeAction::DesktopSignScheduleDeclaration
+            | E2eeAction::DesktopSignForkClaimResolution
+            | E2eeAction::DesktopPrepareLocalAgent
+            | E2eeAction::DesktopAdmitLocalAgent
+            | E2eeAction::DesktopResetLocalAgent
+            | E2eeAction::DesktopRequestAccountPairing
+            | E2eeAction::DesktopAccountPairingRequest
+            | E2eeAction::DesktopCancelAccountPairing
+            | E2eeAction::DesktopAccountPairingCode
+            | E2eeAction::DesktopInspectAccountPairing
+            | E2eeAction::DesktopApproveAccountPairing
+            | E2eeAction::DesktopDeclineAccountPairing
+            | E2eeAction::DesktopManagementState
+            | E2eeAction::DesktopUpdateKeys
+            | E2eeAction::DesktopRevokeDevice
+            | E2eeAction::DesktopRevokeDeviceAndRotate
+            | E2eeAction::DesktopCreateMemberInvitation
+            | E2eeAction::DesktopRevokeMemberInvitation
+            | E2eeAction::DesktopPrepareMemberJoin
+            | E2eeAction::DesktopClaimMemberJoin
+            | E2eeAction::DesktopPendingMemberJoin
+            | E2eeAction::DesktopCancelPendingMemberJoin
+            | E2eeAction::DesktopMemberJoinRequests
+            | E2eeAction::DesktopApproveMemberJoin
+            | E2eeAction::DesktopRejectMemberJoin
+            | E2eeAction::DesktopMemberKeyDeliveries
+            | E2eeAction::DesktopRetryMemberKeyDelivery
+            | E2eeAction::DesktopRemoveMember
+            | E2eeAction::DesktopSetMemberRole
+            | E2eeAction::DesktopTransferOwnership
+            | E2eeAction::DesktopRecoveryReplacementPlan
+            | E2eeAction::DesktopRecentAccountSecurityEvents
+            | E2eeAction::DesktopRecoveryPasskeyAvailable
+            | E2eeAction::DesktopRecoveryPasskeyDefaultLabel
+            | E2eeAction::DesktopCreateRecoveryVault
+            | E2eeAction::DesktopSaveRecoveryVaultFile
+            | E2eeAction::DesktopSetRecoveryPassword
+            | E2eeAction::DesktopRemoveRecoveryPassword
+            | E2eeAction::DesktopSetupWorkspaceRecovery
+            | E2eeAction::DesktopSetupRecoveryForWorkspaces
+            | E2eeAction::DesktopListRecoveryPasskeys
+            | E2eeAction::DesktopAddRecoveryPasskey
+            | E2eeAction::DesktopRemoveRecoveryPasskey
+            | E2eeAction::DesktopBeginRecoveryReplacement
+            | E2eeAction::DesktopReplaceRecoveryVault
+            | E2eeAction::DesktopContinueRecoveryReplacement
+            | E2eeAction::DesktopAbandonRecoveryReplacement
+            | E2eeAction::DesktopInspectRecoveryFile
+            | E2eeAction::DesktopRestoreFromRecoveryFile
+            | E2eeAction::DesktopReadMachineSharing
+            | E2eeAction::DesktopUpdateMachineSharing
+            | E2eeAction::DesktopBeginRemoteMachinePairing
+            | E2eeAction::DesktopInspectRemoteMachinePairing
+            | E2eeAction::DesktopApproveRemoteMachinePairing
+            | E2eeAction::DesktopCancelRemoteMachinePairing => {
+                self.handle_desktop_e2ee_action(workspace_id, parsed, &payload)
+                    .await?
             }
         };
         Ok(ClientReply::Json {

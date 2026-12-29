@@ -8,11 +8,13 @@ import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireLocalCliHostLease,
+  getLocalCliHostEndpoint,
   inspectLocalCliHost,
   requestLocalCliHostShutdown,
   type LocalCliHostEndpoint,
   type LocalCliHostLease,
 } from '../src/node/local-cli-host-lease';
+import { MAX_UNIX_SOCKET_PATH_BYTES, shortDataDirHash } from '../src/node/local-socket-paths';
 
 const leases: LocalCliHostLease[] = [];
 const require = createRequire(import.meta.url);
@@ -228,6 +230,67 @@ describe('local CLI host lease', () => {
       } finally {
         await new Promise<void>((resolve) => foreign.close(() => resolve()));
         fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'acquires and inspects host lease for deep LODY_DATA_DIR via S1 private short dir and fails closed without one',
+    async () => {
+      const sandbox = fs.mkdtempSync('/tmp/ld-hl-');
+      const rt = path.join(sandbox, 'rt');
+      const sharedTmp = path.join(sandbox, 'shared');
+      const deepDataDir = path.join(
+        sandbox,
+        'worktree-segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'nested-segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      );
+      fs.mkdirSync(rt, { recursive: true });
+      fs.chmodSync(rt, 0o700);
+      fs.mkdirSync(sharedTmp, { recursive: true });
+      fs.chmodSync(sharedTmp, 0o777);
+      fs.mkdirSync(deepDataDir, { recursive: true });
+
+      try {
+        vi.stubEnv('LODY_DATA_DIR', deepDataDir);
+        vi.stubEnv('XDG_RUNTIME_DIR', rt);
+        vi.stubEnv('TMPDIR', sharedTmp);
+        vi.stubEnv('HOME', '');
+
+        const tsEndpoint = getLocalCliHostEndpoint('local');
+        const cjsEndpoint = commonJs.getLocalCliHostEndpoint('local');
+        expect(tsEndpoint).toEqual(cjsEndpoint);
+        expect(tsEndpoint).toEqual({
+          kind: 'unix',
+          path: path.join(rt, `ld-${shortDataDirHash(deepDataDir)}`, 'h.sock'),
+        });
+        if (tsEndpoint.kind !== 'unix') return;
+        expect(Buffer.byteLength(tsEndpoint.path, 'utf8')).toBeLessThanOrEqual(
+          MAX_UNIX_SOCKET_PATH_BYTES
+        );
+        expect(fs.lstatSync(path.dirname(tsEndpoint.path)).mode & 0o777).toBe(0o700);
+
+        const acquired = await acquireLocalCliHostLease({
+          endpoint: tsEndpoint,
+          instanceId: 'deep-host',
+          mode: 'daemon',
+        });
+        expect(acquired.status).toBe('acquired');
+        if (acquired.status !== 'acquired') return;
+        leases.push(acquired.lease);
+        await expect(commonJs.inspectLocalCliHost(cjsEndpoint)).resolves.toMatchObject({
+          instanceId: 'deep-host',
+        });
+
+        vi.stubEnv('XDG_RUNTIME_DIR', '');
+        expect(() => getLocalCliHostEndpoint('local')).toThrow(/local_ipc_socket_path_too_long/);
+        expect(() => commonJs.getLocalCliHostEndpoint('local')).toThrow(
+          /local_ipc_socket_path_too_long/
+        );
+      } finally {
+        await closeTrackedLeases();
+        vi.unstubAllEnvs();
+        fs.rmSync(sandbox, { recursive: true, force: true });
       }
     }
   );

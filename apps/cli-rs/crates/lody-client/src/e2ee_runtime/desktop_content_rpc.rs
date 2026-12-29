@@ -40,7 +40,6 @@ use loro_e2ee::loro_e2ee_core::content::{
     parse_p384_signing_key, seal_content_v1_with_nonce, validate_snapshot_offset,
 };
 use loro_e2ee::loro_e2ee_core::pq_sig::{derive_device_p384_key, device_sign};
-use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, Role};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{ActiveDevice, LedgerStateSnapshot, LedgerView};
 use serde_json::{Value, json};
@@ -53,6 +52,10 @@ const CONTENT_HEADER_SNAPSHOT: u8 = 4;
 const FORK_RESOLUTION_DOMAIN: &[u8] = b"lody-e2ee/fork-resolution/v1\0";
 const FEATURE_PAGE_BYTES: usize = 196_608;
 const CLOCK_SKEW_TOLERANCE_MS: u64 = 10 * 60_000;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const DISPATCH_UNACKED_TTL_MS: u64 = 30 * 60_000;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const MAX_RETAINED_ACKED_DISPATCH_ORIGINALS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(super) struct RetainedDispatchOriginal {
@@ -67,6 +70,9 @@ pub(super) struct RetainedDispatchOriginal {
     pub(super) e2ee_intent: String,
     pub(super) args_canonical: String,
     pub(super) frame: Vec<u8>,
+    pub(super) acknowledged: bool,
+    pub(super) created_at_ms: u64,
+    pub(super) last_touched_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -83,12 +89,120 @@ pub(super) struct RetainedFeatureOriginal {
     pub(super) input_canonical: String,
     pub(super) frames: Vec<Vec<u8>>,
     pub(super) response_pages: FeatureResponseReassembler,
+    pub(super) created_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct DesktopRpcOriginals {
+    next_seq: u64,
     pub(super) dispatches: BTreeMap<(String, String), RetainedDispatchOriginal>,
     pub(super) features: BTreeMap<String, RetainedFeatureOriginal>,
+}
+
+impl DesktopRpcOriginals {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    pub(super) fn prune_dispatches(&mut self, now_ms: u64) {
+        // Prune abandoned unacknowledged dispatches past TTL, never fresh in-flight ones.
+        self.dispatches.retain(|_, entry| {
+            entry.acknowledged
+                || now_ms <= entry.created_at_ms.saturating_add(DISPATCH_UNACKED_TTL_MS)
+        });
+        let mut acked_count = self.dispatches.values().filter(|e| e.acknowledged).count();
+        while acked_count > MAX_RETAINED_ACKED_DISPATCH_ORIGINALS {
+            let Some(oldest_acked_key) = self
+                .dispatches
+                .iter()
+                .filter(|(_, v)| v.acknowledged)
+                .min_by_key(|(_, v)| v.last_touched_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.dispatches.remove(&oldest_acked_key);
+            acked_count -= 1;
+        }
+    }
+
+    pub(super) fn touch_dispatch(&mut self, key: &(String, String)) {
+        let seq = self.alloc_seq();
+        if let Some(entry) = self.dispatches.get_mut(key) {
+            entry.last_touched_seq = seq;
+        }
+    }
+
+    pub(super) fn mark_dispatch_acknowledged(
+        &mut self,
+        key: &(String, String),
+        request_id: &str,
+        now_ms: u64,
+    ) {
+        let seq = self.alloc_seq();
+        if let Some(entry) = self.dispatches.get_mut(key)
+            && entry.request_id == request_id
+        {
+            entry.acknowledged = true;
+            entry.last_touched_seq = seq;
+        }
+        self.prune_dispatches(now_ms);
+    }
+
+    pub(super) fn insert_dispatch(
+        &mut self,
+        key: (String, String),
+        mut retained: RetainedDispatchOriginal,
+        epoch: u32,
+        now_ms: u64,
+    ) -> RetainedDispatchOriginal {
+        self.prune_dispatches(now_ms);
+        if let Some(existing) = self.dispatches.get_mut(&key)
+            && existing.epoch == epoch
+        {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            existing.last_touched_seq = self.next_seq;
+            return existing.clone();
+        }
+        retained.acknowledged = false;
+        retained.created_at_ms = now_ms;
+        retained.last_touched_seq = self.alloc_seq();
+        let out = retained.clone();
+        self.dispatches.insert(key, retained);
+        self.prune_dispatches(now_ms);
+        out
+    }
+
+    pub(super) fn prune_expired_features(&mut self, now_ms: u64) {
+        self.features.retain(|_, entry| {
+            let deadline = if entry.expires_at > 0 {
+                entry.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+            } else {
+                entry.created_at_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+            };
+            now_ms <= deadline
+        });
+    }
+
+    pub(super) fn insert_feature(
+        &mut self,
+        request_id: String,
+        mut retained: RetainedFeatureOriginal,
+        epoch: u32,
+        now_ms: u64,
+    ) -> RetainedFeatureOriginal {
+        self.prune_expired_features(now_ms);
+        if let Some(existing) = self.features.get(&request_id)
+            && existing.epoch == epoch
+        {
+            return existing.clone();
+        }
+        retained.created_at_ms = now_ms;
+        let out = retained.clone();
+        self.features.insert(request_id, retained);
+        out
+    }
 }
 
 fn invalid_input(msg: &str) -> PortError {
@@ -387,6 +501,17 @@ fn map_content_open_err(err: ContentError) -> PortError {
 }
 
 impl LoroE2eeRuntimeEngine {
+    pub(super) fn prune_expired_feature_originals(&self, workspace_id: &WorkspaceId) {
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let mut guard = self.desktop_rpc_originals.write();
+        if let Some(ws_originals) = guard.get_mut(workspace_id) {
+            ws_originals.prune_expired_features(now_ms);
+            if ws_originals.dispatches.is_empty() && ws_originals.features.is_empty() {
+                guard.remove(workspace_id);
+            }
+        }
+    }
+
     pub(super) async fn require_open_desktop_reader(
         &self,
         workspace_id: &WorkspaceId,
@@ -511,20 +636,7 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_invalid-ledger",
             ));
         }
-        let expected = RetainedStateExpectation {
-            genesis: ckpt.genesis,
-            position: ckpt.length.saturating_sub(1),
-            head: ckpt.head,
-            state_digest: Some(ckpt.state_digest),
-            supported_capabilities: None,
-        };
-        self.verifier
-            .restore_retained_state(
-                &ckpt.retained_state_v7,
-                &expected,
-                &ProtocolProfile::LODY_V1,
-            )
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+        self.restore_retained_runtime(&ckpt)
     }
 
     pub(super) async fn handle_desktop_content_streams_token(
@@ -899,13 +1011,13 @@ impl LoroE2eeRuntimeEngine {
         let requester_device_id = hex::encode(custody.device_id);
 
         let key = (session_id.clone(), user_turn_id.clone());
-        if let Some(existing) = self
+        let existing_dispatch = self
             .desktop_rpc_originals
             .read()
             .get(workspace_id)
             .and_then(|o| o.dispatches.get(&key))
-            .cloned()
-        {
+            .cloned();
+        if let Some(existing) = existing_dispatch {
             if existing.target_machine_id != target_machine_id
                 || existing.target_device_id != target_device_id
             {
@@ -923,6 +1035,10 @@ impl LoroE2eeRuntimeEngine {
                 ));
             }
             if existing.epoch == epoch {
+                if let Some(ws_originals) = self.desktop_rpc_originals.write().get_mut(workspace_id)
+                {
+                    ws_originals.touch_dispatch(&key);
+                }
                 return Ok(json!({
                     "requestId": existing.request_id,
                     "targetMachineId": existing.target_machine_id,
@@ -1013,18 +1129,16 @@ impl LoroE2eeRuntimeEngine {
             e2ee_intent: e2ee_intent.clone(),
             args_canonical,
             frame: frame.clone(),
+            acknowledged: false,
+            created_at_ms: 0,
+            last_touched_seq: 0,
         };
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let mut guard = self.desktop_rpc_originals.write();
-        let entry = guard
+        let final_entry = guard
             .entry(workspace_id.clone())
             .or_default()
-            .dispatches
-            .entry(key)
-            .or_insert(retained.clone());
-        if entry.epoch != epoch {
-            *entry = retained;
-        }
-        let final_entry = entry.clone();
+            .insert_dispatch(key, retained, epoch, now_ms);
         drop(guard);
 
         Ok(json!({
@@ -1145,7 +1259,14 @@ impl LoroE2eeRuntimeEngine {
             false,
             None,
         ) {
-            Ok(OpenedResponseFrame::DispatchAck(ack)) => Ok(ack),
+            Ok(OpenedResponseFrame::DispatchAck(ack)) => {
+                let now_ms = self.clock.now_epoch_ms().as_u64();
+                if let Some(ws_originals) = self.desktop_rpc_originals.write().get_mut(workspace_id)
+                {
+                    ws_originals.mark_dispatch_acknowledged(&key, &saved.request_id, now_ms);
+                }
+                Ok(ack)
+            }
             _ => Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "e2ee_rpc_response_binding",
@@ -1338,18 +1459,14 @@ impl LoroE2eeRuntimeEngine {
             input_canonical,
             frames,
             response_pages: FeatureResponseReassembler::default(),
+            created_at_ms: 0,
         };
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let mut guard = self.desktop_rpc_originals.write();
-        let entry = guard
+        let final_entry = guard
             .entry(workspace_id.clone())
             .or_default()
-            .features
-            .entry(request_id)
-            .or_insert(retained.clone());
-        if entry.epoch != epoch {
-            *entry = retained;
-        }
-        let final_entry = entry.clone();
+            .insert_feature(request_id, retained, epoch, now_ms);
         drop(guard);
 
         let frames_hex: Vec<String> = final_entry.frames.iter().map(hex::encode).collect();

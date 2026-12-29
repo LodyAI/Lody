@@ -156,12 +156,7 @@ export function collectScheduleSaveIssues(
       'invalid',
       t('schedules.destination.machineMismatch', 'The chat lives on a different machine.')
     );
-  if (
-    !context.disabledReason &&
-    agent &&
-    agentConfig &&
-    machine
-  ) {
+  if (!context.disabledReason && agent && agentConfig && machine) {
     const capability = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
       machine.acpCapabilities?.[getAcpCapabilityCacheKey(agentConfig.id)],
       agentConfig.runtimeOverrides

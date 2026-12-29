@@ -26,6 +26,7 @@ import {
   PluginsPanel,
   ProvidersPanel,
 } from '../src/components/harness/panels';
+import { ProviderMark } from '../src/components/harness/primitives';
 import { Settings } from '../src/components/harness/settings';
 import {
   harness,
@@ -1850,8 +1851,8 @@ describe('harness permissions and plugins pages', () => {
       presetId: 'litellm',
     });
 
-    // After connecting Magpie under openai-responses, Magpie stays detected for its
-    // remaining anthropic-messages protocol option so the user can add a second row.
+    // Once any protocol option is saved, the detected service is owned by its
+    // custom row: no second "Connect" row appears for the same Magpie.
     mockSorbet.applyRemote({
       customs: [
         ...mockSorbet.getState().customs,
@@ -1870,7 +1871,28 @@ describe('harness permissions and plugins pages', () => {
     await act(async () => {
       root.render(<ProvidersPanel />);
     });
-    expect(container.textContent).toContain('http://127.0.0.1:3425');
+    expect(container.textContent).toContain('http://127.0.0.1:3425/v1');
+    expect(container.textContent).not.toContain('Running · 3 models');
+    expect(container.textContent).toContain('Running · API key required');
+  });
+
+  it('uses brand glyphs for local runtime presets and keeps the letter fallback for unknown ones', async () => {
+    await act(async () => {
+      root.render(
+        <>
+          <ProviderMark
+            provider={{ id: 'lm-studio', name: 'LM Studio', mark: 'L', tint: '#64748b' }}
+          />
+          <ProviderMark provider={{ id: 'magpie', name: 'Magpie', mark: 'M', tint: '#64748b' }} />
+          <ProviderMark
+            provider={{ id: 'custom-gateway', name: 'Gateway', mark: 'G', tint: '#64748b' }}
+          />
+        </>
+      );
+    });
+    const marks = [...container.children].map((mark) => mark.textContent);
+    expect(marks).toEqual(['', '', 'G']);
+    expect(container.querySelectorAll('svg')).toHaveLength(2);
   });
 
   it('keeps overridden OAuth-only official providers visible and allows restoring even when overridden flag is omitted', async () => {

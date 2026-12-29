@@ -57,7 +57,7 @@ pub use methods::{
     SessionCallToolResult, SyncLogFileEntry, UI_CLIENT_ALLOWED_E2EE_ACTIONS, UiMintTokenParams,
     UiMintTokenResult, authorize_agent_runner_machine_rpc, authorize_e2ee_action,
     authorize_role_method, authorize_ui_client_command, authorize_wire_frame,
-    is_app_server_ui_forbidden_method, is_handshake_method,
+    is_app_server_ui_forbidden_method, is_e2ee_action_allowed_for_role, is_handshake_method,
 };
 
 #[cfg(test)]
@@ -780,5 +780,71 @@ mod tests {
                 "unlisted machine/rpc method '{rejected}' must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn e2ee_role_allowlists_and_ui_contract_json_match_exhaustive_classification() {
+        use lody_ports::E2eeAction;
+        use std::collections::BTreeSet;
+
+        let mut expected_ui_sorted: Vec<&str> = E2eeAction::ALL
+            .iter()
+            .copied()
+            .filter(|&a| is_e2ee_action_allowed_for_role(ClientRole::UiClient, a))
+            .map(E2eeAction::as_str)
+            .collect();
+        expected_ui_sorted.sort_unstable();
+
+        let contract_actions: Vec<String> =
+            serde_json::from_str(include_str!("../contracts/ui-allowed-e2ee-actions.json"))
+                .expect("parse ui-allowed-e2ee-actions.json");
+        assert_eq!(contract_actions, expected_ui_sorted);
+
+        let ui_slice_set: BTreeSet<&str> = UI_CLIENT_ALLOWED_E2EE_ACTIONS.iter().copied().collect();
+        assert_eq!(ui_slice_set.len(), UI_CLIENT_ALLOWED_E2EE_ACTIONS.len());
+        let expected_ui_set: BTreeSet<&str> = expected_ui_sorted.iter().copied().collect();
+        assert_eq!(ui_slice_set, expected_ui_set);
+
+        let host_slice_set: BTreeSet<&str> =
+            DESKTOP_HOST_ALLOWED_E2EE_ACTIONS.iter().copied().collect();
+        assert_eq!(
+            host_slice_set.len(),
+            DESKTOP_HOST_ALLOWED_E2EE_ACTIONS.len()
+        );
+        let expected_host_set: BTreeSet<&str> = E2eeAction::ALL
+            .iter()
+            .copied()
+            .filter(|&a| is_e2ee_action_allowed_for_role(ClientRole::DesktopHost, a))
+            .map(E2eeAction::as_str)
+            .collect();
+        assert_eq!(host_slice_set, expected_host_set);
+
+        for &action in E2eeAction::ALL {
+            assert!(!is_e2ee_action_allowed_for_role(
+                ClientRole::AgentRunner,
+                action
+            ));
+            assert_eq!(
+                authorize_e2ee_action(ClientRole::UiClient, action.as_str()).is_ok(),
+                is_e2ee_action_allowed_for_role(ClientRole::UiClient, action)
+            );
+            assert_eq!(
+                authorize_e2ee_action(ClientRole::DesktopHost, action.as_str()).is_ok(),
+                is_e2ee_action_allowed_for_role(ClientRole::DesktopHost, action)
+            );
+        }
+
+        assert_eq!(
+            authorize_e2ee_action(ClientRole::UiClient, "   ")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+        assert_eq!(
+            authorize_e2ee_action(ClientRole::DesktopHost, "unknown_future_action")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
     }
 }

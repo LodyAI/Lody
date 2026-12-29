@@ -195,7 +195,7 @@ export function createStreamsReadHost(host: Host) {
     for (const [key, until] of seen) if (until <= host.now()) seen.delete(key);
     if (seen.has(id) || seen.size >= 4096) return null;
     seen.set(id, expiresAt);
-    const payload = await host.reader.run(method, params, principal, target);
+    const payload = await host.reader.run(method, params, principal, target, { remote: true });
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', Buffer.from(grant.replyKey, 'base64url'), iv);
     cipher.setAAD(Buffer.from('lody.rpc.reply.v1\0' + popSignature));

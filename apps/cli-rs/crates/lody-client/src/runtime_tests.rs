@@ -1824,8 +1824,9 @@ fn desktop_e2ee_lifecycle_actions_are_exempt_from_workspace_content_write_pregat
         "desktop_reset_identity",
     ];
     for action in desktop_actions {
+        let parsed = lody_ports::E2eeAction::parse_wire(action).expect("known desktop action");
         assert!(
-            is_e2ee_control_or_read_action(action),
+            is_e2ee_workspace_gate_exempt(parsed),
             "desktop E2EE lifecycle action '{action}' must not be blocked by workspace write pre-gate"
         );
         let cmd = ClientCommand::E2ee {
@@ -1846,8 +1847,17 @@ fn desktop_e2ee_lifecycle_actions_are_exempt_from_workspace_content_write_pregat
         "unknown_e2ee_op",
     ] {
         assert!(
-            !is_e2ee_control_or_read_action(gated),
+            !lody_ports::E2eeAction::parse_wire(gated).is_some_and(is_e2ee_workspace_gate_exempt),
             "mutating/unknown action '{gated}' must stay write-gated"
+        );
+        let cmd = ClientCommand::E2ee {
+            action: gated.to_string(),
+            workspace_id: WorkspaceId("ws-unpinned-fresh".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert!(
+            is_read_only_blocked_command(&cmd),
+            "mutating/unknown action '{gated}' must remain read-only blocked"
         );
     }
 }

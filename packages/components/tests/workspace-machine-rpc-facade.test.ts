@@ -4050,10 +4050,23 @@ describe('Agent configuration control', () => {
       await shared.store.refresh();
       expect(await readContext()).toBeNull();
       expect(sent).toHaveLength(0);
+      // Explicit null from a backend or proxy is normalized like an omitted field
+      // so older Hosts still fall back cleanly, while malformed values map to null
+      // and block fallback.
+      const decodedNull = cloudOperations.machines.listSessionAccess.decode!([
+        { ...view, codeCollabV3StreamsContext: null },
+      ]);
+      if (!decodedNull.ok) throw Error('Lost access row for explicit null');
+      expect(decodedNull.data[0]?.codeCollabV3StreamsContext).toBeUndefined();
+      rows = decodedNull.data;
+      await shared.store.refresh();
+      expect(await readContext()).toBeNull();
+      expect(sent).toHaveLength(0);
       const decoded = cloudOperations.machines.listSessionAccess.decode!([
         { ...view, codeCollabV3StreamsContext: { ...context, hostInstance: '' } },
       ]);
       if (!decoded.ok) throw Error('Lost access row');
+      expect(decoded.data[0]?.codeCollabV3StreamsContext).toBeNull();
       rows = decoded.data;
       await shared.store.refresh();
       expect(await readContext()).toEqual({ status: 'error', code: 'unavailable' });
@@ -4136,6 +4149,17 @@ describe('Agent configuration control', () => {
       expect(await readContext()).toMatchObject({ status: 'ok' });
       expect(await query()).toEqual(page);
       expect(issued[2]!.callerDeviceId).not.toBe(issued[0]!.callerDeviceId);
+      const revokedNull = cloudOperations.machines.listSessionAccess.decode!([
+        { ...view, codeCollabV3StreamsContext: null },
+      ]);
+      if (!revokedNull.ok) throw Error('Lost access row for revoked null');
+      rows = revokedNull.data;
+      await shared.store.refresh();
+      expect(await readContext()).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(await query()).toEqual({ status: 'error', code: 'permission_denied' });
+      rows = [view];
+      await shared.store.refresh();
+      expect(await readContext()).toMatchObject({ status: 'ok' });
       rows = [{ ...view, canManage: false }];
       await shared.store.refresh();
       expect(await readContext()).toEqual({ status: 'error', code: 'permission_denied' });

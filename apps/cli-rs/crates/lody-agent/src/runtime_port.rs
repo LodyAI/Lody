@@ -4,10 +4,10 @@ use crate::{ManagedArtifactInstaller, StdioAcpLauncher, StdioAcpSession};
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
-    AcpEventSink, AcpGoalCapability, AcpGoalControlResult, AcpLauncherPort,
+    AcpEventSink, AcpGoalCapability, AcpGoalControlResult, AcpLauncherPort, AcpLiveConfigOption,
     AcpObservedSessionCapabilities, AcpPromptBlock, AcpSessionArchiveOutcome, AcpSessionPort,
     AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, PermissionDecision, PortError,
-    PortResult, SteerVerdict,
+    PortResult, SteerConfigPolicy, SteerVerdict,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -70,6 +70,16 @@ pub trait AgentSessionHandle: Send + Sync {
     /// Attempts to inject live steering guidance into an in-flight turn.
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
 
+    /// Steering configuration policy advertised by this session, if steering is supported.
+    fn steer_config_policy(&self) -> Option<SteerConfigPolicy> {
+        Some(SteerConfigPolicy::Apply)
+    }
+
+    /// Current live ACP configuration options tracked by this session.
+    fn current_config_options(&self) -> Vec<AcpLiveConfigOption> {
+        Vec::new()
+    }
+
     /// Submits a decision for a pending tool permission request.
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()>;
 
@@ -131,6 +141,14 @@ impl AgentSessionHandle for StdioAcpSession {
 
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict> {
         <Self as AcpSessionPort>::steer(self, prompt_text)
+    }
+
+    fn steer_config_policy(&self) -> Option<SteerConfigPolicy> {
+        <Self as AcpSessionPort>::steer_config_policy(self)
+    }
+
+    fn current_config_options(&self) -> Vec<AcpLiveConfigOption> {
+        <Self as AcpSessionPort>::current_config_options(self)
     }
 
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {

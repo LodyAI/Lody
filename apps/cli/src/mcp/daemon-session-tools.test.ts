@@ -1877,6 +1877,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         auth.mockReturnValue({ token: 't', user, machine });
         await sessionCommands.sessionCommand.parseAsync(['archive', sessionId], { from: 'user' });
         expect(process.exitCode).toBe(0);
+        expect(ipc.mock.lastCall?.[1]?.timeoutMs).toBe(1500);
       }
       expect((await repo.getDocMeta(room))?.meta).toMatchObject({
         isArchived: false,

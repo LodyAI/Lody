@@ -2,8 +2,9 @@
 //! machine sharing policies, and member/device management on [`LoroE2eeRuntimeEngine`].
 
 use super::custody::{
-    PersistedLinkSecret, PersistedPendingJoin, UnsealedWorkspaceCustody, load_link_secrets,
-    load_pending_joins, save_link_secrets, save_pending_joins, unseal_custody_blob,
+    LocalOnlyOfflineBackend, PersistedLinkSecret, PersistedPendingJoin, UnsealedWorkspaceCustody,
+    load_link_secrets, load_pending_joins, save_link_secrets, save_pending_joins,
+    unseal_custody_blob,
 };
 use super::lifecycle::map_runtime_err;
 use super::pins::VerifiedPinProof;
@@ -60,7 +61,7 @@ use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     verify_device_credential_binding,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
-use loro_e2ee::{CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, SimControlCloud};
+use loro_e2ee::{CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -298,7 +299,7 @@ impl LoroE2eeRuntimeEngine {
         };
         let request_id = hex::encode(random_bytes::<16>()?);
         let temp_ws = WorkspaceId(format!("create-{request_id}"));
-        let setup_cloud = Arc::new(SimControlCloud::default());
+        let setup_cloud = Arc::new(LocalOnlyOfflineBackend::local_create_capture());
         let backend = self.control_backend();
         let setup_cfg = E2eeRuntimeConfig::new(
             backend.profile().server_id.as_str(),

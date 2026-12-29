@@ -200,7 +200,9 @@ function normalizeSpec(props: GenuiProps) {
       ? (content.meta as Record<string, unknown>)
       : undefined;
 
-  const kind = resolveChartKind(props.type ?? props.chartType ?? content?.chartType ?? content?.type);
+  const kind = resolveChartKind(
+    props.type ?? props.chartType ?? content?.chartType ?? content?.type
+  );
   const rawData = props.data ?? content?.data;
   const rows: Record<string, unknown>[] = Array.isArray(rawData)
     ? rawData.filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object')
@@ -260,7 +262,7 @@ function normalizeSpec(props: GenuiProps) {
       ? 'label'
       : rows[0] && rows[0].name !== undefined
         ? 'name'
-        : Object.keys(rows[0] ?? {}).find((k) => !series.some((s) => s.dataKey === k)) ?? 'name');
+        : (Object.keys(rows[0] ?? {}).find((k) => !series.some((s) => s.dataKey === k)) ?? 'name'));
 
   const title = str(props.title ?? meta?.title);
   const subtitle = str(props.subtitle ?? meta?.description);

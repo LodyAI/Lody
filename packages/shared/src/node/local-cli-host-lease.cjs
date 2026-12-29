@@ -5,13 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 const {
   getInstallationProfile,
-  getLocalDaemonRunDir,
+  getLodyDataDir,
   ensureLocalDaemonRunDir,
 } = require('./installation-profile.cjs');
+const { resolveUnixSocketPath } = require('./local-socket-paths.cjs');
 
 const HOST_TCP_ADDRESS = '127.0.0.1';
 const HOST_REQUEST_TIMEOUT_MS = 800;
-const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 const HOST_SOCKET_LOCK_STALE_MS = 30_000;
 const E2E_HOST_PORT_ENV = 'LODY_E2E_LOCAL_CLI_HOST_PORT';
 const E2E_HOST_PIPE_ENV = 'LODY_E2E_LOCAL_CLI_HOST_PIPE';
@@ -65,13 +65,11 @@ function getLocalCliHostEndpoint(platform) {
     return { kind: 'tcp', host: HOST_TCP_ADDRESS, port: e2ePort };
   }
   const profile = getInstallationProfile(platform);
-  const socketPath = path.join(
-    getLocalDaemonRunDir(platform),
-    `${profile.namespace}-agent-host.sock`
+  const socketPath = resolveUnixSocketPath(
+    getLodyDataDir(platform),
+    `${profile.namespace}-agent-host.sock`,
+    'h.sock'
   );
-  if (Buffer.byteLength(socketPath, 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
-    throw new Error(`local_ipc_socket_path_too_long:${socketPath}`);
-  }
   return { kind: 'unix', path: socketPath };
 }
 

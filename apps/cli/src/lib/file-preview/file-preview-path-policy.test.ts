@@ -8,6 +8,7 @@ import {
   RESTRICTED_PREVIEW_PATH_MESSAGE,
   resolveExistingPathIgnoringCaseAndNormalization,
   resolveFilePreviewPath,
+  resolveLexicalPreviewPath,
   type FilePreviewDirectoryReader,
 } from './file-preview-path-policy';
 
@@ -405,5 +406,56 @@ describe('filesystem error classification', () => {
       await rm(root, { recursive: true, force: true });
       await rm(homeDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Windows leading-slash drive path normalization', () => {
+  it('resolves leading-slash Windows drive paths onto the real drive root while preserving UNC and POSIX paths', () => {
+    expect(
+      resolveLexicalPreviewPath(
+        '/D:/work/models/scene.blend',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('D:\\work\\models\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath(
+        '\\D:\\work\\models\\scene.blend',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('D:\\work\\models\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath('models/scene.blend', '/D:/work', 'C:\\Users\\dev', 'win32')
+    ).toBe('D:\\work\\models\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath(
+        '/C:/Users/dev/.ssh/id_ed25519',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('C:\\Users\\dev\\.ssh\\id_ed25519');
+    expect(
+      resolveLexicalPreviewPath(
+        '//D:/work/models/scene.blend',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('\\\\D:\\work\\models\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath(
+        '\\\\server\\share\\scene.blend',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('\\\\server\\share\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath('/D:/work/models/scene.blend', '/ws', '/home/dev', 'linux')
+    ).toBe('/D:/work/models/scene.blend');
   });
 });

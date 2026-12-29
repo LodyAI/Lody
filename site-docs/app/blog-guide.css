@@ -17,6 +17,12 @@
   border-radius: 0 10px 10px 0;
   color: hsl(var(--landing-ink));
 }
+.blog-guide .blog-prose figure.shiki {
+  padding-top: 2.35rem;
+}
+.blog-guide .blog-prose figure.shiki pre {
+  padding-inline-end: 1rem;
+}
 .blog-guide .guide-media {
   margin-block: 26px 34px;
 }
@@ -33,4 +39,107 @@
 }
 .blog-guide .guide-media figcaption > p {
   margin: 0;
+}
+.blog-guide .blog-prose table {
+  display: table;
+  width: 100%;
+  overflow-wrap: break-word;
+  word-break: normal;
+  border-collapse: collapse;
+  font-size: 0.875em;
+  line-height: 1.5;
+  margin-block: 1.5em;
+}
+.blog-guide .blog-prose :is(th, td) {
+  padding: 10px 12px;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.blog-guide .blog-prose th {
+  background: hsl(var(--landing-surface-1));
+  color: hsl(var(--landing-ink));
+  font-weight: 560;
+  text-align: start;
+}
+.blog-guide .blog-prose :is(th, td):first-child {
+  width: 22%;
+  font-weight: 560;
+  color: hsl(var(--landing-ink));
+}
+.blog-guide .guide-media-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-block: 26px 34px;
+}
+.blog-guide .guide-media-grid .guide-media {
+  margin-block: 0;
+}
+@media (max-width: 640px) {
+  .blog-guide .guide-media-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .blog-guide .blog-prose table:not(.guide-stack-table) {
+    font-size: 0.74em;
+    line-height: 1.4;
+  }
+  .blog-guide .blog-prose table:not(.guide-stack-table) :is(th, td) {
+    padding: 6px 5px;
+    min-width: 0;
+  }
+  .blog-guide .blog-prose table:not(.guide-stack-table) :is(th, td):first-child {
+    width: auto;
+  }
+  .blog-guide .blog-prose table.guide-stack-table {
+    display: block;
+    border-collapse: separate;
+  }
+  .blog-guide .blog-prose table.guide-stack-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .blog-guide .blog-prose table.guide-stack-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .blog-guide .blog-prose table.guide-stack-table tr {
+    display: block;
+    border: 1px solid var(--page-rule);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .blog-guide .blog-prose table.guide-stack-table td {
+    display: block;
+    width: auto;
+    border: 0;
+    border-top: 1px solid var(--page-rule);
+    padding: 9px 13px;
+  }
+  .blog-guide .blog-prose table.guide-stack-table td:first-child {
+    width: auto;
+    border-top: 0;
+    border-bottom: 1px solid var(--page-rule);
+    background: hsl(var(--landing-surface-1));
+    padding: 10px 13px;
+  }
+  .blog-guide .blog-prose table.guide-stack-table td:nth-child(2) {
+    border-top: 0;
+  }
+  .blog-guide .blog-prose table.guide-stack-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 0.78em;
+    font-weight: 560;
+    color: hsl(var(--landing-ink-muted));
+    margin-bottom: 3px;
+  }
 }

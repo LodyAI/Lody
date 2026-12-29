@@ -73,6 +73,19 @@ impl LoroSessionRunner {
         };
 
         let turn_cancel = { slot.lock().turn_cancel.clone() };
+        // Drain any in-flight mid-turn `Apply` steer config RPC before releasing the warm ACP
+        // session for reuse. Because the slot has already left `SessionPhase::Running`, the
+        // worker's per-setter fence stops remaining options immediately; if an already-issued
+        // RPC stays wedged past `cancel_drain_timeout`, mark the warm agent exited so it is
+        // never reused by a subsequent turn.
+        let steer_config_mutex = { slot.lock().steer_config_mutex.clone() };
+        if tokio::time::timeout(self.cancel_drain_timeout, steer_config_mutex.lock())
+            .await
+            .is_err()
+            && let Some(warm) = slot.lock().warm.as_ref()
+        {
+            warm.exited.store(true, Ordering::SeqCst);
+        }
         let slot_for_release = Arc::clone(slot);
         let sid_owned = session_id.to_string();
         let deps_owned = Arc::clone(&self.deps);

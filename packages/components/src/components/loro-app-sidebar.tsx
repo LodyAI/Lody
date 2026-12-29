@@ -398,6 +398,8 @@ import {
   currentWorkspaceSlugAtom,
   setWorkspaceContextAtom,
 } from '@/atoms';
+import { openAnnualReviewAtom } from '@/atoms/annual-review';
+import { isAnnualReviewSeason } from '@/lib/annual-review';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
@@ -2147,7 +2149,7 @@ function sameParentRecords(
     if (
       a.id !== b.id ||
       (a.parentSessionId ?? null) !== (b.parentSessionId ?? null) ||
-      (a.parentConversationId ?? undefined) !== (b.parentConversationId ?? undefined) ||
+      a.parentConversationId !== b.parentConversationId ||
       (a.openedBySessionId ?? null) !== (b.openedBySessionId ?? null) ||
       (a.openedByRootSessionId ?? null) !== (b.openedByRootSessionId ?? null) ||
       (a.isArchived === true) !== (b.isArchived === true)
@@ -5224,6 +5226,15 @@ export function LoroAppSidebar({
     void router.navigate({ to: '/$workspaceName/chat', params: { workspaceName: workspaceSlug } });
   }, [closeMobileDrawer, router, workspaceSlug]);
 
+  const openAnnualReview = useSetAtom(openAnnualReviewAtom);
+  const handleAnnualReviewClicked = useCallback(
+    (from: Element | undefined) => {
+      openAnnualReview(from);
+      closeMobileDrawer();
+    },
+    [closeMobileDrawer, openAnnualReview]
+  );
+
   const handleArchiveClicked = useCallback(() => {
     if (!workspaceSlug) return;
     closeMobileDrawer();
@@ -5931,6 +5942,7 @@ export function LoroAppSidebar({
         onHomeClicked={handleHomeClicked}
         onBotClicked={botModeEnabled ? handleBotClicked : undefined}
         onArchiveClicked={handleArchiveClicked}
+        onAnnualReviewClicked={isAnnualReviewSeason() ? handleAnnualReviewClicked : undefined}
         onSchedulesClicked={() => {
           if (workspaceSlug) {
             closeMobileDrawer();
