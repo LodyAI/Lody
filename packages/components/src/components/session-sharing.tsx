@@ -425,15 +425,7 @@ function ElasticHeight({ children }: { children: ReactNode }) {
 }
 
 /** Machine-owner team access and independent public-link publication share one panel. */
-function SessionAccessMembers({
-  state,
-  busy,
-  setBusy,
-}: {
-  state: SessionSharingState;
-  busy: boolean;
-  setBusy: (value: boolean) => void;
-}) {
+function SessionAccessMembers({ state }: { state: SessionSharingState }) {
   const { t } = useTranslation();
   const directory = new Map(
     (state.availableMembers ?? []).map((member) => [member.userId, member])
@@ -441,29 +433,57 @@ function SessionAccessMembers({
   const memberName = (userId: string) =>
     directory.get(userId)?.name?.trim() ||
     t(state.membersLoading ? 'common.loading' : 'sessions.access.unknownMember');
-  // The change in flight, shown as already made until the shared state answers.
-  const [changing, setChanging] = useState<{ userId: string; shared: boolean } | null>(null);
+  // Local fallback for standalone callers without a shared store; sequence guards prevent stale rollbacks.
+  const [pendingMembers, setPendingMembers] = useState<
+    ReadonlyMap<string, { shared: boolean; seq: number }>
+  >(() => new Map());
+  const latestMemberSeq = useRef(new Map<string, number>());
+  const nextMemberSeq = useRef(0);
+  const addedIds: string[] = [];
+  const removedIds = new Set<string>();
+  for (const [userId, entry] of pendingMembers) {
+    if (entry.shared) addedIds.push(userId);
+    else removedIds.add(userId);
+  }
   const ids = [
     ...new Set([
       ...(state.ownerUserId ? [state.ownerUserId] : []),
       ...(state.memberUserIds ?? []),
-      ...(changing?.shared ? [changing.userId] : []),
+      ...addedIds,
     ]),
-  ].filter((userId) => changing?.shared !== false || userId !== changing.userId);
+  ].filter((userId) => !removedIds.has(userId));
   const hasRemovableMembers =
     !!state.canManage && ids.some((userId) => userId !== state.ownerUserId);
   const change = async (userId: string, shared: boolean) => {
-    if (!state.canManage || !state.setMemberReadAccess || busy || userId === state.ownerUserId)
+    if (!state.canManage || !state.setMemberReadAccess || userId === state.ownerUserId) return;
+    if (state.optimisticManaged) {
+      try {
+        await state.setMemberReadAccess(userId, shared);
+      } catch {
+        toast.error(t('sessions.access.failed'));
+      }
       return;
-    setBusy(true);
-    setChanging({ userId, shared });
+    }
+    const seq = ++nextMemberSeq.current;
+    latestMemberSeq.current.set(userId, seq);
+    setPendingMembers((current) => {
+      const next = new Map(current);
+      next.set(userId, { shared, seq });
+      return next;
+    });
     try {
       await state.setMemberReadAccess(userId, shared);
     } catch {
-      toast.error(t('sessions.access.failed'));
+      if (latestMemberSeq.current.get(userId) === seq) {
+        toast.error(t('sessions.access.failed'));
+      }
     } finally {
-      setBusy(false);
-      setChanging(null);
+      setPendingMembers((current) => {
+        if (current.get(userId)?.seq !== seq) return current;
+        const next = new Map(current);
+        next.delete(userId);
+        return next;
+      });
     }
   };
   const available = [...directory.values()].filter((member) => !ids.includes(member.userId));
@@ -512,7 +532,6 @@ function SessionAccessMembers({
                 variant="ghost"
                 icon
                 size="mini"
-                disabled={busy}
                 aria-label={t('sessions.access.removeMember', {
                   name: memberName(userId),
                 })}
@@ -534,7 +553,7 @@ function SessionAccessMembers({
                 variant="ghost"
                 size="small"
                 xstyle={themeStyles.layout}
-                disabled={busy || !state.setMemberReadAccess || !available.length}
+                disabled={!state.setMemberReadAccess || !available.length}
               >
                 <span {...stylex.props(accessPanel.actionIcon)} aria-hidden="true">
                   <UserPlus {...stylex.props(shareSurface.glyphSmall)} />
@@ -640,16 +659,27 @@ export function SessionAccessControl({
   const [open, setOpen] = useState(presentation === 'dialog');
   const [view, setView] = useState<AccessView>('home');
   const [moved, setMoved] = useState(false);
-  const [busy, setBusy] = useState(false);
   // Only a publication under way holds the panel: closing would abandon it.
   const [publishing, setPublishing] = useState(false);
-  const [chosenLevel, setChosenLevel] = useState<'read' | 'private' | null>(null);
+  const [chosenLevel, setChosenLevel] = useState<{
+    sessionId: string | undefined;
+    level: 'read' | 'private';
+    seq: number;
+  } | null>(null);
+  const nextLevelSeq = useRef(0);
+  const latestLevelSeqBySession = useRef(new Map<string, number>());
+  const currentLevelRef = useRef<'private' | 'read' | 'edit'>('private');
   if (!state && (!sharingAllowed || !publicShare)) return null;
+  const activeChosenLevel =
+    !state?.optimisticManaged && chosenLevel && chosenLevel.sessionId === state?.sessionId
+      ? chosenLevel.level
+      : null;
   const level =
-    chosenLevel ??
+    activeChosenLevel ??
     (state?.visibility === 'private'
       ? 'private'
       : (state?.access ?? (state?.visibility === 'team' ? 'edit' : 'private')));
+  currentLevelRef.current = level;
   const individualCount = new Set(state?.memberUserIds ?? []).size;
   const label =
     level === 'private' && individualCount > 0
@@ -660,20 +690,34 @@ export function SessionAccessControl({
   const Icon =
     level === 'edit' || individualCount > 0 ? Users : level === 'read' ? Eye : LockKeyhole;
   const setLevel = async (next: 'read' | null) => {
-    if (!state?.canManage || level === 'edit' || busy) return;
+    if (!state?.canManage || currentLevelRef.current === 'edit') return;
+    const nextLevel = next ?? 'private';
+    if (nextLevel === currentLevelRef.current) return;
     if (!state.setReadAccess) {
       if (next === 'read') await onShareWithTeam?.();
       return;
     }
-    setBusy(true);
-    setChosenLevel(next ?? 'private');
+    currentLevelRef.current = nextLevel;
+    if (state.optimisticManaged) {
+      try {
+        await state.setReadAccess(next);
+      } catch {
+        toast.error(t('sessions.access.failed'));
+      }
+      return;
+    }
+    const seq = ++nextLevelSeq.current;
+    const sessionKey = state.sessionId ?? '';
+    latestLevelSeqBySession.current.set(sessionKey, seq);
+    setChosenLevel({ sessionId: state.sessionId, level: nextLevel, seq });
     try {
       await state.setReadAccess(next);
     } catch {
-      toast.error(t('sessions.access.failed'));
+      if (latestLevelSeqBySession.current.get(sessionKey) === seq) {
+        toast.error(t('sessions.access.failed'));
+      }
     } finally {
-      setBusy(false);
-      setChosenLevel(null);
+      setChosenLevel((current) => (current?.seq === seq ? null : current));
     }
   };
   const goTo = (next: AccessView) => {
@@ -773,7 +817,7 @@ export function SessionAccessControl({
                     <Tabs.List size="small" stretch aria-label={t('sessions.access.teamAccess')}>
                       <Tabs.Tab
                         value="private"
-                        disabled={!state.canManage || busy || state.visibility === 'unknown'}
+                        disabled={!state.canManage || state.visibility === 'unknown'}
                       >
                         <LockKeyhole
                           {...stylex.props(shareSurface.glyphSmall)}
@@ -783,7 +827,7 @@ export function SessionAccessControl({
                       </Tabs.Tab>
                       <Tabs.Tab
                         value="read"
-                        disabled={!state.canManage || busy || state.visibility === 'unknown'}
+                        disabled={!state.canManage || state.visibility === 'unknown'}
                       >
                         <Eye {...stylex.props(shareSurface.glyphSmall)} aria-hidden="true" />
                         {t('sessions.access.read')}
@@ -800,7 +844,7 @@ export function SessionAccessControl({
             )}
             {state &&
               (state.ownerUserId || state.memberUserIds?.length || state.setMemberReadAccess) && (
-                <SessionAccessMembers state={state} busy={busy} setBusy={setBusy} />
+                <SessionAccessMembers key={state.sessionId ?? 'default'} state={state} />
               )}
             {rows.length > 0 && (
               <>

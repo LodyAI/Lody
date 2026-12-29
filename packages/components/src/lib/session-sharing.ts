@@ -22,6 +22,8 @@ export type SessionSharingState = {
   openMachineSettings?: () => void;
   /** Narrow owner action supplied by the bound session-access port. */
   setReadAccess?: (level: 'read' | null) => Promise<void>;
+  /** True when backed by SessionAccessStore displayViews so UI skips redundant local optimistic state. */
+  optimisticManaged?: boolean;
   privateReason?: SessionSharingPrivateReason;
   canManage: boolean;
   machineId: MachineId | null;
