@@ -4820,15 +4820,15 @@ export class SessionExecutionService {
       continuationExists: existing.state !== 'missing',
       timestamp: new Date(getServerNow()).toISOString(),
     });
+    // Append first: settling the interrupted input with no continuation in history reads as a
+    // final cancellation to a delegating Session, and a crash in between would lose the work.
+    if (plan.kind === 'continue') await backend.appendUserTurn(plan.entry);
     await this.markDispatchCancelled(sessionId, sessionDoc, userTurnId);
     await sessionDoc.setStatus(SessionStatusFactory.idle());
     this.deps.logger.info(
       `[${sessionId}] Interrupted Turn ${userTurnId}: ${plan.kind === 'continue' ? 'continuing' : `not continued (${plan.reason})`}`
     );
-    if (plan.kind === 'continue') {
-      await backend.appendUserTurn(plan.entry);
-      this.onInboxReleased?.(sessionId);
-    }
+    if (plan.kind === 'continue') this.onInboxReleased?.(sessionId);
     return true;
   }
 

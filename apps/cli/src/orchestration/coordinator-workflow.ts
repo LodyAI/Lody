@@ -35,6 +35,7 @@ import {
   type CoordinatorHistory,
 } from './coordinator-ports';
 import type { DepthLimitedIntent, InboxBatch } from './inbox/model';
+import { interruptedTurnContinuationId } from '@/session/interrupted-turn-continuation';
 import { OperationRepository } from './operation-repository';
 
 /** Where a delegated target's work stands after following applied steer handoffs. */
@@ -386,6 +387,11 @@ export class CoordinatorWorkflow {
               (entry) => entry.role === 'assistant' && entry.userTurnId === target.userTurnId
             );
             const key = getOperationProgressTargetKey(target);
+            const continuation = yield* this.followInterruptedTurn(backend, meta, target, output);
+            if (continuation) {
+              statuses.set(key, HANDOFF_PROGRESS_STATUS[continuation._tag]);
+              return;
+            }
             if (userTurn.status === 'failed' || userTurn.status === 'delivery_unknown') {
               statuses.set(key, 'failed');
               return;
@@ -415,6 +421,41 @@ export class CoordinatorWorkflow {
       return statuses;
     }.bind(this)
   );
+  /**
+   * A process end leaves the target's dispatch claim behind; after the next start Lody
+   * settles that input and carries its work on in one `continue` input. The delegated
+   * item follows that input, so a sealed partial turn is never reported as the result.
+   */
+  followInterruptedTurn = Effect.fnUntraced(function* (
+    this: CoordinatorWorkflow,
+    backend: CoordinatorHistory,
+    meta: SessionMeta,
+    target: { readonly sessionId: SessionId; readonly userTurnId: string },
+    output: readonly SessionHistoryInput[]
+  ): Effect.fn.Return<SteerHandoffOutcome | undefined, unknown> {
+    const continuationId = interruptedTurnContinuationId(target.userTurnId);
+    const continued = yield* backend.readTurnOutput(continuationId);
+    const userTurn = continued.find((entry) => entry.id === continuationId);
+    if (userTurn) {
+      if (userTurn.status === 'failed') return { _tag: 'Failed' };
+      if (userTurn.status === 'canceled')
+        return { _tag: 'Cancelled', cancellationReason: userTurn.cancellationReason };
+      const assistant = continued.find(
+        (entry) => entry.userTurnId === continuationId && isTerminalAssistantEntry(entry)
+      );
+      return assistant
+        ? yield* this.followSteerHandoff(backend, meta, assistant)
+        : { _tag: 'Running' };
+    }
+    // Still claimed although its reply is sealed: settlement has not decided yet.
+    // Clearing the claim is a metadata write, which wakes this coordinator.
+    const undecided =
+      meta.processingUserMsgId === target.userTurnId &&
+      output.some(
+        (entry) => entry.userTurnId === target.userTurnId && isTerminalAssistantEntry(entry)
+      );
+    return undecided ? { _tag: 'Running' } : undefined;
+  });
   /**
    * A steer applied to a target's running turn seals that turn and continues its
    * work under the steered input. Follow those handoffs so the delegated item
@@ -711,8 +752,14 @@ export class CoordinatorWorkflow {
         ...(item.label ? { label: item.label } : {}),
         target: item.target,
       });
-      if (userTurn?.status === 'failed') return targetFailed();
-      if (userTurn?.status === 'delivery_unknown') {
+      const continuation = yield* this.followInterruptedTurn(
+        backend,
+        metaRecord.meta as SessionMeta,
+        item.target,
+        targetOutput
+      );
+      if (!continuation && userTurn?.status === 'failed') return targetFailed();
+      if (!continuation && userTurn?.status === 'delivery_unknown') {
         // An Agent chat steer whose provider verdict is uncertain. Never replay it:
         // the requesting Agent decides whether resending is safe.
         return {
@@ -726,10 +773,13 @@ export class CoordinatorWorkflow {
           ),
         };
       }
-      if (userTurn?.status === 'canceled') return targetCancelled(userTurn.cancellationReason);
-      const handoff = assistant
-        ? yield* this.followSteerHandoff(backend, metaRecord.meta as SessionMeta, assistant)
-        : undefined;
+      if (!continuation && userTurn?.status === 'canceled')
+        return targetCancelled(userTurn.cancellationReason);
+      const handoff =
+        continuation ??
+        (assistant
+          ? yield* this.followSteerHandoff(backend, metaRecord.meta as SessionMeta, assistant)
+          : undefined);
       if (handoff?._tag === 'Failed') return targetFailed();
       if (handoff?._tag === 'Cancelled') return targetCancelled(handoff.cancellationReason);
       if (handoff?._tag === 'Done') {

@@ -34,6 +34,10 @@ automatically after the next start, whatever ended the process.
 The owner accepts the risk that an Agent killed mid-action (for example a half-written
 file) continues from that state.
 
+- **Delegated work follows the continuation.** An Operation item whose target Turn was
+  interrupted stays active until the continuation ends and returns that reply. It settles
+  from the interrupted input only when no continuation was admitted.
+
 ## Durability prerequisite
 
 A Session whose input the CLI accepted must still be listed and openable after a hard kill.
