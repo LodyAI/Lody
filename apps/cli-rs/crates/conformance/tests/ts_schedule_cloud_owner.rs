@@ -1765,6 +1765,8 @@ mod managed_cloud_wake_tests {
             Ok(StreamsSyncToken {
                 token: "tok_cloud_wake".to_string(),
                 sync_url: "https://streams.invalid".to_string(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_at_epoch_ms: u64::MAX,
             })
         }

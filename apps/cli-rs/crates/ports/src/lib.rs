@@ -59,7 +59,8 @@ pub use backend::{
     MachineAccessDecision, PullRequestAssociation, ScmProviderKind, ScmProviderPort,
     ScmRepoCredential, SessionUsageReport, StreamsSyncToken, TunnelProviderPort,
     UsageReportingPort, WellKnownDiscoveryDocument, WorkspaceUserProfile,
-    derive_recovery_service_locator,
+    derive_recovery_service_locator, normalize_streams_shard_host_suffix,
+    sanitize_streams_route_candidates,
 };
 pub use code_collab::{
     CODE_COLLAB_DIFF_MANIFEST_PATHS, CODE_COLLAB_DIFF_MAX_RAW_BYTES, CODE_COLLAB_DIFF_PAGE_BYTES,

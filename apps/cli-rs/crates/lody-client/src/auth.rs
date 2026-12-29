@@ -120,16 +120,21 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
                 }
                 None => None,
             };
-            let sync_token = match sync_token {
-                Some(grant) => grant,
-                None => control_backend
-                    .streams_tokens()
-                    .mint_streams_sync_token_with_host_auth(&workspace_id, &active_host_token)
-                    .await
-                    .map_err(|err| {
-                        ClientError::Rejected(format!("streams sync token mint failed: {err}"))
-                    })?,
+            let (sync_token, owner_prefix) = match sync_token {
+                Some(grant) => (grant, "e2ee"),
+                None => (
+                    control_backend
+                        .streams_tokens()
+                        .mint_streams_sync_token_with_host_auth(&workspace_id, &active_host_token)
+                        .await
+                        .map_err(|err| {
+                            ClientError::Rejected(format!("streams sync token mint failed: {err}"))
+                        })?,
+                    "ws",
+                ),
             };
+            control_backend
+                .observe_streams_grant(&format!("{owner_prefix}:{}", workspace_id.0), &sync_token);
 
             let minted_token = Zeroizing::new(sync_token.token.trim().to_string());
             if minted_token.is_empty() {
@@ -328,11 +333,15 @@ mod tests {
                 StreamsSyncToken {
                     token: "ws-expired-1".to_string(),
                     sync_url: "https://streams.invalid".to_string(),
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_at_epoch_ms: now_ms - 1,
                 },
                 StreamsSyncToken {
                     token: "ws-expired-2".to_string(),
                     sync_url: "https://streams.invalid".to_string(),
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_at_epoch_ms: now_ms,
                 },
             ]),
@@ -360,11 +369,15 @@ mod tests {
                 StreamsSyncToken {
                     token: "ws-stale".to_string(),
                     sync_url: "https://streams.invalid".to_string(),
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_at_epoch_ms: now_ms - 5_000,
                 },
                 StreamsSyncToken {
                     token: "ws-fresh".to_string(),
                     sync_url: "https://streams.invalid".to_string(),
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_at_epoch_ms: now_ms + 45_000,
                 },
             ]),
@@ -394,6 +407,8 @@ mod tests {
             streams: StubStreamsTokens::new(vec![StreamsSyncToken {
                 token: "host-secret-token".to_string(),
                 sync_url: "https://streams.invalid".to_string(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_at_epoch_ms: now_ms + 60_000,
             }]),
         });
@@ -414,6 +429,8 @@ mod tests {
             streams: StubStreamsTokens::new(vec![StreamsSyncToken {
                 token: "ws-tok-rejected".to_string(),
                 sync_url: "https://streams.invalid".to_string(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_at_epoch_ms: now_ms + 60_000,
             }]),
         });

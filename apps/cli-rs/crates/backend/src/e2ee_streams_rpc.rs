@@ -1802,6 +1802,8 @@ mod tests {
                 token: LoroStreamsAuthToken {
                     token: "tok".to_string(),
                     gateway_base_url: origin,
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_in_secs: 300,
                 },
             }),
@@ -1936,6 +1938,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
@@ -2081,6 +2085,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
@@ -2223,6 +2229,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
@@ -2377,6 +2385,8 @@ mod tests {
                 token: LoroStreamsAuthToken {
                     token: "tok".to_string(),
                     gateway_base_url: origin,
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_in_secs: 300,
                 },
             }),
@@ -2476,6 +2486,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
@@ -2619,6 +2631,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
