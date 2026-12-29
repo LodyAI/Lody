@@ -136,7 +136,7 @@ Open **Automation settings** from the session menu (or run `lody automation conf
 | --- | --- |
 | **Recover from capacity limits** (`recoverCapacity`) | Automatically resumes a turn interrupted by provider quota exhaustion or structured Codex overload (up to 3 bounded retries). Quota reset times trigger a recheck; only a fresh available observation wakes the session. |
 | **Archive after merge** (`archiveAfterMerge`) | Watches the linked PR/MR and automatically archives the session (and reclaims its worktree) once merged and the full session group settles. |
-| **Compact when idle** (`compactWhenIdle`) | Automatically triggers context compaction while the session sits idle once context size crosses your threshold or approaches prompt-cache expiry. |
+| **Compact when idle** (`compactWhenIdle`) | Automatically triggers context compaction while the session sits idle once context size crosses your threshold or approaches prompt-cache expiry. Enabling it matches the initial threshold to the detected context window (80%, capped at 300k) and a reported prompt-cache TTL; hover the info button in the setting row to see the matched config, detected context usage, cache source, and native `/compact` availability. |
 | **Auto Delivery** (`autoDeliver`) | Built-in PR/MR delivery workflow (detailed below). |
 
 ### Built-in example: PR / MR Auto Delivery

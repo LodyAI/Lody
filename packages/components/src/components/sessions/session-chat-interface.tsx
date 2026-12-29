@@ -226,6 +226,7 @@ import {
   type ConversationMessage,
   evaluateSessionTurnQuota,
   getAcpCapabilityCacheKey,
+  supportsNativeCompact,
   getDeviceTimeZone,
   getMachineFlockLocalProjects,
   getProjectRefBranch,
@@ -8383,6 +8384,18 @@ export const SessionChatInterface = memo(
         ? toolbarActions.onCopyUrl('deeplink')
         : handleCopySessionLink('deeplink'));
     }, [handleCopySessionLink, toolbarActions]);
+    const compactNativeCommands =
+      sessionDoc?.acpRuntimeConfig?.availableCommands ??
+      (session.agentConfigId
+        ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(session.agentConfigId)]
+            ?.availableCommands
+        : undefined);
+    const compactNativeFallback =
+      compactNativeCommands === undefined
+        ? undefined
+        : supportsNativeCompact(compactNativeCommands)
+          ? ('supported' as const)
+          : ('unavailable' as const);
     const recoverCapacitySupported =
       Boolean(continuation.value?.recoverCapacity) ||
       session.agentType === 'codex' ||
@@ -8863,6 +8876,10 @@ export const SessionChatInterface = memo(
                   supported: true,
                 },
               }}
+              compactWhenIdleOptions={continuation.compactWhenIdleOptions}
+              compactDetection={continuation.compactDetection}
+              contextWindowUsage={session.contextWindowUsage}
+              nativeCompact={compactNativeFallback}
               autoDeliverOptions={continuation.autoDeliverOptions}
               onAutoDeliverOptionsChange={setAutoDeliver}
             />
