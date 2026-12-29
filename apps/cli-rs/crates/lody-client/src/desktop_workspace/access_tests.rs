@@ -1691,6 +1691,15 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
     // Workspace is NOT opened/available via desktopWorkspace yet, matching global listener startup.
     let window = Arc::new(DesktopWindow::new(Arc::clone(&runtime), sink));
 
+    // Unlocked on a workspace that was never held must NOT emit a spurious sealingHeld(false).
+    let ws_steady = WorkspaceId("ws-steady-unlocked".to_owned());
+    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
+        crate::port::E2eeState::Unlocked {
+            workspace_id: ws_steady.clone(),
+            genesis_hash: "bb".repeat(32),
+        },
+    ));
+
     runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
         crate::port::E2eeState::PinRejected {
             workspace_id: ws.clone(),
@@ -1718,6 +1727,13 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
             reason: format!("{}:awaiting", crate::e2ee::E2EE_REASON_SEALING_HELD),
         },
     ));
+    // Duplicate sealingHeld(true) is deduped.
+    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
+        crate::port::E2eeState::PinRejected {
+            workspace_id: ws.clone(),
+            reason: format!("{}:awaiting", crate::e2ee::E2EE_REASON_SEALING_HELD),
+        },
+    ));
     let held_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let ev = ev_rx.recv().await.expect("sealingHeld ev");
@@ -1739,6 +1755,13 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
             genesis_hash: "aa".repeat(32),
         },
     ));
+    // Repeated steady-state Unlocked (e.g. from desktop_refresh) must NOT emit a second held:false.
+    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
+        crate::port::E2eeState::Unlocked {
+            workspace_id: ws.clone(),
+            genesis_hash: "aa".repeat(32),
+        },
+    ));
     let unlocked_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let ev = ev_rx.recv().await.expect("unlocked ev");
@@ -1752,6 +1775,30 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
     assert_eq!(
         unlocked_ev.payload,
         json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": false })
+    );
+
+    // Emit a sentinel accessLost so we prove neither the duplicate held:true nor the repeated
+    // Unlocked queued an extra sealingHeld event ahead of it.
+    let ws_sentinel = WorkspaceId("ws-sentinel".to_owned());
+    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
+        crate::port::E2eeState::PinRejected {
+            workspace_id: ws_sentinel,
+            reason: format!("{}:revoked", crate::e2ee::E2EE_REASON_REVOKED),
+        },
+    ));
+    let sentinel_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("sentinel ev");
+            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("sentinel timeout");
+    assert_eq!(
+        sentinel_ev.payload,
+        json!({ "kind": "accessLost", "workspaceId": "ws-sentinel" })
     );
 
     // Track workspace touched via e2ee desktop_* actions (never opened in desktopWorkspace),

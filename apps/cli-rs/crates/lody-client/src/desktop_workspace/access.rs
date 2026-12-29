@@ -375,7 +375,11 @@ impl DesktopAccessState {
     }
 }
 
-fn emit_v1_e2ee_desktop_event(sink: &DesktopEventSink, state: &crate::port::E2eeState) {
+fn emit_v1_e2ee_desktop_event(
+    sink: &DesktopEventSink,
+    state: &crate::port::E2eeState,
+    last_sealing_held: &mut HashMap<WorkspaceId, bool>,
+) {
     match state {
         crate::port::E2eeState::PinRejected {
             workspace_id,
@@ -384,6 +388,7 @@ fn emit_v1_e2ee_desktop_event(sink: &DesktopEventSink, state: &crate::port::E2ee
             if reason.starts_with(crate::e2ee::E2EE_REASON_REVOKED)
                 || reason.starts_with(crate::e2ee::E2EE_REASON_PENDING_WIPE)
             {
+                last_sealing_held.remove(workspace_id);
                 sink(DesktopEvent {
                     channel: DesktopChannel::E2ee,
                     payload: json!({
@@ -391,8 +396,9 @@ fn emit_v1_e2ee_desktop_event(sink: &DesktopEventSink, state: &crate::port::E2ee
                         "workspaceId": workspace_id.0,
                     }),
                 });
-            } else if reason.starts_with(crate::e2ee::E2EE_REASON_SEALING_HELD)
-                || reason.starts_with(crate::e2ee::E2EE_REASON_AWAITING_KEYS)
+            } else if (reason.starts_with(crate::e2ee::E2EE_REASON_SEALING_HELD)
+                || reason.starts_with(crate::e2ee::E2EE_REASON_AWAITING_KEYS))
+                && last_sealing_held.insert(workspace_id.clone(), true) != Some(true)
             {
                 sink(DesktopEvent {
                     channel: DesktopChannel::E2ee,
@@ -405,16 +411,23 @@ fn emit_v1_e2ee_desktop_event(sink: &DesktopEventSink, state: &crate::port::E2ee
             }
         }
         crate::port::E2eeState::Unlocked { workspace_id, .. } => {
-            sink(DesktopEvent {
-                channel: DesktopChannel::E2ee,
-                payload: json!({
-                    "kind": "sealingHeld",
-                    "workspaceId": workspace_id.0,
-                    "held": false,
-                }),
-            });
+            // Only notify on true -> false transitions (matching TS notifySealingHeld).
+            // Steady-state desktop_refresh emits Unlocked on every call; pushing held:false
+            // unconditionally would re-trigger the renderer's sealingHeld refresh loop.
+            if last_sealing_held.insert(workspace_id.clone(), false) == Some(true) {
+                sink(DesktopEvent {
+                    channel: DesktopChannel::E2ee,
+                    payload: json!({
+                        "kind": "sealingHeld",
+                        "workspaceId": workspace_id.0,
+                        "held": false,
+                    }),
+                });
+            }
         }
-        crate::port::E2eeState::Locked { .. } => {}
+        crate::port::E2eeState::Locked { workspace_id } => {
+            last_sealing_held.remove(workspace_id);
+        }
     }
 }
 
@@ -422,6 +435,7 @@ async fn resync_e2ee_states_on_lag(
     runtime: &Arc<LodyClientRuntime>,
     access: &Arc<DesktopAccessState>,
     sink: &DesktopEventSink,
+    last_sealing_held: &mut HashMap<WorkspaceId, bool>,
 ) {
     let mut candidates: BTreeSet<WorkspaceId> = runtime.attached_workspaces().into_iter().collect();
     candidates.extend(access.known_e2ee_workspaces());
@@ -432,6 +446,7 @@ async fn resync_e2ee_states_on_lag(
                 E2eeStateV2::PendingWipe { workspace_id, .. }
                 | E2eeStateV2::Wiped { workspace_id, .. },
             )) => {
+                last_sealing_held.remove(&workspace_id);
                 sink(DesktopEvent {
                     channel: DesktopChannel::E2ee,
                     payload: json!({
@@ -444,28 +459,34 @@ async fn resync_e2ee_states_on_lag(
                 E2eeStateV2::SealingHeld { workspace_id, .. }
                 | E2eeStateV2::AwaitingKeys { workspace_id, .. },
             )) => {
-                sink(DesktopEvent {
-                    channel: DesktopChannel::E2ee,
-                    payload: json!({
-                        "kind": "sealingHeld",
-                        "workspaceId": workspace_id.0,
-                        "held": true,
-                    }),
-                });
+                if last_sealing_held.insert(workspace_id.clone(), true) != Some(true) {
+                    sink(DesktopEvent {
+                        channel: DesktopChannel::E2ee,
+                        payload: json!({
+                            "kind": "sealingHeld",
+                            "workspaceId": workspace_id.0,
+                            "held": true,
+                        }),
+                    });
+                }
             }
             Ok(Some(E2eeStateV2::Unlocked {
                 workspace_id,
                 can_seal_writes,
                 ..
             })) => {
-                sink(DesktopEvent {
-                    channel: DesktopChannel::E2ee,
-                    payload: json!({
-                        "kind": "sealingHeld",
-                        "workspaceId": workspace_id.0,
-                        "held": !can_seal_writes,
-                    }),
-                });
+                let held = !can_seal_writes;
+                let prev = last_sealing_held.insert(workspace_id.clone(), held);
+                if (held && prev != Some(true)) || (!held && prev == Some(true)) {
+                    sink(DesktopEvent {
+                        channel: DesktopChannel::E2ee,
+                        payload: json!({
+                            "kind": "sealingHeld",
+                            "workspaceId": workspace_id.0,
+                            "held": held,
+                        }),
+                    });
+                }
             }
             _ => {}
         }
@@ -531,6 +552,7 @@ pub(super) fn spawn_access_event_watcher(
     let runtime = Arc::clone(runtime);
     let mut rx = runtime.event_bus().subscribe();
     drop(handle.spawn(async move {
+        let mut last_sealing_held: HashMap<WorkspaceId, bool> = HashMap::new();
         loop {
             tokio::select! {
                 () = closed.cancelled() => break,
@@ -541,18 +563,29 @@ pub(super) fn spawn_access_event_watcher(
                                 if let Some(ws) = e2ee_state_workspace(&state) {
                                     access.track_e2ee_workspace(ws);
                                 }
-                                emit_v1_e2ee_desktop_event(&sink, &state);
+                                emit_v1_e2ee_desktop_event(&sink, &state, &mut last_sealing_held);
                             }
                             ClientEventKind::Catalog(
-                                CatalogEvent::WorkspaceAttached { workspace_id, .. }
-                                | CatalogEvent::WorkspaceDetached { workspace_id },
+                                CatalogEvent::WorkspaceAttached { workspace_id, .. },
                             ) => {
                                 access.track_e2ee_workspace(&workspace_id);
+                            }
+                            ClientEventKind::Catalog(
+                                CatalogEvent::WorkspaceDetached { workspace_id },
+                            ) => {
+                                access.track_e2ee_workspace(&workspace_id);
+                                last_sealing_held.remove(&workspace_id);
                             }
                             _ => {}
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            resync_e2ee_states_on_lag(&runtime, &access, &sink).await;
+                            resync_e2ee_states_on_lag(
+                                &runtime,
+                                &access,
+                                &sink,
+                                &mut last_sealing_held,
+                            )
+                            .await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
