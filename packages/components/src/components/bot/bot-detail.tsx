@@ -91,6 +91,7 @@ import {
   useWindowsCaptionPadStyle,
   useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
+import { BotConversationLinks } from './bot-conversation-links';
 import {
   BotChatSurface,
   type BotChatSurfaceHandle,
@@ -1498,123 +1499,127 @@ export function BotDetail({ botId }: BotDetailProps) {
   );
 
   return (
-    <PrLinkProvider
-      onOpenPrTab={
-        !isMobile
-          ? (target) => {
-              if (target.provider === 'github') {
-                handleOpenOwnedPrTab(null, {
-                  repoFullName: target.repoFullName,
-                  number: target.prNumber,
-                  url: `https://github.com/${target.repoFullName}/pull/${target.prNumber}`,
-                });
+    <BotConversationLinks conversationId={botSessionId} onOpen={handleOpenPanelSession}>
+      <PrLinkProvider
+        onOpenPrTab={
+          !isMobile
+            ? (target) => {
+                if (target.provider === 'github') {
+                  handleOpenOwnedPrTab(null, {
+                    repoFullName: target.repoFullName,
+                    number: target.prNumber,
+                    url: `https://github.com/${target.repoFullName}/pull/${target.prNumber}`,
+                  });
+                }
               }
-            }
-          : undefined
-      }
-      canOpenPrTab={(target) =>
-        !isMobile && target.provider === 'github' && prLinkOpenDestination !== 'browser'
-      }
-      canForceOpenPrTab={(target) => !isMobile && target.provider === 'github'}
-    >
-      <BotConversationProvider
-        coordinatorSessionId={activeSession.id}
-        onOpenTask={handleOpenPanelSession}
-        onOpenPr={(ownerId, pr) => {
-          if (prLinkOpenDestination === 'browser' && pr.url) {
-            handleOpenExternalLink(pr.url);
-            return;
-          }
-          handleOpenOwnedPrTab(ownerId as SessionId, pr);
-        }}
-        onOpenExternalLink={handleOpenExternalLink}
-        replyCountByRootId={threadHostState?.threadIndex.replyCountByRootId}
-        activeThreadRootId={isPanelOpen ? activeThreadRootId : null}
-        onReplyToBubble={handleReplyToBubble}
-        onOpenThread={handleOpenThread}
-        onSendCoordinatorPrompt={handleSendThreadReply}
-        onPrefillCoordinatorPrompt={handlePrefillPrompt}
-        onPrefillChildSession={handlePrefillChildSession}
+            : undefined
+        }
+        canOpenPrTab={(target) =>
+          !isMobile && target.provider === 'github' && prLinkOpenDestination !== 'browser'
+        }
+        canForceOpenPrTab={(target) => !isMobile && target.provider === 'github'}
       >
-        {isMobile ? (
-          <div {...stylex.props(styles.mobileShell)}>
-            {topBar}
-            <div {...stylex.props(styles.mobileBody)}>{chatSurface}</div>
-            <Drawer.Root open={isPanelOpen} onOpenChange={setIsMobilePanelOpen}>
-              <Drawer.Content side="bottom" xstyle={styles.mobileDrawerContent}>
-                <div {...stylex.props(styles.mobileDrawerTabs)}>
-                  <Button
-                    size="small"
-                    variant={activePanelTabId === BOT_TASK_BOARD_PANEL_TAB_ID ? 'primary' : 'ghost'}
-                    onClick={() => setActivePanelTabId(BOT_TASK_BOARD_PANEL_TAB_ID)}
-                  >
-                    {t('bot.board.title', 'Tasks')}
-                  </Button>
-                  {isOwner ? (
+        <BotConversationProvider
+          coordinatorSessionId={activeSession.id}
+          onOpenTask={handleOpenPanelSession}
+          onOpenPr={(ownerId, pr) => {
+            if (prLinkOpenDestination === 'browser' && pr.url) {
+              handleOpenExternalLink(pr.url);
+              return;
+            }
+            handleOpenOwnedPrTab(ownerId as SessionId, pr);
+          }}
+          onOpenExternalLink={handleOpenExternalLink}
+          replyCountByRootId={threadHostState?.threadIndex.replyCountByRootId}
+          activeThreadRootId={isPanelOpen ? activeThreadRootId : null}
+          onReplyToBubble={handleReplyToBubble}
+          onOpenThread={handleOpenThread}
+          onSendCoordinatorPrompt={handleSendThreadReply}
+          onPrefillCoordinatorPrompt={handlePrefillPrompt}
+          onPrefillChildSession={handlePrefillChildSession}
+        >
+          {isMobile ? (
+            <div {...stylex.props(styles.mobileShell)}>
+              {topBar}
+              <div {...stylex.props(styles.mobileBody)}>{chatSurface}</div>
+              <Drawer.Root open={isPanelOpen} onOpenChange={setIsMobilePanelOpen}>
+                <Drawer.Content side="bottom" xstyle={styles.mobileDrawerContent}>
+                  <div {...stylex.props(styles.mobileDrawerTabs)}>
                     <Button
                       size="small"
                       variant={
-                        activePanelTabId === BOT_CONNECTORS_PANEL_TAB_ID ? 'primary' : 'ghost'
+                        activePanelTabId === BOT_TASK_BOARD_PANEL_TAB_ID ? 'primary' : 'ghost'
                       }
-                      onClick={() => setActivePanelTabId(BOT_CONNECTORS_PANEL_TAB_ID)}
+                      onClick={() => setActivePanelTabId(BOT_TASK_BOARD_PANEL_TAB_ID)}
                     >
-                      {t('bot.triggers.headerLabel', 'Connectors')}
+                      {t('bot.board.title', 'Tasks')}
                     </Button>
-                  ) : null}
-                  {showMemoryTab ? (
-                    <Button
-                      size="small"
-                      variant={activePanelTabId === BOT_MEMORY_PANEL_TAB_ID ? 'primary' : 'ghost'}
-                      onClick={() => setActivePanelTabId(BOT_MEMORY_PANEL_TAB_ID)}
-                    >
-                      {t('bot.memory.tabLabel', 'Memory')}
-                    </Button>
-                  ) : null}
-                  {activeThreadRootId ? (
-                    <Button size="small" variant="primary" onClick={() => undefined}>
-                      {t('bot.thread.tabPrefix', 'Thread')}
-                    </Button>
-                  ) : null}
-                </div>
-                <div {...stylex.props(styles.mobileDrawerBody)}>
-                  {renderPanelContent(isPanelOpen)}
-                </div>
-              </Drawer.Content>
-            </Drawer.Root>
-          </div>
-        ) : (
-          <div {...stylex.props(styles.rootFill)}>
-            <DesktopSessionDetailLayout
-              defaultSizes={defaultSizes}
-              topBar={topBar}
-              chatSurfaces={chatSurface}
-              terminalDock={null}
-              secondaryPanel={desktopSecondaryPanel}
-              sidebarOpen={isPanelOpen}
-              onSidebarCollapse={handleTogglePanel}
-              deleteConfirmDialog={null}
-              sidebarRestoreSeq={panelRestoreSeq}
-            />
-          </div>
-        )}
+                    {isOwner ? (
+                      <Button
+                        size="small"
+                        variant={
+                          activePanelTabId === BOT_CONNECTORS_PANEL_TAB_ID ? 'primary' : 'ghost'
+                        }
+                        onClick={() => setActivePanelTabId(BOT_CONNECTORS_PANEL_TAB_ID)}
+                      >
+                        {t('bot.triggers.headerLabel', 'Connectors')}
+                      </Button>
+                    ) : null}
+                    {showMemoryTab ? (
+                      <Button
+                        size="small"
+                        variant={activePanelTabId === BOT_MEMORY_PANEL_TAB_ID ? 'primary' : 'ghost'}
+                        onClick={() => setActivePanelTabId(BOT_MEMORY_PANEL_TAB_ID)}
+                      >
+                        {t('bot.memory.tabLabel', 'Memory')}
+                      </Button>
+                    ) : null}
+                    {activeThreadRootId ? (
+                      <Button size="small" variant="primary" onClick={() => undefined}>
+                        {t('bot.thread.tabPrefix', 'Thread')}
+                      </Button>
+                    ) : null}
+                  </div>
+                  <div {...stylex.props(styles.mobileDrawerBody)}>
+                    {renderPanelContent(isPanelOpen)}
+                  </div>
+                </Drawer.Content>
+              </Drawer.Root>
+            </div>
+          ) : (
+            <div {...stylex.props(styles.rootFill)}>
+              <DesktopSessionDetailLayout
+                defaultSizes={defaultSizes}
+                topBar={topBar}
+                chatSurfaces={chatSurface}
+                terminalDock={null}
+                secondaryPanel={desktopSecondaryPanel}
+                sidebarOpen={isPanelOpen}
+                onSidebarCollapse={handleTogglePanel}
+                deleteConfirmDialog={null}
+                sidebarRestoreSeq={panelRestoreSeq}
+              />
+            </div>
+          )}
 
-        {isOwner && bot?.kind === 'specialist' ? (
-          <SpecialistBotDialog
-            open={specialistSettingsOpen}
-            onOpenChange={setSpecialistSettingsOpen}
-            mode="edit"
-            editBot={bot}
-            onArchived={() => {
-              if (workspaceSlug) {
-                void router.navigate({
-                  to: '/$workspaceName/chat',
-                  params: { workspaceName: workspaceSlug },
-                });
-              }
-            }}
-          />
-        ) : null}
-      </BotConversationProvider>
-    </PrLinkProvider>
+          {isOwner && bot?.kind === 'specialist' ? (
+            <SpecialistBotDialog
+              open={specialistSettingsOpen}
+              onOpenChange={setSpecialistSettingsOpen}
+              mode="edit"
+              editBot={bot}
+              onArchived={() => {
+                if (workspaceSlug) {
+                  void router.navigate({
+                    to: '/$workspaceName/chat',
+                    params: { workspaceName: workspaceSlug },
+                  });
+                }
+              }}
+            />
+          ) : null}
+        </BotConversationProvider>
+      </PrLinkProvider>
+    </BotConversationLinks>
   );
 }

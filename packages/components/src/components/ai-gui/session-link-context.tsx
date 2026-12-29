@@ -46,11 +46,13 @@ export function SessionLinkProvider({
   onNavigate?: (target: SessionNavigationTarget & Pick<SessionLink, 'workspaceId'>) => void;
   children: ReactNode;
 }) {
+  // A conversation embedded in a host page keeps that page's navigation.
+  const inherited = useContext(SessionLinkOverrideContext);
   // Resource links always select their exact target, including in this workspace.
   // Ordinary related-session navigation may instead restore the last active tab.
   return (
     <ResourceLinksEnabledContext.Provider value={enabled}>
-      <SessionLinkOverrideContext.Provider value={enabled ? (onNavigate ?? null) : null}>
+      <SessionLinkOverrideContext.Provider value={enabled ? (onNavigate ?? inherited) : null}>
         {children}
       </SessionLinkOverrideContext.Provider>
     </ResourceLinksEnabledContext.Provider>
