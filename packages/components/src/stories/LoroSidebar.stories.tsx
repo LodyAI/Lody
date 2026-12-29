@@ -28,6 +28,7 @@ import type {
   LoroSidebarProps,
 } from '@/components/loro-sidebar';
 import { LoroSidebar } from '@/components/loro-sidebar';
+import { getNavigationRailWidth } from '@/components/navigation-rail';
 import { SidebarUpdateBanner } from '@/components/sidebar-update-banner';
 import { SidebarFilterMenu } from '@/components/sidebar-filter-menu';
 import { WorkspaceCard } from '@/components/workspace-frame';
@@ -1008,7 +1009,10 @@ function WithNavigationRail({ collapsed, ...args }: LoroSidebarProps & { collaps
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   return (
     <div style={{ position: 'relative', display: 'flex', height: 640, width: 360 }}>
-      <div ref={setContainer} style={{ height: '100%' }} />
+      <div
+        ref={setContainer}
+        style={{ height: '100%', width: getNavigationRailWidth(Boolean(collapsed)) }}
+      />
       {container ? (
         <div style={{ display: collapsed ? 'none' : 'contents' }}>
           <LoroSidebar
