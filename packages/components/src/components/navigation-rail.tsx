@@ -9,11 +9,11 @@ import { cn } from '@lody/views/lib/cn';
 import { sidebar } from './sidebar.tokens.stylex';
 
 const RAIL_WIDTH = 56;
-/** The macOS window buttons end at x=76; the rail holds all three. */
+/** The macOS window buttons end at x=76. With no list beside it, the rail holds all three. */
 const RAIL_WIDTH_WITH_WINDOW_CONTROLS = 84;
 
-export function getNavigationRailWidth(windowControls: boolean): number {
-  return windowControls ? RAIL_WIDTH_WITH_WINDOW_CONTROLS : RAIL_WIDTH;
+export function getNavigationRailWidth(holdsWindowControls: boolean): number {
+  return holdsWindowControls ? RAIL_WIDTH_WITH_WINDOW_CONTROLS : RAIL_WIDTH;
 }
 
 export type NavigationRailItem = {
@@ -38,7 +38,7 @@ export function NavigationRail({
 }: {
   sections: readonly NavigationRailItem[];
   pages: readonly NavigationRailItem[];
-  /** Holds the macOS window buttons: a wider rail that leaves them the first row. */
+  /** Leaves the first row to the macOS window buttons. */
   windowControlsInset?: boolean;
   wrapPage?: (id: string, button: ReactNode) => ReactNode;
 }) {
@@ -47,7 +47,7 @@ export function NavigationRail({
     <nav
       aria-label={t('sidebar.rail.label', 'Main navigation')}
       data-navigation-rail=""
-      {...stylex.props(styles.rail, windowControlsInset && styles.railWithWindowControls)}
+      {...stylex.props(styles.rail)}
     >
       <div
         aria-hidden="true"
@@ -116,19 +116,16 @@ const styles = stylex.create({
     position: 'relative',
     display: 'flex',
     flexDirection: 'column',
-    alignItems: 'center',
+    // Entries keep their place while the layout widens the rail.
+    alignItems: 'flex-start',
+    boxSizing: 'border-box',
     flexShrink: 0,
-    width: RAIL_WIDTH,
+    minWidth: RAIL_WIDTH,
+    paddingLeft: 8,
     height: '100%',
     userSelect: 'none',
     backgroundColor: themeColors.sidebar,
     color: themeColors.sidebarForeground,
-  },
-  /** Centers the column under the middle window button (x=46). */
-  railWithWindowControls: {
-    boxSizing: 'border-box',
-    width: RAIL_WIDTH_WITH_WINDOW_CONTROLS,
-    paddingLeft: 8,
   },
   top: { width: '100%', height: 8, flexShrink: 0 },
   topInset: { height: 44 },
@@ -138,6 +135,7 @@ const styles = stylex.create({
     height: 1,
     flexShrink: 0,
     marginBlock: space[2],
+    marginLeft: 8,
     backgroundColor: 'hsl(var(--sidebar-border) / 1)',
   },
   button: {
