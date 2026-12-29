@@ -28,6 +28,7 @@ import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
 import {
   SESSION_CONTINUATION_TWEAK_ROWS,
+  sessionAutomationMenuStyles,
   SessionContinuationTweaks,
 } from './session-continuation-tweaks';
 import {
@@ -2184,7 +2185,9 @@ export function SessionHeaderMenu({
               <Menu.SubmenuTrigger icon={SlidersHorizontal}>
                 {t('sessions.continuation.tweaks.title', '自动化设置')}
               </Menu.SubmenuTrigger>
-              <Menu.Content xstyle={themeStyles.glyph}>{continuationTweaks}</Menu.Content>
+              <Menu.Content xstyle={sessionAutomationMenuStyles.content}>
+                {continuationTweaks}
+              </Menu.Content>
             </Menu.Submenu>
           )}
 
@@ -9865,7 +9868,6 @@ export const SessionChatInterface = memo(
 SessionChatInterface.displayName = 'SessionChatInterface';
 
 const themeStyles = stylex.create({
-  glyph: { width: '290px', padding: themeSpace[3] },
   glyph2: { minWidth: '200px' },
   row: {
     display: 'flex',

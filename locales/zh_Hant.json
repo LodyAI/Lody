@@ -3401,7 +3401,6 @@
   "sessions.continuation.tweaks.compact": "閒置時壓縮",
   "sessions.continuation.tweaks.compactDescription": "達到設定的上下文閾值後自動壓縮",
   "sessions.continuation.tweaks.unsupported": "此對話不支援",
-  "sessions.continuation.tweaks.footer": "變更會立即生效。關閉設定不會取消已觸發的操作。",
   "sessions.continuation.tweaks.autoDeliver": "自動交付",
   "sessions.continuation.tweaks.autoDeliverDescription": "持續推進目前的 PR；合併後自動關閉",
   "sessions.autoDelivery.title": "自動交付",

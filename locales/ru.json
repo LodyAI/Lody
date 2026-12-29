@@ -3114,7 +3114,6 @@
   "sessions.continuation.tweaks.compact": "Сжимать при простое",
   "sessions.continuation.tweaks.compactDescription": "Сжимает контекст при достижении заданного порога",
   "sessions.continuation.tweaks.unsupported": "Не поддерживается в этом чате",
-  "sessions.continuation.tweaks.footer": "Изменения применяются сразу. Выключение настройки не отменяет уже запущенные действия.",
   "sessions.continuation.tweaks.autoDeliver": "Автодоставка",
   "sessions.continuation.tweaks.autoDeliverDescription": "Ведёт текущий PR к слиянию; выключается после слияния",
   "sessions.autoDelivery.title": "Автодоставка",

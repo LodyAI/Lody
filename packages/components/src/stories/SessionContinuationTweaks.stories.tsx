@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
 import {
@@ -6,28 +6,12 @@ import {
   type SessionContinuationTweaksProps,
   type SessionContinuationTweaksValue,
 } from '@/components/sessions/session-continuation-tweaks';
-
-function Card({ children }: { children: ReactNode }) {
-  return (
-    <div
-      style={{
-        width: 340,
-        padding: 14,
-        borderRadius: 12,
-        background: 'var(--popover)',
-        color: 'var(--popover-foreground)',
-        boxShadow: 'var(--shadow-popover)',
-      }}
-    >
-      {children}
-    </div>
-  );
-}
+import { SessionAutomationMenu } from './fixtures/session-automation-menu';
 
 function StatefulTweaks(props: SessionContinuationTweaksProps) {
   const [value, setValue] = useState<SessionContinuationTweaksValue>(props.value);
   return (
-    <Card>
+    <SessionAutomationMenu>
       <SessionContinuationTweaks
         {...props}
         value={value}
@@ -36,7 +20,7 @@ function StatefulTweaks(props: SessionContinuationTweaksProps) {
           setValue((current) => ({ ...current, [key]: checked }));
         }}
       />
-    </Card>
+    </SessionAutomationMenu>
   );
 }
 

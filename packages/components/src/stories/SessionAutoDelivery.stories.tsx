@@ -5,7 +5,7 @@ import {
   text as uiText,
 } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
 import type { SessionAutoDelivery, SessionId } from '@lody/shared';
@@ -22,6 +22,7 @@ import {
 } from '@/components/sessions/session-continuation-tweaks';
 import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { ConversationColumn } from '@/components/shared/conversation-column';
+import { SessionAutomationMenu } from './fixtures/session-automation-menu';
 
 /**
  * Auto delivery across its surfaces: the Info Bar switch and its dialog, the fourth switch
@@ -35,23 +36,6 @@ const meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
-
-function Popover({ children }: { children: ReactNode }) {
-  return (
-    <div
-      style={{
-        width: 340,
-        padding: 14,
-        borderRadius: 12,
-        background: 'var(--popover)',
-        color: 'var(--popover-foreground)',
-        boxShadow: 'var(--shadow-popover)',
-      }}
-    >
-      {children}
-    </div>
-  );
-}
 
 /** Info Bar → Auto delivery: merge defaults on, merge method is configurable, and multi-PR sessions let you pick PRs. */
 export const StartDialog: Story = {
@@ -135,14 +119,14 @@ function Tweaks({ on }: { on: boolean }) {
     merge: true,
   });
   return (
-    <Popover>
+    <SessionAutomationMenu>
       <SessionContinuationTweaks
         value={value}
         onChange={(key, checked) => setValue((current) => ({ ...current, [key]: checked }))}
         autoDeliverOptions={options}
         onAutoDeliverOptionsChange={setOptions}
       />
-    </Popover>
+    </SessionAutomationMenu>
   );
 }
 

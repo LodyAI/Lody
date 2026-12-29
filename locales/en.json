@@ -3284,7 +3284,6 @@
   "sessions.continuation.tweaks.compact": "Compact when idle",
   "sessions.continuation.tweaks.compactDescription": "Compacts after the configured context threshold is reached",
   "sessions.continuation.tweaks.unsupported": "Not supported in this chat",
-  "sessions.continuation.tweaks.footer": "Changes apply immediately. Turning a setting off does not cancel actions already triggered.",
   "sessions.continuation.tweaks.autoDeliver": "Auto delivery",
   "sessions.continuation.tweaks.autoDeliverDescription": "Keeps the current PR moving; off after merge",
   "sessions.autoDelivery.title": "Auto delivery",

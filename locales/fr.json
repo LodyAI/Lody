@@ -3114,7 +3114,6 @@
   "sessions.continuation.tweaks.compact": "Compacter en cas d’inactivité",
   "sessions.continuation.tweaks.compactDescription": "Compacte une fois le seuil de contexte configuré atteint",
   "sessions.continuation.tweaks.unsupported": "Non pris en charge dans cette discussion",
-  "sessions.continuation.tweaks.footer": "Les modifications s’appliquent immédiatement. Désactiver un paramètre n’annule pas les actions déjà déclenchées.",
   "sessions.continuation.tweaks.autoDeliver": "Livraison automatique",
   "sessions.continuation.tweaks.autoDeliverDescription": "Fait avancer la PR actuelle ; se désactive après la fusion",
   "sessions.autoDelivery.title": "Livraison automatique",
