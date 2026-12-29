@@ -288,10 +288,15 @@ function extractPlainText(cleanedContainer: HTMLElement, doc: Document): string 
     if (!plain.contains(mathEl)) continue;
     const math = readKatexSource(mathEl);
     if (!math) continue;
-    const tex = math.display ? `$$${math.tex}$$` : `$${math.tex}$`;
+    const tex = math.display
+      ? `$$\n${math.tex.replace(/^\r?\n+|\r?\n+$/g, '')}\n$$`
+      : `$${math.tex}$`;
     if (mathEl.classList.contains('katex-display')) {
       const block = doc.createElement('p');
-      block.textContent = tex;
+      tex.split(/\r?\n/).forEach((line, index) => {
+        if (index > 0) block.appendChild(doc.createElement('br'));
+        if (line) block.appendChild(doc.createTextNode(line));
+      });
       mathEl.replaceWith(block);
     } else {
       mathEl.replaceWith(doc.createTextNode(tex));
