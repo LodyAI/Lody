@@ -1210,6 +1210,7 @@
   "agents.authentication.oneTimeCode": "One-time code",
   "agents.authentication.openAuthorization": "Open authorization page",
   "agents.authentication.preparingBrowser": "Preparing {{provider}} sign-in…",
+  "agents.authentication.prompt.githubEnterpriseUrl": "GitHub Enterprise URL/domain (blank for github.com)",
   "agents.authentication.retry": "Retry {{provider}} sign-in",
   "agents.authentication.signIn": "Sign in with {{provider}}",
   "agents.authentication.signInShort": "Sign in",

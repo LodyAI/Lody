@@ -1041,6 +1041,7 @@
   "agents.authentication.oneTimeCode": "Código de un solo uso",
   "agents.authentication.openAuthorization": "Abrir página de autorización",
   "agents.authentication.preparingBrowser": "Preparando inicio de sesión de {{provider}}…",
+  "agents.authentication.prompt.githubEnterpriseUrl": "URL/dominio de GitHub Enterprise (vacío para github.com)",
   "agents.authentication.retry": "Reintentar inicio de sesión de {{provider}}",
   "agents.authentication.signIn": "Iniciar sesión con {{provider}}",
   "agents.authentication.signInShort": "Iniciar sesión",

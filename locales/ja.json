@@ -1041,6 +1041,7 @@
   "agents.authentication.oneTimeCode": "ワンタイムコード",
   "agents.authentication.openAuthorization": "認可ページを開く",
   "agents.authentication.preparingBrowser": "{{provider}} のサインインを準備中…",
+  "agents.authentication.prompt.githubEnterpriseUrl": "GitHub Enterprise の URL/ドメイン（空欄の場合は github.com）",
   "agents.authentication.retry": "{{provider}} のサインインを再試行",
   "agents.authentication.signIn": "{{provider}} でサインイン",
   "agents.authentication.signInShort": "サインイン",
