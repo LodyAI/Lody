@@ -443,6 +443,7 @@ export async function createLocalSessionViaRustIpc(
     localProject?: string;
     worktree?: boolean;
     branch?: string;
+    newBranch?: string;
     mode?: string;
     model?: string;
     mcpServerIds?: string[];
@@ -485,10 +486,11 @@ export async function createLocalSessionViaRustIpc(
   const localProjectId = options.localProject
     ? await resolveLocalProjectIdViaRustIpc(target, options.localProject)
     : undefined;
-  if (localProjectId || options.branch || options.worktree) {
+  if (localProjectId || options.branch || options.newBranch || options.worktree) {
     const project: Record<string, unknown> = {};
     if (localProjectId) project.localProjectId = localProjectId;
     if (options.branch) project.branch = options.branch;
+    if (options.newBranch) project.newBranch = options.newBranch;
     if (options.worktree) project.useWorktree = true;
     req.project = project;
   }

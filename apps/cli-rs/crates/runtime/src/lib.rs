@@ -83,6 +83,7 @@ mod plugin_mcp;
 mod plugin_session_events;
 mod plugin_worker;
 mod plugin_workflow_provider;
+mod session_branch_preflight;
 mod session_inbox_deliver;
 #[cfg(test)]
 mod session_inbox_deliver_tests;
@@ -1120,6 +1121,7 @@ impl DaemonRuntime {
             local_project_id,
             explicit_project_root,
             explicit_base_branch,
+            None,
             use_worktree,
             custom_acp,
             None,
@@ -1134,6 +1136,7 @@ impl DaemonRuntime {
         local_project_id: Option<LocalProjectId>,
         explicit_project_root: Option<PathBuf>,
         explicit_base_branch: Option<String>,
+        explicit_new_branch: Option<String>,
         use_worktree: bool,
         custom_acp: Option<CustomCommandSpec>,
         session_config: Option<lody_ports::AcpSessionStartupConfig>,
@@ -1246,6 +1249,7 @@ impl DaemonRuntime {
                 local_project_id,
                 project_root,
                 base_branch,
+                new_branch: explicit_new_branch,
                 use_worktree,
                 custom_acp,
                 session_config,
@@ -1282,6 +1286,7 @@ impl DaemonRuntime {
         local_project_id: Option<LocalProjectId>,
         explicit_project_root: Option<PathBuf>,
         explicit_base_branch: Option<String>,
+        explicit_new_branch: Option<String>,
         use_worktree: bool,
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
@@ -1291,6 +1296,15 @@ impl DaemonRuntime {
         mode_id: Option<String>,
         model_id: Option<String>,
     ) -> PortResult<AppResponse> {
+        session_branch_preflight::preflight_local_create_request(
+            self,
+            &workspace_id,
+            local_project_id.as_ref(),
+            explicit_project_root.as_deref(),
+            explicit_base_branch.as_deref(),
+            explicit_new_branch.as_deref(),
+            use_worktree,
+        )?;
         if self.is_session_archived(&workspace_id, &session_id) {
             return Err(PortError::session_archived(&session_id.0));
         }
@@ -1446,6 +1460,7 @@ impl DaemonRuntime {
             local_project_id,
             explicit_project_root,
             explicit_base_branch,
+            explicit_new_branch,
             use_worktree,
             custom_acp,
             session_config,
@@ -1573,6 +1588,7 @@ impl DaemonRuntime {
                 turn_id,
                 local_project_id,
                 base_branch,
+                new_branch,
                 use_worktree,
                 adapter_id,
                 custom_acp,
@@ -1582,7 +1598,7 @@ impl DaemonRuntime {
                 mode_id,
                 model_id,
             } => {
-                self.admit_turn_and_wake(
+                Box::pin(self.admit_turn_and_wake(
                     caller,
                     workspace_id,
                     session_id,
@@ -1590,6 +1606,7 @@ impl DaemonRuntime {
                     local_project_id,
                     None,
                     base_branch,
+                    new_branch,
                     use_worktree,
                     adapter_id,
                     custom_acp,
@@ -1598,7 +1615,7 @@ impl DaemonRuntime {
                     title,
                     mode_id,
                     model_id,
-                )
+                ))
                 .await
             }
             AppCommand::SendChat {
@@ -1637,11 +1654,12 @@ impl DaemonRuntime {
                     } else {
                         "default".to_string()
                     };
-                    self.admit_turn_and_wake(
+                    Box::pin(self.admit_turn_and_wake(
                         caller,
                         workspace_id,
                         session_id,
                         turn_id,
+                        None,
                         None,
                         None,
                         None,
@@ -1653,7 +1671,7 @@ impl DaemonRuntime {
                         None,
                         mode_id,
                         model_id,
-                    )
+                    ))
                     .await
                 }
             },

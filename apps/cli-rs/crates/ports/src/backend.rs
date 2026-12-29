@@ -575,6 +575,19 @@ pub trait BackendPort: Send + Sync {
         Err(PortError::capability_unavailable("githubRepositoryCatalog"))
     }
 
+    /// Lightweight preflight probe for whether GitHub branches exist on origin.
+    /// Each entry returns `Some(true)` on 200, `Some(false)` on 404, or `None` when
+    /// the backend cannot authoritatively probe GitHub (e.g. offline stub or transient error).
+    fn probe_github_branches(
+        &self,
+        _workspace: &WorkspaceId,
+        _requester: &UserId,
+        _repo: &str,
+        branches: &[&str],
+    ) -> PortResult<Vec<Option<bool>>> {
+        Ok(vec![None; branches.len()])
+    }
+
     /// The shared `setup` or `cleanup` script configuration of an enabled repository. Only the
     /// worktree script runner may ask; discovery never exposes scripts.
     fn github_worktree_script(

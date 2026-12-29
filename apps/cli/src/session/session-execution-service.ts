@@ -5379,10 +5379,49 @@ export class SessionExecutionService {
   private async prepareLocalProjectBranch(options: {
     project: Extract<ProjectRef, { kind: 'local' }>;
     workdir: string;
-    branch: string;
+    branch?: string;
+    newBranch?: string;
     onBaseRefResolved?: (baseRef: string) => Promise<void>;
-  }): Promise<{ executionBranch: string; baseRef: string }> {
-    const { project, workdir, branch } = options;
+  }): Promise<{ executionBranch: string; baseRef?: string }> {
+    const { project, workdir, branch, newBranch } = options;
+
+    if (newBranch && project.useWorktree !== true) {
+      let resolvedBaseRef: string | undefined;
+      if (branch) {
+        try {
+          resolvedBaseRef = (
+            await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(workdir, branch, {
+              preferLocalOnCollision: true,
+            })
+          ).refName;
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            (error.name === 'LocalProjectNotGitRepositoryError' ||
+              error.message.includes('not a git repository'))
+          ) {
+            throw new Error(`Local project is not a git repository: ${project.localProjectId}`, {
+              cause: error,
+            });
+          }
+          throw error;
+        }
+        await options.onBaseRefResolved?.(resolvedBaseRef);
+      }
+      const created = await localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(
+        workdir,
+        newBranch,
+        resolvedBaseRef
+      );
+      return {
+        executionBranch: created.currentBranch,
+        baseRef: resolvedBaseRef ?? created.baseRef,
+      };
+    }
+
+    if (!branch) {
+      throw new Error('Branch is required for local project branch preparation');
+    }
 
     // Resolve the target branch directly instead of calling
     // `getLocalProjectGitStateAtRootPath`, which enumerates every branch in the
@@ -9885,7 +9924,7 @@ export class SessionExecutionService {
       existingMeta?.project?.kind === 'local' &&
       hasPriorAcpSession
     ) {
-      const { branch: _legacyBranch, ...directProject } = project;
+      const { branch: _legacyBranch, newBranch: _legacyNewBranch, ...directProject } = project;
       project = directProject;
     }
     const githubRepoFullName = resolveProjectGitHubRepo(project);
@@ -9900,6 +9939,10 @@ export class SessionExecutionService {
       !hasPriorAcpSession &&
       !acpSessionConfig.resume;
     let branch = project?.branch?.trim() || undefined;
+    const requestedNewBranch =
+      !message.parentSessionId && !hasPriorAcpSession && !acpSessionConfig.resume
+        ? project?.newBranch?.trim() || undefined
+        : undefined;
     const fromFeedbackPostId =
       message.meta?.fromFeedbackPostId?.trim() ||
       existingMeta?.fromFeedbackPostId?.trim() ||
@@ -9921,6 +9964,7 @@ export class SessionExecutionService {
       env: summarizeEnvForLog(env),
       githubRepo: githubRepoFullName,
       branch,
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
       project,
       projectRun: existingMeta?.projectRun ?? message.projectRun,
       worktreeSetup: message.worktreeSetup,
@@ -9980,6 +10024,7 @@ export class SessionExecutionService {
       env,
       githubRepo: githubRepoFullName,
       branch,
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
       project,
       projectRun: existingMeta?.projectRun ?? message.projectRun,
       worktreeSetup: message.worktreeSetup,
@@ -10149,13 +10194,14 @@ export class SessionExecutionService {
               );
               return undefined;
             }
-            if (branch) {
+            if (branch || (requestedNewBranch && project.useWorktree !== true)) {
               const requestedBranch = branch;
               const preparedBranch = yield* self.tryPromise(() =>
                 self.prepareLocalProjectBranch({
                   project,
                   workdir,
                   branch: requestedBranch,
+                  newBranch: requestedNewBranch,
                   onBaseRefResolved: async (baseRef) => {
                     // Worktree creation records the start ref it actually used; a retried
                     // start must not reset it to the selection.
