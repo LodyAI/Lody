@@ -21,7 +21,7 @@ Sorbet 登录调用 `control.authentication.methods()` 与 `control.authenticati
 
 Lody 将随包 ACP runtime（`@sorbetai/acp`）和 Control（`@sorbetai/control`）固定在同一发布版本（`0.1.0-alpha.55`）。
 
-Sorbet 状态目录继续归 Sorbet 所有。Lody 向 ACP 和 control 传入同一个 `<LodyDataDir>/sorbet` 路径；格式、跨进程 mutation lease、原子性、迁移与清理由 Sorbet 负责。Lody 的文件预览策略显式拦截 `<LodyDataDir>/sorbet` 与 `~/.sorbet`，且不解析、导出、预览这些文件，也不声称数据重置会覆盖它们。
+Sorbet 状态目录继续归 Sorbet 所有，并位于 Sorbet 自己的用户级位置（`SORBET_DATA_DIR`，否则 `~/.sorbet`），供该机器上所有 Lody workspace 与独立 Sorbet 共用。Lody 不设置 `SORBET_DATA_DIR`，也不传自定义 `dataDirectory`；格式、跨进程 mutation lease、原子性、迁移与清理由 Sorbet 负责。一个仅保留一个版本的临时迁移会在目标目录没有内容时，把已有的 `<LodyDataDir>/sorbet` 存储搬过去；下一版移除该迁移。Lody 的文件预览策略显式拦截 `<LodyDataDir>/sorbet`（旧位置）与 `~/.sorbet`，且不解析、导出、预览这些文件，也不声称数据重置会覆盖它们。
 
 ## 后果
 

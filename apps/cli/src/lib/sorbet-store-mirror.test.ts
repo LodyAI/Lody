@@ -92,6 +92,23 @@ describe('Sorbet store mirror', () => {
     });
   });
 
+  it("checks Sorbet's own data directory by default and lets control resolve it", async () => {
+    const envDirectory = await mkdtemp(join(tmpdir(), 'sorbet-mirror-default-'));
+    try {
+      vi.stubEnv('SORBET_DATA_DIR', envDirectory);
+      openSorbetControl.mockResolvedValueOnce(control());
+      const document = { writeSorbetStoreMirror: vi.fn(async () => true) };
+
+      const mirror = createSorbetStoreMirror({ document, machineId });
+      await expect(mirror()).resolves.toBe(true);
+
+      expect(openSorbetControl).toHaveBeenCalledWith({ signal: undefined });
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(envDirectory, { recursive: true, force: true });
+    }
+  });
+
   it('leaves a machine that never ran Sorbet alone instead of creating its store', async () => {
     const document = { writeSorbetStoreMirror: vi.fn(async () => true) };
 
