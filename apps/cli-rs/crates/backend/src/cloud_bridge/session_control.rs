@@ -416,21 +416,19 @@ impl CloudCoordinator {
 
         // Ensure reply stream exists, then append the RPC request.
         lody_telemetry::ResultObserveExt::log_debug_if_err(
-            client
-                .put(&reply_url)
-                .bearer_auth(snap.token.expose_secret())
-                .header("content-type", "application/json")
-                .header("Stream-TTL", reply_ttl_secs.to_string())
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await,
+            crate::rpc_streams_http::json_stream_put(
+                client,
+                &reply_url,
+                snap.token.expose_secret(),
+            )
+            .header("Stream-TTL", reply_ttl_secs.to_string())
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await,
             "session_control.proxy_ensure_reply_stream",
         );
         lody_telemetry::ResultObserveExt::log_debug_if_err(
-            client
-                .put(&req_url)
-                .bearer_auth(snap.token.expose_secret())
-                .header("content-type", "application/json")
+            crate::rpc_streams_http::json_stream_put(client, &req_url, snap.token.expose_secret())
                 .timeout(Duration::from_secs(10))
                 .send()
                 .await,
