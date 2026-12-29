@@ -522,4 +522,118 @@ describe('ContextChip actions', () => {
       'Encrypted workspaces do not observe pull requests yet.'
     );
   });
+
+  it('shows an inline branch icon only when the leading icon is not already the fallback branch', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'LodyAI/Lody',
+          branch: 'session/4083c1f2',
+          workspaceLocation: { kind: 'github-worktree', path: '/tmp/lody' },
+        })
+      );
+    });
+    expect(container.querySelector('[data-context-branch-icon]')).not.toBeNull();
+    expect(container.textContent).toContain('LodyAI/Lody');
+    expect(container.textContent).toContain('session/4083c1f2');
+
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'LodyAI/Lody',
+          branch: 'session/4083c1f2',
+          workspaceLocation: null,
+        })
+      );
+    });
+    expect(container.querySelector('[data-context-branch-icon]')).toBeNull();
+  });
+
+  it('groups PR and CI into one capsule without duplicating the CI verdict badge, and omits redundant projectName when branch is shown', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'LodyAI/Lody',
+          branch: 'session/4083c1f2',
+          workspaceLocation: { kind: 'github-worktree', path: '/tmp/lody' },
+          pr: {
+            url: 'https://github.com/LodyAI/Lody/pull/2894',
+            status: 'open',
+          } as SessionPullRequestMeta,
+          onOpenPr: vi.fn(),
+          prCiState: 's',
+          prCiRuns: [{ name: 'test', status: 'success' }],
+        })
+      );
+    });
+
+    const prCiGroup = container.querySelector('[data-context-pr-ci-group]');
+    expect(prCiGroup).not.toBeNull();
+    expect(prCiGroup?.querySelector('button[aria-label^="CI checks"]')).not.toBeNull();
+    // Expanded icon omits the corner CI badge while PrCiPill is shown; compact icon keeps it for <420px bars.
+    expect(
+      container.querySelector('[data-context-pr-icon="expanded"] [data-pr-ci-verdict]')
+    ).toBeNull();
+    expect(
+      container
+        .querySelector('[data-context-pr-icon="compact"] [data-pr-ci-verdict]')
+        ?.getAttribute('data-pr-ci-verdict')
+    ).toBe('success');
+    expect(container.querySelectorAll('[data-pr-ci-verdict]')).toHaveLength(1);
+    expect(container.textContent).not.toContain('LodyAI/Lody');
+    expect(container.querySelector('button[aria-label="LodyAI/Lody · GitHub"]')).not.toBeNull();
+    expect(container.textContent).toContain('session/4083c1f2');
+    expect(container.querySelector('[data-context-branch-icon]')).not.toBeNull();
+
+    // Without workspaceLocation, projectName stays inline alongside the PR so repo identity is not lost.
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'LodyAI/Lody',
+          branch: 'session/4083c1f2',
+          workspaceLocation: null,
+          pr: {
+            url: 'https://github.com/LodyAI/Lody/pull/2894',
+            status: 'open',
+          } as SessionPullRequestMeta,
+          onOpenPr: vi.fn(),
+        })
+      );
+    });
+    expect(container.textContent).toContain('LodyAI/Lody');
+
+    // Without live CI runs, metadata CI stays on SessionPrIcon; without a branch (e.g. mobile), projectName stays visible.
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'LodyAI/Lody',
+          branch: null,
+          workspaceLocation: { kind: 'github-worktree', path: '/tmp/lody' },
+          pr: {
+            url: 'https://github.com/LodyAI/Lody/pull/2894',
+            status: 'open',
+          } as SessionPullRequestMeta,
+          onOpenPr: vi.fn(),
+          prCiState: 's',
+        })
+      );
+    });
+    expect(container.textContent).toContain('LodyAI/Lody');
+    expect(
+      container.querySelector('[data-pr-ci-verdict]')?.getAttribute('data-pr-ci-verdict')
+    ).toBe('success');
+  });
 });
