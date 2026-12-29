@@ -10955,5 +10955,15 @@
   "bot.navigation.emptyAction": "Créer un Bot",
   "bot.board.createdByYou": "Créée par vous",
   "bot.navigation.following": "{{name}} assure le suivi",
-  "bot.triggers.channel.conversations": "Conversations"
+  "bot.triggers.channel.conversations": "Conversations",
+  "sessions.stopping": "Arrêt en cours…",
+  "sessions.composer.queueMessage": "Mettre en file d'attente",
+  "sessions.composer.queueWithSteerShortcut": "Mettre en file ({{shortcut}} pour guider)",
+  "sessions.composer.steerMessage": "Guider la réponse",
+  "sessions.composer.steerWithQueueShortcut": "Guider la réponse ({{shortcut}} pour mettre en file)",
+  "sessions.composer.interruptAndSend": "Interrompre et envoyer",
+  "sessions.messageQueue.pausedTitle": "Brouillons en pause",
+  "sessions.messageQueue.pausedCount": "{{count}} en pause",
+  "sessions.messageQueue.pausedTag": "En pause",
+  "sessions.editPendingSendSavedToDraft": "Restauré dans le brouillon. Il apparaîtra une fois la boîte de dialogue fermée."
 }

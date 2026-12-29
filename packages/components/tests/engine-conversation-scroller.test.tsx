@@ -1643,3 +1643,62 @@ it('mode=follow unread entry supersedes stale saved read state and returns hidde
     unmount(ctx);
   }
 });
+
+it('scrollRowToTop respects the top-inset offset so jumped rows clear floating headers', async () => {
+  const ctx = mount('engine-scroll-row-offset' as SessionId, rowKeys(30), undefined, {
+    contentTop: 80,
+  });
+  try {
+    await ctx.settle();
+    await act(async () => {
+      ctx.handle.current?.scrollRowToTop(10, { smooth: false, offset: 80 });
+    });
+    await ctx.settle();
+    expect(ctx.harness.scrollTop).toBe(10 * ROW);
+    const rowEl = ctx.viewport().querySelector<HTMLElement>('[data-row-key="r10"]')?.parentElement;
+    expect(rowEl?.getBoundingClientRect().top).toBe(80);
+  } finally {
+    unmount(ctx);
+  }
+});
+
+it('rearms follow after a near-bottom wheel scroll on hosts without native scrollend', async () => {
+  vi.useFakeTimers();
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onscrollend');
+  delete (HTMLElement.prototype as unknown as Record<string, unknown>).onscrollend;
+  const ctx = mount('engine-wheel-no-scrollend' as SessionId, rowKeys(30), undefined, {
+    contentTop: 0,
+  });
+  try {
+    await ctx.settle();
+    const viewport = ctx.viewport();
+    expect('onscrollend' in viewport).toBe(false);
+
+    // Jump away from the bottom, then wheel back to 12px shy of maxTop.
+    await act(async () => {
+      ctx.handle.current?.scrollRowToTop(5, { smooth: false, offset: 0 });
+    });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    const maxTop = 30 * ROW - VIEWPORT;
+    await act(async () => {
+      viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 120 }));
+      ctx.harness.nativeScrollTo(maxTop - 12);
+    });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    // Without native scrollend, the bounded idle timer finishes the gesture and rearms follow.
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(true);
+    expect(ctx.harness.scrollTop).toBe(maxTop);
+  } finally {
+    vi.useRealTimers();
+    unmount(ctx);
+    if (descriptor) Object.defineProperty(HTMLElement.prototype, 'onscrollend', descriptor);
+  }
+});

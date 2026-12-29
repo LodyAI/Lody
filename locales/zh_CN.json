@@ -10948,5 +10948,15 @@
   "bot.navigation.emptyAction": "创建 Bot",
   "bot.board.createdByYou": "你创建的",
   "bot.navigation.following": "{{name}} 在跟进",
-  "bot.triggers.channel.conversations": "对话"
+  "bot.triggers.channel.conversations": "对话",
+  "sessions.stopping": "正在停止…",
+  "sessions.composer.queueMessage": "加入队列",
+  "sessions.composer.queueWithSteerShortcut": "加入队列（{{shortcut}} 改为引导）",
+  "sessions.composer.steerMessage": "引导当前回复",
+  "sessions.composer.steerWithQueueShortcut": "引导当前回复（{{shortcut}} 改为排队）",
+  "sessions.composer.interruptAndSend": "打断并发送",
+  "sessions.messageQueue.pausedTitle": "已暂停草稿",
+  "sessions.messageQueue.pausedCount": "{{count}} 条已暂停",
+  "sessions.messageQueue.pausedTag": "已暂停",
+  "sessions.editPendingSendSavedToDraft": "已恢复到输入框草稿，关闭当前提示后即可编辑。"
 }

@@ -11123,5 +11123,15 @@
   "bot.navigation.emptyAction": "Создать бота",
   "bot.board.createdByYou": "Создано вами",
   "bot.navigation.following": "{{name}} следит",
-  "bot.triggers.channel.conversations": "Диалоги"
+  "bot.triggers.channel.conversations": "Диалоги",
+  "sessions.stopping": "Остановка…",
+  "sessions.composer.queueMessage": "Добавить в очередь",
+  "sessions.composer.queueWithSteerShortcut": "В очередь ({{shortcut}} — направить)",
+  "sessions.composer.steerMessage": "Направить ответ",
+  "sessions.composer.steerWithQueueShortcut": "Направить ответ ({{shortcut}} — в очередь)",
+  "sessions.composer.interruptAndSend": "Прервать и отправить",
+  "sessions.messageQueue.pausedTitle": "Приостановленные черновики",
+  "sessions.messageQueue.pausedCount": "Приостановлено: {{count}}",
+  "sessions.messageQueue.pausedTag": "Пауза",
+  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса."
 }

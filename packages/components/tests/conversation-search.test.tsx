@@ -432,6 +432,7 @@ describe('useConversationSearchJump', () => {
     } as unknown as ConversationView;
 
     const scrollToIndex = vi.fn();
+    const revealContent = vi.fn();
     const messageEl = document.createElement('div');
     messageEl.setAttribute('data-conversation-turn-id', 'turn-45');
     messageEl.scrollIntoView = vi.fn();
@@ -444,7 +445,7 @@ describe('useConversationSearchJump', () => {
       useConversationSearchJump({
         sessionId: 'sess-jump' as SessionId,
         conversationView: view,
-        chatStreamRef: { current: { scrollToIndex } },
+        chatStreamRef: { current: { scrollToIndex, revealContent } },
         messageAreaRef: { current: msgRoot },
         suppressStickyAutoScrollRef,
       });
@@ -471,10 +472,8 @@ describe('useConversationSearchJump', () => {
       vi.advanceTimersByTime(100);
     });
 
-    expect(messageEl.scrollIntoView).toHaveBeenCalledWith({
-      block: 'center',
-      inline: 'nearest',
-    });
+    expect(revealContent).toHaveBeenCalledWith(messageEl, { smooth: false });
+    expect(messageEl.scrollIntoView).not.toHaveBeenCalled();
     expect(messageEl.getAttribute('data-search-jump-highlighted')).toBe('true');
 
     await act(async () => {
@@ -519,6 +518,7 @@ describe('useConversationSearchJump', () => {
     lateEl.scrollIntoView = vi.fn();
 
     let scrollCalls = 0;
+    const revealContent = vi.fn();
     const scrollToIndex = vi.fn(() => {
       scrollCalls += 1;
       // Simulate virtualizer only mounting the row after the second scrollToIndex call
@@ -532,7 +532,7 @@ describe('useConversationSearchJump', () => {
       useConversationSearchJump({
         sessionId: 'sess-late' as SessionId,
         conversationView: view,
-        chatStreamRef: { current: { scrollToIndex } },
+        chatStreamRef: { current: { scrollToIndex, revealContent } },
         messageAreaRef: { current: msgRoot },
         suppressStickyAutoScrollRef: { current: false },
       });
@@ -552,10 +552,8 @@ describe('useConversationSearchJump', () => {
     });
 
     expect(scrollToIndex).toHaveBeenCalledTimes(2);
-    expect(lateEl.scrollIntoView).toHaveBeenCalledWith({
-      block: 'center',
-      inline: 'nearest',
-    });
+    expect(revealContent).toHaveBeenCalledWith(lateEl, { smooth: false });
+    expect(lateEl.scrollIntoView).not.toHaveBeenCalled();
     expect(lateEl.getAttribute('data-search-jump-highlighted')).toBe('true');
 
     // Navigating away before highlight ends still clears the consumed jump target.

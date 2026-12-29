@@ -10952,5 +10952,15 @@
   "bot.navigation.emptyAction": "Create Bot",
   "bot.board.createdByYou": "Created by you",
   "bot.navigation.following": "{{name}} is following",
-  "bot.triggers.channel.conversations": "Conversations"
+  "bot.triggers.channel.conversations": "Conversations",
+  "sessions.stopping": "Stopping…",
+  "sessions.composer.queueMessage": "Queue message",
+  "sessions.composer.queueWithSteerShortcut": "Queue message ({{shortcut}} to steer)",
+  "sessions.composer.steerMessage": "Steer response",
+  "sessions.composer.steerWithQueueShortcut": "Steer response ({{shortcut}} to queue)",
+  "sessions.composer.interruptAndSend": "Interrupt and send",
+  "sessions.messageQueue.pausedTitle": "Paused drafts",
+  "sessions.messageQueue.pausedCount": "{{count}} paused",
+  "sessions.messageQueue.pausedTag": "Paused",
+  "sessions.editPendingSendSavedToDraft": "Restored to your composer draft. It will appear once the prompt closes."
 }

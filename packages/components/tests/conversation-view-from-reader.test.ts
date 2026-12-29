@@ -2368,3 +2368,54 @@ it('batches initial hydration through reader.readTurns when available', async ()
     view.dispose();
   }
 });
+
+it('defers the initial structure notification until eager tail hydration finishes', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(4));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    if (turnId === 'a-3' && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return readForDisplay(turnId);
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  const notifications: Array<{ kind: string; lastHydrated: boolean }> = [];
+  const unsubscribe = view.subscribe((change) => {
+    notifications.push({
+      kind: change.kind,
+      lastHydrated: view.turnCount > 0 && view.isHydrated(view.turnCount - 1),
+    });
+  });
+  try {
+    await entered.promise;
+    // Directory is built, but no structure event has notified subscribers while
+    // the eager tail is still unhydrated (avoiding a placeholder-row flash).
+    expect(view.turnCount).toBe(8);
+    expect(notifications).toEqual([]);
+
+    release.resolve();
+    for (let i = 0; i < 200 && !notifications.some((n) => n.kind === 'structure'); i += 1) {
+      await Promise.resolve();
+    }
+    expect(notifications.some((n) => n.kind === 'structure')).toBe(true);
+    expect(notifications.every((n) => n.lastHydrated)).toBe(true);
+  } finally {
+    release.resolve();
+    unsubscribe();
+    view.dispose();
+    data.dispose();
+    doc.free();
+  }
+});

@@ -52,7 +52,10 @@ describe('ChatLandingView submission feedback', () => {
     container = null;
   });
 
-  const render = async (submissionPending: boolean) => {
+  const render = async (
+    submissionPending: boolean,
+    onMentionRangesChange?: (ranges: unknown[]) => void
+  ) => {
     if (!container) {
       container = document.createElement('div');
       document.body.appendChild(container);
@@ -65,6 +68,7 @@ describe('ChatLandingView submission feedback', () => {
           title: 'New chat',
           promptValue: 'preserved draft',
           onPromptChange: () => undefined,
+          onMentionRangesChange,
           submitDisabled: submissionPending,
           submissionPending,
           submitLabel: 'Send',
@@ -76,7 +80,11 @@ describe('ChatLandingView submission feedback', () => {
   };
 
   it('hides but preserves the draft while durable acceptance is pending', async () => {
-    await render(true);
+    const onMentionRangesChange = vi.fn();
+    await render(false, onMentionRangesChange);
+    onMentionRangesChange.mockClear();
+
+    await render(true, onMentionRangesChange);
 
     const textarea = composerIn(container!);
     expect(
@@ -87,8 +95,10 @@ describe('ChatLandingView submission feedback', () => {
     expect(textarea?.value).toBe('');
     expect(textarea?.disabled).toBe(true);
     expect(container?.querySelector('button[aria-label="Sending"]')).not.toBeNull();
+    // Clearing the visible prompt during pending submission must not wipe persisted mentions.
+    expect(onMentionRangesChange).not.toHaveBeenCalled();
 
-    await render(false);
+    await render(false, onMentionRangesChange);
 
     expect(
       Array.from(container?.querySelectorAll('button') ?? []).some(

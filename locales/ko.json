@@ -10953,5 +10953,15 @@
   "bot.navigation.emptyAction": "Bot 만들기",
   "bot.board.createdByYou": "직접 만듦",
   "bot.navigation.following": "{{name}}이(가) 팔로우 중",
-  "bot.triggers.channel.conversations": "대화"
+  "bot.triggers.channel.conversations": "대화",
+  "sessions.stopping": "중지하는 중…",
+  "sessions.composer.queueMessage": "대기열에 추가",
+  "sessions.composer.queueWithSteerShortcut": "대기열에 추가 ({{shortcut}}로 안내)",
+  "sessions.composer.steerMessage": "응답 안내",
+  "sessions.composer.steerWithQueueShortcut": "응답 안내 ({{shortcut}}로 대기열에 추가)",
+  "sessions.composer.interruptAndSend": "중단하고 전송",
+  "sessions.messageQueue.pausedTitle": "일시 중지된 초안",
+  "sessions.messageQueue.pausedCount": "{{count}}개 일시 중지됨",
+  "sessions.messageQueue.pausedTag": "일시 중지됨",
+  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다."
 }

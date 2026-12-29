@@ -817,4 +817,80 @@ describe('SessionPendingMessages', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('holds Retry button feedback for 600ms and exposes bounded hasUnlandedDispatch for confirmed inputs', async () => {
+    vi.useFakeTimers();
+    const now = Date.parse('2026-09-15T00:00:00.000Z');
+    vi.setSystemTime(now);
+    const onRetry = vi.fn();
+    const onCancel = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await initI18n('en');
+      await act(async () => {
+        root.render(
+          createElement(PendingMessageRow, {
+            record: record({ error: REASON }),
+            onRetry,
+            onCancel,
+          })
+        );
+      });
+      const retryButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+        (button) => button.textContent?.includes('Continue sending')
+      )!;
+      expect(retryButton.disabled).toBe(false);
+      await act(async () => retryButton.click());
+      expect(onRetry).toHaveBeenCalledTimes(1);
+      expect(retryButton.disabled).toBe(true);
+      expect(retryButton.getAttribute('aria-busy')).toBe('true');
+
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(retryButton.disabled).toBe(false);
+      expect(retryButton.getAttribute('aria-busy')).toBe('false');
+
+      // Confirmed Roost input not yet in history keeps hasUnlandedDispatch true until 30s timeout.
+      const store = createStore();
+      let snapshot: PendingSessionSend[] = [
+        record({
+          inputState: 'confirmed',
+          historyBackend: 'roost',
+          entry: { ...record().entry, timestamp: new Date(now).toISOString() },
+        }),
+      ];
+      const listeners = new Set<() => void>();
+      store.set(runtimeAtom, {
+        pendingSends: {
+          getSnapshot: () => snapshot,
+          subscribe: (fn: () => void) => {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+          },
+        },
+      } as never);
+      let latest: ReturnType<typeof useSessionPendingMessages> | undefined;
+      function Probe() {
+        latest = useSessionPendingMessages({ sessionId, history: null });
+        return null;
+      }
+      await act(async () => {
+        root.render(createElement(Provider, { store }, createElement(Probe)));
+      });
+      expect(latest?.isSending).toBe(false);
+      expect(latest?.hasUnlandedDispatch).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(latest?.hasUnlandedDispatch).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      vi.useRealTimers();
+    }
+  });
 });

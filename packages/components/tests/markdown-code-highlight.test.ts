@@ -215,3 +215,59 @@ describe('isolated Shiki compatibility', () => {
     }
   });
 });
+
+import {
+  createMarkdownHighlightClient,
+  type MarkdownHighlightRequest,
+  type MarkdownHighlightResponse,
+  type MarkdownHighlightWorkerLike,
+} from '../src/lib/markdown-highlight-client';
+
+describe('createMarkdownHighlightClient streaming coalescing', () => {
+  it('coalesces newer prefixes per blockKey into a single queued slot without flooding the worker', async () => {
+    const posted: MarkdownHighlightRequest[] = [];
+    const worker: MarkdownHighlightWorkerLike = {
+      postMessage(message) {
+        posted.push(message);
+      },
+      onmessage: null,
+      onerror: null,
+      terminate: vi.fn(),
+    };
+    const client = createMarkdownHighlightClient(() => worker);
+    try {
+      const p1 = client.highlight('const a = 1;', 'typescript', false, 'block-1');
+      const p2 = client.highlight('const a = 1;\nconst b = 2;', 'typescript', false, 'block-1');
+      const p3 = client.highlight(
+        'const a = 1;\nconst b = 2;\nconst c = 3;',
+        'typescript',
+        false,
+        'block-1'
+      );
+      const otherBlock = client.highlight('let x = 0;', 'typescript', false, 'block-2');
+
+      // Only the first request for block-1 and the independent block-2 reach the worker.
+      expect(posted.map((req) => req.code)).toEqual(['const a = 1;', 'let x = 0;']);
+      await expect(p2).rejects.toThrow('Superseded');
+
+      // Finishing block-1's first job dispatches only the latest coalesced prefix (p3).
+      const reply = (id: number, content: string) =>
+        worker.onmessage?.({
+          data: { id, tokens: { tokens: [[{ content }]] } } as MarkdownHighlightResponse,
+        } as MessageEvent<MarkdownHighlightResponse>);
+
+      reply(posted[0]!.id, 'first');
+      expect((await p1).tokens[0]?.[0]?.content).toBe('first');
+      expect(posted).toHaveLength(3);
+      expect(posted[2]?.code).toBe('const a = 1;\nconst b = 2;\nconst c = 3;');
+
+      reply(posted[2]!.id, 'latest');
+      expect((await p3).tokens[0]?.[0]?.content).toBe('latest');
+
+      reply(posted[1]!.id, 'other');
+      expect((await otherBlock).tokens[0]?.[0]?.content).toBe('other');
+    } finally {
+      client.dispose();
+    }
+  });
+});

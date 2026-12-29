@@ -1640,7 +1640,10 @@ export function createConversationViewFromReader(
     void flushDirty();
   };
 
-  const buildInitial = (entries: readonly SessionDirectoryRow[]) => {
+  const buildInitial = (
+    entries: readonly SessionDirectoryRow[],
+    { emitStructure = true }: { emitStructure?: boolean } = {}
+  ) => {
     if (pagedReader && cursorAddressed) {
       rows = entries.map((entry, idx) => rowFromDirectory(entry, idx));
       ids = rows.map((row) => row.id);
@@ -1670,9 +1673,11 @@ export function createConversationViewFromReader(
     }
     rebuildLookups(0);
     bump();
-    // Everything appeared in one go: positional consumers must (re)acquire,
-    // and index consumers see the whole window.
-    emit({ kind: 'structure', from: 0, to: ids.length });
+    if (emitStructure) {
+      // Everything appeared in one go: positional consumers must (re)acquire,
+      // and index consumers see the whole window.
+      emit({ kind: 'structure', from: 0, to: ids.length });
+    }
   };
 
   // ---- observation (the only subscription) -------------------------------------
@@ -1706,12 +1711,28 @@ export function createConversationViewFromReader(
         olderCursor = initialPage.hasMoreOlder ? initialPage.cursor : null;
       }
       directoryInitialized = true;
-      buildInitial(entries);
+      const willHydrateInitialTail = entries.length > 0 && tailKeep > 0;
+      buildInitial(entries, { emitStructure: !willHydrateInitialTail });
       wakeDirectoryLeases();
       // Queue the background pass before the eager tail hydration, so a
       // scheduled-idle consumer can drain everything from one queue.
       scheduleIdlePass();
-      await ensureTailHydrated(hydrateItemBudget, true);
+      if (willHydrateInitialTail) {
+        try {
+          await ensureTailHydrated(hydrateItemBudget, true);
+        } catch (error) {
+          if (!disposed) {
+            // Expose the built directory even when the eager tail read fails;
+            // the outer catch schedules recovery for the missing bodies.
+            bump();
+            emit({ kind: 'structure', from: 0, to: ids.length });
+          }
+          throw error;
+        }
+        if (disposed) return;
+        bump();
+        emit({ kind: 'structure', from: 0, to: ids.length });
+      }
       if (disposed) return;
       initialApplied = true;
       const queued = pendingChanges.splice(0);

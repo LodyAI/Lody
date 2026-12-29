@@ -158,4 +158,91 @@ describe('ChatComposer auto resize', () => {
     await act(async () => root.render(renderComposer(null, 10)));
     expect(textarea.style.height).toBe(`${24 * 2 + padding}px`);
   });
+
+  it('skips redundant rAF re-measurement on non-overflow plain typing, suppresses inner focus ring, and re-measures on width resize', async () => {
+    const callbacks = new Map<Element, Set<ResizeObserverCallback>>();
+    class FakeResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        let listeners = callbacks.get(target);
+        if (!listeners) {
+          listeners = new Set();
+          callbacks.set(target, listeners);
+        }
+        listeners.add(this.cb);
+      }
+      unobserve(target: Element) {
+        callbacks.get(target)?.delete(this.cb);
+      }
+      disconnect() {
+        for (const listeners of callbacks.values()) {
+          listeners.delete(this.cb);
+        }
+      }
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+    const promptRef = createRef<HTMLElement>();
+    let scrollHeight = 72;
+    let measureCount = 0;
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(
+      function (this: HTMLElement) {
+        if (this.parentElement?.hasAttribute('data-composer-editor')) {
+          measureCount += 1;
+          return scrollHeight;
+        }
+        return 0;
+      }
+    );
+
+    const renderComposer = (promptValue: string) => (
+      <ChatComposer
+        variant="session"
+        promptRef={promptRef}
+        promptValue={promptValue}
+        onPromptChange={() => undefined}
+        promptRows={2}
+        primaryAction={null}
+        autoResize
+        maxRows={11}
+      />
+    );
+
+    await act(async () => root.render(renderComposer('hello')));
+    const textarea = promptRef.current!;
+    textarea.style.lineHeight = '24px';
+    expect(textarea.hasAttribute('data-no-focus-ring')).toBe(true);
+
+    measureCount = 0;
+    rafCallbacks.length = 0;
+    await act(async () => root.render(renderComposer('hello world')));
+    expect(measureCount).toBe(1);
+    expect(rafCallbacks).toHaveLength(0);
+
+    // Width change observed via ResizeObserver re-measures wrapped content.
+    const resizeListeners = callbacks.get(textarea);
+    expect(resizeListeners?.size).toBeGreaterThan(0);
+    const fireResize = (width: number, time: number) => {
+      for (const listener of resizeListeners ?? []) {
+        listener([{ contentRect: { width } } as ResizeObserverEntry], {} as ResizeObserver);
+      }
+      while (rafCallbacks.length > 0) rafCallbacks.shift()?.(time);
+    };
+    scrollHeight = 120;
+    await act(async () => {
+      // Initial observation records baseline width; second observation triggers resize.
+      fireResize(500, 0);
+      fireResize(320, 16);
+    });
+    expect(textarea.style.height).toBe('120px');
+  });
 });

@@ -183,6 +183,37 @@ it('releases a cancelled touch candidate when scrolling produces no native selec
   expect(viewport.textContent).toContain('live update');
 });
 
+it('does not retain or freeze streaming prose on plain pointerdown or nested-swipe pointercancel', async () => {
+  const rows = [row('a', 0)];
+  await act(async () => root.render(<Probe rows={rows} />));
+
+  // Ordinary pointerdown without starting a text selection must not freeze prose.
+  await act(async () => {
+    viewport.querySelector('span')!.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  });
+  expect(state.keepMounted).toEqual([]);
+  expect(state.activeRef.current).toBe(false);
+  await act(async () => root.render(<Probe rows={rows} text="mid-press stream" />));
+  expect(viewport.textContent).toContain('mid-press stream');
+
+  // Even if selectstart fired before pointercancel (e.g. aborted touch / nested
+  // horizontal swipe where the outer viewport never scrolls), pointercancel
+  // releases immediately when no native selection range exists.
+  await act(async () => {
+    viewport.querySelector('span')!.dispatchEvent(new Event('selectstart', { bubbles: true }));
+  });
+  expect(state.keepMounted).toEqual([1]);
+  expect(state.activeRef.current).toBe(true);
+
+  await act(async () => {
+    document.dispatchEvent(new Event('pointercancel'));
+  });
+  expect(state.keepMounted).toEqual([]);
+  expect(state.activeRef.current).toBe(false);
+  await act(async () => root.render(<Probe rows={rows} text="resumed stream" />));
+  expect(viewport.textContent).toContain('resumed stream');
+});
+
 it('clearSelection collapses an active viewport selection synchronously and ignores outside selections', async () => {
   const rows = [row('a', 0), row('b', 1)];
   await act(async () => root.render(<Probe rows={rows} />));
