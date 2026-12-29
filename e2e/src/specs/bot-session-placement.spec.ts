@@ -112,6 +112,19 @@ test(
       desktop.page.locator('[data-today-scroller]').getByText(CHILD_TASK_TITLE).first()
     ).toBeVisible({ timeout: 10_000 });
 
+    // Choosing a list leaves Today for where that list was left.
+    await navigationSection(desktop.page, 'bot').click();
+    await expect(desktop.page).toHaveURL(botUrlPattern(bot.id), { timeout: 15_000 });
+    await expect(navigationSection(desktop.page, 'bot')).toHaveAttribute('aria-current', 'page');
+    await desktop.page.locator('[data-navigation-rail-item="today"]').click();
+    await expect(desktop.page.locator('[data-today-scroller]').first()).toBeVisible();
+    await navigationSection(desktop.page, 'session').click();
+    await expect(navigationSection(desktop.page, 'session')).toHaveAttribute(
+      'aria-current',
+      'page'
+    );
+    await expect(desktop.page.getByRole('button', { name: 'New chat', exact: true })).toBeVisible();
+
     await desktop.deleteAgentConfig(seededAgent.id);
   }
 );
