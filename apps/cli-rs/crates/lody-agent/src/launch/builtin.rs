@@ -500,11 +500,8 @@ pub(crate) fn resolve_builtin_raw(
             }
         }
         "sorbet-connector" => {
+            // Sorbet resolves its own store: `SORBET_DATA_DIR`, then `~/.sorbet`.
             let entry = find_sorbet_stdio_entry(req.bundled_dist_dir, req.base_env);
-            env.insert(
-                "SORBET_DATA_DIR".to_string(),
-                data_dir.join("sorbet").to_string_lossy().into_owned(),
-            );
             let pkg_name = spec
                 .package_name
                 .as_deref()

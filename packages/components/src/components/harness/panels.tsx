@@ -1642,7 +1642,7 @@ function DetectedLocalGatewayRow({
             value={chosenOption.protocol}
             onValueChange={(value) => setSelectedProtocol(String(value) as EndpointProtocol)}
           >
-            <Select.Trigger size="small">
+            <Select.Trigger size="small" xstyle={parts.provSelect}>
               <Select.Value />
             </Select.Trigger>
             <Select.Content align="end">

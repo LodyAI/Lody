@@ -185,10 +185,7 @@ describe('daemon Sorbet credentials', () => {
 
     expect(document.getAgentConfigForMachineLaunch).toHaveBeenCalledWith(id, machine);
     expect(openSorbetControl).toHaveBeenCalledTimes(2);
-    expect(openSorbetControl).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ dataDirectory: expect.stringMatching(/sorbet$/) })
-    );
+    expect(openSorbetControl).toHaveBeenNthCalledWith(1, { signal: undefined });
     expect(first.credentials.list).toHaveBeenCalledWith({ signal: undefined });
     expect(second.credentials.logout).toHaveBeenCalledWith('x', { signal: undefined });
     expect(first.close).toHaveBeenCalledOnce();
