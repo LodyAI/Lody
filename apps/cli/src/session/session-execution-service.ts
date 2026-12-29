@@ -167,6 +167,7 @@ import {
   hasEmptyModelSelectOption,
   hasUsableAcpModelCatalog,
   hasManagedAccountProfile,
+  usesManagedBuiltinRuntime,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
   isReplayEntryExcluded,
@@ -11421,6 +11422,22 @@ export class SessionExecutionService {
       if (cached) {
         options.signal?.throwIfAborted();
         return buildAcpCapabilitiesRefreshResponseFromCache(this.deps.machineId, message, cached);
+      }
+      // Only `force` is a person asking. An automatic refresh must not be what downloads a
+      // runtime the user has not run yet.
+      if (usesManagedBuiltinRuntime(message)) {
+        const runtime = await this.getMachineAcpBinaryStatus({
+          type: 'machine/acp-binary-status',
+          machineId: this.deps.machineId,
+          workspaceId: this.deps.workspaceId,
+          agentType: message.agentType,
+        });
+        if (runtime.success && runtime.status === 'not-installed') {
+          return this.buildFailedAcpRefreshResponse(
+            message,
+            new Error('The agent runtime is not downloaded yet; it downloads on first use')
+          );
+        }
       }
     }
     if (options.signal?.aborted) {

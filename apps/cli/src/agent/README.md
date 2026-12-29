@@ -9,15 +9,15 @@ Adapter source repositories and builtin provenance:
 [apps/cli/AGENTS.md](../../AGENTS.md). Where updates go after they arrive:
 [ACP update handling](../lib/acp/AGENTS.md). V2-native domain core, 1-RTT Detachable Stream Valve negotiation, P1 > P2 > P3 capability routing, and out-of-process `mcp/message` bridging: [ACP v2 dual-driver architecture](../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
 
-| Boundary           | Owner                                                                    | Responsibility                                                                             |
-| ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| ACP connection     | [AgentClient](agent-client.ts)                                           | Negotiates capabilities, tracks raw requests, and classifies steer evidence.               |
-| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts), [Legacy facade](runtime/legacy-facade.ts) | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, single-active-turn tracking, and atomic unblock-before-join shutdown. |
-| Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts) | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
-| Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
-| Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
-| Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts) | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests. |
-| Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
+| Boundary           | Owner                                                                                                                                                                                   | Responsibility                                                                                                                                                                         |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ACP connection     | [AgentClient](agent-client.ts)                                                                                                                                                          | Negotiates capabilities, tracks raw requests, and classifies steer evidence.                                                                                                           |
+| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts), [Legacy facade](runtime/legacy-facade.ts)                                                                                            | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, single-active-turn tracking, and atomic unblock-before-join shutdown.                                |
+| Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts)   | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
+| Process startup    | [Runner](acp-runner.ts)                                                                                                                                                                 | Spawns agents under the shared startup gate.                                                                                                                                           |
+| Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                                                                                                                                            | Resolves pinned distributions and verifies their artifacts.                                                                                                                            |
+| Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts)                                                                            | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests.                                                                              |
+| Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases.                                           |
 
 ### ACP v2 terminal history
 
@@ -516,8 +516,9 @@ selectors. Registry/custom agents and builtin runtime overrides still need the a
 agent.
 
 `machine/acp-capabilities-refresh` resolves the pinned target, then the most recently
-installed reusable runtime, and blocks on `ensureCurrentRuntime()` only when no runtime is
-installed. `ManagedRuntimeUpdateCoordinator` serially downloads stale targets in the
+installed reusable runtime. When no runtime is installed, only a request with `force` (a
+person asked) blocks on `ensureCurrentRuntime()`; an automatic refresh fails without
+downloading ([decision](../../../../.agents/notes/implemented/architecture/2026-12-29-agent-runtime-download-on-first-use.md)). `ManagedRuntimeUpdateCoordinator` serially downloads stale targets in the
 background and never hot-swaps a running ACP process. Real session creation also normalizes
 its `NewSessionResponse` through `acp-capability-normalization.ts`; the session execution
 service schedules a non-blocking cache update before the first prompt. Adapters may publish

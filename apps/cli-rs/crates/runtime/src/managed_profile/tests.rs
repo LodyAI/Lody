@@ -1389,6 +1389,154 @@ fn rpc_authenticate_works_for_bound_provider_with_host_env() {
     );
 }
 
+/// Setup and automatic refreshes must leave a missing runtime alone; only a run or an explicit
+/// request may reach the probe, which is what downloads it.
+#[test]
+fn only_a_user_request_probes_a_provider_whose_runtime_is_not_downloaded() {
+    use lody_ports::{
+        AcpBinaryProgress, AcpCapabilityRefreshOutcome, ArtifactRegistryPort, DataPlaneSyncPort,
+        InstalledArtifact, ManagedArtifactSource, WorkspaceId,
+    };
+
+    struct MissingRuntime {
+        probes: std::sync::atomic::AtomicUsize,
+    }
+    impl ArtifactRegistryPort for MissingRuntime {
+        fn source(&self) -> &ManagedArtifactSource {
+            &ManagedArtifactSource::Disabled
+        }
+        fn is_builtin(&self, agent: &str) -> bool {
+            agent == "claude"
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+        }
+        fn acp_binary_status(&self, agent_type: &str) -> PortResult<lody_ports::AcpBinaryStatus> {
+            Ok(lody_ports::AcpBinaryStatus {
+                agent_type: agent_type.to_string(),
+                status: "not-installed".to_string(),
+                command: None,
+                install_path: None,
+                platform_arch: None,
+                version: None,
+                runtime_update: None,
+                current: None,
+                required: None,
+                error: None,
+            })
+        }
+        fn probe_acp_capabilities(
+            &self,
+            _: &AgentConfigRecord,
+            _: bool,
+            _: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        ) -> PortResult<AcpCapabilityRefreshOutcome> {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(PortError::new(PortErrorKind::Unavailable, "download"))
+        }
+    }
+
+    // Distinct per id: a repeated operation id replays the first save.
+    let uuid_for = |id: &str| format!("00000000-0000-4000-8000-{:0>12}", hex::encode(&id[..3]));
+    let tmp = TempDir::new().expect("tempdir");
+    let mid = lody_ports::MachineId("machine-no-runtime".to_string());
+    let ws = WorkspaceId("ws-no-runtime".to_string());
+    let hub = lody_engine::LoroEngineHub::open_dir(tmp.path(), mid.clone()).expect("open hub");
+    for (id, extra) in [
+        ("plain", json!({})),
+        (
+            "bound",
+            json!({ "accountProfile": {
+                "mode": "oauth",
+                "profileId": "3f1d7f54-563e-47a2-bb79-4d4a64a22345"
+            } }),
+        ),
+        (
+            "own-binary",
+            json!({ "runtimeOverrides": { "claudeCodeExecutable": "/opt/claude" } }),
+        ),
+    ] {
+        let mut value = json!({
+            "id": id,
+            "machineId": mid.0,
+            "name": id,
+            "cliType": "builtin",
+            "agentType": "claude",
+            "env": {},
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let saved = hub
+            .control_machine_agents_with_capabilities(
+                &ws,
+                json!({
+                    "action": "save",
+                    "expectedRevision": null,
+                    "operationId": uuid_for(id),
+                    "config": value,
+                    "_now": 1700000000000u64
+                }),
+                &["machineAgentConfig"],
+            )
+            .expect("save provider");
+        assert_eq!(saved["ok"], true, "save provider failed: {saved}");
+    }
+    let artifacts = Arc::new(MissingRuntime {
+        probes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let deps = crate::DaemonDependencies {
+        default_cwd: tmp.path().to_path_buf(),
+        shell_command: ("sh".to_string(), Vec::new()),
+        engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
+        artifacts: Arc::clone(&artifacts) as Arc<dyn ArtifactRegistryPort>,
+        ..crate::test_support::noop_deps(mid.clone())
+    };
+    let mut rt = crate::DaemonRuntime::new(deps).with_data_plane(hub as Arc<dyn DataPlaneSyncPort>);
+    rt.project_catalog_data_dir = Some(tmp.path().join("data"));
+    let refresh = |params: serde_json::Value| {
+        rt.provider_rpc(
+            &ws,
+            "machine/acp-capabilities-refresh",
+            &params,
+            &BTreeMap::new(),
+            &|_| {},
+            &|_| {},
+        )
+        .expect("refresh")
+    };
+    let probes = || artifacts.probes.load(std::sync::atomic::Ordering::SeqCst);
+
+    let plain = refresh(json!({ "configId": "plain", "force": true, "providerSetup": true }));
+    assert_eq!(
+        lody_ports::classify_provider_setup_outcome(Some(&plain)).0,
+        "verified"
+    );
+    let bound = refresh(json!({ "configId": "bound", "force": true, "providerSetup": true }));
+    assert_eq!(
+        lody_ports::classify_provider_setup_outcome(Some(&bound)).0,
+        "awaiting-auth"
+    );
+    assert_eq!(refresh(json!({ "configId": "plain" }))["success"], false);
+    assert_eq!(probes(), 0);
+
+    refresh(json!({ "configId": "plain", "force": true }));
+    assert_eq!(probes(), 1);
+    rt.run_acp_capability_refresh(
+        &lody_ports::AcpCapabilityRefreshRequest {
+            workspace_id: ws.clone(),
+            config_id: "own-binary".to_string(),
+            force: false,
+            read_model_options: false,
+        },
+        &|_| {},
+    )
+    .expect_err("the fake probe always fails");
+    assert_eq!(probes(), 2);
+}
+
 #[test]
 fn ts_encoded_legacy_guards_are_stripped_on_read_for_all_four_agents() {
     let tmp = TempDir::new().expect("tempdir");

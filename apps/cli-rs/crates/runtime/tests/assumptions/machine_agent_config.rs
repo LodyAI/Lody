@@ -522,6 +522,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     let attempts_cb = Arc::clone(&attempts);
     rt.set_provider_setup_checker(Arc::new(move |_ws, params| {
         assert_eq!(params["force"], json!(true));
+        assert_eq!(params["providerSetup"], json!(true));
         if params["configId"] == "auth-claude" {
             return Ok(json!({
                 "success": false,
@@ -1958,6 +1959,49 @@ fn detect_available_default_builtin_cli_types_matches_ts_credential_rules() {
     assert_eq!(
         lody_runtime::detect_available_default_builtin_cli_types(Some(home), &empty_env),
         vec!["kimi", "grok", "claude", "codex", "deepseek"]
+    );
+
+    // Devin's directories exist after any Devin command and Gemini CLI shares ~/.gemini, so
+    // neither counts on its own.
+    let devin_rel = if cfg!(windows) {
+        "AppData/Roaming/devin"
+    } else {
+        ".local/share/devin"
+    };
+    let extra = tempfile::tempdir().expect("extra home");
+    let extra_home = extra.path();
+    fs::create_dir_all(extra_home.join(devin_rel)).unwrap();
+    fs::create_dir_all(extra_home.join(".gemini")).unwrap();
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &empty_env),
+        Vec::<String>::new()
+    );
+    fs::write(extra_home.join(devin_rel).join("credentials.toml"), "").unwrap();
+    fs::create_dir_all(extra_home.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(extra_home.join(".pi/agent")).unwrap();
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &empty_env),
+        vec!["antigravity", "devin", "pi"]
+    );
+    let relocated = std::collections::BTreeMap::from(
+        ["XDG_DATA_HOME", "APPDATA", "PI_CODING_AGENT_DIR"].map(|key| {
+            (
+                key.to_string(),
+                extra_home.join("missing").to_string_lossy().into_owned(),
+            )
+        }),
+    );
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &relocated),
+        vec!["antigravity"]
+    );
+    let pi_dir = std::collections::BTreeMap::from([(
+        "PI_CODING_AGENT_DIR".to_string(),
+        "~/.pi/agent".to_string(),
+    )]);
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &pi_dir),
+        vec!["antigravity", "devin", "pi"]
     );
 
     // Env overrides (KIMI_CODE_HOME, GROK_HOME, CODEX_HOME, DSH_HOME) take precedence.

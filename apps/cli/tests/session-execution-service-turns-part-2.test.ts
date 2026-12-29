@@ -1,3 +1,4 @@
+import { configureManagedAgentRuntimeManager } from '../src/agent/managed-agent-runtime';
 import { nativeSessionCredentials } from '@/session/session-credentials';
 import { createSessionBackend } from '@/session/session-backend';
 import { RequestError, type ContentBlock } from '@agentclientprotocol/sdk';
@@ -1796,6 +1797,7 @@ describe('SessionExecutionService', () => {
     const createHarness = (
       options: {
         env?: Record<string, string>;
+        launch?: Partial<Parameters<typeof createLaunchConfig>[0]>;
         expectedSourceVersion?: () => string | undefined;
         getAcpCapabilities?: () => Promise<AcpCapabilityCacheEntry | undefined>;
         probeConfigOptions?: () => AcpConfigOptionSummary[] | undefined;
@@ -1816,6 +1818,7 @@ describe('SessionExecutionService', () => {
         cliType: 'registry',
         agentType: 'opencode',
         env: options.env ?? { OPENCODE_API_KEY: secretToken },
+        ...options.launch,
       });
       let probes = 0;
       let probeCommands: Array<{ name: string }> | undefined = [{ name: 'review' }];
@@ -1913,6 +1916,50 @@ describe('SessionExecutionService', () => {
       expect(harness.storedEntry()?.availableCommands).toEqual([{ name: 'refreshed-help' }]);
       await harness.publishSessionCommands([]);
       expect(harness.storedEntry()?.availableCommands).toEqual([{ name: 'refreshed-help' }]);
+    });
+
+    it.each([
+      { name: 'automatic refresh', force: false, agentType: 'grok', probes: 0 },
+      { name: 'user-requested refresh', force: true, agentType: 'grok', probes: 1 },
+      {
+        name: "automatic refresh of the user's own binary",
+        force: false,
+        agentType: 'grok',
+        runtimeOverrides: { grokPath: '/opt/grok' },
+        probes: 1,
+      },
+      {
+        name: 'automatic refresh of a Pi CLI behind the downloaded adapter',
+        force: false,
+        agentType: 'pi',
+        runtimeOverrides: { piPath: '/opt/pi' },
+        probes: 0,
+      },
+    ])('$name probes $probes time(s) before the runtime is downloaded', async (scenario) => {
+      configureManagedAgentRuntimeManager({ runtimeBaseUrl: null });
+      const harness = createHarness({
+        launch: {
+          cliType: 'builtin',
+          agentType: scenario.agentType,
+          runtimeOverrides: scenario.runtimeOverrides,
+        },
+      });
+      vi.spyOn(harness.service, 'getMachineAcpBinaryStatus').mockResolvedValue({
+        type: 'machine/acp-binary-status_response',
+        machineId: 'machine-1' as MachineId,
+        agentType: scenario.agentType,
+        success: true,
+        status: 'not-installed',
+      });
+
+      const response = await harness.service.refreshMachineAcpCapabilities({
+        ...request,
+        force: scenario.force,
+      });
+
+      expect(harness.probes()).toBe(scenario.probes);
+      expect(response.success).toBe(scenario.probes > 0);
+      expect(harness.storedEntry() !== undefined).toBe(scenario.probes > 0);
     });
 
     it('persists an empty probe as confirmed and serves it without another probe', async () => {

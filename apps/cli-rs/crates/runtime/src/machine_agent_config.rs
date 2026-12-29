@@ -257,7 +257,7 @@ fn kick_provider_setup_worker(
                 }
                 let check = Arc::clone(&checker);
                 let ws_check = ws.clone();
-                let params = json!({ "configId": job["id"], "force": true });
+                let params = json!({ "configId": job["id"], "force": true, "providerSetup": true });
                 let task = tokio::task::spawn_blocking(move || check(&ws_check, &params));
                 let outcome = tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -373,8 +373,8 @@ impl DaemonRuntime {
     }
 }
 
-/// Detects which default builtin CLI types (`kimi`, `grok`, `claude`, `codex`, `deepseek`)
-/// have local credentials/config on this machine, matching TS `apps/cli/src/commands/start.ts`,
+/// Detects which default builtin CLI types (`kimi`, `grok`, `claude`, `codex`, `deepseek`,
+/// `antigravity`, `devin`, `pi`) have local credentials/config on this machine, matching TS `apps/cli/src/commands/start.ts`,
 /// `builtin-agent-credentials.ts`, and `packages/shared/src/node/cli-detection.ts`.
 pub fn detect_available_default_builtin_cli_types(
     home_dir: Option<&Path>,
@@ -421,15 +421,39 @@ pub fn detect_available_default_builtin_cli_types(
         .get("DSH_HOME")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .map(|configured| expand_dsh_home_path(configured, home_dir))
+        .map(|configured| expand_agent_home_path(configured, home_dir))
         .or_else(|| home_dir.map(|h| h.join(".dsh")));
     if has_deepseek_api_key || dsh_dir.is_some_and(|dir| dir.join("settings.yaml").is_file()) {
         available.push("deepseek".to_string());
     }
+    // antigravity: home/.gemini/antigravity-cli (dir); the login itself is in the OS keychain
+    if home_dir.is_some_and(|h| h.join(".gemini").join("antigravity-cli").is_dir()) {
+        available.push("antigravity".to_string());
+    }
+    // devin: (XDG_DATA_HOME || home/.local/share)/devin/credentials.toml, or
+    // (APPDATA || home/AppData/Roaming)/devin/credentials.toml on Windows
+    let data_home = if cfg!(windows) {
+        non_empty_env("APPDATA").or_else(|| home_dir.map(|h| h.join("AppData").join("Roaming")))
+    } else {
+        non_empty_env("XDG_DATA_HOME").or_else(|| home_dir.map(|h| h.join(".local").join("share")))
+    };
+    if data_home.is_some_and(|dir| dir.join("devin").join("credentials.toml").is_file()) {
+        available.push("devin".to_string());
+    }
+    // pi: PI_CODING_AGENT_DIR || home/.pi/agent (dir); API keys from the environment also work
+    let pi_dir = env
+        .get("PI_CODING_AGENT_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|configured| expand_agent_home_path(configured, home_dir))
+        .or_else(|| home_dir.map(|h| h.join(".pi").join("agent")));
+    if pi_dir.is_some_and(|dir| dir.is_dir()) {
+        available.push("pi".to_string());
+    }
     available
 }
 
-fn expand_dsh_home_path(configured: &str, home_dir: Option<&Path>) -> PathBuf {
+fn expand_agent_home_path(configured: &str, home_dir: Option<&Path>) -> PathBuf {
     if configured == "~" {
         return home_dir
             .map(Path::to_path_buf)

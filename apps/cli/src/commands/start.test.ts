@@ -60,6 +60,9 @@ describe('start command cli type selection', () => {
         claude: false as const,
         codex: false as const,
         deepseek: hasBuiltinAgentCredentials('deepseek', home, env) && 'configured',
+        antigravity: false as const,
+        devin: false as const,
+        pi: false as const,
       });
       expect(resolveCliTypesSelection({ availability: availability() }).configuredCliTypes).toEqual(
         []
@@ -109,6 +112,44 @@ describe('start command cli type selection', () => {
     }
   });
 
+  it('detects Antigravity, Devin and Pi from the files each agent leaves behind', () => {
+    const home = mkdtempSync(join(tmpdir(), 'lody-agent-auth-'));
+    const detected = (env: NodeJS.ProcessEnv = {}, platform: NodeJS.Platform = 'linux') =>
+      (['antigravity', 'devin', 'pi'] as const).filter((type) =>
+        hasBuiltinAgentCredentials(type, home, env, platform)
+      );
+    try {
+      // Running any Devin command creates its directories, so they prove nothing.
+      mkdirSync(join(home, '.local', 'share', 'devin'), { recursive: true });
+      // Gemini CLI shares ~/.gemini with Antigravity.
+      mkdirSync(join(home, '.gemini'), { recursive: true });
+      expect(detected()).toEqual([]);
+
+      writeFileSync(join(home, '.local', 'share', 'devin', 'credentials.toml'), '');
+      expect(detected()).toEqual(['devin']);
+      expect(detected({ XDG_DATA_HOME: join(home, 'xdg') })).toEqual([]);
+      mkdirSync(join(home, 'xdg', 'devin'), { recursive: true });
+      writeFileSync(join(home, 'xdg', 'devin', 'credentials.toml'), '');
+      expect(detected({ XDG_DATA_HOME: join(home, 'xdg') })).toEqual(['devin']);
+
+      expect(detected({}, 'win32')).toEqual([]);
+      mkdirSync(join(home, 'roaming', 'devin'), { recursive: true });
+      writeFileSync(join(home, 'roaming', 'devin', 'credentials.toml'), '');
+      expect(detected({ APPDATA: join(home, 'roaming') }, 'win32')).toEqual(['devin']);
+
+      mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+      mkdirSync(join(home, '.pi', 'agent'), { recursive: true });
+      expect(detected()).toEqual(['antigravity', 'devin', 'pi']);
+      expect(detected({ PI_CODING_AGENT_DIR: join(home, 'missing') })).toEqual([
+        'antigravity',
+        'devin',
+      ]);
+      expect(detected({ PI_CODING_AGENT_DIR: '~/.pi/agent' })).toContain('pi');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('defaults to installed CLI types only when a subset is available', () => {
     const result = resolveCliTypesSelection({
       requestedCliTypes: undefined,
@@ -118,6 +159,9 @@ describe('start command cli type selection', () => {
         claude: '1.0.0',
         codex: false,
         deepseek: false,
+        antigravity: false,
+        devin: false,
+        pi: false,
       },
     });
 
@@ -139,6 +183,9 @@ describe('start command cli type selection', () => {
         claude: '1.0.0',
         codex: false,
         deepseek: 'configured',
+        antigravity: false,
+        devin: false,
+        pi: false,
       },
     });
 
@@ -160,6 +207,9 @@ describe('start command cli type selection', () => {
         claude: false,
         codex: false,
         deepseek: false,
+        antigravity: false,
+        devin: false,
+        pi: false,
       },
     });
 

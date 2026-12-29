@@ -226,7 +226,7 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   separate configurations; legacy transcript identifiers remain stable.
 - `local-project-removal.ts` — local project deletion, session archiving, and optional
   Lody-created worktree cleanup.
-- `provider-setup-manager.ts` — durable builtin provider setup; managed runtimes are installed before verification, while user-installed Bub is only published after a successful live probe.
+- `provider-setup-manager.ts` — durable builtin provider setup; managed runtimes are verified only when already installed and otherwise published for download on first run, while user-installed Bub is only published after a successful live probe.
 
 ## Subdirectories
 
