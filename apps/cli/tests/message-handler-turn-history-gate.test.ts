@@ -204,6 +204,43 @@ describe('MessageHandler turn history gate (RPC fast path ordering)', () => {
     }
   });
 
+  it('tells a machine condition once, not in every conversation the agent opens', async () => {
+    // Real LoroRepo writes, as in the permission-order cases below.
+    vi.useRealTimers();
+    const first = 'condition-first' as SessionId;
+    const second = 'condition-second' as SessionId;
+    const { repo, doc, handler } = await createHandlerHarness(first);
+    const other = new SessionDocument(repo, second);
+    await other.initOffline();
+    Object.assign((handler as unknown as { workspaceDocument: object }).workspaceDocument, {
+      getOrCreateSessionDoc: async (id: SessionId) => (id === first ? doc : other),
+    });
+    const notices = async (from: SessionDocument) =>
+      (await from.sessionData.history.readAll()).map((entry) => {
+        const item = entry.items[0];
+        return item?.type === 'system_notice' ? item.meta : undefined;
+      });
+    try {
+      const noSandbox = {
+        source: 'sandboxUnavailable',
+        message: 'Missing bubblewrap',
+        machineCondition: true,
+      };
+      await handler.recordAgentWarning(first, noSandbox);
+      await handler.recordAgentWarning(second, noSandbox);
+      // A different condition is news, and a failure of this conversation always is.
+      await handler.recordAgentWarning(second, { ...noSandbox, message: 'Missing socat' });
+      const rejected = { source: 'configWarning', message: 'Model unavailable' };
+      await handler.recordAgentWarning(first, rejected);
+      await handler.recordAgentWarning(second, rejected);
+
+      expect(await notices(doc)).toEqual([noSandbox, rejected]);
+      expect(await notices(other)).toEqual([{ ...noSandbox, message: 'Missing socat' }, rejected]);
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
   it('fills what a Lody Agent turn leaves unset from its Provider session defaults', async () => {
     const sessionId = 'sorbet-session-defaults' as SessionId;
     const { repo, doc, handler } = await createHandlerHarness(sessionId);

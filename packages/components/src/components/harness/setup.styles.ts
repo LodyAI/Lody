@@ -161,5 +161,6 @@ export const setupStyles = stylex.create({
   footFillAway: { opacity: 0 },
   /** The `<clipPath>` the landed layer points at: present, never painted. */
   footClipDefs: { position: 'absolute', width: 0, height: 0 },
+  footActions: { display: 'flex', alignItems: 'center', gap: '4px', marginInlineStart: 'auto' },
   footHint: { fontSize: text.footnoteSize, color: hx.faint },
 });

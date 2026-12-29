@@ -95,6 +95,8 @@ const isMissingMiniMaxRuntimeError = (error: string | undefined): boolean => {
  * System tools an agent may spawn while starting (sandbox/runtime deps).
  * Missing from PATH deterministically, so retrying on the same machine
  * cannot succeed: classify as runtime-unavailable, not verification-failed.
+ * Sorbet is not asked: it starts without a sandbox when these are missing and
+ * reports that on stderr, so their names in its error never explain the failure.
  */
 // Bare 'rg' is excluded: it appears inside unrelated words ('target'); the spawn-ENOENT check above still catches `spawn rg ENOENT`.
 const SYSTEM_RUNTIME_DEPENDENCIES = ['bubblewrap', 'bwrap', 'socat', 'ripgrep'] as const;
@@ -291,7 +293,8 @@ export class ProviderSetupManager {
             isMissingDimcodeRuntimeError(response.error)) ||
           (verifying.config.agentType === 'minimax' &&
             isMissingMiniMaxRuntimeError(response.error)) ||
-          isMissingSystemDependencyError(response.error)
+          (verifying.config.agentType !== 'sorbet' &&
+            isMissingSystemDependencyError(response.error))
           ? 'runtime-unavailable'
           : 'verification-failed'
       );

@@ -306,9 +306,15 @@ describe('ProviderSetupManager', () => {
     ],
     ['minimax', 'spawn mcode ENOENT', 'runtime-unavailable'],
     ['minimax', 'ACP handshake timed out', 'verification-failed'],
-    ['sorbet', 'spawn bwrap ENOENT', 'runtime-unavailable'],
-    ['sorbet', 'spawn socat ENOENT', 'runtime-unavailable'],
-    ['sorbet', 'bubblewrap (bwrap) not found on PATH', 'runtime-unavailable'],
+    // Sorbet runs without a sandbox when these are missing and says so on stderr,
+    // which any later startup error carries. They are never why it did not start.
+    [
+      'sorbet',
+      'ACP handshake timed out: OS sandboxing is unavailable; sessions will run without sandboxing (bubblewrap (bwrap) not found)',
+      'verification-failed',
+    ],
+    ['sorbet', 'spawn socat ENOENT', 'verification-failed'],
+    ['codex', 'spawn bwrap ENOENT', 'runtime-unavailable'],
     ['sorbet', 'ACP handshake timed out', 'verification-failed'],
   ] as const)('keeps failed %s probes unpublished: %s', async (agentType, error, failureCode) => {
     const harness = createHarness({

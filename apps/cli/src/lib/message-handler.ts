@@ -1124,6 +1124,8 @@ export class MessageHandler {
   // and stay as independent tracking. All other per-session state lives in this.store.
   private sessionLifecycleWatchHandles: RepoWatchHandle[] = [];
   private readonly deletedSessionIds = new Set<SessionId>();
+  /** Machine conditions already written to a conversation since this daemon started. */
+  private readonly toldMachineConditions = new Set<string>();
   /**
    * Latest output time and running tool title per Session, for on-demand live
    * activity reads. One small entry per Session; never published.
@@ -14727,13 +14729,21 @@ export class MessageHandler {
    * Persists runtime and host-control warnings as system notices, keeping titles
    * and replay prompts free of diagnostic text. Ordinary runtime warnings dedupe
    * by message; a supplied notice identity upserts an exact turn/phase diagnostic
-   * so a later turn can still report the same error.
+   * so a later turn can still report the same error. A machine condition is told
+   * in one conversation only: Settings keeps showing a missing sandbox, and a daemon restart
+   * tells it again.
    */
   private async recordAgentWarning(
     sessionId: SessionId,
     warning: AgentSessionWarning,
     options?: { noticeId: string }
   ): Promise<void> {
+    const condition = warning.machineCondition ? `${warning.source}\0${warning.message}` : null;
+    if (condition && this.toldMachineConditions.has(condition)) {
+      this.logger.debug(`[${sessionId}] Machine condition already told: ${warning.message}`);
+      return;
+    }
+    if (condition) this.toldMachineConditions.add(condition);
     try {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       // Order the notice after the user turn that triggered it (RPC fast-path turns).
@@ -14747,6 +14757,7 @@ export class MessageHandler {
           message: warning.message,
           ...(warning.source ? { source: warning.source } : {}),
           ...(warning.branch ? { branch: warning.branch } : {}),
+          ...(warning.machineCondition ? { machineCondition: true } : {}),
         },
       };
       const systemNotice: SessionHistoryInput = {
@@ -14770,6 +14781,7 @@ export class MessageHandler {
         message: warning.message,
       });
     } catch (error) {
+      if (condition) this.toldMachineConditions.delete(condition);
       this.logger.debug(
         `[${sessionId}] Failed to record agent warning: ${formatErrorMessage(error)}`
       );

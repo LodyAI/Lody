@@ -6,7 +6,7 @@ import {
   releaseContext,
   type PendingProgram,
   type Program,
-} from './webgl';
+} from '@/lib/webgl-program';
 
 const PAPER_LIGHT = '#f8f4ea';
 const PAPER_DARK = '#111a2b';

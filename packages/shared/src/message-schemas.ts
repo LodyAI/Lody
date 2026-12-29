@@ -4074,6 +4074,7 @@ export const AgentWarningMetaSchema = z.object({
   message: SharedStringSchema,
   source: SharedOptionalStringSchema,
   branch: SharedOptionalStringSchema,
+  machineCondition: z.boolean().optional(),
 });
 
 export const MessageItemActorSchema = z.object({
