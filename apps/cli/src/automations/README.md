@@ -325,7 +325,12 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   estimate, not provider cache evidence or a guaranteed discount. Agents that
   publish cache facts take precedence: Sorbet reports the real expiry deadline in
   its usage metadata, and that deadline replaces the estimate for both the
-  schedule and the admission guard.
+  schedule and the admission guard. `settings` and `configure` also return a
+  read-only `compactWhenIdleDetection` snapshot (latest finalized turn's cache
+  facts with `observedAt`, Session context usage, and native `/compact`
+  capability). The shared default matcher derives a new setting from that snapshot:
+  threshold 80% of the detected window capped at 300k, and the reported cache TTL
+  when present. Stored explicit values stay authoritative.
   If later input arrives after compact has been promoted to history, admission
   supersedes and cancels that unstarted compact so the later input can advance.
   New builds read legacy receipts, including empty source configurations. Downgrading

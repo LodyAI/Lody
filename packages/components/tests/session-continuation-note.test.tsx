@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionContinuationNote } from '../src/components/sessions/session-continuation-note';
+import { SessionContinuationTweaks } from '../src/components/sessions/session-continuation-tweaks';
 import {
   AutoDeliveryDialog,
   autoDeliveryStatusLabel,
@@ -248,6 +249,104 @@ describe('SessionContinuationNote', () => {
     });
     expect(onTurnOff).toHaveBeenCalledTimes(1);
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('keeps the idle-compact row clean and shows detected facts on hover details', async () => {
+    const onChange = vi.fn();
+    const detection = {
+      nativeCompact: 'supported' as const,
+      context: { used: 42_000, size: 200_000 },
+      promptCache: {
+        retention: 'short' as const,
+        ttlMs: 300_000,
+        warm: true,
+        compactedSince: false,
+      },
+    };
+    const renderWith = (props: Parameters<typeof SessionContinuationTweaks>[0]) =>
+      act(() => {
+        root.render(
+          withTestI18n(
+            <SessionContinuationTweaks
+              value={{
+                recoverCapacity: false,
+                archiveAfterMerge: false,
+                compactWhenIdle: false,
+                autoDeliver: false,
+              }}
+              onChange={onChange}
+              compactDetection={detection}
+              {...props}
+            />,
+            testI18n
+          )
+        );
+      });
+    renderWith({});
+    const row = container.querySelector('[data-session-continuation-tweak="compactWhenIdle"]');
+    expect(row?.textContent).not.toContain('已识别 /compact');
+    expect(row?.textContent).not.toContain('5m');
+    expect(row?.textContent).not.toContain('·');
+    const trigger = row?.querySelector<HTMLButtonElement>(
+      'button[aria-label="查看空闲压缩配置与识别结果"]'
+    );
+    expect(trigger).toBeDefined();
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain('阈值');
+    expect(document.body.textContent).toContain('16万');
+    expect(document.body.textContent).toContain('缓存');
+    expect(document.body.textContent).toContain('5m（已上报）');
+    expect(document.body.textContent).toContain('提前');
+    expect(document.body.textContent).toContain('1m');
+    expect(document.body.textContent).toContain('上下文');
+    expect(document.body.textContent).toContain('4.2万 / 20万');
+    expect(document.body.textContent).toContain('/compact');
+    expect(document.body.textContent).toContain('可用');
+    expect(document.body.textContent).not.toContain('·');
+    renderWith({
+      value: {
+        recoverCapacity: false,
+        archiveAfterMerge: false,
+        compactWhenIdle: true,
+        autoDeliver: false,
+      },
+      compactWhenIdleOptions: {
+        contextTokens: 240_000,
+        cacheTtlMs: 300_000,
+        leadTimeMs: 60_000,
+      },
+    });
+    const updatedRow = container.querySelector(
+      '[data-session-continuation-tweak="compactWhenIdle"]'
+    );
+    expect(updatedRow?.textContent).toContain('阈值超过上下文窗口');
+    expect(updatedRow?.textContent).not.toContain('240K');
+  });
+
+  it('disables the idle-compact switch when the Agent does not offer /compact', () => {
+    act(() => {
+      root.render(
+        withTestI18n(
+          <SessionContinuationTweaks
+            value={{
+              recoverCapacity: false,
+              archiveAfterMerge: false,
+              compactWhenIdle: false,
+              autoDeliver: false,
+            }}
+            onChange={() => {}}
+            compactDetection={{ nativeCompact: 'unavailable' }}
+          />,
+          testI18n
+        )
+      );
+    });
+    const row = container.querySelector('[data-session-continuation-tweak="compactWhenIdle"]');
+    expect(row?.textContent).toContain('当前 Agent 未提供原生 /compact');
+    const toggle = row?.querySelector<HTMLButtonElement>('button[aria-label="空闲时自动压缩"]');
+    expect(toggle?.disabled).toBe(true);
   });
 
   it('formats blocked Auto delivery labels for localized, unknown, and omitted block reasons', () => {
