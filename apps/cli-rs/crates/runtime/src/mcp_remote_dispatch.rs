@@ -984,73 +984,34 @@ impl DaemonRuntime {
                 (None, None)
             }
             Some("local") => {
-                let Some(pid) = wc_obj
-                    .get("projectId")
-                    .or_else(|| wc_obj.get("localProjectId"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Err(err_struct(
-                        "INVALID_INPUT",
-                        "workContext.projectId is required when kind='local'",
-                        false,
-                    ));
-                };
-                let use_worktree = match wc_obj.get("worktree") {
-                    None | Some(Value::Null) => false,
-                    Some(Value::Bool(b)) => *b,
-                    Some(_) => {
-                        return Err(err_struct(
-                            "INVALID_INPUT",
-                            "workContext.worktree must be a boolean",
-                            false,
-                        ));
-                    }
-                };
-                let branch = match wc_obj.get("branch") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => {
-                        let trimmed = s.trim();
-                        if trimmed.is_empty() {
-                            return Err(err_struct(
-                                "INVALID_INPUT",
-                                "workContext.branch cannot be empty",
-                                false,
-                            ));
-                        }
-                        Some(trimmed.to_string())
-                    }
-                    Some(_) => {
-                        return Err(err_struct(
-                            "INVALID_INPUT",
-                            "workContext.branch must be a string",
-                            false,
-                        ));
-                    }
-                };
+                let request = crate::mcp_session_orchestration::LocalProjectRequest::parse(wc_obj)?;
                 // Remote local projects exist exclusively in the target machine's synced Flock;
                 // never fall back to the caller's own SQLite project store.
                 let _proj = verify_remote_local_project_ownership(
                     data_plane,
                     workspace_id,
                     target_machine_id,
-                    pid,
+                    request.project_id,
                 )?;
-
                 // Strictly adhere to TS ProjectRefSchema (`kind`, `localProjectId`, optional
-                // `useWorktree`, `branch`) so remote executors accept the metadata cleanly.
+                // `useWorktree`, `branch`, `newBranch`) so remote executors accept the metadata cleanly.
                 let mut proj_map = serde_json::Map::from_iter([
                     ("kind".to_string(), json!("local")),
-                    ("localProjectId".to_string(), json!(pid)),
+                    ("localProjectId".to_string(), json!(request.project_id)),
                 ]);
-                if use_worktree {
+                if request.use_worktree {
                     proj_map.insert("useWorktree".to_string(), json!(true));
                 }
-                if let Some(ref b) = branch {
+                if let Some(ref b) = request.branch {
                     proj_map.insert("branch".to_string(), json!(b));
                 }
-                (Some(Value::Object(proj_map)), Some(pid.to_string()))
+                if let Some(ref nb) = request.new_branch {
+                    proj_map.insert("newBranch".to_string(), json!(nb.as_str()));
+                }
+                (
+                    Some(Value::Object(proj_map)),
+                    Some(request.project_id.to_string()),
+                )
             }
             Some("github") => (
                 Some(

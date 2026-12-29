@@ -18,7 +18,7 @@ import { connect } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { getSorbetDataDirectory } from './sorbet-store-mirror';
+import { getSorbetDataDirectory } from './sorbet-data-directory';
 
 /** Total wall-clock budget for the whole retire attempt, connection included. */
 export const SORBET_SERVICE_RETIRE_BUDGET_MS = 2_000;

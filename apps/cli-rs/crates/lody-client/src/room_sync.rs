@@ -215,7 +215,7 @@ impl OwnedRemote {
         let mode = (self.modes)(&self.workspace_id);
         let gateway = tokens.token(None).await?.gateway_base_url;
         // The engine asks for the token itself, so it also learns when to replace it.
-        let mut config = workspace_remote_config(&self.workspace_id, &mode, gateway, None)?;
+        let mut config = workspace_remote_config(&self.workspace_id, &mode, gateway, None, None)?;
         // The daemon's writes name their writer; this connection only reads and syncs.
         let ns = self.client.namespace(
             self.workspace_id.0.clone(),

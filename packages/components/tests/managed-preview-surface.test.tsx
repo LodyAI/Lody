@@ -5,6 +5,7 @@ import { Provider, createStore } from 'jotai';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
 import type { MachineId, SessionId, SessionMeta } from '@lody/shared';
+import { STATIC_HTML_PREVIEW_URL } from '@lody/shared/local-file-preview';
 import * as VA from '@lody/shared/visual-annotation-types';
 
 import { userAtom } from '../src/atoms';
@@ -206,6 +207,37 @@ describe('ManagedPreviewSurface', () => {
     expect(onBrowserStateChange).toHaveBeenCalledWith(expect.objectContaining({ url: STATIC_URL }));
     await mount(null, store);
     expect(f.isConnected).toBe(false);
+  });
+
+  it('ignores the desktop shell load and reloads the document in a fresh sandbox', async () => {
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    const store = mkStore();
+    let loading = false;
+    const render = (command?: { id: number; action: 'reload' }) =>
+      mountSurf(
+        {
+          viewerUrl: STATIC_URL,
+          logicalUrl: STATIC_URL,
+          documentHtml: '<main>Preview</main>',
+          onLoadingChange: (value) => {
+            loading = value;
+          },
+          command,
+        },
+        store
+      );
+    try {
+      const { iframe } = await render();
+      await load(iframe);
+      expect(loading).toBe(true);
+      const { iframe: fresh } = await render({ id: 1, action: 'reload' });
+      expect(iframe.isConnected).toBe(false);
+      expect(fresh.src).toBe(STATIC_HTML_PREVIEW_URL);
+      expect(fresh.hasAttribute('srcdoc')).toBe(false);
+      expect(fresh.hasAttribute('credentialless')).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('retires static frames on self-navigation or unload, ignores parent reloads, and reloads fresh', async () => {

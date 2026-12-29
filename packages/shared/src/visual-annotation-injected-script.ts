@@ -70,6 +70,9 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
   var staticHtmlPreviewDocument = document.documentElement.hasAttribute(
     STATIC_HTML_PREVIEW_DOCUMENT_MARKER
   );
+  // In a prototype, a submit handler may update the page without navigating.
+  // Let it preventDefault before treating a remaining submit as navigation.
+  var formEventTarget = staticHtmlPreviewDocument ? window : document;
   var overlay = null;
   var interactionLayer = null;
   var currentHoverTarget = null;
@@ -1093,7 +1096,7 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
     window.removeEventListener("keydown", handleFrameEscape, true);
     document.removeEventListener("click", handleExternalLink, { capture: true });
     window.removeEventListener("click", handleStaticDocumentFragmentNavigation);
-    document.removeEventListener("submit", handleExternalForm, { capture: true });
+    formEventTarget.removeEventListener("submit", handleExternalForm, { capture: !staticHtmlPreviewDocument });
     if (navigationApi && typeof navigationApi.removeEventListener === "function") {
       navigationApi.removeEventListener("navigate", handleNavigationApiRequest);
     }
@@ -1134,7 +1137,7 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
   window.addEventListener("keydown", handleFrameEscape, true);
   document.addEventListener("click", handleExternalLink, { capture: true, passive: false });
   window.addEventListener("click", handleStaticDocumentFragmentNavigation, { passive: false });
-  document.addEventListener("submit", handleExternalForm, { capture: true, passive: false });
+  formEventTarget.addEventListener("submit", handleExternalForm, { capture: !staticHtmlPreviewDocument, passive: false });
   var navigationApi = window.navigation;
   if (navigationApi && typeof navigationApi.addEventListener === "function") {
     navigationApi.addEventListener("navigate", handleNavigationApiRequest);

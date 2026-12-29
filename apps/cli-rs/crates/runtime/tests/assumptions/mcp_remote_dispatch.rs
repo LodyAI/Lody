@@ -1106,6 +1106,7 @@ async fn activate_seed_parent_session(
                 turn_id: TurnId(turn_id.to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "seed-parent".to_string(),
                 custom_acp: None,

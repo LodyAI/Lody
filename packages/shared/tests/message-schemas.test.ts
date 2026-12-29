@@ -216,6 +216,13 @@ describe('message-schemas machine ACP authentication', () => {
             required: true,
             options: [{ value: 'work', label: 'Work' }],
           },
+          {
+            id: 'domain',
+            type: 'text',
+            label: 'Domain',
+            placeholder: 'company.ghe.com',
+            required: false,
+          },
         ],
       },
     };

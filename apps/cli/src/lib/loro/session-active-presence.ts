@@ -197,6 +197,13 @@ export class SessionPresenceUnavailable extends Data.TaggedError('SessionPresenc
   readonly reason: 'closed' | 'already-held' | 'release-pending';
 }> {}
 
+export type OutOfTurnPresenceKind = 'native' | 'late-stream';
+
+export type OutOfTurnPresencePort = Pick<
+  SessionActivePresenceService,
+  'getOutOfTurnActivity' | 'clearOutOfTurnActivity'
+>;
+
 export interface SessionActivePresenceLease {
   readonly awaitInitializationStall: Effect.Effect<SessionInitializationStall>;
 }
@@ -222,6 +229,8 @@ export interface SessionActivePresenceService {
   readonly noteLateActivity: (sessionId: SessionId, serverNowMs?: number) => void;
   readonly clearLateActivity: (sessionId: SessionId) => void;
   readonly hasLateActivity: (sessionId: SessionId) => boolean;
+  readonly getOutOfTurnActivity: (sessionId: SessionId) => OutOfTurnPresenceKind | null;
+  readonly clearOutOfTurnActivity: (sessionId: SessionId, scope?: 'late-stream' | 'all') => void;
   readonly setPhase: (
     sessionId: SessionId,
     phase: SessionActivePresencePhase | null,
@@ -493,6 +502,25 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
     { startImmediately: true, uninterruptible: false }
   );
 
+  // Explicit lifecycle clears flush immediately (Stop/retire); repeated setNativeWork
+  // notifications stay coalesced on the 1s reconciler so they never flood the channel.
+  const clearOutOfTurnActivity = (
+    sessionId: SessionId,
+    scope: 'late-stream' | 'all' = 'all'
+  ): void => {
+    lateActivityUntil.delete(sessionId);
+    if (scope === 'all') nativeWork.delete(sessionId);
+    if (outOfTurnStatus(sessionId, now()) !== null) return;
+    outOfTurnLastOutputAt.delete(sessionId);
+    if (!active.has(sessionId) && nativePublished.delete(sessionId)) {
+      try {
+        host.clear(sessionId);
+      } catch (error) {
+        host.report({ kind: 'heartbeat-failed', sessionId, cause: Cause.die(error) });
+      }
+    }
+  };
+
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       retired = true;
@@ -530,11 +558,16 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
         );
       }
     },
-    clearLateActivity: (sessionId) => {
-      lateActivityUntil.delete(sessionId);
-      if (outOfTurnStatus(sessionId, now()) === null) outOfTurnLastOutputAt.delete(sessionId);
-    },
+    clearLateActivity: (sessionId) => clearOutOfTurnActivity(sessionId, 'late-stream'),
     hasLateActivity: (sessionId) => !retired && hasActiveLateActivity(sessionId, now()),
+    getOutOfTurnActivity: (sessionId) => {
+      if (retired || active.has(sessionId)) return null;
+      if ((outOfTurnPermissionCounts.get(sessionId) ?? 0) > 0 || nativeWork.has(sessionId)) {
+        return 'native';
+      }
+      return hasActiveLateActivity(sessionId, now()) ? 'late-stream' : null;
+    },
+    clearOutOfTurnActivity,
     setPhase: (sessionId, phase, detail) => {
       const state = active.get(sessionId);
       if (

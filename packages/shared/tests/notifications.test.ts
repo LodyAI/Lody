@@ -3,7 +3,6 @@ import type { SessionId, WorkspaceId } from '../src/ids';
 import {
   formatNotification,
   notificationMessages,
-  notificationReplyPreview,
   resolveNotificationPresentation,
   notificationPresentationSchema,
   projectTurnAttention,
@@ -55,31 +54,19 @@ describe('notification source policy', () => {
 
 describe('notification presentation', () => {
   it('extracts only the last nonempty assistant text and bounds Unicode previews', () => {
-    expect(
-      notificationReplyPreview({
-        role: 'assistant',
-        items: [
-          { type: 'text', text: 'Earlier progress' },
-          { type: 'thought', text: 'Private reasoning' },
-          { type: 'text', text: ' Done\nwith\u202e checks. ' },
-          { type: 'tool_call', text: 'Tool output' },
-          { type: 'text', text: '  ' },
-        ],
-      })
-    ).toBe('Done with checks.');
-    expect(
-      notificationReplyPreview({ role: 'user', items: [{ type: 'text', text: 'Prompt' }] })
-    ).toBeUndefined();
-    expect(
-      notificationReplyPreview({
-        role: 'assistant',
-        items: [{ type: 'thought', text: 'Reasoning only' }],
-      })
-    ).toBeUndefined();
-    const preview = notificationReplyPreview({
-      role: 'assistant',
-      items: [{ type: 'text', text: '🚀'.repeat(250) }],
-    });
+    const items = [
+      { type: 'text', text: 'Earlier progress' },
+      { type: 'thought', text: 'Private reasoning' },
+      { type: 'text', text: ' Done\nwith\u202e checks. ' },
+      { type: 'tool_call', text: 'Tool output' },
+      { type: 'text', text: '  ' },
+    ];
+    const previewOf = (items: unknown[], role: 'assistant' | 'user' = 'assistant') =>
+      resolveNotificationPresentation({}, [], { reply: { role, items } }).replyPreview;
+    expect(previewOf(items)).toBe('Done with checks.');
+    expect(previewOf(items, 'user')).toBeUndefined();
+    expect(previewOf([{ type: 'thought', text: 'Reasoning only' }])).toBeUndefined();
+    const preview = previewOf([{ type: 'text', text: '🚀'.repeat(250) }]);
     expect(preview).toBe('🚀'.repeat(199) + '…');
     expect(
       notificationPresentationSchema.parse({ kind: 'conversation', replyPreview: preview })
@@ -91,6 +78,24 @@ describe('notification presentation', () => {
         replyPreview: 'a'.repeat(401),
       }).success
     ).toBe(false);
+  });
+
+  it('selects only visible Bot message bodies even when a private status follows the reply', () => {
+    const botPreview = (...items: unknown[]) =>
+      resolveNotificationPresentation({ bot: { version: 1 } }, [], {
+        reply: { role: 'assistant', items },
+      }).replyPreview;
+    const card = { type: 'bot_message', body: '', card: { title: 'Decision' } };
+    const status = { type: 'text', text: 'Internal status' };
+    expect(botPreview(card, status)).toBeUndefined();
+    expect(
+      botPreview(
+        { type: 'bot_message', body: 'Earlier progress' },
+        { type: 'bot_message', body: ' Ready\nfor review. ' },
+        card,
+        status
+      )
+    ).toBe('Ready for review.');
   });
 
   it('appends reply excerpts after context in both languages and omits them from requests', () => {
@@ -255,7 +260,7 @@ describe('notification presentation', () => {
     const presentation = resolveNotificationPresentation(
       { title: '🚀'.repeat(200), project: { kind: 'local', localProjectId: 'local' as never } },
       [],
-      ' My\nProject\u202e '
+      { localProjectName: ' My\nProject\u202e ' }
     );
     expect(presentation.projectName).toBe('My Project');
     expect(Array.from(presentation.conversationTitle ?? '')).toHaveLength(160);

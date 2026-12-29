@@ -155,6 +155,10 @@ profiles display a lightweight ToS compliance reminder.
 
 ## Lody Agent setup
 
+`LodyAgentSpotlightHost` introduces Lody Agent once to everyone who can use it and has
+not set it up, with no separate release switch: its gate is `lodyAgentFeatureEnabledAtom`
+alone. Its copy names no provider: which ones exist is the setup page's to show.
+
 The Harness keeps its existing onboarding visible before a Sorbet config is
 published. Provider rows and their login/API-key actions come from the selected
 machine's Sorbet Control authentication directory, including providers with no
@@ -186,7 +190,9 @@ saved credential marks local setup complete and enters Settings directly. Review
 retains its progressive check display, but completion also requires an online
 device, a published config, a readable connected provider and an available
 selected model. Optional MCP synchronization remains visible without blocking
-completion.
+completion. Once the first step meets the same conditions, its primary action is
+already **Open chat**; the later steps only tune defaults and stay reachable through
+**Adjust defaults**.
 
 **Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
 without sending. An empty draft can use the configured machine and Agent once,

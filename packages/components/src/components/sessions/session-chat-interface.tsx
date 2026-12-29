@@ -164,7 +164,10 @@ import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
 import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
-import { isSessionContextCompacting, canStopAgentEnabled } from '@/lib/session-context-compaction';
+import {
+  isSessionContextCompacting,
+  resolveSessionStopAction,
+} from '@/lib/session-context-compaction';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { resolveProgrammaticTurnAgentRole } from '@/lib/composer-agent-roles';
 import { mergeDropZoneHandlers, useDropZone } from '@/hooks/use-drop-zone';
@@ -223,6 +226,7 @@ import {
   type ConversationMessage,
   evaluateSessionTurnQuota,
   getAcpCapabilityCacheKey,
+  supportsNativeCompact,
   getDeviceTimeZone,
   getMachineFlockLocalProjects,
   getProjectRefBranch,
@@ -251,6 +255,7 @@ import {
   resolveVisibleSessionGoal,
   resolveBaseBranchPreference,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   resolveProjectRepoLabel,
   decodeProjectPreparationProgress,
   type McpServerId,
@@ -1010,6 +1015,7 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': 'hsl(var(--foreground) / 0.28)',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--foreground) / 0.28)',
     },
     backgroundColor: 'transparent',
     paddingInline: 'calc(var(--spacing) * 2)',
@@ -1021,6 +1027,7 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': colors.label,
       },
+      ':is([aria-expanded="true"])': colors.label,
     },
     outlineStyle: 'none',
     transitionProperty:
@@ -3407,6 +3414,7 @@ export const SessionChatInterface = memo(
       sessionProjectMemberSelectionAtomFamily(projectMemberOwnerSession.id)
     );
     const legacyRepoFullName =
+      resolveProjectRemoteRepo(projectMemberOwnerSession.project)?.repoPath ??
       resolveProjectGitHubRepo(projectMemberOwnerSession.project) ??
       projectMemberOwnerSession.repoFullName;
     const selectedProjectMemberRow = useMemo(
@@ -3419,10 +3427,13 @@ export const SessionChatInterface = memo(
       [legacyRepoFullName, projectMemberRows, selectedProjectMemberId]
     );
     // `undefined` keeps the single-repository projection; `null` says the
-    // selected Member has no GitHub remote, so it must not borrow the first
-    // Member's PR. An explicit repository describes that Member.
+    // selected Member has no remote, so it must not borrow the first
+    // Member's PR/MR. An explicit repository describes that Member.
     const activeProjectRepository = sessionProjectRun
       ? (selectedProjectMemberRow?.repoFullName ?? null)
+      : undefined;
+    const activeProjectRemoteRepo = sessionProjectRun
+      ? (selectedProjectMemberRow?.remoteRepo ?? null)
       : undefined;
 
     const {
@@ -3439,8 +3450,14 @@ export const SessionChatInterface = memo(
       workspaceUnpushed,
       hasChanges,
     } = useMemo(
-      () => getSessionGitHubState(session, workspaceSession, activeProjectRepository),
-      [activeProjectRepository, session, workspaceSession]
+      () =>
+        getSessionGitHubState(
+          session,
+          workspaceSession,
+          activeProjectRepository,
+          activeProjectRemoteRepo
+        ),
+      [activeProjectRemoteRepo, activeProjectRepository, session, workspaceSession]
     );
     const hasHostedGitHub = usePlatformCapability('githubIntegration');
     const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
@@ -5190,11 +5207,26 @@ export const SessionChatInterface = memo(
       lastMessageAt: session.lastMessageAt,
       peekStore: peekSessionStore,
     });
-    const canStopAgent = canStopAgentEnabled({
-      activeAssistantTurnId: activeAssistantTurnId ?? null,
-      isGoalActive,
-      canPauseGoal,
-    });
+    const stopAction = useMemo(
+      () =>
+        resolveSessionStopAction({
+          activeAssistantTurnId,
+          isSessionActive,
+          pausableGoal: isGoalActive && canPauseGoal ? latestGoal : null,
+          history: sessionHistory,
+          fallbackSessionId: session.id,
+        }),
+      [
+        activeAssistantTurnId,
+        canPauseGoal,
+        isGoalActive,
+        isSessionActive,
+        latestGoal,
+        session.id,
+        sessionHistory,
+      ]
+    );
+    const canStopAgent = stopAction !== null;
     const latestCompletedProposedPlan = useMemo(
       () => latestProposedPlanFromFacts(turnFacts.ordered),
       [turnFacts.ordered]
@@ -6475,9 +6507,17 @@ export const SessionChatInterface = memo(
       }
     }, [jotaiStore, latestPr?.status, latestPrView?.displayStatus, prSessionId]);
 
+    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
+    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
+    const isOpenPrMergeStateKnown =
+      effectivePrStatus !== 'open' ||
+      latestPrState?.m != null ||
+      activePrQueuedForMerge ||
+      activePrAutoMergeEnabled;
     const { awaiting: awaitedPrStatus, awaitStatus: awaitPrStatus } = useAwaitedPrStatus(
       latestPr?.url ?? null,
-      effectivePrStatus
+      effectivePrStatus,
+      isOpenPrMergeStateKnown
     );
     const isMergeSettling =
       isActivePrMerging ||
@@ -7127,8 +7167,6 @@ export const SessionChatInterface = memo(
     });
 
     const activePrMergeQueueEnabled = Boolean(activePrData?.pullRequest.mergeQueue?.enabled);
-    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
-    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
     const activePrCanEnableAutoMerge = Boolean(
       activePrData?.pullRequest.autoMerge?.viewerCanEnable && !activePrData?.pullRequest.stack
     );
@@ -7154,6 +7192,7 @@ export const SessionChatInterface = memo(
           effectivePrDisplayStatus === 'queued',
         prAutoMergeEnabled: activePrAutoMergeEnabled,
         canEnableAutoMerge: activePrCanEnableAutoMerge,
+        isReadySettling,
       }).map((actionId) => {
         const disabledForHydration = shouldDisableSessionInfoBarGitHubActionForHydration(
           actionId,
@@ -7202,11 +7241,10 @@ export const SessionChatInterface = memo(
           case 'ready-for-review':
             return {
               id: actionId,
-              label: isReadySettling
-                ? t('sessions.prTab.markingReadyForReview', 'Marking ready…')
-                : t('sessions.prTab.readyForReview', 'Ready for review'),
+              label: t('sessions.prTab.readyForReview', 'Ready for review'),
               onClick: () => void handleMarkReadyForReview(),
               disabled: activePrState !== 'ready' || isReadySettling,
+              isPending: isReadySettling,
             };
           case 'merge':
             return {
@@ -7544,23 +7582,7 @@ export const SessionChatInterface = memo(
         return;
       }
 
-      const goalToPause = isGoalActive && canPauseGoal ? latestGoal : null;
-      const goalTurnId = goalToPause?.turnId?.trim() || null;
-      const turnIdToCancel = activeAssistantTurnId ?? goalTurnId;
-
-      if (goalToPause) {
-        setInputActionState('ready');
-        captureSessionEvent('session/goal_pause_requested', {
-          goal_thread_id: goalToPause.threadId,
-          cancel_turn_id: turnIdToCancel,
-        });
-      }
-
-      if (!turnIdToCancel) {
-        if (goalToPause) {
-          await handleGoalCommand('pause', goalToPause, { showPending: false });
-          return;
-        }
+      if (!stopAction) {
         captureSessionEvent('session/stop_blocked', {
           reason: 'missing_active_turn',
         });
@@ -7568,6 +7590,21 @@ export const SessionChatInterface = memo(
         return;
       }
 
+      const goalToPause = stopAction.pauseGoal;
+      if (goalToPause) {
+        setInputActionState('ready');
+        captureSessionEvent('session/goal_pause_requested', {
+          goal_thread_id: goalToPause.threadId,
+          cancel_turn_id: stopAction.kind === 'cancel' ? stopAction.cancelTurnId : null,
+        });
+      }
+
+      if (stopAction.kind === 'pause_goal') {
+        await handleGoalCommand('pause', stopAction.pauseGoal, { showPending: false });
+        return;
+      }
+
+      const turnIdToCancel = stopAction.cancelTurnId;
       setInputActionState('ready');
       pendingUserInterruptRef.current = true;
       const stopAnalyticsProperties = {
@@ -7603,13 +7640,11 @@ export const SessionChatInterface = memo(
       }
     }, [
       activeAssistantTurnId,
-      canPauseGoal,
       captureSessionEvent,
       handleGoalCommand,
-      isGoalActive,
-      latestGoal,
       requestSessionCancel,
       session.id,
+      stopAction,
       t,
       workspaceId,
     ]);
@@ -8368,6 +8403,18 @@ export const SessionChatInterface = memo(
         ? toolbarActions.onCopyUrl('deeplink')
         : handleCopySessionLink('deeplink'));
     }, [handleCopySessionLink, toolbarActions]);
+    const compactNativeCommands =
+      sessionDoc?.acpRuntimeConfig?.availableCommands ??
+      (session.agentConfigId
+        ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(session.agentConfigId)]
+            ?.availableCommands
+        : undefined);
+    const compactNativeFallback =
+      compactNativeCommands === undefined
+        ? undefined
+        : supportsNativeCompact(compactNativeCommands)
+          ? ('supported' as const)
+          : ('unavailable' as const);
     const recoverCapacitySupported =
       Boolean(continuation.value?.recoverCapacity) ||
       session.agentType === 'codex' ||
@@ -8826,6 +8873,7 @@ export const SessionChatInterface = memo(
         continuationTweaks={
           continuation.value ? (
             <SessionContinuationTweaks
+              provider={gitHostProvider}
               value={continuation.value}
               onChange={(name, checked) => {
                 if (name === 'autoDeliver') {
@@ -8848,6 +8896,10 @@ export const SessionChatInterface = memo(
                   supported: true,
                 },
               }}
+              compactWhenIdleOptions={continuation.compactWhenIdleOptions}
+              compactDetection={continuation.compactDetection}
+              contextWindowUsage={session.contextWindowUsage}
+              nativeCompact={compactNativeFallback}
               autoDeliverOptions={continuation.autoDeliverOptions}
               onAutoDeliverOptionsChange={setAutoDeliver}
             />
@@ -9199,6 +9251,10 @@ export const SessionChatInterface = memo(
                                               {autoDeliveryDisplay.status ? (
                                                 <SessionAutoDeliveryNote
                                                   status={autoDeliveryDisplay.status}
+                                                  provider={gitHostProvider ?? undefined}
+                                                  knownInstances={knownGitHostInstancesFromSession(
+                                                    workspaceSession ?? session
+                                                  )}
                                                   starting={autoDeliveryDisplay.starting}
                                                   now={continuationNow}
                                                   compact={isMobile}

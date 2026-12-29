@@ -477,7 +477,7 @@ const SESSION_CREATE_EFFECTS_GUIDANCE = [
   'Prefer your own native subagent for quick, read-only local exploration; use lody_session_create for independent workspaces, remote machines, Roles, or tracked work.',
   'Inspect lody_session_create_options.current: workContext local worktree:true = project/session marked as worktree; absent = neither marks it. github/gitlab = repository worktree; chat = no project. local rootPath = original directory, not session worktree; git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Discovery is not auto-injected into prompts.',
   'useCurrentSessionAsParent: explicitly false for sidebar conversations (recommended); true only for user-requested Tabs sharing actual directory/worktree + uncommitted files. Tabs require same machine, forbid workContext and nesting. Use standalone=true for an independent top-level conversation whose completion receipt you do not need (fire-and-forget; no automatic wake-up back to this conversation). Use parentConversationId to nest a new sub-conversation under a different existing conversation.',
-  'Independent workContext (target machine):\n- chat: separate directory, no project.\n- local + projectId, worktree:false/omitted: original directory, shared files/uncommitted changes if caller already there; does not select caller session worktree. branch omitted keeps checkout; explicit branch can switch it.\n- local + worktree:true: new isolated worktree; base = branch, else original current branch/default fallback.\n- github + repo: separate worktree; branch = base branch (not new branch name), must exist on origin (BRANCH_NOT_FOUND otherwise); omitted uses repo default.\n- gitlab + repo (+ optional baseUrl, default https://gitlab.com): separate worktree on a machine with that GitLab host configured; branch = base branch, omitted uses main/default.\nNew worktrees do not copy uncommitted files. Same-machine/project non-worktree callers need no Tab to share their original directory.',
+  'Independent workContext (target machine):\n- chat: separate directory, no project.\n- local + projectId, worktree:false/omitted: original directory, shared files/uncommitted changes if caller already there; does not select caller session worktree. branch omitted keeps checkout; explicit branch switches to an existing branch; newBranch creates a new branch.\n- local + worktree:true: new isolated worktree; base = existing branch (else original current/default branch); newBranch optionally names the new worktree branch instead of auto-allocating one.\n- github + repo: separate worktree; branch = existing base branch on origin (BRANCH_NOT_FOUND otherwise), omitted uses repo default and auto-creates session/<id>; newBranch optionally names the new branch to create from that base.\n- gitlab + repo (+ optional baseUrl, default https://gitlab.com): separate worktree on a machine with that GitLab host configured; branch = existing base branch on origin, omitted uses default; newBranch optionally names the new branch to create from that base.\nNew worktrees do not copy uncommitted files. Same-machine/project non-worktree callers need no Tab to share their original directory.',
   'workContext omitted: non-Role independent = chat. Role + GitHub/GitLab caller = caller repo/project base. Role + same-machine Local Project = shared Tab only if parent selector, standalone, and parentConversationId are all omitted; false yields chat. Role + remote Local Project = workspace-enabled linked GitHub repo (default base), else chat; no local branch/file transfer.',
   'Non-Role: default caller machine/config if applicable, else unique matching/sole target config; ambiguity needs agentConfigId. Omitted compatible mode/model/options inherit matching-provider caller history, else provider defaults. Role: overrides manual machineId/agentConfigId/all run selectors with frozen target/prompt/config; call directly without probing lody_catalog—single-machine Roles resolve automatically and multi-machine Roles return candidate machines if agentRoleMachineId is needed. workContext/mcpServerIds still apply. Omitted MCPs = target-project/workspace defaults, not caller selection; [] = none. Permissions grant access, not directory/file transfer; stay within user authorization.',
   'History is never copied, even for Tabs; the target sees only prompt and attachments. Agent-origin input names source Session for authorized lody_session_history reads. Single attachments transfer selected caller-workspace files, not mount/sync.',
@@ -499,7 +499,13 @@ const SessionWorkContextInputSchema = z
           .trim()
           .min(1)
           .optional()
-          .describe('Preferred GitHub base; fallback rules above.'),
+          .describe('Existing base branch on origin; omit for repo default.'),
+        newBranch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Optional new branch name to create from the base instead of session/<id>.'),
       })
       .strict(),
     z
@@ -521,7 +527,13 @@ const SessionWorkContextInputSchema = z
           .trim()
           .min(1)
           .optional()
-          .describe('Preferred GitLab base; fallback rules above.'),
+          .describe('Existing base branch on origin; omit for repo default.'),
+        newBranch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Optional new branch name to create from the base instead of session/<id>.'),
       })
       .strict(),
     z
@@ -537,7 +549,13 @@ const SessionWorkContextInputSchema = z
           .trim()
           .min(1)
           .optional()
-          .describe('Local worktree base/original-directory checkout; omission rules above.'),
+          .describe('Existing local/remote base branch; omission rules above.'),
+        newBranch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Optional new branch name to create from branch (or current/default base).'),
         worktree: z
           .boolean()
           .optional()
@@ -2295,6 +2313,7 @@ const buildMcpCreateOptions = (
     case 'github':
       options.repo = workContext.repo;
       options.branch = workContext.branch;
+      options.newBranch = workContext.newBranch;
       return options;
     case 'gitlab':
       options.gitlabRepo = workContext.repo;
@@ -2302,11 +2321,13 @@ const buildMcpCreateOptions = (
         options.gitlabBaseUrl = workContext.baseUrl;
       }
       options.branch = workContext.branch;
+      options.newBranch = workContext.newBranch;
       return options;
     case 'local':
       options.localProject = workContext.projectId;
       options.worktree = workContext.worktree;
       options.branch = workContext.branch;
+      options.newBranch = workContext.newBranch;
       return options;
     default: {
       const _exhaustive: never = workContext;
@@ -2325,6 +2346,7 @@ const summarizeProjectRefForMcp = (project: ProjectRef | undefined): SessionWork
         kind: 'github',
         repo: project.repoFullName,
         ...(project.branch ? { branch: project.branch } : {}),
+        ...(project.newBranch ? { newBranch: project.newBranch } : {}),
       };
     case 'gitlab':
       return {
@@ -2332,12 +2354,14 @@ const summarizeProjectRefForMcp = (project: ProjectRef | undefined): SessionWork
         repo: project.remoteRepo.repoPath,
         baseUrl: project.remoteRepo.baseUrl,
         ...(project.branch ? { branch: project.branch } : {}),
+        ...(project.newBranch ? { newBranch: project.newBranch } : {}),
       };
     case 'local':
       return {
         kind: 'local',
         projectId: project.localProjectId,
         ...(project.branch ? { branch: project.branch } : {}),
+        ...(project.newBranch ? { newBranch: project.newBranch } : {}),
         ...(project.useWorktree === true ? { worktree: true } : {}),
       };
     default: {

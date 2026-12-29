@@ -163,6 +163,7 @@ async fn app_server_session_call_tool_executes_real_tools_and_enforces_scope_and
                 turn_id: tid.clone(),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "custom".to_string(),
                 custom_acp: Some(CustomCommandSpec {
@@ -746,6 +747,7 @@ async fn app_server_session_call_tool_enforces_trusted_account_and_prevents_side
                     turn_id: tid.clone(),
                     local_project_id: None,
                     base_branch: None,
+                    new_branch: None,
                     use_worktree: false,
                     adapter_id: "custom".to_string(),
                     custom_acp: Some(CustomCommandSpec {
@@ -1060,6 +1062,7 @@ async fn app_server_session_call_tool_enforces_trusted_account_and_prevents_side
                 turn_id: ltid.clone(),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "custom".to_string(),
                 custom_acp: Some(CustomCommandSpec {

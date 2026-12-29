@@ -1,6 +1,7 @@
 import {
   resolveSessionFilePath,
   encodeSessionFilePath,
+  stripLeadingSlashWindowsDrivePath,
   type SessionFileRoot,
 } from '../project-path';
 import fs from 'node:fs';
@@ -835,22 +836,32 @@ function createSensitivePathMatcher(args: {
   };
 }
 
-function expandHome(input: string, homeDir: string): string {
+function expandHome(
+  input: string,
+  homeDir: string,
+  pathApi: typeof path.posix | typeof path.win32 = path
+): string {
   if (input === '~') return homeDir;
-  if (input.startsWith('~/') || input.startsWith(`~${path.sep}`)) {
-    return path.join(homeDir, input.slice(2));
+  if (input.startsWith('~/') || input.startsWith(`~${pathApi.sep}`)) {
+    return pathApi.join(homeDir, input.slice(2));
   }
   return input;
 }
 
-function toLexicalPath(
+export function resolveLexicalPreviewPath(
   input: string,
   workspaceRoot: string | null,
-  homeDir: string
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform
 ): string | null {
-  const expanded = expandHome(input, homeDir);
-  if (path.isAbsolute(expanded)) return path.resolve(expanded);
-  return workspaceRoot === null ? null : path.resolve(workspaceRoot, expanded);
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const expanded = stripLeadingSlashWindowsDrivePath(expandHome(input, homeDir, pathApi), platform);
+  if (pathApi.isAbsolute(expanded)) return pathApi.resolve(expanded);
+  const normalizedWorkspaceRoot =
+    workspaceRoot === null ? null : stripLeadingSlashWindowsDrivePath(workspaceRoot, platform);
+  return normalizedWorkspaceRoot === null
+    ? null
+    : pathApi.resolve(normalizedWorkspaceRoot, expanded);
 }
 
 /**
@@ -868,7 +879,7 @@ function buildLexicalCandidates(
   const spellings = requested.trim() === requested ? [requested] : [requested, requested.trim()];
   const candidates: string[] = [];
   for (const spelling of spellings) {
-    const lexicalPath = toLexicalPath(spelling, workspaceRoot, homeDir);
+    const lexicalPath = resolveLexicalPreviewPath(spelling, workspaceRoot, homeDir);
     if (lexicalPath !== null && !candidates.includes(lexicalPath)) candidates.push(lexicalPath);
   }
   return candidates;
@@ -965,7 +976,14 @@ export function resolveFilePreviewPath(args: {
 
   const homeDir = path.resolve(args.options?.homeDir ?? os.homedir());
   const env = args.options?.env ?? process.env;
-  const workspaceRoot = args.workspaceRoot === null ? null : path.resolve(args.workspaceRoot);
+  const workspaceRoot =
+    args.workspaceRoot === null
+      ? null
+      : path.resolve(stripLeadingSlashWindowsDrivePath(args.workspaceRoot, process.platform));
+  const relativeBase =
+    args.relativeBase === undefined
+      ? workspaceRoot
+      : path.resolve(stripLeadingSlashWindowsDrivePath(args.relativeBase, process.platform));
   if (workspaceRoot === null && !args.options?.allowArbitraryPaths) {
     return {
       ok: false,
@@ -975,11 +993,7 @@ export function resolveFilePreviewPath(args: {
       },
     };
   }
-  const lexicalCandidates = buildLexicalCandidates(
-    requested,
-    args.relativeBase ?? workspaceRoot,
-    homeDir
-  );
+  const lexicalCandidates = buildLexicalCandidates(requested, relativeBase, homeDir);
   if (!lexicalCandidates.length) {
     return {
       ok: false,

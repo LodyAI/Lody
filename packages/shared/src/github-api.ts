@@ -3011,11 +3011,12 @@ export function isGitHubAutoMergeCleanStatusError(error: unknown): boolean {
 export async function githubBranchExists(
   token: string,
   repoFullName: string,
-  branchName: string
+  branchName: string,
+  options?: { signal?: AbortSignal }
 ): Promise<boolean> {
   const encoded = encodeGitHubPath(branchName);
   const url = `https://api.github.com/repos/${repoFullName}/branches/${encoded}`;
-  const res = await fetch(url, { headers: authHeaders(token) });
+  const res = await fetch(url, { headers: authHeaders(token), signal: options?.signal });
   if (res.status === 200) return true;
   if (res.status === 404) return false;
   const text = await res.text();

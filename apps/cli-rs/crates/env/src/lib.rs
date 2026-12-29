@@ -70,6 +70,7 @@ pub mod keys {
     pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
     pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
     pub const LODY_TEST_PERMISSION_TIMEOUT_MS: &str = "LODY_TEST_PERMISSION_TIMEOUT_MS";
+    pub const SORBET_DATA_DIR: &str = "SORBET_DATA_DIR";
     pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
@@ -664,6 +665,7 @@ impl HostEnv {
             keys::ALL_PROXY_LOWER,
             keys::NO_PROXY,
             keys::NO_PROXY_LOWER,
+            keys::SORBET_DATA_DIR,
         ] {
             if let Some(val) = lookup(key) {
                 inherited_env.insert(key.to_string(), val);
@@ -742,6 +744,20 @@ impl HostEnv {
                 .to_string();
             (program, vec!["-l".to_string()])
         }
+    }
+
+    /// Sorbet resolves its own store location: `SORBET_DATA_DIR`, then `~/.sorbet`.
+    /// Lody never chooses a custom Sorbet data directory, so the user's Sorbet
+    /// state is shared across Lody workspaces and standalone Sorbet.
+    #[must_use]
+    pub fn sorbet_data_dir(&self) -> PathBuf {
+        if let Some(value) = self.inherited_env.get(keys::SORBET_DATA_DIR) {
+            return PathBuf::from(value);
+        }
+        self.home_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.clone())
+            .join(".sorbet")
     }
 
     pub fn agent_spawn_env(
@@ -1137,18 +1153,23 @@ impl TonboHoldEnv {
 
 /// Ordinary remote reads default on. An explicit value other than 1 disables them.
 pub fn code_collab_v3_streams_read_enabled() -> bool {
-    streams_read_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
+    streams_flag_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
 }
 
-fn streams_read_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+fn streams_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v == "1")
 }
 
-/// Saves additionally require an explicit opt-in on a read-enabled host.
+/// Ordinary remote saves default on only while ordinary remote reads are enabled.
 pub fn code_collab_v3_streams_save_enabled() -> bool {
-    code_collab_v3_streams_read_enabled()
-        && std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref()
-            == Some(std::ffi::OsStr::new("1"))
+    streams_save_enabled(
+        code_collab_v3_streams_read_enabled(),
+        std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref(),
+    )
+}
+
+fn streams_save_enabled(read_enabled: bool, save: Option<&std::ffi::OsStr>) -> bool {
+    read_enabled && streams_flag_enabled(save)
 }
 
 /// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.
@@ -1448,11 +1469,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_streams_reads_default_on_but_respect_explicit_disable() {
-        assert!(streams_read_enabled(None));
-        assert!(streams_read_enabled(Some("1".as_ref())));
-        for value in ["0", "", " 1", "true", "invalid"] {
-            assert!(!streams_read_enabled(Some(value.as_ref())));
+    fn ordinary_streams_saves_default_on_and_cannot_override_disabled_reads() {
+        for enabled in [None, Some("1".as_ref())] {
+            assert!(streams_flag_enabled(enabled));
+            assert!(streams_save_enabled(true, enabled));
+            assert!(!streams_save_enabled(false, enabled));
+        }
+        for value in ["0", "", " 1", "1 ", "true", "invalid"] {
+            let disabled = Some(value.as_ref());
+            assert!(!streams_flag_enabled(disabled));
+            assert!(!streams_save_enabled(true, disabled));
         }
     }
 
@@ -1756,5 +1782,32 @@ mod tests {
                 assert_eq!(env.loro_streams_base_url, None);
             }
         }
+    }
+
+    #[test]
+    fn sorbet_data_dir_uses_sorbet_env_then_home() {
+        let lookup = |entries: &[(&str, &str)]| {
+            HostEnv::from_lookup(|key| {
+                entries
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_string())
+            })
+            .unwrap()
+        };
+        let home = lookup(&[(keys::HOME, "/home/tester")]);
+        assert_eq!(
+            home.sorbet_data_dir(),
+            PathBuf::from("/home/tester/.sorbet")
+        );
+
+        let overridden = lookup(&[
+            (keys::HOME, "/home/tester"),
+            (keys::SORBET_DATA_DIR, "/custom/sorbet"),
+        ]);
+        assert_eq!(
+            overridden.sorbet_data_dir(),
+            PathBuf::from("/custom/sorbet")
+        );
     }
 }

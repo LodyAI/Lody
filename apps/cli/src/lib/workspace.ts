@@ -23,6 +23,7 @@ export const WorkspaceGitHubRepositorySchema = z.object({
   name: z.string(),
   fullName: z.string(),
   private: z.boolean(),
+  defaultBranch: z.string().nullish(),
   worktreeSetup: z
     .object({
       scripts: z.object({

@@ -376,4 +376,11 @@ pub trait LodyControlBackend: Send + Sync {
     fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
         None
     }
+
+    /// Reports a freshly minted Streams grant to the transport route selector (no-op unless
+    /// a route-probing overlay is wired).
+    fn observe_streams_grant(&self, _owner_id: &str, _grant: &StreamsSyncToken) {}
+
+    /// Releases a previously reported Streams grant owner on eviction or shutdown.
+    fn release_streams_grant(&self, _owner_id: &str) {}
 }

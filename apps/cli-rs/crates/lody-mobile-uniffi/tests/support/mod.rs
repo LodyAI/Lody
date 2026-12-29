@@ -328,6 +328,8 @@ fn streams_token(profile: &ServerProfile) -> PortResult<StreamsSyncToken> {
         Ok(StreamsSyncToken {
             token: "tok-streams-test".to_string(),
             sync_url,
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_at_epoch_ms: 1_900_000_000_000,
         })
     } else {

@@ -1234,12 +1234,17 @@ const viewStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: themeRadius.sm,
-    color: themeColors.mutedForeground,
-    ...TRANSITION_COLORS,
-    ':hover': {
-      backgroundColor: 'hsl(var(--hover) / 0.5)',
-      color: themeColors.foreground,
+    backgroundColor: {
+      default: null,
+      ':hover': 'hsl(var(--hover) / 0.5)',
+      ':is([aria-expanded="true"])': 'hsl(var(--hover) / 0.5)',
     },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
+    ...TRANSITION_COLORS,
     /* The Tailwind `focus-visible:ring-1` this button used to carry declared a
        full box-shadow in the utilities layer, which erased the global inset
        focus ring. The button owned no ring of its own — it showed NO focus
@@ -6412,7 +6417,9 @@ const AgentWarningNoticeView = ({
   sessionId: SessionId;
   inTurn?: boolean;
 }) => {
-  const meta = notice.meta as { message?: string; source?: string } | undefined;
+  const meta = notice.meta as
+    | { message?: string; source?: string; machineCondition?: boolean }
+    | undefined;
   const worktreeBase = readLocalWorktreeBaseWarningMeta(meta);
   if (worktreeBase) {
     return <LocalWorktreeBaseNoticeView notice={worktreeBase} sessionId={sessionId} />;
@@ -6421,7 +6428,15 @@ const AgentWarningNoticeView = ({
     return null;
   }
 
-  return <AgentWarningNoticeBody message={meta.message} source={meta.source} inTurn={inTurn} />;
+  return (
+    <AgentWarningNoticeBody
+      message={meta.message}
+      source={meta.source}
+      // Notices written before the flag existed: a missing sandbox was always the machine's.
+      setup={meta.machineCondition === true || meta.source === 'sandboxUnavailable'}
+      inTurn={inTurn}
+    />
+  );
 };
 
 /** Every local worktree base source must have copy: a missing key fails to compile. */
@@ -6605,10 +6620,13 @@ function agentWarningCopy(
       };
     case 'sandboxUnavailable':
       return {
-        label: t('sessions.systemNotices.agentWarning.sandboxUnavailable', 'Sandbox unavailable'),
+        label: t(
+          'sessions.systemNotices.agentWarning.sandboxUnavailable',
+          'No sandbox on this machine'
+        ),
         guidance: t(
           'sessions.systemNotices.agentWarning.sandboxUnavailableGuidance',
-          'OS sandboxing is unavailable on this machine, so this session is running without a sandbox. Install the missing prerequisites listed below and start a new session to re-enable sandboxing.'
+          'The system tools that provide a sandbox are missing here, so commands run directly on this machine and Automatic review is off. You can keep working. Settings › Lody Agent › Permissions always shows the current state.'
         ),
       };
     case 'turnCancelledByAgent':
@@ -6627,31 +6645,108 @@ function agentWarningCopy(
 }
 
 /**
- * One line by default, opened on demand.
- *
- * A warning IS genuine status, so it keeps a colour — but only on the triangle.
- * A filled, tinted, tint-bordered box made an amber slab of a conversation whose
- * own language is a compact transparent timeline where even execute calls are
- * not cards. And the message is arbitrary agent text: left expanded it can run
- * for paragraphs between two turns, which is why it collapses to its first line
- * and the reader opens it if it matters.
+ * How the machine or the agent is set up, not something that went wrong in this
+ * conversation: the agent is running and nobody has to act. It reads as one
+ * muted line and opens on demand; every other warning keeps the open banner.
  */
+const AgentSetupNotice = ({
+  label,
+  guidance,
+  message,
+}: {
+  label: string;
+  guidance?: string;
+  message: string;
+}) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      {...stylex.props(setupNoticeStyles.root)}
+    >
+      <summary {...stylex.props(setupNoticeStyles.summary)}>
+        <AlertCircle {...stylex.props(viewStyles.iconSm)} aria-hidden="true" />
+        <span {...stylex.props(setupNoticeStyles.line)}>
+          {guidance ? label : `${label}: ${message}`}
+        </span>
+        <ChevronRight
+          {...stylex.props(
+            viewStyles.iconSm,
+            setupNoticeStyles.chevron,
+            open && setupNoticeStyles.chevronOpen
+          )}
+          aria-hidden="true"
+        />
+      </summary>
+      <div
+        data-text-selectable=""
+        {...stylex.props(noticeStyles.detailText, setupNoticeStyles.body)}
+      >
+        {guidance ? `${guidance}\n\n${message}` : message}
+      </div>
+    </details>
+  );
+};
+
+const setupNoticeStyles = stylex.create({
+  root: { minWidth: 0, color: 'hsl(var(--muted-foreground))' },
+  summary: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    width: 'fit-content',
+    maxWidth: '100%',
+    cursor: 'pointer',
+    listStyle: 'none',
+    borderRadius: '4px',
+    fontSize: textScale.subheadlineSize,
+    lineHeight: textScale.subheadlineLeading,
+  },
+  line: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  chevron: {
+    flexShrink: 0,
+    transitionProperty: 'transform',
+    transitionDuration: '150ms',
+  },
+  chevronOpen: { transform: 'rotate(90deg)' },
+  body: { paddingBlockStart: space[1], paddingInlineStart: '20px' },
+});
+
+/** Something stopped or cut short this conversation's work: always open, in the shared banner. */
 const AgentWarningNoticeBody = ({
   message,
   source,
+  setup = false,
   inTurn = false,
 }: {
   message: string;
   source?: string;
+  setup?: boolean;
   inTurn?: boolean;
 }) => {
   const { t } = useTranslation();
   const { label, guidance } = agentWarningCopy(source, t);
+  const frame = stylex.props(viewStyles.noticeStack, !inTurn && viewStyles.noticeStackIndented);
+  if (setup) {
+    return (
+      <div {...frame}>
+        <AgentSetupNotice
+          label={
+            guidance ? label : t('sessions.systemNotices.agentWarning.setupNote', 'Setup note')
+          }
+          guidance={guidance}
+          message={message}
+        />
+      </div>
+    );
+  }
   return (
-    <div
-      {...stylex.props(viewStyles.noticeStack, !inTurn && viewStyles.noticeStackIndented)}
-      role="alert"
-    >
+    <div {...frame} role="alert">
       <AgentNoticeBanner
         tone="warning"
         label={label}

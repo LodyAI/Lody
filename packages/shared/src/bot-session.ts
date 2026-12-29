@@ -89,6 +89,15 @@ export const isBotBackgroundContextSession = (
   meta: Pick<SessionMeta, 'bot'> | null | undefined
 ): boolean => isBotSession(meta) && readSessionBotContextKind(meta) !== 'chat';
 
+/** A Bot card renders separately. A bubble needs text or an attachment, even in raw history. */
+export function hasBotBubbleBody(message: Record<string, unknown>): boolean {
+  return (
+    (typeof message.body === 'string' && message.body.trim().length > 0) ||
+    (Array.isArray(message.images) && message.images.length > 0) ||
+    (Array.isArray(message.files) && message.files.length > 0)
+  );
+}
+
 /** Extracts the owning `BotId` from a session's Bot marker, if linked to a Bot. */
 export const readSessionBotId = (
   meta: Pick<SessionMeta, 'bot'> | null | undefined
@@ -114,7 +123,8 @@ export const readSessionPendingDecision = (
 
 /** Agent ID / type prefixes minted by the unpackaged desktop E2E bridge (`seedCustomAgent`). */
 export const E2E_SCRIPTED_BOT_AGENT_ID_PREFIX = 'e2e-' as const;
-export const E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX = `custom-${E2E_SCRIPTED_BOT_AGENT_ID_PREFIX}` as const;
+export const E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX =
+  `custom-${E2E_SCRIPTED_BOT_AGENT_ID_PREFIX}` as const;
 
 /**
  * Builtin Agent provider supported as Bot hosts (`builtin:sorbet` / Lody Agent).

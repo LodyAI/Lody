@@ -522,6 +522,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     let attempts_cb = Arc::clone(&attempts);
     rt.set_provider_setup_checker(Arc::new(move |_ws, params| {
         assert_eq!(params["force"], json!(true));
+        assert_eq!(params["providerSetup"], json!(true));
         if params["configId"] == "auth-claude" {
             return Ok(json!({
                 "success": false,
@@ -1555,7 +1556,11 @@ async fn fresh_local_machine_registers_available_builtin_agents_once_and_restart
     // First boot on a fresh data directory: registers available default builtin types once.
     {
         let (rt, _hub) = open_runtime_with_hub(tmp.path(), mid);
-        rt.set_default_builtin_cli_types(vec!["claude".to_string(), "codex".to_string()]);
+        rt.set_default_builtin_cli_types(vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "deepseek".to_string(),
+        ]);
         rt.attach_workspace(&local_ws, None)
             .expect("attach local workspace");
 
@@ -1565,7 +1570,7 @@ async fn fresh_local_machine_registers_available_builtin_agents_once_and_restart
         let configs = listed["configs"].as_array().expect("configs array");
         assert_eq!(
             configs.len(),
-            2,
+            3,
             "fresh local machine must register available builtin agents once: {listed}"
         );
         assert!(configs.iter().any(|c| {
@@ -1574,13 +1579,22 @@ async fn fresh_local_machine_registers_available_builtin_agents_once_and_restart
         assert!(configs.iter().any(|c| {
             c["cliType"] == "builtin" && c["agentType"] == "codex" && c["name"] == "Codex"
         }));
+        assert!(configs.iter().any(|c| {
+            c["cliType"] == "builtin"
+                && c["agentType"] == "deepseek"
+                && c["name"] == "DeepSeek Harness"
+        }));
         rt.shutdown().await;
     }
 
     // Second boot (restart) on the same data directory: adds no duplicates.
     {
         let (rt2, _hub2) = open_runtime_with_hub(tmp.path(), mid);
-        rt2.set_default_builtin_cli_types(vec!["claude".to_string(), "codex".to_string()]);
+        rt2.set_default_builtin_cli_types(vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "deepseek".to_string(),
+        ]);
         rt2.attach_workspace(&local_ws, None)
             .expect("re-attach local workspace after restart");
 
@@ -1590,7 +1604,7 @@ async fn fresh_local_machine_registers_available_builtin_agents_once_and_restart
         let configs = listed["configs"].as_array().expect("configs array");
         assert_eq!(
             configs.len(),
-            2,
+            3,
             "restart must not duplicate default builtin agents: {listed}"
         );
         rt2.shutdown().await;
@@ -1931,7 +1945,7 @@ fn detect_available_default_builtin_cli_types_matches_ts_credential_rules() {
         Vec::<String>::new()
     );
 
-    // Default home paths for kimi, grok, claude (.claude.json), codex.
+    // Default home paths for kimi, grok, claude (.claude.json), codex, deepseek (~/.dsh/settings.yaml).
     fs::create_dir_all(home.join(".kimi-code/credentials")).unwrap();
     fs::write(home.join(".kimi-code/credentials/kimi-code.json"), "{}").unwrap();
     fs::create_dir_all(home.join(".grok")).unwrap();
@@ -1939,13 +1953,58 @@ fn detect_available_default_builtin_cli_types_matches_ts_credential_rules() {
     fs::write(home.join(".claude.json"), "{}").unwrap();
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::write(home.join(".codex/auth.json"), "{}").unwrap();
+    fs::create_dir_all(home.join(".dsh")).unwrap();
+    fs::write(home.join(".dsh/settings.yaml"), "llm-deepseek: {}\n").unwrap();
 
     assert_eq!(
         lody_runtime::detect_available_default_builtin_cli_types(Some(home), &empty_env),
-        vec!["kimi", "grok", "claude", "codex"]
+        vec!["kimi", "grok", "claude", "codex", "deepseek"]
     );
 
-    // Env overrides (KIMI_CODE_HOME, GROK_HOME, CODEX_HOME) take precedence.
+    // Devin's directories exist after any Devin command and Gemini CLI shares ~/.gemini, so
+    // neither counts on its own.
+    let devin_rel = if cfg!(windows) {
+        "AppData/Roaming/devin"
+    } else {
+        ".local/share/devin"
+    };
+    let extra = tempfile::tempdir().expect("extra home");
+    let extra_home = extra.path();
+    fs::create_dir_all(extra_home.join(devin_rel)).unwrap();
+    fs::create_dir_all(extra_home.join(".gemini")).unwrap();
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &empty_env),
+        Vec::<String>::new()
+    );
+    fs::write(extra_home.join(devin_rel).join("credentials.toml"), "").unwrap();
+    fs::create_dir_all(extra_home.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(extra_home.join(".pi/agent")).unwrap();
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &empty_env),
+        vec!["antigravity", "devin", "pi"]
+    );
+    let relocated = std::collections::BTreeMap::from(
+        ["XDG_DATA_HOME", "APPDATA", "PI_CODING_AGENT_DIR"].map(|key| {
+            (
+                key.to_string(),
+                extra_home.join("missing").to_string_lossy().into_owned(),
+            )
+        }),
+    );
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &relocated),
+        vec!["antigravity"]
+    );
+    let pi_dir = std::collections::BTreeMap::from([(
+        "PI_CODING_AGENT_DIR".to_string(),
+        "~/.pi/agent".to_string(),
+    )]);
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &pi_dir),
+        vec!["antigravity", "devin", "pi"]
+    );
+
+    // Env overrides (KIMI_CODE_HOME, GROK_HOME, CODEX_HOME, DSH_HOME) take precedence.
     let empty_override = tempfile::tempdir().expect("override dir");
     let mut env = std::collections::BTreeMap::new();
     env.insert(
@@ -1960,10 +2019,139 @@ fn detect_available_default_builtin_cli_types_matches_ts_credential_rules() {
         "CODEX_HOME".to_string(),
         empty_override.path().to_string_lossy().into_owned(),
     );
+    env.insert(
+        "DSH_HOME".to_string(),
+        empty_override.path().to_string_lossy().into_owned(),
+    );
     assert_eq!(
         lody_runtime::detect_available_default_builtin_cli_types(Some(home), &env),
         vec!["claude"]
     );
+
+    // Whitespace-only DEEPSEEK_API_KEY does not count; non-empty DEEPSEEK_API_KEY does.
+    env.insert("DEEPSEEK_API_KEY".to_string(), "   ".to_string());
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &env),
+        vec!["claude"]
+    );
+    env.insert(
+        "DEEPSEEK_API_KEY".to_string(),
+        "sk-test-deepseek".to_string(),
+    );
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &env),
+        vec!["claude", "deepseek"]
+    );
+
+    // Custom DSH_HOME with settings.yaml (including ~/ expansion) detects deepseek without DEEPSEEK_API_KEY.
+    env.remove("DEEPSEEK_API_KEY");
+    fs::create_dir_all(home.join("custom-dsh")).unwrap();
+    fs::write(home.join("custom-dsh/settings.yaml"), "llm-deepseek: {}\n").unwrap();
+    env.insert("DSH_HOME".to_string(), "~/custom-dsh".to_string());
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &env),
+        vec!["claude", "deepseek"]
+    );
+}
+
+#[tokio::test]
+async fn removed_default_deepseek_stays_removed_after_restart_and_readd_clears_opt_out() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-dsh-opt-out";
+    let local_ws = WorkspaceId("local".to_string());
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("local:mf:{mid}"),
+    };
+
+    {
+        let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+        rt.set_default_builtin_cli_types(vec!["deepseek".to_string()]);
+        rt.attach_workspace(&local_ws, None)
+            .expect("attach local workspace");
+
+        let listed = rt
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list");
+        let dsh = listed["configs"]
+            .as_array()
+            .expect("configs")
+            .iter()
+            .find(|c| c["cliType"] == "builtin" && c["agentType"] == "deepseek")
+            .expect("auto-registered deepseek")
+            .clone();
+
+        let deleted = rt
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "delete",
+                    "operationId": "00000000-0000-4000-8000-000000000601",
+                    "id": dsh["id"],
+                    "expectedRevision": dsh["revision"],
+                }),
+            )
+            .expect("delete deepseek");
+        assert_eq!(deleted["ok"], json!(true));
+        assert!(
+            hub.flock_get_value(&local_ws, &mf_room, &["builtinAgentOptOut", "deepseek"])
+                .expect("read deepseek opt-out")
+                .is_some(),
+            "deleting last builtin deepseek must record builtinAgentOptOut"
+        );
+        rt.shutdown().await;
+    }
+
+    {
+        let (rt2, hub2) = open_runtime_with_hub(tmp.path(), mid);
+        rt2.set_default_builtin_cli_types(vec!["deepseek".to_string()]);
+        rt2.attach_workspace(&local_ws, None)
+            .expect("re-attach local workspace");
+
+        let listed = rt2
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after restart");
+        assert!(
+            !listed["configs"]
+                .as_array()
+                .expect("configs")
+                .iter()
+                .any(|c| c["cliType"] == "builtin" && c["agentType"] == "deepseek"),
+            "removed deepseek must stay removed after restart: {listed}"
+        );
+
+        let readded = rt2
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "save",
+                    "operationId": "00000000-0000-4000-8000-000000000602",
+                    "expectedRevision": null,
+                    "config": {
+                        "id": "readded-deepseek",
+                        "machineId": mid,
+                        "name": "DeepSeek Harness",
+                        "cliType": "builtin",
+                        "agentType": "deepseek",
+                        "env": {}
+                    }
+                }),
+            )
+            .expect("re-add deepseek");
+        assert_eq!(readded["ok"], json!(true));
+        assert!(
+            hub2.flock_get_value(&local_ws, &mf_room, &["builtinAgentOptOut", "deepseek"])
+                .expect("read opt-out after re-add")
+                .is_none(),
+            "re-adding builtin deepseek must clear builtinAgentOptOut"
+        );
+        rt2.shutdown().await;
+    }
 }
 
 #[tokio::test]

@@ -73,16 +73,6 @@ const styles = stylex.create({
     },
   },
   content: { width: 'min(20rem, calc(100vw - 2rem))' },
-  search: {
-    marginBottom: 'calc(var(--spacing) * 1)',
-    height: 'calc(var(--spacing) * 8)',
-    borderRadius: 'var(--radius-md)',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 50%, transparent)',
-    backgroundColor: 'hsl(var(--input-field) / 1)',
-    paddingBlock: 'calc(var(--spacing) * 0)',
-  },
   option: { gap: 'calc(var(--spacing) * 2)', paddingBlock: 'calc(var(--spacing) * 1.5)' },
   optionStart: { alignItems: 'flex-start' },
   optionCenter: { alignItems: 'center' },
@@ -206,7 +196,7 @@ const styles = stylex.create({
     backgroundColor: {
       default: 'transparent',
       ':hover': themeColors.hover,
-      ':is([data-state="open"])': themeColors.hover,
+      ':is([aria-expanded="true"])': themeColors.hover,
     },
   },
   /**
@@ -222,7 +212,7 @@ const styles = stylex.create({
           '@media (hover: hover)': 'color-mix(in oklab, var(--color-white) 8%, transparent)',
         },
       },
-      ':is([data-state="open"])': {
+      ':is([aria-expanded="true"])': {
         default: 'hsl(var(--foreground) / 0.05)',
         [DARK_SCOPE]: 'color-mix(in oklab, var(--color-white) 8%, transparent)',
       },
@@ -237,7 +227,11 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
     borderRadius: themeRadius.md,
     paddingInline: themeSpace[2],
-    color: { default: 'hsl(var(--foreground) / 0.8)', ':hover': themeColors.foreground },
+    color: {
+      default: 'hsl(var(--foreground) / 0.8)',
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
     transitionProperty:
       'color, background-color, border-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
@@ -1023,7 +1017,6 @@ export function UnifiedProjectSelectorView({
             value={query}
             onValueChange={setQuery}
             placeholder={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
-            xstyle={styles.search}
           />
           <div
             className={['scrollbar-pro', stylex.props(styles.list).className]

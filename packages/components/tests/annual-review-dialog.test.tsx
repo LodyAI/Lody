@@ -288,4 +288,217 @@ describe('Since you came', () => {
       expect(isHidden()).toBe(false);
     });
   });
+
+  describe('ambient audio', () => {
+    function createFakeAudioContext(
+      initialState: AudioContextState = 'running',
+      autoResume = true
+    ) {
+      const contexts: FakeAudioContext[] = [];
+
+      class FakeParam {
+        value = 0;
+        events: Array<{ op: string; value: number; time: number }> = [];
+        setValueAtTime(v: number, t: number) {
+          this.value = v;
+          this.events.push({ op: 'set', value: v, time: t });
+        }
+        linearRampToValueAtTime(v: number, t: number) {
+          this.value = v;
+          this.events.push({ op: 'linear', value: v, time: t });
+        }
+        exponentialRampToValueAtTime(v: number, t: number) {
+          this.value = v;
+          this.events.push({ op: 'exp', value: v, time: t });
+        }
+        cancelScheduledValues() {
+          this.events.push({ op: 'cancel', value: this.value, time: 0 });
+        }
+      }
+
+      class FakeOscillator {
+        type: OscillatorType = 'sine';
+        frequency = new FakeParam();
+        started = false;
+        stopped = false;
+        onended: (() => void) | null = null;
+        connect() {}
+        disconnect() {}
+        start() {
+          this.started = true;
+        }
+        stop() {
+          this.stopped = true;
+        }
+      }
+
+      class FakeGain {
+        gain = new FakeParam();
+        connect() {}
+        disconnect() {}
+      }
+
+      class FakeFilter {
+        type: BiquadFilterType = 'lowpass';
+        frequency = new FakeParam();
+        connect() {}
+        disconnect() {}
+      }
+
+      class FakeAudioContext {
+        state: AudioContextState = initialState;
+        currentTime = 0;
+        destination = {};
+        closed = false;
+        gains: FakeGain[] = [];
+        oscillators: FakeOscillator[] = [];
+        resumeImpl: () => Promise<void> = async () => {
+          if (autoResume) this.state = 'running';
+        };
+        constructor() {
+          contexts.push(this);
+        }
+        createGain() {
+          const g = new FakeGain();
+          this.gains.push(g);
+          return g;
+        }
+        createOscillator() {
+          const osc = new FakeOscillator();
+          this.oscillators.push(osc);
+          return osc;
+        }
+        createBiquadFilter() {
+          return new FakeFilter();
+        }
+        resume() {
+          return this.resumeImpl();
+        }
+        close() {
+          this.closed = true;
+          this.state = 'closed';
+          return Promise.resolve();
+        }
+      }
+
+      return { contexts, FakeAudioContext };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({
+        toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+        now: new Date(2026, 11, 18),
+      });
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('starts the ambient pad on open, toggles mute, and fades out to close', async () => {
+      const { contexts, FakeAudioContext } = createFakeAudioContext('running');
+      vi.stubGlobal('AudioContext', FakeAudioContext);
+
+      const { store } = await openApp(root, '/acme/today');
+      expect(contexts).toHaveLength(0);
+
+      await act(async () => store.set(annualReviewOpenAtom, true));
+      expect(contexts).toHaveLength(1);
+      const ctx = contexts[0]!;
+      const master = ctx.gains[0]!;
+      // First chord schedules 4 pad oscillators and fades master up.
+      expect(ctx.oscillators).toHaveLength(4);
+      expect(master.gain.value).toBe(1);
+
+      // Next bar schedules 4 more oscillators after 2800ms.
+      await act(async () => vi.advanceTimersByTime(2800));
+      expect(ctx.oscillators).toHaveLength(8);
+
+      // Mute fades gain down and pauses further bars.
+      await act(async () => button('Mute sound').click());
+      expect(master.gain.value).toBe(0);
+      expect(button('Unmute sound')).toBeDefined();
+      await act(async () => vi.advanceTimersByTime(5600));
+      expect(ctx.oscillators).toHaveLength(8);
+
+      // Unmute ramps back up, schedules a bar, and plays the 6-note chime.
+      await act(async () => button('Unmute sound').click());
+      expect(master.gain.value).toBe(1);
+      expect(button('Mute sound')).toBeDefined();
+      expect(ctx.oscillators).toHaveLength(18); // +4 pad +6 chime
+
+      // Closing fades out and closes the AudioContext after the grace period.
+      await act(async () => button('Close').click());
+      expect(master.gain.value).toBe(0);
+      expect(ctx.closed).toBe(false);
+      await act(async () => vi.advanceTimersByTime(500));
+      expect(ctx.closed).toBe(true);
+    });
+
+    it('cancels pending close when reopened before fade-out finishes', async () => {
+      const { contexts, FakeAudioContext } = createFakeAudioContext('running');
+      vi.stubGlobal('AudioContext', FakeAudioContext);
+
+      const { store } = await openApp(root, '/acme/today');
+      await act(async () => store.set(annualReviewOpenAtom, true));
+      const ctx = contexts[0]!;
+
+      await act(async () => button('Close').click());
+      await act(async () => vi.advanceTimersByTime(200));
+      expect(ctx.closed).toBe(false);
+
+      await act(async () => store.set(annualReviewOpenAtom, true));
+      await act(async () => vi.advanceTimersByTime(1000));
+      expect(contexts).toHaveLength(1);
+      expect(ctx.closed).toBe(false);
+      expect(ctx.gains[0]!.gain.value).toBe(1);
+    });
+
+    it('waits for a user gesture when autoplay starts suspended and cleans up on close', async () => {
+      const { contexts, FakeAudioContext } = createFakeAudioContext('suspended', false);
+      vi.stubGlobal('AudioContext', FakeAudioContext);
+
+      const { store } = await openApp(root, '/acme/today');
+      await act(async () => store.set(annualReviewOpenAtom, true));
+      const ctx = contexts[0]!;
+      expect(ctx.oscillators).toHaveLength(0);
+
+      // Closing before any gesture prevents a late pointerdown from starting audio.
+      await act(async () => button('Close').click());
+      ctx.resumeImpl = async () => {
+        ctx.state = 'running';
+      };
+      await act(async () => window.dispatchEvent(new Event('pointerdown')));
+      expect(ctx.oscillators).toHaveLength(0);
+
+      // Wait for context close, reopen, and unlock on first gesture.
+      await act(async () => vi.advanceTimersByTime(500));
+      expect(ctx.closed).toBe(true);
+
+      await act(async () => store.set(annualReviewOpenAtom, true));
+      const reopened = contexts[1]!;
+      expect(reopened.oscillators).toHaveLength(0);
+      reopened.resumeImpl = async () => {
+        reopened.state = 'running';
+      };
+      await act(async () => window.dispatchEvent(new Event('keydown')));
+      expect(reopened.oscillators).toHaveLength(4);
+    });
+
+    it('fails silently when AudioContext construction throws', async () => {
+      class ThrowingAudioContext {
+        constructor() {
+          throw new Error('blocked');
+        }
+      }
+      vi.stubGlobal('AudioContext', ThrowingAudioContext);
+
+      const { store } = await openApp(root, '/acme/today');
+      await act(async () => store.set(annualReviewOpenAtom, true));
+      expect(sheet()).not.toBeNull();
+      await act(async () => button('Mute sound').click());
+      expect(button('Unmute sound')).toBeDefined();
+      await act(async () => button('Close').click());
+      expect(store.get(annualReviewOpenAtom)).toBe(false);
+    });
+  });
 });

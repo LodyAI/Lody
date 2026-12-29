@@ -246,11 +246,48 @@ void test('syncCliDist stages Node CLI and optional host Rust lody with executab
     assert.equal(existsSync(path.join(destDir, 'index.js')), true)
     assert.equal(existsSync(path.join(destDir, 'index.js.map')), false)
     assert.equal(existsSync(path.join(destDir, 'package.json')), true)
+    assert.equal(
+      JSON.parse(readFileSync(path.join(destDir, 'package.json'), 'utf8')).version,
+      '1.2.3'
+    )
     assert.equal(result.rustResult.staged, true)
     assert.equal(existsSync(path.join(destDir, rustBinName)), true)
     if (process.platform !== 'win32') {
       assert.equal(statSync(path.join(destDir, rustBinName)).mode & 0o777, 0o755)
     }
+
+    // Nightly desktop provenance overrides the fallback apps/cli/package.json version.
+    writeFileSync(
+      path.join(sourceDir, 'lody-desktop-build.json'),
+      JSON.stringify({ channel: 'nightly', version: '0.125.0-nightly.9' })
+    )
+    await syncCliDist({
+      sourceDir,
+      destDir,
+      cliPackagePath,
+      env: {},
+      skipNativeDeps: true
+    })
+    assert.equal(
+      JSON.parse(readFileSync(path.join(destDir, 'package.json'), 'utf8')).version,
+      '0.125.0-nightly.9'
+    )
+
+    writeFileSync(
+      path.join(sourceDir, 'lody-desktop-build.json'),
+      JSON.stringify({ channel: 'nightly' })
+    )
+    await assert.rejects(
+      () =>
+        syncCliDist({
+          sourceDir,
+          destDir,
+          cliPackagePath,
+          env: {},
+          skipNativeDeps: true
+        }),
+      /Invalid lody-desktop-build\.json.*missing version/
+    )
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

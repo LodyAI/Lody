@@ -173,6 +173,95 @@ describe('Operation Inbox execution boundary', () => {
     }
   });
 
+  it('stops live out-of-turn agent work after pausing the Inbox on a finalized assistant turn', async () => {
+    const prompts: string[] = [];
+    const f = inboxExecutionFixture(
+      async (blocks) => {
+        prompts.push(JSON.stringify(blocks));
+        return { stopReason: 'end_turn' };
+      },
+      undefined,
+      () => {}
+    );
+    const sessionId = f.message.sessionId;
+    const cancelCalled = createDeferred<string>();
+    let nativeWork: 'running' | null = null;
+    let outOfTurnPresence: 'late-stream' | null = null;
+    Object.assign(f.client, {
+      getNativeWork: () => nativeWork,
+      cancel: async (acpSessionId: string) => {
+        cancelCalled.resolve(acpSessionId);
+      },
+    });
+    f.deps.outOfTurnPresence = {
+      getOutOfTurnActivity: (sid) => (sid === sessionId ? outOfTurnPresence : null),
+      clearOutOfTurnActivity: (sid) => {
+        if (sid === sessionId) outOfTurnPresence = null;
+      },
+    };
+    try {
+      await f.accept();
+      await f.service.continueSession(f.message);
+      expect(prompts).toHaveLength(1);
+      expect(f.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
+
+      // Agent keeps running out-of-turn after the assistant turn finalized while a
+      // queued Inbox continuation is also pending.
+      nativeWork = 'running';
+      outOfTurnPresence = 'late-stream';
+      f.add('completed-while-oot');
+
+      const result = await f.service.cancelSession({
+        type: 'session/cancel',
+        sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant:human-input',
+        cancelId: 'stop-oot-inbox-1',
+        pauseInbox: true,
+      });
+      expect(result).toEqual({ success: true });
+      await expect(cancelCalled.promise).resolves.toBe('acp-inbox');
+      expect(outOfTurnPresence).toBeNull();
+
+      // Inbox remains paused so queued continuations do not wake.
+      await f.wake();
+      expect(prompts).toHaveLength(1);
+    } finally {
+      f.service.forgetReleasedTurn(sessionId);
+      await f.close();
+    }
+
+    // Quiet idle finalized session: Stop pauses Inbox without cancelling the idle agent.
+    const quiet = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const quietCancel = vi.fn(async () => {});
+    Object.assign(quiet.client, {
+      getNativeWork: () => null,
+      cancel: quietCancel,
+    });
+    quiet.deps.outOfTurnPresence = {
+      getOutOfTurnActivity: () => null,
+      clearOutOfTurnActivity: () => {},
+    };
+    try {
+      await quiet.accept();
+      await quiet.service.continueSession(quiet.message);
+      const result = await quiet.service.cancelSession({
+        type: 'session/cancel',
+        sessionId: quiet.message.sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant:human-input',
+        cancelId: 'stop-quiet-inbox-1',
+        pauseInbox: true,
+      });
+      expect(result).toEqual({ success: true });
+      expect(quietCancel).not.toHaveBeenCalled();
+    } finally {
+      await quiet.close();
+    }
+  });
+
   it('gives no authority to a replaced Agent or to work after a cancelled turn', async () => {
     const finished = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
     try {

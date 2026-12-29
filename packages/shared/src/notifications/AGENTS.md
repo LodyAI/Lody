@@ -20,9 +20,11 @@
   en/zh catalog (registered with desktop i18next and used by native push).
   The title is always the conversation title (localized untitled fallback); body
   contains status, project, PR, distinct scheduled task name and an optional reply
-  excerpt on a new line. `notificationReplyPreview` selects only the last nonempty
-  top-level assistant text from the exact execution entry, bounded to 200 Unicode
-  code points (400 UTF-16 units on the wire); never thoughts, tools or child output.
+  excerpt on a new line. Pass the exact assistant entry to
+  `resolveNotificationPresentation`. Session metadata selects the last nonempty
+  `bot_message.body` for Bots or top-level assistant text for ordinary Sessions.
+  Limit it to 200 Unicode code points (400 UTF-16
+  units on the wire). Exclude private Bot text, thoughts, tools and child output.
   Permission/question/attention copy ignores excerpts. Keep conversationTitle
   and scheduleName separate. Success omits status; absent body context gets an
   open-conversation hint so push content remains nonempty. Display never affects eligibility, destination or provider identity.

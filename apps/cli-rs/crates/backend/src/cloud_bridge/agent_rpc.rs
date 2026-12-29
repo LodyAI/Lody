@@ -381,7 +381,7 @@ impl CloudCoordinator {
                     }
                     let check = check.clone();
                     let workspace = WorkspaceId(active.workspace_id.clone());
-                    let params = json!({"configId":job["id"],"force":true});
+                    let params = json!({"configId":job["id"],"force":true,"providerSetup":true});
                     let task = tokio::task::spawn_blocking(move || {
                         check(
                             &workspace,

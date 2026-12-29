@@ -187,6 +187,16 @@ export function ProviderSetupRow({
           ? formatRuntimeProgress(t, runtimeProgress)
           : t('settings.agent.setup.preparingRuntime', 'Downloading the agent runtime…');
       case 'verifying':
+        if (
+          runtimeProgress &&
+          (runtimeProgress.configId === undefined || runtimeProgress.configId === config.id) &&
+          (runtimeProgress.status === 'downloading' ||
+            runtimeProgress.status === 'verifying' ||
+            runtimeProgress.status === 'extracting' ||
+            runtimeProgress.status === 'publishing')
+        ) {
+          return formatRuntimeProgress(t, runtimeProgress);
+        }
         return t('settings.agent.setup.verifying', 'Checking credentials and provider access…');
       case 'awaiting-auth':
         return t('settings.agent.setup.awaitingAuth', 'Sign in to finish this provider setup.');

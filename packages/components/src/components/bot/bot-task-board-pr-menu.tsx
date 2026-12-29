@@ -59,7 +59,11 @@ const styles = stylex.create({
     paddingInlineEnd: 5,
     borderWidth: 0,
     borderRadius: radius.full,
-    backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
+    backgroundColor: {
+      default: colors.wellBackground,
+      ':hover': colors.hoverFill,
+      ':is([aria-expanded="true"])': colors.hoverFill,
+    },
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,

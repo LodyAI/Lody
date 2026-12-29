@@ -235,7 +235,10 @@ async fn github_branch_discovery_queries_branch_name_links_pr_and_never_queries_
         head_repository: Some("acme/widget".to_owned()),
         updated_at_ms: 1_700_000_005_000,
         ci_state: Some("s".to_owned()),
+        ci_state_unknown: false,
+        head_ci_state: None,
         merge_state: Some("c".to_owned()),
+        merge_queue_enabled: false,
         queued_for_merge: false,
         merge_queue_failure: None,
     };
@@ -322,7 +325,10 @@ async fn github_discovery_drops_stale_result_on_inflight_branch_switch_without_s
         head_repository: Some("acme/widget".to_owned()),
         updated_at_ms: 1_700_000_005_000,
         ci_state: None,
+        ci_state_unknown: false,
+        head_ci_state: None,
         merge_state: None,
+        merge_queue_enabled: false,
         queued_for_merge: false,
         merge_queue_failure: None,
     };
@@ -986,7 +992,10 @@ impl GithubPollerClientPort for BatchCountingGithubClient {
                     head_repository: Some(repository.to_owned()),
                     updated_at_ms: 1_700_000_005_000,
                     ci_state: None,
+                    ci_state_unknown: false,
+                    head_ci_state: None,
                     merge_state: None,
+                    merge_queue_enabled: false,
                     queued_for_merge: false,
                     merge_queue_failure: None,
                 }],
@@ -1214,4 +1223,86 @@ async fn idle_workspace_runs_one_pass_and_stays_quiet_until_target_appears() {
         vec![("acme/widget".to_owned(), "feat/new".to_owned())]
     );
     scope2.shutdown(std::time::Duration::from_secs(2)).await;
+}
+
+#[test]
+fn discovery_checkpoints_preserve_merge_queue_failure_and_skip_older_updates() {
+    let tmp = TempDir::new().unwrap();
+    let client = Arc::new(StubGithubClient {
+        seen_queries: Arc::new(Mutex::new(Vec::new())),
+        results: Arc::new(Mutex::new(Vec::new())),
+        on_call: None,
+    });
+    let (rt, _hub, _poller_store) = make_runtime(&tmp, client);
+    let ws = WorkspaceId("ws-disc-cp".to_owned());
+    let sid = SessionId("s-disc-cp".to_owned());
+    let target = super::DiscoveryTarget {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        owner_user_id: UserId("u1".to_owned()),
+        provider: "github".to_owned(),
+        base_url: "https://github.com".to_owned(),
+        repo_path: "acme/widget".to_owned(),
+        branch: "feat/mq".to_owned(),
+        local_project_id: None,
+        member_id: None,
+        last_message_at_ms: None,
+        is_high_lane: true,
+        has_terminal_current_pr: false,
+    };
+    let snap = GithubPullRequestSnapshot {
+        url: "https://github.com/acme/widget/pull/99".to_owned(),
+        repository: "acme/widget".to_owned(),
+        pr_number: 99,
+        state: "open".to_owned(),
+        draft: false,
+        merged: false,
+        head_sha: "abc123".to_owned(),
+        branch: Some("feat/mq".to_owned()),
+        head_repository: Some("acme/widget".to_owned()),
+        updated_at_ms: 2_000,
+        ci_state: Some("f".to_owned()),
+        ci_state_unknown: false,
+        head_ci_state: Some("s".to_owned()),
+        merge_state: Some("c".to_owned()),
+        merge_queue_enabled: true,
+        queued_for_merge: false,
+        merge_queue_failure: Some(lody_ports::GithubMergeQueueFailure {
+            commit_sha: Some("mq-99".to_owned()),
+            reason: Some("timeout".to_owned()),
+        }),
+    };
+    super::write_github_discovery_checkpoint(&rt, &target, &snap, 3_000);
+    let scope = lody_ports::AutomationWorkspaceScope {
+        machine_id: rt.deps.machine_id.clone(),
+        workspace_id: ws,
+    };
+    let cp_id = lody_kernel::pull_request_checkpoint_id(&sid.0, &snap.url);
+    let stored = rt
+        .deps
+        .automation_store
+        .read_source_checkpoint(&scope, &cp_id)
+        .unwrap()
+        .expect("checkpoint");
+    assert_eq!(stored["data"]["mergeQueueFailure"]["commitSha"], "mq-99");
+    assert_eq!(stored["data"]["mergeQueueFailure"]["reason"], "timeout");
+    assert_eq!(stored["data"]["ciState"], "f");
+    assert_eq!(stored["data"]["mergeState"], "c");
+    assert_eq!(stored["data"]["headChecks"], "passed");
+
+    let mut older = snap;
+    older.updated_at_ms = 1_500;
+    older.merge_queue_failure = None;
+    older.ci_state = Some("s".to_owned());
+    super::write_github_discovery_checkpoint(&rt, &target, &older, 4_000);
+    let still_stored = rt
+        .deps
+        .automation_store
+        .read_source_checkpoint(&scope, &cp_id)
+        .unwrap()
+        .expect("checkpoint");
+    assert_eq!(
+        still_stored["data"]["mergeQueueFailure"]["commitSha"],
+        "mq-99"
+    );
 }

@@ -89,7 +89,10 @@ import {
 } from './acp-startup-monitor';
 import { withLodyNpmCacheForNpx } from './npx-cache';
 import { resolveDeepSeekHarnessSpawn } from './deepseek-harness-runtime';
-import { runNpxStartupWithRecovery } from './acp-npx-startup-policy';
+import {
+  runNpxStartupWithRecovery,
+  type NpxRuntimeProgressCallback,
+} from './acp-npx-startup-policy';
 import { truncateLogText } from '@/utils/log-format';
 import {
   type AcpLauncher,
@@ -391,6 +394,8 @@ export type StartLocalAcpAgentOptions = {
   onUpdateMessage(message: AcpSessionNotification): void;
   onRequestPermission: AgentClientOptions['onRequestPermission'];
   onManagedRuntimeProgress?: ManagedRuntimeProgressCallback;
+  onNpxRuntimeProgress?: NpxRuntimeProgressCallback;
+  onStartupStage?: CreateAcpClientOptions['onStartupStage'];
   signal?: AbortSignal;
   extraArgs?: string[];
   spawnImpl?: NodeProcessApi['spawn'];
@@ -457,7 +462,7 @@ type LocalAcpProtocolOptions = Omit<
 >;
 type LocalAcpConnectionOptions = Pick<
   CreateAcpClientOptions,
-  'stream' | 'startupAbort' | 'launcher' | 'startupTimeouts'
+  'stream' | 'startupAbort' | 'launcher' | 'startupTimeouts' | 'onStartupStage'
 > & {
   capabilitySourceVersion?: string;
 };
@@ -802,11 +807,12 @@ async function startLocalAcpProtocol<T>(
   let safeOfflineFailure = false;
   const attemptStart = async (
     attemptArgs: readonly string[],
-    startupTimeouts?: AcpStartupTimeoutOptions
+    startupTimeouts?: AcpStartupTimeoutOptions,
+    markRuntimeReady?: () => void
   ) => {
-    options.signal?.throwIfAborted();
     lastStderrTail = '';
     safeOfflineFailure = false;
+    options.signal?.throwIfAborted();
     if (shouldUseWorkdirCodexHome) {
       fs.mkdirSync(env.CODEX_HOME!, { recursive: true });
       if (isTitleAgentCodexRun && localConfigPath && fs.existsSync(defaultConfigPath)) {
@@ -886,11 +892,16 @@ async function startLocalAcpProtocol<T>(
     );
 
     let sawProtocolOutput = false;
-    if (safeOfflineBeforeInitialization) {
-      agentProcess.stdout?.on('data', () => {
-        sawProtocolOutput = true;
-      });
-    }
+    let sawJsonRpc = false;
+    agentProcess.stdout?.on('data', (chunk: Buffer | string) => {
+      sawProtocolOutput = true;
+      if (sawJsonRpc) return;
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (text.includes('"jsonrpc"')) {
+        sawJsonRpc = true;
+        markRuntimeReady?.();
+      }
+    });
     const stderrStream = agentProcess.stderr;
     let stderrTail = '';
     if (stderrStream) {
@@ -959,10 +970,17 @@ async function startLocalAcpProtocol<T>(
     try {
       options.signal?.throwIfAborted();
       options.logger.debug('[acp-startup] creating ACP client');
+      const onStartupStage: CreateAcpClientOptions['onStartupStage'] = (event) => {
+        if (event.type === 'initialize_end') {
+          markRuntimeReady?.();
+        }
+        options.onStartupStage?.(event);
+      };
       const started = await startClient({
         stream,
         launcher,
         startupTimeouts,
+        onStartupStage,
         capabilitySourceVersion: launch.capabilitySourceVersion,
         startupAbort: signalAbort
           ? Promise.race([startupMonitor.abortPromise, signalAbort])
@@ -1043,7 +1061,16 @@ async function startLocalAcpProtocol<T>(
         env: envWithAcpStartup,
         logger: options.logger,
         logPrefix: '[acp-startup]',
-        attempt: ({ args, startupTimeouts }) => attemptStart(args, startupTimeouts),
+        signal: options.signal,
+        onRuntimeProgress: options.onNpxRuntimeProgress
+          ? (event) => {
+              if (!options.signal?.aborted) {
+                options.onNpxRuntimeProgress?.(event);
+              }
+            }
+          : undefined,
+        attempt: ({ args, startupTimeouts, markRuntimeReady }) =>
+          attemptStart(args, startupTimeouts, markRuntimeReady),
         getStderrTail: () => lastStderrTail,
       })
   );

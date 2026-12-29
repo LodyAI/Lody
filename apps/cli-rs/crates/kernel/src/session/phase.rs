@@ -175,8 +175,31 @@ impl SessionState {
         }
     }
 
-    /// Returns `true` if `requested_turn_id` targets the currently active turn (or live
-    /// out-of-turn retained work).
+    /// Generation of the warm agent performing live out-of-turn work, if any.
+    fn live_out_of_turn_generation(&self, now_ms: u64) -> Option<Generation> {
+        if !self.has_live_out_of_turn_work(now_ms) {
+            return None;
+        }
+        match &self.phase {
+            SessionPhase::Idle {
+                retained_turn: Some(r),
+                warm_agent: Some(_),
+            } => Some(r.generation),
+            SessionPhase::Idle {
+                retained_turn: None,
+                warm_agent: Some(_),
+            } => self
+                .next_generation
+                .0
+                .checked_sub(1)
+                .filter(|&g| g > 0)
+                .map(Generation),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `requested_turn_id` targets the active turn or live out-of-turn work.
+    /// Blank targets never match; `Idle { retained_turn: None }` accepts any non-blank target while live.
     pub fn cancel_target_matches(&self, requested_turn_id: &str) -> bool {
         match &self.phase {
             SessionPhase::Preparing { invocation, .. } => {
@@ -198,8 +221,11 @@ impl SessionState {
             SessionPhase::Idle {
                 retained_turn: None,
                 ..
+            } => {
+                !requested_turn_id.trim().is_empty()
+                    && self.has_live_out_of_turn_work(self.last_observed_clock_ms)
             }
-            | SessionPhase::Archived => false,
+            SessionPhase::Archived => false,
         }
     }
 
@@ -398,10 +424,17 @@ pub enum KernelEvent {
         generation: Generation,
         outcome: SteerOutcome,
     },
+    AgentPromptAccepted {
+        generation: Generation,
+    },
     AgentPromptFinished {
         generation: Generation,
     },
     AgentCrashed {
+        generation: Generation,
+        code: String,
+    },
+    AgentTurnFailed {
         generation: Generation,
         code: String,
     },
@@ -1730,6 +1763,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                             .insert(replacement.turn_id.clone());
                         running.user_turn_durable =
                             state.durable_user_turn_ids.contains(&replacement.turn_id);
+                        running.any_events_observed = true;
                         running.invocation = replacement;
                     }
                     SteerOutcome::NotApplied => {
@@ -1739,6 +1773,13 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                         state.inbox.mark_uncertain_and_retire(&replacement.turn_id);
                     }
                 }
+            }
+        }
+        KernelEvent::AgentPromptAccepted { generation } => {
+            if let SessionPhase::Running(running) = &mut state.phase
+                && running.generation == generation
+            {
+                running.any_events_observed = true;
             }
         }
         KernelEvent::AgentPromptFinished { generation } => match take_phase(&mut state.phase) {
@@ -1795,6 +1836,32 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
             }
             other => state.phase = other,
         },
+        KernelEvent::AgentTurnFailed { generation, code } => match take_phase(&mut state.phase) {
+            SessionPhase::Running(running) if running.generation == generation => {
+                let (reason, outcome, early_persisted) = if running.cancelling {
+                    (TurnTerminalReason::Canceled, TurnOutcome::Canceled, true)
+                } else {
+                    (
+                        TurnTerminalReason::AgentFailed { code },
+                        TurnOutcome::Failed,
+                        false,
+                    )
+                };
+                finish_running(
+                    state,
+                    *running,
+                    FinishRunningDisposition {
+                        detach_agent: false,
+                        reason,
+                        outcome,
+                        early_persisted,
+                        flush_outputs: true,
+                    },
+                    &mut actions,
+                );
+            }
+            other => state.phase = other,
+        },
         KernelEvent::CancelDrainTimedOut { generation } => match take_phase(&mut state.phase) {
             SessionPhase::Running(running)
                 if running.generation == generation && running.cancelling =>
@@ -1833,6 +1900,8 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 return actions;
             }
             state.inbox.paused |= pause_inbox;
+            let out_of_turn_interrupt_gen =
+                state.live_out_of_turn_generation(state.last_observed_clock_ms);
             if matches!(
                 state.native_activity,
                 NativeSessionActivity::Running | NativeSessionActivity::Background
@@ -1856,6 +1925,8 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                                 agent_instance_id: a.agent_instance_id,
                             });
                         }
+                    } else if let Some(generation) = out_of_turn_interrupt_gen {
+                        actions.push(KernelAction::InterruptAgent { generation });
                     }
                     actions.push(KernelAction::ClearRunningPresence);
                     state.phase = SessionPhase::Idle {
@@ -1966,7 +2037,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                         });
                         None
                     }
-                    Some(_) if matches!(reason, TurnTerminalReason::AgentFailed { .. }) => {
+                    None => {
                         state.native_activity = NativeSessionActivity::Unsupported;
                         None
                     }
