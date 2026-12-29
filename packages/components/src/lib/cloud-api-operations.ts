@@ -697,6 +697,9 @@ export const cloudOperations = {
     purchaseWorkspaceMemberSeat: action<ConvexApi['billing']['purchaseWorkspaceMemberSeat']>(
       'billing:purchaseWorkspaceMemberSeat'
     ),
+    refreshWorkspaceSeatInvitePreview: action<
+      ConvexApi['billing']['refreshWorkspaceSeatInvitePreview']
+    >('billing:refreshWorkspaceSeatInvitePreview'),
     getBillingInvoice: action<ConvexApi['billing']['getBillingInvoice']>(
       'billing:getBillingInvoice'
     ),
