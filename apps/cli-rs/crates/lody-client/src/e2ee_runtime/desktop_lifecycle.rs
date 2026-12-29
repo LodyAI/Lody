@@ -1116,6 +1116,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let start_ms = self.clock.now_epoch_ms().as_i64();
         validate_workspace_id(&workspace_id.0)?;
         let ws_lock = self.desktop_workspace_lock(workspace_id);
         let _ws_guard = ws_lock.lock().await;
@@ -1137,6 +1138,11 @@ impl LoroE2eeRuntimeEngine {
                 genesis_hash
             }
             Some(WorkspaceSecurityMode::Plaintext) => {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    reason = "pinned_mode_plaintext",
+                    "e2ee desktop_open missing binding"
+                );
                 return Err(PortError::new(
                     PortErrorKind::NotFound,
                     "e2ee_missing-binding",
@@ -1145,6 +1151,11 @@ impl LoroE2eeRuntimeEngine {
             Some(WorkspaceSecurityMode::Unknown) | None => {
                 // Never treat legacy TS `<dataDir>/e2ee/` markers as `local_data_incompatible`
                 // on desktop full mode; missing app-server custody is a fresh device (`missing-binding`).
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    reason = "pinned_mode_missing",
+                    "e2ee desktop_open missing binding"
+                );
                 return Err(PortError::new(
                     PortErrorKind::NotFound,
                     "e2ee_missing-binding",
@@ -1159,7 +1170,14 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    reason = "missing_store_row",
+                    "e2ee desktop_open missing binding"
+                );
+                PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding")
+            })?;
         if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
@@ -1167,6 +1185,11 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
         if stored.custody_blob.is_empty() {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                reason = "empty_custody_blob",
+                "e2ee desktop_open missing binding"
+            );
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 "e2ee_missing-binding",
@@ -1205,7 +1228,10 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
+        let mut did_unlock = false;
+        let unlock_start_ms = self.clock.now_epoch_ms().as_i64();
         if rt.is_locked().await || !self.is_workspace_unlocked(workspace_id) {
+            did_unlock = true;
             let guard = Box::pin(self.unlock_runtime_with_at_rest_key(workspace_id, &rt))
                 .await
                 .map_err(|e| {
@@ -1217,6 +1243,18 @@ impl LoroE2eeRuntimeEngine {
                 .await?;
             self.refresh_bound_account_id();
         }
+        let unlock_ms = if did_unlock {
+            u64::try_from(
+                self.clock
+                    .now_epoch_ms()
+                    .as_i64()
+                    .saturating_sub(unlock_start_ms)
+                    .max(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
 
         let reader_owner = match optional_str(payload, "readerOwner") {
             Some(owner) => owner.to_owned(),
@@ -1236,6 +1274,7 @@ impl LoroE2eeRuntimeEngine {
             .or_default()
             .insert(reader_owner.clone(), reader_account.clone());
 
+        let status_start_ms = self.clock.now_epoch_ms().as_i64();
         let status = self
             .build_desktop_runtime_status(
                 workspace_id,
@@ -1244,6 +1283,29 @@ impl LoroE2eeRuntimeEngine {
                 Some(&acct_res),
             )
             .await?;
+        let now_ms = self.clock.now_epoch_ms().as_i64();
+        let status_ms = u64::try_from(now_ms.saturating_sub(status_start_ms).max(0)).unwrap_or(0);
+        let duration_ms = u64::try_from(now_ms.saturating_sub(start_ms).max(0)).unwrap_or(0);
+        let status_state = status.get("state").and_then(Value::as_str).unwrap_or("");
+        let can_seal_writes = status
+            .get("canSealWrites")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active_epoch = status
+            .get("activeEpoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            did_unlock,
+            unlock_ms,
+            status_ms,
+            duration_ms,
+            state = status_state,
+            can_seal_writes,
+            active_epoch,
+            "e2ee desktop_open completed"
+        );
         self.maybe_spawn_open_key_round(workspace_id, reader_account.as_deref(), &status);
         Ok(status)
     }
@@ -1295,6 +1357,11 @@ impl LoroE2eeRuntimeEngine {
 
         let reader_owner = optional_str(payload, "readerOwner");
         self.release_desktop_reader_lease(workspace_id, reader_owner);
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            has_reader_owner = reader_owner.is_some(),
+            "e2ee desktop_close completed"
+        );
 
         Ok(json!({ "workspaceId": workspace_id.0, "closed": true }))
     }
@@ -1368,6 +1435,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let start_ms = self.clock.now_epoch_ms().as_i64();
         validate_workspace_id(&workspace_id.0)?;
         let key_mode = optional_str(payload, "keyMode").unwrap_or("full");
         if !matches!(key_mode, "full" | "receive" | "distribute" | "none") {
@@ -1424,6 +1492,7 @@ impl LoroE2eeRuntimeEngine {
             return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
         }
 
+        let ledger_start_ms = self.clock.now_epoch_ms().as_i64();
         match rt.sync_ledger().await {
             Ok(_) => {
                 drop(self.refresh_and_emit_status(workspace_id).await);
@@ -1456,6 +1525,15 @@ impl LoroE2eeRuntimeEngine {
                 return Err(map_desktop_runtime_err(&err));
             }
         }
+        let ledger_sync_ms = u64::try_from(
+            self.clock
+                .now_epoch_ms()
+                .as_i64()
+                .saturating_sub(ledger_start_ms)
+                .max(0),
+        )
+        .unwrap_or(0);
+        let envelope_start_ms = self.clock.now_epoch_ms().as_i64();
         if key_mode != "none" {
             match rt.sync_envelopes().await {
                 Ok(_) => {
@@ -1490,8 +1568,47 @@ impl LoroE2eeRuntimeEngine {
                 }
             }
         }
-        self.build_desktop_runtime_status(workspace_id, None, expected_account, Some(&acct_res))
-            .await
+        let envelope_sync_ms = if key_mode != "none" {
+            u64::try_from(
+                self.clock
+                    .now_epoch_ms()
+                    .as_i64()
+                    .saturating_sub(envelope_start_ms)
+                    .max(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let status_start_ms = self.clock.now_epoch_ms().as_i64();
+        let status = self
+            .build_desktop_runtime_status(workspace_id, None, expected_account, Some(&acct_res))
+            .await?;
+        let now_ms = self.clock.now_epoch_ms().as_i64();
+        let status_ms = u64::try_from(now_ms.saturating_sub(status_start_ms).max(0)).unwrap_or(0);
+        let duration_ms = u64::try_from(now_ms.saturating_sub(start_ms).max(0)).unwrap_or(0);
+        let status_state = status.get("state").and_then(Value::as_str).unwrap_or("");
+        let can_seal_writes = status
+            .get("canSealWrites")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active_epoch = status
+            .get("activeEpoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            key_mode,
+            ledger_sync_ms,
+            envelope_sync_ms,
+            status_ms,
+            duration_ms,
+            state = status_state,
+            can_seal_writes,
+            active_epoch,
+            "e2ee desktop_refresh completed"
+        );
+        Ok(status)
     }
 
     pub(super) async fn handle_desktop_read_identity(

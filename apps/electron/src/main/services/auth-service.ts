@@ -564,6 +564,7 @@ export class AuthService {
           this.authGeneration += 1
           this.rememberSessionToken(session.session.token)
           this.lastResolvedSessionResponse = session
+          this.verifiedCookie = null
           this.retainOfflineIdentity(session.session.token, session.user.id)
           this.notifyCachedSessionIdentity()
           return session
@@ -587,6 +588,7 @@ export class AuthService {
     if (isLocalPlatform()) throw new Error('Cloud authentication is unavailable in local mode')
     if (this.login.getState().phase === 'exchanging') return
     this.authGeneration += 1
+    this.verifiedCookie = null
     await this.login.start()
   }
   // The desktop renderer holds the working Better Auth session token in its own
@@ -785,6 +787,7 @@ export class AuthService {
       } finally {
         this.lastKnownSessionToken = null
         this.lastResolvedSessionResponse = null
+        this.verifiedCookie = null
       }
     })
   }
@@ -822,7 +825,8 @@ export class AuthService {
     return session?.token ?? null
   }
 
-  private recentCookieSession(): BootstrapSession | null {
+  /** Only ordinary host requests may reuse a recent, verified session cookie. */
+  getCachedBootstrapSession(): BootstrapSession | null {
     const verified = this.verifiedCookie
     if (!verified || verified.generation !== this.authGeneration) return null
     const now = Date.now()
@@ -837,15 +841,8 @@ export class AuthService {
     return token && userId ? { token, userId } : null
   }
 
-  async getBootstrapSession(
-    signal?: AbortSignal,
-    options?: { allowRecentCookie: boolean }
-  ): Promise<BootstrapSession | null> {
+  async getBootstrapSession(signal?: AbortSignal): Promise<BootstrapSession | null> {
     signal?.throwIfAborted()
-    if (options?.allowRecentCookie) {
-      const session = this.recentCookieSession()
-      if (session) return session
-    }
     const generation = this.authGeneration
     try {
       // Through this.getSession() (not the raw client) so CLI bootstrap gets

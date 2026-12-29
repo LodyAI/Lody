@@ -120,7 +120,7 @@ void test('after a reconnect the open session list is shown again without the pa
   assert.deepEqual(unlocked, ['ws'])
   assert.deepEqual(connection.methods(), ['available', 'open'])
   assert.deepEqual(events, [
-    { observationId: 'list', update: { kind: 'snapshot', snapshot: { revision: 7 } } }
+    { observationId: 'list', update: { kind: 'snapshot', snapshot: { revision: 7 }, by: 'live' } }
   ])
 })
 
@@ -456,7 +456,10 @@ void test('reopen keeps retrying transient startup errors (-32004 runtime stoppe
     assert.deepEqual(connection.methods(), ['available', 'available', 'open', 'openDoc'])
     assert.deepEqual(docEvents, [])
     assert.deepEqual(updates, [
-      { observationId: 'obs-open', update: { kind: 'snapshot', snapshot: { revision: 2 } } }
+      {
+        observationId: 'obs-open',
+        update: { kind: 'snapshot', snapshot: { revision: 2 }, by: 'live' }
+      }
     ])
 
     // Observations stay live after recovery.

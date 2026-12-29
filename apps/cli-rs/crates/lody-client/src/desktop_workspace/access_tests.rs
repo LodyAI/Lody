@@ -1720,6 +1720,8 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
     let waiting = json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": true });
     let ready = json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": false });
 
+    // No held:false on a normal open. The following accessLost is a barrier.
+    emit(unlocked.clone());
     emit(revoked.clone());
     assert_eq!(next_e2ee().await, lost);
     // Each refresh republishes the sampled state. Only a transition can
@@ -1728,21 +1730,25 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
     emit(held.clone());
     emit(unlocked.clone());
     emit(unlocked.clone());
-    emit(held);
+    emit(held.clone());
     assert_eq!(next_e2ee().await, waiting);
     assert_eq!(next_e2ee().await, ready);
     assert_eq!(next_e2ee().await, waiting);
     emit(revoked.clone());
-    emit(revoked);
+    emit(revoked.clone());
     emit(unlocked.clone());
+    emit(held.clone());
     emit(E2eeState::Locked {
         workspace_id: ws.clone(),
     });
     emit(unlocked);
+    emit(held);
+    emit(revoked);
     assert_eq!(next_e2ee().await, lost);
     assert_eq!(next_e2ee().await, lost);
-    assert_eq!(next_e2ee().await, ready);
-    assert_eq!(next_e2ee().await, ready);
+    assert_eq!(next_e2ee().await, waiting);
+    assert_eq!(next_e2ee().await, waiting);
+    assert_eq!(next_e2ee().await, lost);
 
     // Track workspace touched via e2ee desktop_* actions (never opened in desktopWorkspace),
     // overflow the client broadcast bus (capacity 256), and verify Lagged resync re-emits E2EE state.
@@ -1760,21 +1766,22 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
                 },
             ));
     }
-    let resync_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let ev = ev_rx.recv().await.expect("resync ev");
-            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee
-                && ev.payload.get("workspaceId") == Some(&json!("ws-lag-tracked"))
-            {
-                return ev;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for Lagged E2EE state resync");
     assert_eq!(
-        resync_ev.payload,
+        next_e2ee().await,
         json!({ "kind": "sealingHeld", "workspaceId": "ws-lag-tracked", "held": true })
+    );
+    // Resync must remember the hold. Replaying it should only deliver its release.
+    emit(E2eeState::PinRejected {
+        workspace_id: ws_tracked.clone(),
+        reason: format!("{}epoch=1", crate::e2ee::E2EE_REASON_SEALING_HELD),
+    });
+    emit(E2eeState::Unlocked {
+        workspace_id: ws_tracked,
+        genesis_hash: "bb".repeat(32),
+    });
+    assert_eq!(
+        next_e2ee().await,
+        json!({ "kind": "sealingHeld", "workspaceId": "ws-lag-tracked", "held": false })
     );
 }
 
