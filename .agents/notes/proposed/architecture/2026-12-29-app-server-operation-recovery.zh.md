@@ -36,7 +36,7 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 
 [桌面电源事件](../../../../apps/electron/src/main/power-state-broadcast.ts#L30-L42)会把宿主锁屏和休眠归为同类。能否继续远程显示还取决于用户是否明确允许和个人保管是否仍可用。已有[网页保管](../../../../specs/e2ee/client-custody.zh.md)和[自助恢复](../../../../specs/e2ee/recovery-vault.zh.md)允许浏览器持钥。若要求所有界面都只显示，必须先证明替代入口能接住原工作区。此提案不批准停用现有恢复路径。
 
-[会话只读](../../../../specs/session-access.zh.md)主要针对历史。把它直接解释为能读工作树，可能让已有分享看到他人未提交的文件。因此保留历史读权，普通工作区另按机主确认的注册根开放。当前客户端的[机主选路限制](../../../../apps/cli-rs/crates/lody-client/src/streams_remote_rpc/plain_reads.rs#L182-L188)无法代替服务端授权。
+[早期方案](../../implemented/architecture/2026-12-14-code-collab-v3.zh.md#L20)允许会话阅读者看到共享目录里的未提交修改。[单会话分享](../../../../specs/session-access.zh.md)提案将这部分改为机主另行授权。客户端的[机主选路限制](../../../../apps/cli-rs/crates/lody-client/src/streams_remote_rpc/plain_reads.rs#L182-L188)无法改变旧执行机对读权的解释。签发方和执行机都能区分用途前，保留已获准的同步历史，停用依赖这项区分的远程读取。公开仓库不能证明托管服务实际签发了什么。
 
 | 容易混淆的事实 | 已有证据和取舍 |
 | --- | --- |
@@ -58,6 +58,8 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 | 工程数据 | [插件存储](../../../../packages/components/src/plugins/client-storage.ts#L8-L24)是本地键值库。[前端归属判定](../../../../packages/components/src/providers/create-workspace-runtime.ts#L883-L903)和 [Rust 校验](../../../../apps/cli-rs/crates/lody-client/src/desktop_workspace/docs.rs#L208-L214)都要认识文档类型 | 让读、观察和提交共用一种受权的插件文档目标，覆盖创建、离线重开、重新同步和卸载后保留。未经安装的另一台设备不能因此加载代码 |
 | 图片、字体和 PDF | [包内资源 URL](../../../../packages/components/src/plugins/assets.ts#L16-L48)只在安装期有效。[Today](../../../../packages/shared/src/today-rich-node.ts#L34-L45)仅支持四种图片。[加密清单](../../../../packages/shared/src/today-asset-client.ts#L64-L82)含文件密钥 | 本地与云端各实现一次受限对象读写。宿主保管受保护的对象描述与解密材料，让新设备凭引用和工作区授权取回字节。Lody 托管的 R2 需要通用上传、读取和额度语义，不能借用会话临时附件的保留期 |
 | Agent 工具 | [机器 SDK](../../../../packages/plugin-sdk/src/machine.ts#L150-L184)允许声明工具，其中 `service` 是启动回调。[当前 MCP](../../../../apps/cli/src/plugins/workflow/plugin-tool-mcp.ts#L38-L65)按名称分派，[Rust worker](../../../../apps/cli/src/plugins/rust-worker-mcp.ts#L145-L161)尚未开放工具的宿主调用 | 工具宿主注入带本轮用户、目标和实例授权的同一组数据能力。不要开放任意宿主命令。独立执行端必须单独安装和启用工具包 |
+
+[受限的本地计算](../../../../specs/workspace-plugins.zh.md)让宿主能运行新编译器，同时不开放系统命令。普通分页允许淘汰旧版本，编译中若按最新内容补读就可能混入两版输入。因此只在计算期间保留指定版本，必要时承担暂存成本。服务重启后，重算比跨版本保存编译器内部状态简单，也不用为每种编译器定义恢复协议。
 
 ## 为什么不能先删掉来源
 
