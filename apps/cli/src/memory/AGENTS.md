@@ -86,6 +86,7 @@ Root and [CLI](../../AGENTS.md) rules apply. Design intent lives in
   Cloud `listHistory` and `revertCommit` delegate to the cloud backend (backed
   by CAS-ordered immutable snapshots), accepting `MEMORY_REPO_COMMIT_ID_PATTERN`
   snapshot IDs.
+- Require `expectedRevision` in Bot [memory tools](../mcp/memory-tools.ts). Use zero only for creation and a positive source revision for edits, moves and deletes. Never allow a Bot to move over an existing file. See [concurrent edits](../../../../.agents/notes/implemented/feature/2026-12-17-bot-memory-standing-guidance.md).
 - Both `LocalFsMemoryBackend` and cloud backends reject `delete` with
   `expectedRevision === 0` (or negative values other than `-1`) as `conflict`.
 - When `deleteLocalFiles` is `true` on a local repository, require the host

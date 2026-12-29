@@ -1155,11 +1155,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
     registerSessionTool(
       BOT_SEND_MESSAGE_TOOL_NAME,
       {
-        summary:
-          'Send one Markdown chat bubble (and optional standalone next-step/decision card or attachments) to the user.',
+        summary: 'Send a visible Bot message with optional attachments or an interactive card.',
         title: 'Send message to user',
         description:
-          'Send one Markdown chat bubble to the user in this coordinator conversation, optionally attaching images, videos, or documents via zero-copy references ("image:<id>", "file:<id>") or workspace file paths, and optionally attaching a standalone interactive `card` (`title`, `summary`, `actions`) for predicted next steps or decisions. Plain assistant text and thoughts are hidden from the user; every message you want the user to read must be sent with this tool. Ready to call directly without lody_help.',
+          'Send Markdown to the current chat or configured trigger destinations. Ordinary assistant text stays hidden. Attach images, videos or documents via "image:<id>", "file:<id>" or workspace paths. A card offers actions for a decision or handoff. Ready to call without lody_help.',
         inputSchema: BotSendMessageInputSchema,
         exemptFromHelp: true,
       },

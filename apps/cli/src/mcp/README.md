@@ -404,6 +404,12 @@ See [session relations](../../../../specs/session-relations.md).
 
 ## Chat configuration
 
+A single `lody_session_chat` can quote up to three messages. Each quote includes
+recorded authorship when available. Over 2,000 Unicode code points, Lody keeps
+the first and last 1,000 and marks the gap with its size and source reference.
+This retains closing constraints without silently presenting a partial quote as
+complete. Unreadable messages remain marked as unverified.
+
 - Chat follow-ups inherit omitted mode/model/options from the target's last model turn
   (else its last matching turn). Explicit fields and category options
   win; a model change drops old options. Validate effort/Fast against the final model:

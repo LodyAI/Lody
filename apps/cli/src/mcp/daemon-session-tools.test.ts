@@ -5792,7 +5792,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       await expect(
         call(
           MEMORY_WRITE_TOOL_NAME,
-          { path: 'notes.md', content: 'blocked' },
+          { path: 'notes.md', content: 'blocked', expectedRevision: 0 },
           boundDaemon,
           collabSessionId
         )
@@ -5802,7 +5802,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       await expect(
         call(
           MEMORY_MOVE_TOOL_NAME,
-          { fromPath: 'MEMORY.md', toPath: 'other.md' },
+          { fromPath: 'MEMORY.md', toPath: 'other.md', expectedRevision: 1 },
           boundDaemon,
           collabSessionId
         )
@@ -5810,7 +5810,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         'Tool "lody_memory_move" is not permitted in an isolated collaboration request context'
       );
       await expect(
-        call(MEMORY_DELETE_TOOL_NAME, { path: 'notes.md' }, boundDaemon, collabSessionId)
+        call(
+          MEMORY_DELETE_TOOL_NAME,
+          { path: 'notes.md', expectedRevision: 1 },
+          boundDaemon,
+          collabSessionId
+        )
       ).rejects.toThrow(
         'Tool "lody_memory_delete" is not permitted in an isolated collaboration request context'
       );
@@ -5876,7 +5881,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
       const writeRes = await call(
         MEMORY_WRITE_TOOL_NAME,
-        { path: 'notes/plan.md', content: 'Lody memory alpha token', mode: 'create' },
+        { path: 'notes/plan.md', content: 'Lody memory alpha token', expectedRevision: 0 },
         ownerDaemon,
         botSessionId
       );
@@ -5937,7 +5942,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
       const memberPrivateWrite = await call(
         MEMORY_WRITE_TOOL_NAME,
-        { path: 'notes/denied.md', content: 'nope' },
+        { path: 'notes/denied.md', content: 'nope', expectedRevision: 0 },
         memberPrivateDaemon,
         botSessionId
       );
@@ -5949,7 +5954,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
       const moveRes = await call(
         MEMORY_MOVE_TOOL_NAME,
-        { fromPath: 'notes/plan.md', toPath: 'notes/archive.md' },
+        {
+          fromPath: 'notes/plan.md',
+          toPath: 'notes/archive.md',
+          expectedRevision: parseToolJson(readRes).file.revision,
+        },
         ownerDaemon,
         botSessionId
       );
@@ -5961,7 +5970,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
       const deleteRes = await call(
         MEMORY_DELETE_TOOL_NAME,
-        { path: 'notes/archive.md' },
+        { path: 'notes/archive.md', expectedRevision: parseToolJson(moveRes).result.revision },
         ownerDaemon,
         botSessionId
       );
@@ -6002,7 +6011,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       });
       const sharedWrite = await call(
         MEMORY_WRITE_TOOL_NAME,
-        { path: 'shared.md', content: 'team note' },
+        { path: 'shared.md', content: 'team note', expectedRevision: 0 },
         memberSharedDaemon,
         botSessionId
       );
@@ -6018,6 +6027,98 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         memoryId: 'team-shared',
         file: { path: 'shared.md', content: 'team note' },
       });
+    });
+
+    it('rejects blind and stale Bot edits without losing a concurrent memory update', async () => {
+      const session = 'sess-memory-revisions' as SessionId;
+      await seedBotMemorySession(session);
+      const repos = createMemoryRepoService();
+      const memoryId = 'shared-notes';
+      const created = await repos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: memoryId,
+          name: 'Notes',
+          visibility: 'workspace',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(created.ok).toBe(true);
+      const bound = withMemoryDaemon(repos, ownerUserId, { providerId: 'lody-memory', memoryId });
+      const invoke = (tool: string, args: Record<string, unknown>) =>
+        call(tool, args, bound, session);
+      const path = 'goal.md';
+      const initial = await invoke(MEMORY_WRITE_TOOL_NAME, {
+        path,
+        content: 'Open PR',
+        expectedRevision: 0,
+      });
+      const revision = parseToolJson(initial).result.revision;
+      const current = await repos.writeFile(
+        memoryId,
+        'synthetic-member',
+        path,
+        'Open PR, do not merge',
+        { expectedRevision: revision }
+      );
+      const move = { fromPath: path, toPath: 'other.md' };
+      const write = { path, content: 'Stale text' };
+      for (const [tool, args] of [
+        [MEMORY_WRITE_TOOL_NAME, write],
+        [MEMORY_MOVE_TOOL_NAME, move],
+        [MEMORY_DELETE_TOOL_NAME, { path }],
+      ] as const) {
+        await expect(invoke(tool, args)).rejects.toThrow('expectedRevision');
+        await expect(invoke(tool, { ...args, expectedRevision: -1 })).rejects.toThrow(
+          'expectedRevision'
+        );
+        const stale = await invoke(tool, { ...args, expectedRevision: revision });
+        expect(parseToolJson(stale)).toMatchObject({
+          ok: false,
+          error: { code: 'conflict', currentRevision: current.revision },
+        });
+      }
+      await expect(invoke(MEMORY_MOVE_TOOL_NAME, { ...move, expectedRevision: 0 })).rejects.toThrow(
+        'expectedRevision'
+      );
+      await expect(invoke(MEMORY_DELETE_TOOL_NAME, { path, expectedRevision: 0 })).rejects.toThrow(
+        'expectedRevision'
+      );
+      await expect(
+        invoke(MEMORY_WRITE_TOOL_NAME, { ...write, mode: 'create', expectedRevision: 0 })
+      ).rejects.toThrow('mode');
+      const collision = await invoke(MEMORY_WRITE_TOOL_NAME, { ...write, expectedRevision: 0 });
+      expect(parseToolJson(collision)).toMatchObject({
+        ok: false,
+        error: { code: 'conflict', currentRevision: current.revision },
+      });
+      await invoke(MEMORY_WRITE_TOOL_NAME, {
+        path: move.toPath,
+        content: 'Keep me',
+        expectedRevision: 0,
+      });
+      const rename = { ...move, expectedRevision: current.revision };
+      await expect(invoke(MEMORY_MOVE_TOOL_NAME, { ...rename, overwrite: true })).rejects.toThrow(
+        'overwrite'
+      );
+      expect(parseToolJson(await invoke(MEMORY_MOVE_TOOL_NAME, rename))).toMatchObject({
+        ok: false,
+        error: { code: 'already_exists' },
+      });
+      expect((await repos.readFile(memoryId, ownerUserId, move.toPath)).content).toBe('Keep me');
+      const latest = parseToolJson(await invoke(MEMORY_READ_TOOL_NAME, { path })).file;
+      expect(latest.content).toBe('Open PR, do not merge');
+      await invoke(MEMORY_WRITE_TOOL_NAME, {
+        path,
+        mode: 'append',
+        content: ' until approved',
+        expectedRevision: latest.revision,
+      });
+      expect((await repos.readFile(memoryId, ownerUserId, path)).content).toBe(
+        'Open PR, do not merge until approved'
+      );
     });
 
     it('falls back to verifiedBot.memory when the live session binding is unset, including read-only collab_request', async () => {

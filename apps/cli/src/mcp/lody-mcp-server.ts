@@ -963,7 +963,7 @@ const SessionChatToolInputSchema = z
       .max(MAX_CHAT_QUOTES)
       .optional()
       .describe(
-        'Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.'
+        `Quote messages with their recorded authors. The source defaults to this Session. Longer quotes show the first and last ${MAX_QUOTE_CHARS / 2} characters with a source reference. Unreadable messages are marked unverified.`
       ),
     attachments: InputAttachmentPathsSchema,
     wait: z
@@ -5031,12 +5031,24 @@ const appendQuotedMessages = async (
               ? formatExternalMessageAuthorName(author)
               : turn.role;
       const title = source?.title ? ` "${source.title}"` : '';
-      const body = Array.from(text).slice(0, MAX_QUOTE_CHARS).join('');
+      const chars = Array.from(text);
+      const half = MAX_QUOTE_CHARS / 2;
+      const quoted = (part: string) =>
+        part
+          .split('\n')
+          .map((line) => `> ${line}`)
+          .join('\n');
+      const omitted = chars.length - MAX_QUOTE_CHARS;
+      const body =
+        omitted > 0
+          ? [
+              quoted(chars.slice(0, half).join('')),
+              `[Lody] ${omitted} character${omitted === 1 ? '' : 's'} omitted from ${reference}.`,
+              quoted(chars.slice(-half).join('')),
+            ].join('\n')
+          : quoted(text);
       blocks.push(
-        [
-          `[Lody] Quoted from ${from}, Session${title} (${sourceId}), ${turn.timestamp}:`,
-          ...body.split('\n').map((line) => `> ${line}`),
-        ].join('\n')
+        `[Lody] Quoted from ${from}, Session${title} (${sourceId}), ${turn.timestamp}:\n${body}`
       );
     } catch {
       blocks.push(
@@ -6738,7 +6750,7 @@ export const __lodyMcpServerInternals = {
 const SESSION_COLLABORATION_GUIDANCE = [
   'Send inter-session messages only when they advance the user task with actionable work, a necessary question, or material new information.',
   'Do not send acknowledgment-only, thank-you, goodbye, redundant status, or repeated completion messages; do not ask another agent to acknowledge receipt.',
-  'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. On receiving a completion, follow up only if substantive work remains; otherwise report to the user and stop.',
+  'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. Follow up with another Session only when substantive work remains.',
   'During a turn started by another Session, do not send a new chat back to that sender. REVERSE_CHAT_FORBIDDEN is not retryable; finish with your result instead.',
   `The causal delegation chain is limited to ${LODY_MAX_CHAIN_DEPTH} hops. If CHAIN_DEPTH_EXCEEDED is returned, stop delegating and report the remaining work to the user; do not retry or create another session to evade the limit.`,
   'Use standalone=true when spawning an independent conversation whose completion receipt you do not need.',
@@ -6746,7 +6758,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
 ].join(' ');
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
-  'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat supports workspace-contained file attachments and up to three quoted messages; quotes preserve recorded authorship and unreadable quotes are marked unverified. Batch chat has neither attachments nor quotes.',
+  'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat accepts explicit attachments and up to three quotes with recorded authorship. Batch chat accepts neither field. For Bots, omitted attachments inherit the current input files in both modes.',
   'Busy targets: deliveryMode="queue" (default) waits. "steer" redirects a supported turn, otherwise queues. Use "interrupt" only when authorized to stop a turn in another Session you own. It queues first, then asks to stop that exact turn if the machine confirms dispatch and can preserve the queue. delivery=interrupt_requested acknowledges a stop request, steered means handed to the active turn, queued means waiting (no confirmed stop), dispatched means idle. Receipts do not mean completion. Retries and uncertain outcomes may omit them.',
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');

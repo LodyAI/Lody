@@ -28,6 +28,14 @@ The runtime sets the Lody Session and workspace owner after merging launch envir
 A Tab keeps its own Session id and uses its parent as workspace owner. The adapter's
 ACP id is for protocol calls such as resume and fork. Title generation runs separately.
 
+## Notification previews
+
+For plaintext workspaces, the [notification dispatcher](crates/runtime/src/notifications.rs)
+reads only the completed assistant entry. In a Bot conversation the preview uses
+the last nonempty `bot_message` body. Ordinary conversations use top-level `text`.
+[Reply selection](../../.agents/notes/implemented/feature/2026-10-23-notification-reply-preview.md)
+is independent of notification eligibility.
+
 ## Code Collab v3
 
 Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust

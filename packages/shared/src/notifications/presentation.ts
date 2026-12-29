@@ -54,6 +54,7 @@ function notificationReplyPreview(
   for (let index = turn.items.length - 1; index >= 0; index--) {
     const item = turn.items[index];
     if (!isRecord(item) || item.type !== source) continue;
+    if (source === 'bot_message' && (typeof item.id !== 'string' || !item.id.trim())) continue;
     const preview = notificationLabel(source === 'bot_message' ? item.body : item.text, 200);
     if (preview) return preview;
   }
