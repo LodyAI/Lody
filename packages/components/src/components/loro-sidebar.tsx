@@ -182,7 +182,8 @@ const shellStyles = stylex.create({
     minWidth: 0,
     paddingInlineStart: '9px',
   },
-  /** The macOS window buttons reach 24px past the rail into this row. */
+  /** Its own row, level with the rail's workspace button. */
+  railHeadingRow: { flexShrink: 0, height: 32, paddingInlineStart: '15px' },
   railTitle: { margin: 0, fontSize: text.bodySize, fontWeight: themeFontWeight.semibold },
   switcherAvatar: { fontSize: '9px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 4)' },
   switcherMenuAvatar: { fontSize: '10px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 5)' },
@@ -2386,6 +2387,25 @@ export const LoroSidebar = memo(function LoroSidebar({
   const sectionState = (section: NavigationSection): NavigationRailItem['state'] =>
     rail?.section !== section ? undefined : rail.sectionIsCurrent ? 'current' : 'source';
   const showsBots = rail?.section === 'bot';
+  // The first row belongs to the window buttons on macOS; the heading starts under them.
+  const railHeadingBelowWindowControls = !isMobile && _isElectronMacOS;
+  const renderRailHeading = (section: NonNullable<typeof rail>['section']) => (
+    <div
+      {...stylex.props(
+        shellStyles.railHeading,
+        railHeadingBelowWindowControls && shellStyles.railHeadingRow
+      )}
+    >
+      <h2 {...stylex.props(shellStyles.railTitle)}>{sectionLabels[section]}</h2>
+      {workspaceIdentityStatus ? (
+        <ConnectionPill
+          state={workspaceIdentityStatus}
+          labels={mergedLabels}
+          offlineDetail={offlineDetail}
+        />
+      ) : null}
+    </div>
+  );
 
   const shellProps = stylex.props(shellStyles.shell, xstyle);
   return (
@@ -2497,16 +2517,11 @@ export const LoroSidebar = memo(function LoroSidebar({
                 <AuthRecoveryEntrySlot />
               </div>
             ) : rail ? (
-              <div {...stylex.props(shellStyles.railHeading)}>
-                <h2 {...stylex.props(shellStyles.railTitle)}>{sectionLabels[rail.section]}</h2>
-                {workspaceIdentityStatus ? (
-                  <ConnectionPill
-                    state={workspaceIdentityStatus}
-                    labels={mergedLabels}
-                    offlineDetail={offlineDetail}
-                  />
-                ) : null}
-              </div>
+              railHeadingBelowWindowControls ? (
+                <span {...stylex.props(shellStyles.flexFill)} />
+              ) : (
+                renderRailHeading(rail.section)
+              )
             ) : isElectron ? (
               <span {...stylex.props(shellStyles.flexFill)} />
             ) : (
@@ -2528,6 +2543,7 @@ export const LoroSidebar = memo(function LoroSidebar({
               />
             ) : null}
           </div>
+          {rail && railHeadingBelowWindowControls ? renderRailHeading(rail.section) : null}
 
           {showsBots ? null : (
             <div
