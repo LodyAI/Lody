@@ -34,9 +34,9 @@ import {
 } from '@/atoms/sidebar-state';
 import { getTodayPinnedColumnComponent } from './today/today-pinned-column-code';
 import { botModeFeatureEnabledAtom } from '@/atoms/settings';
-import { zenLayoutModeAtom } from '@/atoms/layout-state';
-import { isSessionWindow } from '@/lib/desktop-window';
-import { NAVIGATION_RAIL_WIDTH } from './navigation-rail';
+import { navigationRailShownAtom } from '@/atoms/layout-state';
+import { useMacWindowControls } from '@/hooks/use-mac-window-controls';
+import { getNavigationRailWidth } from './navigation-rail';
 import { useVerticalDivision } from './mobile/use-vertical-division';
 
 const DesktopSidebarContent = memo(function DesktopSidebarContent({
@@ -85,11 +85,10 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   const compactSynced = useAtomValue(compactDesktopLayoutAtom);
   const compactNavigationOpen = compact && compactSynced && sidebarVisible;
   const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
-  const zen = useAtomValue(zenLayoutModeAtom);
   const [railContainer, setRailContainer] = useState<HTMLDivElement | null>(null);
-  // A conversation in its own window starts without navigation; its sidebar brings the rail along.
-  const railShown = !zen && (sidebarVisible || !isSessionWindow());
-  const railWidth = botModeEnabled && railShown ? NAVIGATION_RAIL_WIDTH : 0;
+  const railShown = useAtomValue(navigationRailShownAtom);
+  const macWindowControls = useMacWindowControls();
+  const railWidth = railShown ? getNavigationRailWidth(macWindowControls) : 0;
   const setSidebarCollapsed = useSetAtom(sidebarCollapsedAtom);
   const sidebarLastWidth = useAtomValue(sidebarLastWidthAtom);
   const shouldReduceMotion = useReducedMotion();
