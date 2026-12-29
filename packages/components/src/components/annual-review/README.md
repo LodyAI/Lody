@@ -3,7 +3,7 @@
 A sheet of paper that opens over the workspace. It tells one person's time there as a
 single scroll shot, and ends in a watercolor painted from their days.
 It covers the time since their first session, not a calendar year, so it also has to
-be warm for someone who arrived a week ago.
+be warm for someone who arrived today.
 
 ## How it opens
 
@@ -12,7 +12,7 @@ be warm for someone who arrived a week ago.
 - It is there in December and January only (`isAnnualReviewSeason`): every way in, its
   address included, is gone for the rest of the year. Dismissing the invitation leaves the
   others.
-  It never opens by itself.
+  The arrival invitation waits only for one session to look back on. It never opens by itself.
 - Whatever was on screen stays mounted behind it, and closing returns there. It has no
   page of its own: `/$workspaceName/annual-review` leads to the landing and opens it there in season.
 - On a phone the sheet covers the whole screen.

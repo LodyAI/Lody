@@ -2,8 +2,8 @@ export const ANNUAL_REVIEW_DISMISSED_STORAGE_KEY = 'lody:annual-review:dismissed
 
 type DismissedRecord = Record<string, number>;
 
-/** Someone who came yesterday has nothing to look back on yet. */
-export const ANNUAL_REVIEW_MIN_DAYS = 7;
+/** One session is enough to look back on. */
+export const ANNUAL_REVIEW_MIN_DAYS = 1;
 
 /** The year an invitation belongs to, so dismissing it holds for one season. */
 export function resolveFeaturedReviewYear(now: Date = new Date()): number {
