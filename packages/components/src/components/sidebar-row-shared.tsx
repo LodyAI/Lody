@@ -11,7 +11,6 @@ import {
   useState,
   type ComponentPropsWithoutRef,
   type CSSProperties,
-  type ReactElement,
   type ReactEventHandler,
   type ReactNode,
 } from 'react';
@@ -1918,8 +1917,8 @@ export function useSidebarGroupActivityDescription(
  * transition when its last running Session finishes.
  *
  * Pass `describe={false}` when the header already owns a hover surface (the
- * project path tooltip, the machine card) and put the description there: two
- * hover surfaces on one header open together.
+ * project path tooltip) and put the description there: two hover surfaces on
+ * one header open together.
  */
 export function SidebarGroupActivityMark({
   activity,
@@ -2157,8 +2156,6 @@ export function SidebarSectionHeader({
   menu,
   action,
   activity,
-  describeActivity = true,
-  wrapToggle,
   onToggleCollapsed,
   isMobile,
   toggleLabel,
@@ -2173,13 +2170,6 @@ export function SidebarSectionHeader({
    * {@link SidebarGroupActivityMark}; an expanded section's rows speak for it.
    */
   activity?: SidebarGroupActivity | null;
-  /** False when a wrapper already owns the header's hover surface (machine card). */
-  describeActivity?: boolean;
-  /**
-   * Wraps the label/toggle only, never `action`: a hover card over the whole row
-   * would open on the action buttons and cover the menus they open.
-   */
-  wrapToggle?: (toggle: ReactElement) => ReactNode;
   onToggleCollapsed?: () => void;
   isMobile?: boolean;
   toggleLabel?: string;
@@ -2189,9 +2179,7 @@ export function SidebarSectionHeader({
     if (canToggle) onToggleCollapsed?.();
   };
   const activityMark =
-    collapsed && activity ? (
-      <SidebarGroupActivityMark activity={activity} describe={describeActivity} />
-    ) : null;
+    collapsed && activity ? <SidebarGroupActivityMark activity={activity} /> : null;
   const trailingActivityMark = menu && activityMark ? activityMark : null;
   const toggleActivityMark = !menu && activityMark ? activityMark : null;
   const toggle = (
@@ -2246,7 +2234,7 @@ export function SidebarSectionHeader({
         'group'
       )}
     >
-      {wrapToggle ? wrapToggle(toggle) : toggle}
+      {toggle}
       {menu || action ? (
         <SidebarSectionHeaderEnd
           menu={menu}

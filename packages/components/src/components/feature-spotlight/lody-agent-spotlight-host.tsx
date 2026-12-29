@@ -5,8 +5,6 @@ import {
   getAllAgentConfigAtom,
   getAllProviderSetupsAtom,
   getMachineMetaMapAtom,
-  lodyAgentBetaEnabledAtom,
-  lodyAgentFeatureEnabledAtom,
   lodyAgentSpotlightEnabledAtom,
   lodyAgentSpotlightSeenAtom,
 } from '@/atoms';
@@ -23,10 +21,7 @@ const LazyLodyAgentSpotlightDialog = lazy(() =>
 
 export function LodyAgentSpotlightHost() {
   const isWindowOwner = useContext(WorkspaceWindowOwnerContext);
-  const featureEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
-  const betaOptIn = useAtomValue(lodyAgentBetaEnabledAtom);
-  const spotlightEnabled = useAtomValue(lodyAgentSpotlightEnabledAtom);
-  const enabled = featureEnabled && betaOptIn && spotlightEnabled;
+  const enabled = useAtomValue(lodyAgentSpotlightEnabledAtom);
   const [seen, setSeen] = useAtom(lodyAgentSpotlightSeenAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const configs = useAtomValue(getAllAgentConfigAtom);

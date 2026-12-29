@@ -8,6 +8,10 @@ import {
   getSessionGitHubState,
 } from '../src/lib/session-github-state';
 import { prViewToSelectedTab } from '../src/components/sessions/pr-tab-target';
+import {
+  buildSessionProjectMemberRows,
+  resolveSessionProjectMemberRow,
+} from '../src/lib/session-project-members';
 import { mapSessionMetaToSessionListRow } from '../src/components/sessions/session-list-rows';
 
 const createPullRequest = (
@@ -284,4 +288,106 @@ it('preserves subpath self-hosted GitLab MR tab targets and groups managed GitLa
 
   const row = mapSessionMetaToSessionListRow(session, 'Untitled');
   expect(row.repoFullName).toBe('org/team/app');
+});
+
+it('resolves gitlab provider for a project group member via row projection before any MR exists', () => {
+  const gitlabRun = {
+    members: {
+      svc: {
+        o: 0,
+        access: 'worktree',
+        src: { kind: 'local', machineId: 'm1', localProjectId: 'svc' },
+        placement: { kind: 'root', dir: 'svc' },
+        path: 'svc',
+        base: 'main',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'team/svc',
+        },
+      },
+    },
+  } as unknown as NonNullable<SessionMeta['projectRun']>;
+  const session = createSession({
+    project: { kind: 'local', localProjectId: 'svc', useWorktree: true } as unknown as SessionMeta['project'],
+    projectRun: gitlabRun,
+    pullRequests: [],
+  });
+  const rows = buildSessionProjectMemberRows(session);
+  const selected = resolveSessionProjectMemberRow(rows, null);
+  expect(selected?.repoFullName).toBe('team/svc');
+  expect(selected?.remoteRepo?.provider).toBe('gitlab');
+  const state = getSessionGitHubState(
+    session,
+    undefined,
+    selected?.repoFullName ?? null,
+    selected?.remoteRepo ?? null
+  );
+  expect(state.provider).toBe('gitlab');
+  expect(state.canShowGitHubActions).toBe(true);
+});
+
+it('disambiguates mixed github and gitlab project group members sharing a repo path via activeRemoteRepo', () => {
+  const ghUrl = 'https://github.com/team/svc/pull/10';
+  const glUrl = 'https://git.corp.internal/gitlab/team/svc/-/merge_requests/20';
+  const mixedRun = {
+    members: {
+      gl: {
+        o: 0,
+        access: 'worktree',
+        src: { kind: 'local', machineId: 'm1', localProjectId: 'svc-gl' },
+        placement: { kind: 'root', dir: 'gl' },
+        path: 'gl',
+        base: 'main',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'team/svc',
+        },
+      },
+      gh: {
+        o: 1,
+        access: 'worktree',
+        src: { kind: 'github', repoFullName: 'team/svc' },
+        placement: { kind: 'root', dir: 'gh' },
+        path: 'gh',
+        base: 'main',
+      },
+    },
+  } as unknown as NonNullable<SessionMeta['projectRun']>;
+  const session = createSession({
+    project: { kind: 'github', repoFullName: 'team/svc', branch: 'main' },
+    repoFullName: 'team/svc',
+    projectRun: mixedRun,
+    pullRequests: [
+      { url: glUrl, status: 'open' },
+      { url: ghUrl, status: 'open' },
+    ],
+  });
+  const rows = buildSessionProjectMemberRows(session);
+  const glRow = resolveSessionProjectMemberRow(rows, 'gl' as never);
+  expect(glRow?.pr?.url).toBe(glUrl);
+  const glState = getSessionGitHubState(
+    session,
+    undefined,
+    glRow?.repoFullName ?? null,
+    glRow?.remoteRepo ?? null
+  );
+  expect(glState.provider).toBe('gitlab');
+  expect(glState.remoteRepo?.baseUrl).toBe('https://git.corp.internal/gitlab');
+  expect(glState.latestPr?.url).toBe(glUrl);
+  expect(glState.pullRequestHistory.map((v) => v.url)).toEqual([glUrl]);
+
+  const ghRow = resolveSessionProjectMemberRow(rows, 'gh' as never);
+  expect(ghRow?.pr?.url).toBe(ghUrl);
+  const ghState = getSessionGitHubState(
+    session,
+    undefined,
+    ghRow?.repoFullName ?? null,
+    ghRow?.remoteRepo ?? null
+  );
+  expect(ghState.provider).toBe('github');
+  expect(ghState.remoteRepo?.baseUrl).toBe('https://github.com');
+  expect(ghState.latestPr?.url).toBe(ghUrl);
+  expect(ghState.pullRequestHistory.map((v) => v.url)).toEqual([ghUrl]);
 });

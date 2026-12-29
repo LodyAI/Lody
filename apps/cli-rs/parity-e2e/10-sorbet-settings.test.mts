@@ -339,7 +339,7 @@ test('10.4 Sorbet plugins are scanned, configured and kept in the shared store',
       [true, true, override.config]
     );
     const stored = JSON.parse(
-      fs.readFileSync(path.join(daemon.dataDir, 'sorbet/plugins.json'), 'utf8')
+      fs.readFileSync(path.join(daemon.homeDir, '.sorbet', 'plugins.json'), 'utf8')
     );
     assert.deepEqual(Object.values(stored.workspaces ?? {}), [
       { entries: { [entryId]: override } },

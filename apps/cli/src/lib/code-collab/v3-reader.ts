@@ -19,6 +19,7 @@ import {
   safeParseCodeCollabV3DiffReadResponseForRequest,
   CODE_COLLAB_V3_MAX_TEXT_BYTES,
   CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+  CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
   CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
   type CodeCollabV3QueryRequest,
   type CodeCollabV3Block,
@@ -38,6 +39,8 @@ import type { CodeCollabV2DiffStore } from './code-collab-v2-diff-store';
 const id = () => randomBytes(16).toString('hex');
 const digest = (data: Uint8Array) => 'sha256:' + createHash('sha256').update(data).digest('hex');
 const blockBytes = CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES;
+const EMPTY_SHA256 = 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const BINARY_SNIFF_PREFIX_BYTES = 8192;
 const fail = (code: CodeCollabV3ErrorCode): never => {
   throw Object.assign(new Error(code), { code });
 };
@@ -48,12 +51,14 @@ type Snapshot = {
   scope: string;
   source: string;
   base?: string;
+  limitedReason?: string;
   entries: Map<string, CodeCollabDiffManifestEntry>;
 };
 type Content = {
   scope: string;
   version: string;
-  bytes: Buffer;
+  bytes?: Buffer;
+  rawBytes: number;
   comparisonId?: string;
   path: string;
   stamp?: string;
@@ -61,7 +66,7 @@ type Content = {
 type ReadRange = { offset: number; length: number };
 type Query = Exclude<CodeCollabV3QueryRequest, { kind: 'file' }>;
 
-function blocks(item: Content, range: ReadRange) {
+function blocks(item: Content & { bytes: Buffer }, range: ReadRange) {
   const totalBytes = item.bytes.length;
   if (range.offset > totalBytes) fail('range_out_of_bounds');
   const end = Math.min(totalBytes, range.offset + range.length);
@@ -83,6 +88,27 @@ function blocks(item: Content, range: ReadRange) {
     offset += bytes.length;
   }
   return { blocks: result, nextOffset: offset < end ? offset : null };
+}
+
+function utf8PrefixForDetection(prefix: Buffer, hasMore: boolean): Buffer {
+  if (!hasMore || prefix.length === 0) return prefix;
+  let start = prefix.length - 1;
+  const minStart = Math.max(0, prefix.length - 3);
+  while (start > minStart && (prefix[start]! & 0xc0) === 0x80) start -= 1;
+  const lead = prefix[start]!;
+  if ((lead & 0xc0) === 0x80) return prefix;
+  const avail = prefix.length - start;
+  const expected =
+    (lead & 0x80) === 0
+      ? 1
+      : (lead & 0xe0) === 0xc0
+        ? 2
+        : (lead & 0xf0) === 0xe0
+          ? 3
+          : (lead & 0xf8) === 0xf0
+            ? 4
+            : 0;
+  return expected > 0 && avail < expected ? prefix.subarray(0, start) : prefix;
 }
 
 type Root = Awaited<ReturnType<typeof prepareRoot>>;
@@ -128,6 +154,38 @@ async function diffStamp(root: Root, relative: string) {
   }
 }
 
+async function readFileSlice(
+  root: Root,
+  relative: string,
+  expectedStamp: string | undefined,
+  offset: number,
+  length: number
+) {
+  const { name, info, stamp } = await fileStat(root, relative);
+  if (expectedStamp !== undefined && stamp !== expectedStamp) return fail('stale');
+  const totalBytes = Number(info.size);
+  if (offset > totalBytes) return fail('range_out_of_bounds');
+  const toRead = Math.min(length, totalBytes - offset);
+  if (toRead === 0) return { bytes: Buffer.alloc(0), stamp, size: info.size };
+  const fd = await open(name, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = await fd.stat({ bigint: true });
+    if (opened.dev !== info.dev || opened.ino !== info.ino || !opened.isFile())
+      return fail('stale');
+    const bytes = Buffer.alloc(toRead);
+    let read = 0;
+    while (read < toRead) {
+      const { bytesRead } = await fd.read(bytes, read, toRead - read, offset + read);
+      if (!bytesRead) return fail('stale');
+      read += bytesRead;
+    }
+    if ((await fileStat(root, relative)).stamp !== stamp) return fail('stale');
+    return { bytes, stamp, size: info.size };
+  } finally {
+    await fd.close();
+  }
+}
+
 async function loadFile(root: Root, relative: string) {
   const { name, info, stamp } = await fileStat(root, relative);
   if (info.size > BigInt(CODE_COLLAB_V3_MAX_TEXT_BYTES)) return fail('too_large');
@@ -155,6 +213,7 @@ type Dependencies = {
   resolveWorkspace: CodeCollabV2WorkspaceResolver;
   diffStore?: CodeCollabV2DiffStore;
   writer?: CodeCollabV2Service;
+  canDownloadLargeFiles?: () => Promise<boolean>;
 };
 type Reader = CodeCollabV2Service;
 type CacheItem<T> = { until: number; value: T };
@@ -207,11 +266,11 @@ export class CodeCollabV3Reader {
     return key;
   }
   private keep(value: Content) {
-    let size = value.bytes.length;
-    for (const entry of this.contents.values()) size += entry.value.bytes.length;
+    let size = value.bytes?.length ?? 0;
+    for (const entry of this.contents.values()) size += entry.value.bytes?.length ?? 0;
     for (const [key, entry] of this.contents) {
       if (size <= 64 * 1024 * 1024) break;
-      size -= entry.value.bytes.length;
+      size -= entry.value.bytes?.length ?? 0;
       this.contents.delete(key);
     }
     return this.put(this.contents, value, 512);
@@ -249,13 +308,20 @@ export class CodeCollabV3Reader {
     this.readers.set(key, reader);
     return reader;
   }
-  async run(method: CodeCollabV3RemoteMethod, params: unknown, principal: string, target: Target) {
+  async run(
+    method: CodeCollabV3RemoteMethod,
+    params: unknown,
+    principal: string,
+    target: Target,
+    options?: { readonly remote?: boolean }
+  ) {
     try {
       if (this.closed || method === 'code-collab/v3-save') return error('permission_denied');
       const route = CodeCollabV3CommonRoutingFieldsSchema.parse(params);
       if (route.hostInstance !== this.instance.hostInstance || route.capabilityGeneration !== 1)
         return error('context_mismatch');
       const root = await prepareRoot(target.workspaceRoot);
+      const remote = options?.remote ?? principal !== 'local';
       const scope = JSON.stringify([
         principal,
         route.sessionId,
@@ -271,7 +337,7 @@ export class CodeCollabV3Reader {
             const q = CodeCollabV3QueryRequestSchema.parse(params);
             const result =
               q.kind === 'file'
-                ? await this.file(q, scope, root)
+                ? await this.file(q, scope, root, remote)
                 : await this.list(q, scope, root, reader);
             return safeParseCodeCollabV3QueryResponseForRequest(q, result);
           }
@@ -279,10 +345,44 @@ export class CodeCollabV3Reader {
             const r = CodeCollabV3ReadRequestSchema.parse(params);
             const item = this.get(this.contents, r.handle);
             if (item.scope !== scope || item.comparisonId) return fail('permission_denied');
-            if ((await fileStat(root, item.path)).stamp !== item.stamp) return fail('stale');
+            if (item.bytes) {
+              if ((await fileStat(root, item.path)).stamp !== item.stamp) return fail('stale');
+              return safeParseCodeCollabV3ReadResponseForRequest(r, {
+                status: 'ok',
+                ...blocks({ ...item, bytes: item.bytes }, r),
+              });
+            }
+            const totalBytes = item.rawBytes;
+            if (r.offset > totalBytes) return fail('range_out_of_bounds');
+            const end = Math.min(totalBytes, r.offset + r.length);
+            const serveLength = Math.min(end - r.offset, 2 * blockBytes);
+            const { bytes: slice } = await readFileSlice(
+              root,
+              item.path,
+              item.stamp,
+              r.offset,
+              serveLength
+            );
+            const out: CodeCollabV3Block[] = [];
+            let cursor = 0;
+            while (cursor < slice.length) {
+              const chunk = slice.subarray(cursor, Math.min(slice.length, cursor + blockBytes));
+              out.push({
+                version: item.version,
+                offset: r.offset + cursor,
+                rawLength: chunk.length,
+                totalBytes,
+                encoding: 'raw',
+                encodedLength: chunk.length,
+                blockDigest: digest(chunk),
+                data: chunk.toString('base64'),
+              });
+              cursor += chunk.length;
+            }
             return safeParseCodeCollabV3ReadResponseForRequest(r, {
               status: 'ok',
-              ...blocks(item, r),
+              blocks: out,
+              nextOffset: r.offset + slice.length < end ? r.offset + slice.length : null,
             });
           }
           case 'code-collab/v3-diff': {
@@ -311,12 +411,105 @@ export class CodeCollabV3Reader {
       return error(known.success ? known.data : 'unavailable');
     }
   }
+  private async assertLargeFileAllowed(chunkedReadRequested: boolean, remote: boolean) {
+    if (!chunkedReadRequested) return fail('too_large');
+    if (!remote) return;
+    if (!this.deps.canDownloadLargeFiles) return fail('too_large');
+    let allowed = false;
+    try {
+      allowed = await this.deps.canDownloadLargeFiles();
+    } catch {
+      return fail('unavailable');
+    }
+    if (!allowed) return fail('too_large');
+  }
+
   private async file(
     q: Extract<CodeCollabV3QueryRequest, { kind: 'file' }>,
     scope: string,
-    root: Root
+    root: Root,
+    remote: boolean
   ) {
     if (q.seekCursor) return fail('stale');
+    const needDigest =
+      q.requireDigest === true ||
+      q.knownDigest !== undefined ||
+      (q.knownKeys?.length ?? 0) > 0 ||
+      q.locateLine !== undefined;
+    const chunkedReadRequested = q.requireDigest === false && !needDigest;
+
+    if (!needDigest) {
+      const { info, stamp } = await fileStat(root, q.path);
+      const size = info.size;
+      if (size > BigInt(CODE_COLLAB_V3_MAX_FILE_READ_BYTES)) return fail('too_large');
+      const rawBytes = Number(size);
+      const version = createHash('sha256')
+        .update(JSON.stringify([scope, q.path, stamp]))
+        .digest('hex');
+      if (size === 0n) {
+        const handle = this.keep({ scope, rawBytes: 0, stamp, version, path: q.path });
+        return {
+          status: 'ok',
+          file: {
+            handle,
+            version,
+            rawBytes: 0,
+            kind: 'text',
+            format: { encoding: 'utf8', bom: false, eol: 'unknown' },
+            digest: EMPTY_SHA256,
+            blockBytes,
+          },
+        };
+      }
+      if (size > BigInt(CODE_COLLAB_V3_MAX_TEXT_BYTES)) {
+        await this.assertLargeFileAllowed(chunkedReadRequested, remote);
+        const handle = this.keep({ scope, rawBytes, stamp, version, path: q.path });
+        return {
+          status: 'ok',
+          file: {
+            handle,
+            version,
+            rawBytes,
+            kind: 'binary',
+            blockBytes,
+          },
+        };
+      }
+      const { bytes: prefix } = await readFileSlice(
+        root,
+        q.path,
+        stamp,
+        0,
+        Math.min(rawBytes, BINARY_SNIFF_PREFIX_BYTES)
+      );
+      const hasMore = prefix.length < rawBytes;
+      let format;
+      if (!prefix.includes(0)) {
+        try {
+          format = detectTextFormat(utf8PrefixForDetection(prefix, hasMore));
+        } catch {
+          /* Invalid UTF-8 is a binary preview. */
+        }
+      }
+      if (!format && size > BigInt(CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES)) {
+        await this.assertLargeFileAllowed(chunkedReadRequested, remote);
+      }
+      const hash = format && !hasMore ? digest(prefix) : undefined;
+      const handle = this.keep({ scope, rawBytes, stamp, version, path: q.path });
+      return {
+        status: 'ok',
+        file: {
+          handle,
+          version,
+          rawBytes,
+          kind: format ? 'text' : 'binary',
+          ...(format ? { format } : {}),
+          ...(hash ? { digest: hash } : {}),
+          blockBytes,
+        },
+      };
+    }
+
     const { bytes, stamp } = await loadFile(root, q.path);
     let format;
     if (!bytes.includes(0)) {
@@ -342,7 +535,7 @@ export class CodeCollabV3Reader {
       return { status: 'ok', version, offset, line: q.locateLine };
     }
     if (q.knownDigest === hash) return { status: 'unchanged', version };
-    const handle = this.keep({ scope, bytes, stamp, version, path: q.path });
+    const handle = this.keep({ scope, rawBytes: bytes.length, stamp, version, path: q.path });
     return {
       status: 'ok',
       file: {
@@ -482,7 +675,14 @@ export class CodeCollabV3Reader {
         if (bytes.length !== blob.rawBytes || (blob.key.startsWith('sha256:') && hash !== blob.key))
           return fail('stale');
         const version = id();
-        const handle = this.keep({ scope, version, bytes, comparisonId, path: relative });
+        const handle = this.keep({
+          scope,
+          version,
+          bytes,
+          rawBytes: bytes.length,
+          comparisonId,
+          path: relative,
+        });
         return {
           handle,
           version,
@@ -524,6 +724,7 @@ export class CodeCollabV3Reader {
       try {
         await diffStamp(root, entry.path);
       } catch {
+        snapshot.limitedReason ??= 'entry_read_failed';
         continue;
       }
       if (snapshot.entries.size >= 4096) return fail('too_large');
@@ -543,6 +744,11 @@ export class CodeCollabV3Reader {
           1024
         )
       : null;
+    const coverage = snapshot.limitedReason
+      ? ('limited' as const)
+      : nextCursor
+        ? ('partial' as const)
+        : ('complete' as const);
     return {
       status: 'ok',
       revision: comparisonId,
@@ -550,7 +756,8 @@ export class CodeCollabV3Reader {
       base: rows.base,
       entries,
       consistency: 'snapshot',
-      coverage: nextCursor ? 'partial' : 'complete',
+      coverage,
+      ...(snapshot.limitedReason ? { limitedReason: snapshot.limitedReason } : {}),
       nextCursor,
     };
   }
@@ -562,9 +769,14 @@ export class CodeCollabV3Reader {
     let count = 0;
     for (const [index, request] of q.reads.entries()) {
       const item = this.get(this.contents, request.handle);
-      if (item.scope !== scope || item.comparisonId !== q.comparisonId || !root.allowed(item.path))
+      if (
+        item.scope !== scope ||
+        item.comparisonId !== q.comparisonId ||
+        !item.bytes ||
+        !root.allowed(item.path)
+      )
         return fail('permission_denied');
-      const read = blocks(item, request);
+      const read = blocks({ ...item, bytes: item.bytes }, request);
       if (count + read.blocks.length > 2) break;
       results.push({ index, ...read });
       count += read.blocks.length;

@@ -1612,6 +1612,7 @@ function MachineAgentSettingsView({
         runtimeOverrides: config.runtimeOverrides,
         readModelOptions: true,
         onModelOptionsProgress: options?.onModelOptionsProgress,
+        onBinaryProgress: options?.onBinaryProgress,
       }),
     [refreshCapabilities]
   );

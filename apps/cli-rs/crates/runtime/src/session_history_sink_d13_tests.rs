@@ -38,6 +38,7 @@ mod cases {
             use_worktree: false,
             is_worktree: false,
             project_branch: None,
+            project_new_branch: None,
             base_branch: None,
             branch_name: None,
             parent_session_id: None,

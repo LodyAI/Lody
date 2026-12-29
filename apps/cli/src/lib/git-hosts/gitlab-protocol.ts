@@ -6,7 +6,11 @@ import type {
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
 } from '@lody/shared';
-import type { PrObservation, PrPollQueryOutcome } from '@/lib/pr-poller/pr-poll-provider';
+import type {
+  PrMergeQueueFailure,
+  PrObservation,
+  PrPollQueryOutcome,
+} from '@/lib/pr-poller/pr-poll-provider';
 
 export type GitLabInstanceConfig = GitHostInstanceConfig & { kind: 'gitlab' };
 
@@ -436,6 +440,7 @@ export function buildGitLabBatchGraphQlQuery(args: {
 }
 
 const MERGED_RESULTS_OR_TRAIN_REF_RE = /^refs\/merge-requests\/\d+\/(merge|train)$/i;
+const MERGE_TRAIN_REF_RE = /^refs\/merge-requests\/\d+\/train$/i;
 
 type NormalizedMrFields = {
   iid: unknown;
@@ -451,6 +456,7 @@ type NormalizedMrFields = {
   autoMergeEnabled?: unknown;
   autoMergeStrategy?: unknown;
   mergeOngoing?: unknown;
+  mergeError?: unknown;
   mergeStatus: unknown;
   detailedMergeStatus: unknown;
   pipelineStatus: unknown;
@@ -465,6 +471,20 @@ function isMergedResultsOrTrainPipeline(eventType: unknown, ref: unknown): boole
     if (normalized === 'merged_result' || normalized === 'merge_train') return true;
   }
   return typeof ref === 'string' && MERGED_RESULTS_OR_TRAIN_REF_RE.test(ref.trim());
+}
+
+function isMergeTrainPipeline(eventType: unknown, ref: unknown): boolean {
+  if (typeof eventType === 'string' && eventType.trim().toLowerCase() === 'merge_train') {
+    return true;
+  }
+  return typeof ref === 'string' && MERGE_TRAIN_REF_RE.test(ref.trim());
+}
+
+function normalizeMergeError(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  if (!normalized) return undefined;
+  return normalized.length > 200 ? normalized.slice(0, 200) : normalized;
 }
 
 function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
@@ -543,10 +563,32 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
     mergeState = 'b';
   }
 
+  const baseCiState = ciState;
+  const trainPipeline = isMergeTrainPipeline(fields.pipelineEventType, fields.pipelineRef);
+  const mergeError = normalizeMergeError(fields.mergeError);
+  let mergeQueueFailure: PrMergeQueueFailure | undefined;
+  if (!isTerminal) {
+    if (mergeError && /conflict/i.test(mergeError)) {
+      mergeState = 'd';
+    } else if (
+      (!pipelineStale && ciState === 'f' && trainPipeline) ||
+      (mergeError !== undefined && mergeState !== 'd' && mergeState !== 'b')
+    ) {
+      ciState = 'f';
+      const commitSha = pipelineSha && trainPipeline ? pipelineSha : undefined;
+      mergeQueueFailure = {
+        ...(commitSha ? { commitSha } : {}),
+        ...(mergeError ? { reason: mergeError } : {}),
+      };
+    }
+  }
+
   const autoMergeStrategy =
     typeof fields.autoMergeStrategy === 'string'
       ? fields.autoMergeStrategy.trim().toLowerCase()
       : '';
+  const isMergeTrainStrategy =
+    autoMergeStrategy === 'merge_train' || autoMergeStrategy.includes('merge_train');
   // GitLab keeps `auto_merge_enabled: true` across CI failures, conflicts, and missing
   // approvals in MWPS / `merge_when_checks_pass`. Only treat the MR as actively queued
   // for merge when a merge/train is running or no actionable blocker/failure exists.
@@ -554,12 +596,13 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
     status === 'open' &&
     (isLocked ||
       fields.mergeOngoing === true ||
-      autoMergeStrategy === 'merge_train' ||
-      (fields.autoMergeEnabled === true &&
+      ((fields.autoMergeEnabled === true ||
+        (isMergeTrainStrategy && fields.autoMergeEnabled !== false)) &&
         ciState !== 'f' &&
         mergeState !== 'd' &&
         mergeState !== 'b' &&
-        mergeState !== 'h'));
+        mergeState !== 'h' &&
+        !mergeError));
 
   return {
     number: iid,
@@ -570,6 +613,9 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
     ...(headRepository ? { headRepository } : {}),
     updatedAt,
     ciState,
+    ...(mergeQueueFailure
+      ? { mergeQueueFailure, headCiState: trainPipeline ? ('p' as const) : baseCiState }
+      : {}),
     ...(queuedForMerge ? { queuedForMerge: true as const } : {}),
     mergeState,
   };
@@ -596,6 +642,7 @@ export function parseGraphQlMrNode(raw: unknown): PrObservation | null {
     autoMergeEnabled: node.autoMergeEnabled,
     autoMergeStrategy: node.autoMergeStrategy,
     mergeOngoing: node.mergeOngoing,
+    mergeError: node.mergeError,
     mergeStatus: node.mergeStatus,
     detailedMergeStatus: node.detailedMergeStatus,
     pipelineStatus: pipeline?.status,
@@ -624,6 +671,7 @@ export function parseRestMrItem(raw: unknown): PrObservation | null {
     hasConflicts: item.has_conflicts,
     autoMergeEnabled:
       item.auto_merge_enabled === true || item.merge_when_pipeline_succeeds === true,
+    mergeError: item.merge_error,
     mergeStatus: item.merge_status,
     detailedMergeStatus: item.detailed_merge_status,
     pipelineStatus: pipeline?.status,

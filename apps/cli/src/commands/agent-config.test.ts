@@ -18,6 +18,7 @@ import { toAgentConfigOutput } from './agent-config-output';
 import type {
   AgentConfigControlOperation,
   AgentConfigMeta,
+  LocalSessionControlResponse,
   MachineId,
   MachineMeta,
 } from '@lody/shared';
@@ -31,6 +32,7 @@ const state = vi.hoisted(() => ({
   config: undefined as AgentConfigMeta | undefined,
   saved: undefined as AgentConfigMeta | undefined,
   online: true,
+  refreshResponses: [] as LocalSessionControlResponse[],
 }));
 
 vi.mock('@/utils/file-lock', () => ({
@@ -71,6 +73,15 @@ vi.mock('@/lib/command-runtime', async (importOriginal) => {
     ],
     runOneShotCommand: async (_name: string, _options: unknown, action: () => Promise<void>) =>
       action(),
+    dispatchLocalControl: async (
+      _message: unknown,
+      options?: { onResponse?: (response: LocalSessionControlResponse) => void }
+    ) => {
+      for (const response of state.refreshResponses) {
+        options?.onResponse?.(response);
+      }
+      return state.refreshResponses;
+    },
     localMachineRpc: async ({ params }: { params: AgentConfigControlOperation }) => {
       if (params.action === 'save')
         state.saved = applyAgentConfigDraft(params.config, state.config);
@@ -455,6 +466,90 @@ describe('agent-config output boundary', () => {
       name: 'Lody Agent',
       cliType: 'builtin',
       agentType: 'sorbet',
+    });
+  });
+
+  it('streams runtime download and probing progress to stderr in human mode and as progress events in jsonl mode', async () => {
+    state.config = createAgentConfig({ name: 'DeepSeek Harness', agentType: 'deepseek' });
+    state.refreshResponses = [
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-id' as MachineId,
+        agentType: 'deepseek',
+        configId: 'agent-config-id',
+        status: 'downloading',
+        version: '0.3.0-rc.4',
+      },
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-id' as MachineId,
+        agentType: 'deepseek',
+        configId: 'agent-config-id',
+        status: 'downloading',
+        version: '0.3.0-rc.4',
+      },
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-id' as MachineId,
+        agentType: 'deepseek',
+        configId: 'agent-config-id',
+        status: 'installed',
+        version: '0.3.0-rc.4',
+      },
+      {
+        type: 'machine/acp-capabilities-refresh_response',
+        machineId: 'machine-id' as MachineId,
+        configId: 'agent-config-id',
+        cliType: 'builtin',
+        agentType: 'deepseek',
+        success: true,
+        models: [{ modelId: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      },
+    ];
+    const stderrWrites: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    });
+
+    const humanStdout = await run(['refresh-capabilities', 'agent-config-id']);
+    expect(stderrWrites).toEqual([
+      'Downloading deepseek runtime (0.3.0-rc.4)...\n',
+      'Runtime ready; probing capabilities for deepseek...\n',
+    ]);
+    expect(humanStdout).toContain('agent: deepseek');
+    expect(humanStdout).toContain('models: 1');
+
+    lines = [];
+    stderrWrites.length = 0;
+    vi.resetModules();
+    const jsonlStdout = await run(['refresh-capabilities', 'agent-config-id', '--jsonl']);
+    expect(stderrWrites).toEqual([]);
+    const events = jsonlStdout
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    expect(events.map((event) => event.event)).toEqual([
+      'progress',
+      'progress',
+      'progress',
+      'response',
+    ]);
+    expect(events[0]).toMatchObject({
+      event: 'progress',
+      status: 'downloading',
+      version: '0.3.0-rc.4',
+    });
+
+    lines = [];
+    stderrWrites.length = 0;
+    vi.resetModules();
+    const jsonStdout = await run(['refresh-capabilities', 'agent-config-id', '--json']);
+    expect(stderrWrites).toEqual([]);
+    expect(JSON.parse(jsonStdout)).toMatchObject({
+      ok: true,
+      agentConfigId: 'agent-config-id',
+      response: { success: true },
     });
   });
 });

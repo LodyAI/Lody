@@ -8,6 +8,8 @@ export const paper = stylex.defineVars({
   ink: '#26221d',
   softInk: '#6b6358',
   faintInk: '#8a8073',
+  /** Ink, for the drops of the tokens. */
+  indigo: '#3a549c',
   ground: '#f6f3eb',
   sheet: '#fffdf7',
   /** The painting's own sheet, and what fades behind words that lie on paint. */
@@ -25,6 +27,7 @@ export const nightPaper = stylex.createTheme(paper, {
   ink: '#ece5d8',
   softInk: '#a9a294',
   faintInk: '#8b8578',
+  indigo: '#8eaeea',
   ground: '#10151f',
   sheet: '#1a212d',
   leaf: '#111a2b',

@@ -84,6 +84,9 @@ export function SidebarSectionMenu({
   settledItems,
   onArchiveSettled,
   isMobile,
+  leading,
+  minWidth,
+  maxWidth,
   children,
 }: {
   onMarkSectionRead?: MarkSectionRead;
@@ -91,6 +94,10 @@ export function SidebarSectionMenu({
   settledItems?: readonly SidebarUpdatedItem[];
   onArchiveSettled?: ArchiveSettled;
   isMobile?: boolean;
+  /** Optional header and primary actions rendered before Mark all as read. */
+  leading?: ReactNode;
+  minWidth?: string | number;
+  maxWidth?: string | number;
   children?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -111,7 +118,8 @@ export function SidebarSectionMenu({
           }
         />
       </span>
-      <Menu.Content align="end" finalFocus xstyle={styles.menu}>
+      <Menu.Content align="end" finalFocus minWidth={minWidth ?? 160} maxWidth={maxWidth}>
+        {leading}
         {onMarkSectionRead ? (
           <SidebarSectionReadItem
             onMarkSectionRead={onMarkSectionRead}
@@ -129,7 +137,6 @@ export function SidebarSectionMenu({
 }
 
 const styles = stylex.create({
-  menu: { minWidth: '160px' },
   glyph: { height: themeSpace[3.5], width: themeSpace[3.5] },
   host: { display: 'inline-flex' },
   reveal: {

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Provider, createStore, type Store } from 'jotai';
 
 import {
@@ -65,6 +65,10 @@ describe('desktop settings navigation', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
   let store: Store;
+
+  beforeAll(async () => {
+    await Promise.all([preloadSettingsPanel('preferences'), preloadSettingsPanel('about')]);
+  }, 15_000);
 
   beforeEach(async () => {
     await initI18n('en');

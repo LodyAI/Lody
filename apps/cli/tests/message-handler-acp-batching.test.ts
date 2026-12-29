@@ -38,6 +38,7 @@ import { UsageTrackingService } from '../src/lib/usage/usage-tracking-service';
 import { SessionDocument } from '../src/lib/loro/doc';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import { SessionManager } from '../src/session/session-manager';
+import { createSessionBackend } from '../src/session/session-backend';
 import { Session } from '../src/session/session';
 import { createNoopSessionSandbox } from '../src/session/session-sandbox';
 import type { SessionConfig } from '../src/session/types';
@@ -2246,10 +2247,15 @@ describe('MessageHandler ACP batching', () => {
     loadEnv();
   });
 
-  it.each([false, true])(
-    'keeps a stale ACP retry in its unfinished turn (resume=%s)',
-    async (resume) => {
-      const h = await createRecoveryHarness({ resume });
+  const stalePrompts = [
+    { resume: false },
+    { resume: true },
+    { resume: true, promptError: new RequestError(-32002, 'Session not found: acp-old') },
+  ];
+  it.each(stalePrompts)(
+    'keeps a stale ACP retry in its unfinished turn (resume=$resume, error=$promptError)',
+    async (options) => {
+      const h = await createRecoveryHarness(options);
       const running = h.service.continueSession(h.message);
       try {
         await Promise.race([
@@ -2259,6 +2265,7 @@ describe('MessageHandler ACP batching', () => {
           }),
         ]);
         expect(h.submissions).toEqual(['old', 'replacement']);
+        expect(h.originalSession.agentClient).toBeNull();
         expect(h.host.store.getCurrentACPUpdateTarget(h.sessionId)).toMatchObject({
           assistantEntryId: h.turnId,
           source: 'active_turn',
@@ -2287,7 +2294,9 @@ describe('MessageHandler ACP batching', () => {
         h.finishRetry.resolve();
         await running;
         const finished = await h.doc.sessionData.history.readAll();
-        expect(finished.find((entry) => entry.id === h.turnId)?.finished).toBe(true);
+        const finalEntry = finished.find((entry) => entry.id === h.turnId);
+        expect(finalEntry?.finished).toBe(true);
+        expect(readItems(finalEntry)).toEqual(readItems(assistant));
         expect(finished.find((entry) => entry.id === h.message.userTurnId)?.status).toBe('handled');
         expect(h.host.sessionActivePresence.has(h.sessionId)).toBe(false);
         // Confirm that a successful replacement remains reusable after this turn.
@@ -2369,6 +2378,44 @@ describe('MessageHandler ACP batching', () => {
       await h.close();
     }
   });
+
+  it.each([false, true])(
+    'terminates stale ACP router on non-retryable -32002 (bookkeepingRejects=%s)',
+    async (bookkeepingRejects) => {
+      vi.useRealTimers();
+      const h = await createRecoveryHarness({
+        resume: true,
+        priorOutput: 'partial before loss',
+        promptError: new RequestError(-32002, 'Session not found: acp-old'),
+      });
+      try {
+        if (bookkeepingRejects) {
+          vi.spyOn(
+            h.service as unknown as Record<'markTurnFailed', () => Promise<void>>,
+            'markTurnFailed'
+          ).mockRejectedValueOnce(new Error('synthetic bookkeeping failure'));
+        }
+        await h.service.continueSession(h.message).catch(() => {});
+        await h.service.drainInboxExecutions();
+        expect([
+          h.submissions,
+          h.originalSession.agentClient,
+          h.manager.getSession(h.sessionId),
+        ]).toEqual([['old'], null, null]);
+        if (!bookkeepingRejects) {
+          expect((await h.doc.sessionData.history.readAll()).flatMap(readItems)).toContainEqual(
+            expect.objectContaining({
+              type: 'system_notice',
+              name: 'chat_failed',
+              meta: expect.objectContaining({ reason: 'agent_disconnected' }),
+            })
+          );
+        }
+      } finally {
+        await h.close();
+      }
+    }
+  );
 
   it('cancels and drains the replacement prompt after stale recovery', async () => {
     const h = await createRecoveryHarness({ resume: true });
@@ -2545,54 +2592,60 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
-  it('flushes pending ACP updates during finalization without replaying them later', async () => {
-    const sessionId = 's-1' as SessionId;
-    const { repo, docs, workspaceDocument, handler } = await createHandlerHarness([sessionId]);
-    const doc = docs.get(sessionId);
-    if (!doc) {
-      throw new Error(`Missing session doc for ${sessionId}`);
+  it.each(['ordinary', 'watchdog', 'missing receipt'] as const)(
+    'flushes pending text once and attributes late text to the finalized turn (%s)',
+    async (source) => {
+      const sessionId = 'late-output' as SessionId;
+      const { repo, docs, handler } = await createHandlerHarness([sessionId]);
+      const doc = docs.get(sessionId)!;
+      const enqueue = (text: string) =>
+        handler['enqueueACPUpdate'](sessionId, {
+          sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+        });
+      const input = source === 'ordinary' ? undefined : 'watchdog:child:input:stalled';
+      try {
+        await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+          bot: input ? { version: 1 } : undefined,
+          queuePromotionLedger:
+            input && source === 'watchdog'
+              ? {
+                  [input]: {
+                    userTurnId: input,
+                    state: 'queue_consumed',
+                    queueCid: 'wake',
+                    updatedAt: 1,
+                  },
+                }
+              : {},
+          unreadMessageAt: 10,
+        });
+        const id = handler['beginConversationTurn'](sessionId, input);
+        enqueue('pending');
+        expect(await doc.sessionData.history.readAll()).toEqual([]);
+        await handler['finalizeACPState'](sessionId, input ? id : undefined);
+        expect(await doc.sessionData.history.readAll()).toMatchObject([
+          {
+            id,
+            finished: true,
+            endedAt: expect.any(Number),
+            items: [{ type: 'text', text: 'pending' }],
+          },
+        ]);
+        await vi.advanceTimersByTimeAsync(250);
+        enqueue(' late');
+        await handler['flushACPUpdatesNow'](sessionId);
+        expect(await doc.sessionData.history.readAll()).toMatchObject([
+          { id, items: [{ type: 'text', text: 'pending late' }] },
+        ]);
+        const meta = await doc.getMetaState();
+        expect(meta?.lastMessageAt).toBeGreaterThan(10);
+        expect(meta?.unreadMessageAt).toBe(source === 'watchdog' ? 10 : meta?.lastMessageAt);
+      } finally {
+        await destroyRepoOnRealTimers(repo);
+      }
     }
-
-    try {
-      const host = handler as unknown as {
-        beginConversationTurn(sessionId: SessionId): string;
-        enqueueACPUpdate(sessionId: SessionId, update: AcpSessionNotification): void;
-        finalizeACPState(sessionId: SessionId): Promise<void>;
-      };
-
-      host.beginConversationTurn(sessionId);
-      host.enqueueACPUpdate(sessionId, {
-        sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'pending' },
-        },
-      });
-
-      expect(workspaceDocument.getOrCreateSessionDoc).not.toHaveBeenCalled();
-
-      await host.finalizeACPState(sessionId);
-
-      const callCountAfterFinalize = workspaceDocument.getOrCreateSessionDoc.mock.calls.length;
-      const historyAfterFinalize = await doc.sessionData.history.readAll();
-      const entryAfterFinalize = historyAfterFinalize[0] as
-        | (SessionHistoryInput & { finished?: boolean; endedAt?: number })
-        | undefined;
-
-      expect(readItems(entryAfterFinalize)).toEqual([{ type: 'text', text: 'pending' }]);
-      expect(entryAfterFinalize?.finished).toBe(true);
-      expect(typeof entryAfterFinalize?.endedAt).toBe('number');
-
-      await vi.advanceTimersByTimeAsync(250);
-
-      expect(workspaceDocument.getOrCreateSessionDoc).toHaveBeenCalledTimes(callCountAfterFinalize);
-
-      const historyAfterTimerDrain = await doc.sessionData.history.readAll();
-      expect(readItems(historyAfterTimerDrain[0])).toEqual([{ type: 'text', text: 'pending' }]);
-    } finally {
-      await destroyRepoOnRealTimers(repo);
-    }
-  });
+  );
 
   it.each([
     {
@@ -3641,7 +3694,7 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
-  it('reuses materialized rich content when its history write is retried', async () => {
+  it('retries only unwritten ACP output in order across turns, reusing the uploaded file', async () => {
     vi.useRealTimers();
     const sessionId = 's-1' as SessionId;
     const text = 'hello from retried resource';
@@ -3668,36 +3721,29 @@ describe('MessageHandler ACP batching', () => {
         uploadedAt: 123,
         downloadUrl: 'https://server.example.test/api/files/file-retried',
       });
-    const originalUpdateHistory = doc.sessionData.commands.applyHistoryAction.bind(
-      doc.sessionData.commands
-    );
-    let historyWrites = 0;
-    doc.sessionData.commands.applyHistoryAction = (async (
-      mutator: Parameters<typeof originalUpdateHistory>[0]
-    ) => {
-      historyWrites += 1;
-      if (historyWrites === 2) {
+    const backend = await createSessionBackend(doc);
+    const apply = backend.applyAgentBatch.bind(backend);
+    const enqueueText = (text: string) =>
+      handler['enqueueACPUpdate'](sessionId, {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+      });
+    let interrupted = false;
+    vi.spyOn(backend, 'applyAgentBatch').mockImplementation(async (input) => {
+      if (!interrupted && input.contents?.some((item) => item.type === 'file')) {
+        interrupted = true;
+        enqueueText(' during flush');
         throw new Error('transient history write failure');
       }
-      return await originalUpdateHistory(mutator);
-    }) as typeof doc.sessionData.commands.applyHistoryAction;
+      await apply(input);
+    });
 
     try {
-      const host = handler as unknown as {
-        beginConversationTurn(sessionId: SessionId): string;
-        enqueueACPUpdate(sessionId: SessionId, update: AcpSessionNotification): void;
-        flushACPUpdatesNow(sessionId: SessionId): Promise<void>;
-      };
-
-      host.beginConversationTurn(sessionId);
-      host.enqueueACPUpdate(sessionId, {
-        sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'before ' },
-        },
-      });
-      host.enqueueACPUpdate(sessionId, {
+      const first = handler['beginConversationTurn'](sessionId);
+      enqueueText('complete');
+      const middle = handler['beginConversationTurn'](sessionId);
+      enqueueText('before ');
+      handler['enqueueACPUpdate'](sessionId, {
         sessionId,
         update: {
           sessionUpdate: 'agent_message_chunk',
@@ -3707,26 +3753,25 @@ describe('MessageHandler ACP batching', () => {
           },
         },
       });
-      host.enqueueACPUpdate(sessionId, {
-        sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'after' },
-        },
-      });
+      enqueueText('after');
+      const last = handler['beginConversationTurn'](sessionId);
+      enqueueText('queued');
 
-      await host.flushACPUpdatesNow(sessionId);
+      await handler['flushACPUpdatesNow'](sessionId);
 
       expect(uploadFileMock).toHaveBeenCalledTimes(1);
-      const items = readItems((await doc.sessionData.history.readAll())[0]);
-      expect(items.map((item) => item.type)).toEqual(['text', 'file', 'text']);
-      expect(items[0]).toEqual({ type: 'text', text: 'before ' });
-      expect(items[1]).toMatchObject({
-        type: 'file',
-        fileId: 'file-retried',
-        fileName: 'retry.txt',
-      });
-      expect(items[2]).toEqual({ type: 'text', text: 'after' });
+      expect(await backend.readHistory()).toMatchObject([
+        { id: first, items: [{ type: 'text', text: 'complete' }] },
+        {
+          id: middle,
+          items: [
+            { type: 'text', text: 'before ' },
+            { type: 'file', fileId: 'file-retried', fileName: 'retry.txt' },
+            { type: 'text', text: 'after' },
+          ],
+        },
+        { id: last, items: [{ type: 'text', text: 'queued during flush' }] },
+      ]);
     } finally {
       await destroyRepoOnRealTimers(repo);
     }

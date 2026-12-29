@@ -21,8 +21,16 @@ const styles = stylex.create({
       'color, background-color, border-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-    backgroundColor: { default: null, ':hover': themeColors.hover },
-    color: { default: themeColors.mutedForeground, ':hover': themeColors.hoverForeground },
+    backgroundColor: {
+      default: null,
+      ':hover': themeColors.hover,
+      ':is([aria-expanded="true"])': themeColors.hover,
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.hoverForeground,
+      ':is([aria-expanded="true"])': themeColors.hoverForeground,
+    },
     // The old Tailwind `focus-visible:ring-*` painted nothing — the app forces
     // Tailwind's own ring transparent — but it still declared a `box-shadow`,
     // and a utility-layer shadow beats the base layer's inset focus ring. So

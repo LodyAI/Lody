@@ -2,10 +2,8 @@ import { toShared } from '@/platform/process-options';
 import type { ChildProcess } from 'child_process';
 import os from 'os';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { openSorbetControl, type AuthEvent, type AuthPrompt } from '@sorbetai/control';
 import './sorbet-oauth-flows';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AuthMethod } from '@agentclientprotocol/sdk/unstable';
@@ -283,6 +281,16 @@ function toAuthenticationForm(request: unknown): MachineAcpAuthenticationForm | 
     if (!property || property.type !== 'string') return null;
     const label = typeof property.title === 'string' && property.title.trim() ? property.title : id;
     const description = typeof property.description === 'string' ? property.description : undefined;
+    const minLength = property.minLength;
+    if (
+      minLength !== undefined &&
+      (typeof minLength !== 'number' || !Number.isInteger(minLength) || minLength < 0)
+    ) {
+      return null;
+    }
+    // A present key is not necessarily a non-empty value: Sorbet emits
+    // minLength: 0 for prompts whose provider treats a blank answer as valid.
+    const allowsEmpty = minLength === 0;
     if (
       !id.trim() ||
       id.length > ACP_AUTH_ID_MAX_LENGTH ||
@@ -367,14 +375,14 @@ function toAuthenticationForm(request: unknown): MachineAcpAuthenticationForm | 
             type: 'secret',
             label,
             ...(description !== undefined ? { description } : {}),
-            required: required.has(id),
+            required: required.has(id) && !allowsEmpty,
           }
         : {
             id,
             type: 'text',
             label,
             ...(description !== undefined ? { description } : {}),
-            required: required.has(id),
+            required: required.has(id) && !allowsEmpty,
             ...(defaultValue !== undefined ? { defaultValue } : {}),
           }
     );
@@ -624,10 +632,7 @@ export class AcpAuthenticationManager {
     },
     running: RunningAuthentication
   ): Promise<AcpAuthenticationResult> {
-    const control = await openSorbetControl({
-      dataDirectory: join(getLodyDataDir(), 'sorbet'),
-      signal: running.abortController.signal,
-    });
+    const control = await openSorbetControl({ signal: running.abortController.signal });
     try {
       const methods = await control.authentication.methods({
         signal: running.abortController.signal,
@@ -686,9 +691,17 @@ export class AcpAuthenticationManager {
               }
             : {
                 id: 'value',
-                type: request.type === 'secret' ? ('secret' as const) : ('text' as const),
+                type:
+                  request.type === 'secret' || request.type === 'manual_code'
+                    ? ('secret' as const)
+                    : ('text' as const),
                 label: boundedLabel,
-                required: true,
+                ...(request.placeholder === undefined
+                  ? {}
+                  : { placeholder: request.placeholder.slice(0, ACP_AUTH_TEXT_MAX_LENGTH) }),
+                // Pi's text prompts accept an empty answer ("blank for github.com",
+                // "press Enter to continue"); credentials and codes never do.
+                required: request.type !== 'text',
               };
         const form: MachineAcpAuthenticationForm = { fields: [field] };
         if (!isAcpAuthenticationFormWithinByteLimit(form)) {
@@ -1258,8 +1271,10 @@ export class AcpAuthenticationManager {
           env: suppressedBaseEnv,
           logger: this.logger,
           logPrefix: '[acp-auth]',
+          signal: running.abortController.signal,
           getStderrTail: () => lastStderrTail,
-          attempt: async ({ args }) => {
+          attempt: async ({ args, markRuntimeReady }) => {
+            lastStderrTail = '';
             let attemptLaunch: PreparedProfileLaunch | undefined;
             try {
               let attemptEnv = suppressedBaseEnv;
@@ -1274,7 +1289,6 @@ export class AcpAuthenticationManager {
                 attemptArgs = [...attemptLaunch.prependArgs, ...args];
               }
               running.abortController.signal.throwIfAborted();
-              lastStderrTail = '';
               options.onProgress?.({ status: 'starting' });
               const child = spawnAcpProcess({
                 cliType: options.cliType,
@@ -1525,6 +1539,7 @@ export class AcpAuthenticationManager {
                       `${options.agentType} ACP initialization failed. Check the agent configuration and try again.`
                     );
                   });
+                  markRuntimeReady();
 
                   try {
                     const advertisedMethods: AuthMethod[] =

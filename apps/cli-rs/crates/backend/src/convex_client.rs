@@ -24,6 +24,8 @@ pub struct LoroStreamsAuthToken {
     pub token: String,
     pub gateway_base_url: String,
     pub expires_in_secs: u64,
+    pub shard_host_suffix: Option<String>,
+    pub route_candidates: Vec<String>,
 }
 
 /// Convex has one JSON number type and emits integral floats even for timestamps
@@ -415,6 +417,10 @@ struct StreamsTokenResponse {
     #[serde(default = "default_expires_in")]
     expires_in: u64,
     gateway_base_url: Option<String>,
+    #[serde(default)]
+    shard_host_suffix: Option<String>,
+    #[serde(default)]
+    route_candidates: Option<Vec<String>>,
 }
 
 fn default_expires_in() -> u64 {
@@ -1214,10 +1220,18 @@ impl ConvexAsyncClient {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.cfg.api_base_url.clone());
+        let shard_host_suffix = parsed
+            .shard_host_suffix
+            .as_deref()
+            .and_then(lody_ports::normalize_streams_shard_host_suffix);
+        let route_candidates =
+            lody_ports::sanitize_streams_route_candidates(parsed.route_candidates);
         Ok(LoroStreamsAuthToken {
             token: parsed.token,
             gateway_base_url,
             expires_in_secs: parsed.expires_in,
+            shard_host_suffix,
+            route_candidates,
         })
     }
 }

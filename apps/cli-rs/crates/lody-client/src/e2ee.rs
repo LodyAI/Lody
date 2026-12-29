@@ -410,6 +410,23 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// `open_key_round` work is cancelled only when no readers remain.
     fn release_desktop_reader(&self, _workspace_id: &WorkspaceId, _reader_owner: &str) {}
 
+    /// Returns whether `workspace_id` currently holds at least one open desktop reader lease.
+    fn has_open_desktop_reader(&self, _workspace_id: &WorkspaceId) -> bool {
+        true
+    }
+
+    /// Subscribes to notifications emitted when the last desktop reader for a workspace closes.
+    fn subscribe_desktop_readers_closed(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<WorkspaceId>> {
+        None
+    }
+
+    /// Returns whether `workspace_id` is currently unlocked in this engine.
+    fn is_workspace_unlocked(&self, _workspace_id: &WorkspaceId) -> bool {
+        true
+    }
+
     /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,
     /// `e2eeInviteJoin`, `e2eeMachineOffer`, etc.) on the unified E2EE runtime.
     async fn execute_s5_rpc(&self, _method: &str, _params: Value) -> PortResult<Value> {

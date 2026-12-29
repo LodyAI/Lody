@@ -868,6 +868,7 @@ async fn activate_invoker_session(runtime: &DaemonRuntime, ws: &WorkspaceId, use
                 turn_id: TurnId("seed-turn-1".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "seed-invoker".to_string(),
                 custom_acp: None,

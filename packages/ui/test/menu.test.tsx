@@ -6,10 +6,14 @@ import { act, useRef, useState, type ComponentProps, type ReactNode } from 'reac
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { Button } from '../src/button/button';
+import { button as buttonTokens } from '../src/button/button.tokens.stylex';
 import { ContextMenu } from '../src/menu/context-menu';
 import { Menu, type MenuContentProps } from '../src/menu/menu';
 import { Menubar } from '../src/menu/menubar';
+import { popup as popupTokens } from '../src/popup/popup.tokens.stylex';
 import { PopupContainerProvider } from '../src/popup/portal-container';
+import { colors } from '../src/tokens/colors.stylex';
+import { Tooltip } from '../src/tooltip/tooltip';
 
 import { ThemeRoot, forcedThemeClassNames } from '../src/theme/theme';
 import { all, classesFor, classesOf, click, hover, mount, one, press, type Mounted } from './dom';
@@ -282,12 +286,63 @@ describe('Menu surface', () => {
     expect(classesOf(optedOut)).toEqual(expect.arrayContaining(shift));
     expect(classesOf(menuTrigger)).not.toEqual(expect.arrayContaining(shift));
   });
+
+  test('a rendered ghost Button menu trigger holds its active hover state while open, without affecting tooltip-only triggers', async () => {
+    mounted = await mount(
+      <Tooltip.Provider>
+        <Tooltip.Root>
+          <Tooltip.Trigger render={<Button variant="ghost" data-tooltip-only="" />}>
+            Help
+          </Tooltip.Trigger>
+          <Tooltip.Content>Help tip</Tooltip.Content>
+        </Tooltip.Root>
+        <Menu.Root>
+          <Menu.Trigger render={<Button variant="ghost" data-ghost-menu-trigger="" />}>
+            Actions
+          </Menu.Trigger>
+          <Menu.Content>
+            <Menu.Item>Rename</Menu.Item>
+            <Menu.Separator />
+            <Menu.Item>Delete</Menu.Item>
+          </Menu.Content>
+        </Menu.Root>
+      </Tooltip.Provider>
+    );
+
+    const tooltipOnly = one('[data-tooltip-only]');
+    const ghostTrigger = one('[data-ghost-menu-trigger]');
+    const openStyle = classesFor(reference.ghostOpen);
+    expect(classesOf(tooltipOnly)).not.toEqual(expect.arrayContaining(openStyle));
+    expect(classesOf(ghostTrigger)).toEqual(expect.arrayContaining(openStyle));
+
+    await click(ghostTrigger);
+    expect(ghostTrigger.getAttribute('aria-expanded')).toBe('true');
+
+    const separator = one('[role="menu"] [role="separator"]');
+    expect(classesOf(separator)).toEqual(
+      expect.arrayContaining(classesFor(reference.insetSeparator))
+    );
+    expect(classesOf(separator)).not.toEqual(
+      expect.arrayContaining(classesFor(reference.bleedSeparator))
+    );
+  });
 });
 
 /** Written out so a test asserts the declaration rather than the primitive's own constant. */
 const reference = stylex.create({
   contents: { display: 'contents' },
   pressShift: { transform: { ':active': 'translateY(1px)' } },
+  ghostOpen: {
+    backgroundColor: { ':is([aria-expanded="true"])': buttonTokens.ghostHover },
+    color: { ':is([aria-expanded="true"])': colors.label },
+  },
+  insetSeparator: {
+    marginInline: popupTokens.itemPaddingX,
+    backgroundColor: popupTokens.separator,
+  },
+  bleedSeparator: {
+    marginInline: `calc(-1 * ${popupTokens.inset})`,
+  },
 });
 
 describe('ContextMenu', () => {

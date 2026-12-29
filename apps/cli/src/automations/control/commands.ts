@@ -6,17 +6,21 @@ import {
   normalizeSessionTurnInputConfig,
   type MachineId,
   type RpcSecretPublicKeyV2,
+  supportsNativeCompact,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
 import {
+  compactWhenIdleDetectionSchema,
   remoteAutomationIntentSchema,
   remoteAutomationOperationSchema,
   remoteAutomationProofSchema,
   type AutomationCausalOrigin,
   type AutomationCommand,
   type AutomationProgramContext,
+  type AutomationSettingsSnapshot,
   type AutomationWait,
+  type CompactWhenIdleDetection,
   type RemoteAutomationIntent,
   type RemoteAutomationOperation,
   type RemoteAutomationProof,
@@ -94,6 +98,71 @@ export function createAutomationController(deps: AutomationControlDeps) {
       const receipt = wait.invocationId && ledger.receipt(wait.invocationId);
       return !receipt || !TERMINAL_RECEIPT_STATES.has(receipt.state);
     });
+
+  /**
+   * What the chosen Agent and the Session's last finalized turn actually reported
+   * for idle compaction. The settings read is advisory UI state; a missing or
+   * malformed fact leaves only that field absent, never blocks configure/settings.
+   */
+  const readCompactDetection = async (meta: SessionMeta): Promise<CompactWhenIdleDetection> => {
+    const event = ledger.latestFinalizedTurn(meta.id);
+    const data = event?.data;
+    const eventContext = data?.context;
+    const eventContextRecord =
+      eventContext && typeof eventContext === 'object' && !Array.isArray(eventContext)
+        ? (eventContext as { used?: unknown; size?: unknown })
+        : undefined;
+    const context =
+      meta.contextWindowUsage &&
+      Number.isFinite(meta.contextWindowUsage.used) &&
+      Number.isFinite(meta.contextWindowUsage.size) &&
+      meta.contextWindowUsage.size > 0
+        ? meta.contextWindowUsage
+        : typeof eventContextRecord?.used === 'number' &&
+            Number.isFinite(eventContextRecord.used) &&
+            typeof eventContextRecord.size === 'number' &&
+            Number.isFinite(eventContextRecord.size) &&
+            eventContextRecord.size > 0
+          ? { used: eventContextRecord.used, size: eventContextRecord.size }
+          : undefined;
+    const rawPromptCache = data?.promptCache;
+    let nativeCompact: CompactWhenIdleDetection['nativeCompact'] = 'unknown';
+    if (meta.agentConfigId) {
+      try {
+        const capability = await lody.documentManager.getAcpCapabilities(
+          machineId,
+          meta.agentConfigId
+        );
+        if (capability?.availableCommands !== undefined)
+          nativeCompact = supportsNativeCompact(capability.availableCommands)
+            ? 'supported'
+            : 'unavailable';
+      } catch {
+        nativeCompact = 'unknown';
+      }
+    }
+    const parsed = compactWhenIdleDetectionSchema.safeParse({
+      ...(context ? { context } : {}),
+      ...(rawPromptCache && event
+        ? {
+            promptCache: {
+              ...(rawPromptCache as Record<string, unknown>),
+              observedAt: event.observedAt,
+            },
+          }
+        : {}),
+      nativeCompact,
+    });
+    return parsed.success ? parsed.data : { nativeCompact };
+  };
+
+  const sessionSettingsSnapshot = async (
+    sessionId: string,
+    meta: SessionMeta
+  ): Promise<AutomationSettingsSnapshot> => ({
+    ...sessionPolicySettings(ledger, sessionId),
+    compactWhenIdleDetection: await readCompactDetection(meta),
+  });
 
   const requireSessionMeta = async (sessionId: string): Promise<SessionMeta> => {
     const read = await readSessionMeta(lody.documentManager, sessionId as SessionId);
@@ -308,7 +377,7 @@ export function createAutomationController(deps: AutomationControlDeps) {
           }
         }
         yield* runtime.wake;
-        return sessionPolicySettings(ledger, sessionId);
+        return yield* promise(() => sessionSettingsSnapshot(sessionId, meta));
       }
       case 'list': {
         const sessionId = command.sessionId ?? requesterSessionId;

@@ -212,9 +212,23 @@ pub(crate) fn check_remote_gitlab_capability(
     Ok(())
 }
 
+pub(crate) struct ResolvedGitLabWorkContext {
+    pub(crate) project: Value,
+    pub(crate) base_url: String,
+    pub(crate) repo_path: String,
+    pub(crate) explicit_branch: Option<String>,
+    pub(crate) new_branch: Option<lody_ports::GitBranchName>,
+}
+
 pub(crate) fn resolve_gitlab_project(
     context: &Map<String, Value>,
 ) -> Result<Value, McpStructuredError> {
+    parse_gitlab_work_context(context).map(|resolved| resolved.project)
+}
+
+pub(crate) fn parse_gitlab_work_context(
+    context: &Map<String, Value>,
+) -> Result<ResolvedGitLabWorkContext, McpStructuredError> {
     let invalid = || {
         err_struct(
             "INVALID_INPUT",
@@ -223,9 +237,12 @@ pub(crate) fn resolve_gitlab_project(
         )
     };
     if context.get("kind").and_then(Value::as_str) != Some("gitlab")
-        || context
-            .keys()
-            .any(|k| !matches!(k.as_str(), "kind" | "repo" | "baseUrl" | "branch"))
+        || context.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "kind" | "repo" | "baseUrl" | "branch" | "newBranch"
+            )
+        })
     {
         return Err(invalid());
     }
@@ -239,26 +256,44 @@ pub(crate) fn resolve_gitlab_project(
         Some(Value::String(s)) => normalize_git_host_base_url(s).ok_or_else(invalid)?,
         Some(_) => return Err(invalid()),
     };
-    let branch = match context.get("branch") {
-        None | Some(Value::Null) => "main",
-        Some(Value::String(s))
-            if !s.trim().is_empty()
-                && !s.trim().starts_with('-')
-                && !s.contains(['\0', '\r', '\n']) =>
-        {
-            s.trim()
+    let explicit_branch = match context.get("branch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if lody_ports::is_valid_git_branch_name(s.trim()) => {
+            Some(s.trim().to_owned())
         }
         Some(_) => return Err(invalid()),
     };
-    Ok(json!({
-        "kind": "gitlab",
-        "remoteRepo": {
-            "provider": "gitlab",
-            "baseUrl": base_url,
-            "repoPath": repo_segments.join("/"),
-        },
-        "branch": branch,
-    }))
+    let new_branch = match context.get("newBranch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(lody_ports::GitBranchName::parse(s).map_err(|_| invalid())?),
+        Some(_) => return Err(invalid()),
+    };
+    let repo_path = repo_segments.join("/");
+    let mut out = Map::from_iter([
+        ("kind".to_string(), json!("gitlab")),
+        (
+            "remoteRepo".to_string(),
+            json!({
+                "provider": "gitlab",
+                "baseUrl": base_url,
+                "repoPath": repo_path,
+            }),
+        ),
+        (
+            "branch".to_string(),
+            json!(explicit_branch.as_deref().unwrap_or("main")),
+        ),
+    ]);
+    if let Some(ref nb) = new_branch {
+        out.insert("newBranch".to_string(), json!(nb.as_str()));
+    }
+    Ok(ResolvedGitLabWorkContext {
+        project: Value::Object(out),
+        base_url,
+        repo_path,
+        explicit_branch,
+        new_branch,
+    })
 }
 
 fn summarize_managed_remote_project(project: &Value) -> Option<Value> {

@@ -5010,3 +5010,127 @@ void test('workspace-scoped native epoch event passes workspaceId without global
     await rt.shutdown('test_done')
   }
 })
+
+void test('preparePortBroker buffers early window port requests until bridge manager activates and drops destroyed/navigated windows', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let earlyListener = null
+  let unsubscribedEarly = false
+  const acquired = []
+
+  const makeSender = (id, url) => {
+    const listeners = new Map()
+    let destroyed = false
+    const frame = { url, parent: null }
+    const sender = {
+      id,
+      isDestroyed: () => destroyed,
+      on: (event, fn) => {
+        const set = listeners.get(event) ?? new Set()
+        set.add(fn)
+        listeners.set(event, set)
+      },
+      removeListener: (event, fn) => {
+        listeners.get(event)?.delete(fn)
+      },
+      emit: (event) => {
+        for (const fn of [...(listeners.get(event) ?? [])]) {
+          fn()
+        }
+      },
+      destroy: () => {
+        destroyed = true
+        sender.emit('destroyed')
+      }
+    }
+    return { sender, senderFrame: frame }
+  }
+
+  let releaseDiscovery
+  const discoveryGate = new Promise((resolve) => {
+    releaseDiscovery = resolve
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'setting' }),
+    resolveAppServerBinary: () => null,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'env',
+      dataDir: '/tmp/lody-early-port',
+      endpoint: 'unix:///tmp/lody-early-port/app-server.sock',
+      ipcPath: '/tmp/lody-early-port/app-server.sock',
+      uiToken: 'tok-early-port'
+    }),
+    subscribePortAcquire: (listener) => {
+      earlyListener = listener
+      return () => {
+        unsubscribedEarly = true
+        earlyListener = null
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {
+        await discoveryGate
+      },
+      acquireWindowPort: async (event, nonce, scope) => {
+        acquired.push({ windowId: event.sender.id, nonce, accountEpoch: scope.accountEpoch })
+        return { ok: true, windowId: event.sender.id }
+      },
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    rt.preparePortBroker()
+    assert.ok(earlyListener, 'preparePortBroker must arm the early acquire listener')
+
+    const liveWin = makeSender(101, 'file:///app/index.html')
+    const destroyedWin = makeSender(102, 'file:///app/index.html')
+    const navigatedWin = makeSender(103, 'file:///app/index.html')
+
+    earlyListener({ sender: liveWin.sender, senderFrame: liveWin.senderFrame }, 'nonce-old')
+    earlyListener({ sender: liveWin.sender, senderFrame: liveWin.senderFrame }, 'nonce-latest')
+    earlyListener(
+      { sender: destroyedWin.sender, senderFrame: destroyedWin.senderFrame },
+      'nonce-destroyed'
+    )
+    earlyListener(
+      { sender: navigatedWin.sender, senderFrame: navigatedWin.senderFrame },
+      'nonce-navigated'
+    )
+
+    destroyedWin.sender.destroy()
+    navigatedWin.sender.emit('did-navigate')
+
+    const startPromise = rt.start()
+    releaseDiscovery()
+    assert.equal(await startPromise, true)
+    assert.equal(
+      unsubscribedEarly,
+      true,
+      'early listener must disarm before normal broker takes over'
+    )
+
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(acquired, [{ windowId: 101, nonce: 'nonce-latest', accountEpoch: 1 }])
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('preparePortBroker is a no-op when Rust engine cutover is disabled', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let subscribed = false
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: false, source: 'default' }),
+    subscribePortAcquire: () => {
+      subscribed = true
+      return () => {}
+    }
+  })
+  rt.preparePortBroker()
+  assert.equal(subscribed, false)
+})

@@ -572,7 +572,8 @@ impl AcpEventSink for TitleCollectorSink {
             | AcpInboundEvent::ImageGenerationBegin { .. }
             | AcpInboundEvent::ImageGenerationEnd { .. }
             | AcpInboundEvent::InlineImageChunk { .. }
-            | AcpInboundEvent::RateLimitsUpdated { .. } => {}
+            | AcpInboundEvent::RateLimitsUpdated { .. }
+            | AcpInboundEvent::PromptAccepted => {}
         }
     }
 }
@@ -665,7 +666,8 @@ impl AcpEventSink for AsyncTitleCollectorSink {
             | AcpInboundEvent::ImageGenerationBegin { .. }
             | AcpInboundEvent::ImageGenerationEnd { .. }
             | AcpInboundEvent::InlineImageChunk { .. }
-            | AcpInboundEvent::RateLimitsUpdated { .. } => {}
+            | AcpInboundEvent::RateLimitsUpdated { .. }
+            | AcpInboundEvent::PromptAccepted => {}
         }
     }
 }

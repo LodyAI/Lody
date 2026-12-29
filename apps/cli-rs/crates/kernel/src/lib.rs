@@ -28,8 +28,9 @@ pub use delivery::{
     DeliveryStepKind, PrCheckStatus, PrMergeability, PrProvider, PrStatus,
     PullRequestMergeQueueFailure, PullRequestSnapshot, StepOutcome, UnreportedCi,
     build_delivery_request_prompt, build_delivery_step_event_id, decide_delivery,
-    delivery_checkpoint_id, delivery_step_current, is_session_busy_block_reason,
-    is_transient_delivery_block_reason, reconcile_selected_pr_urls,
+    delivery_checkpoint_id, delivery_step_current, is_delivery_step_allowed_by_options,
+    is_session_busy_block_reason, is_transient_delivery_block_reason, reconcile_selected_pr_urls,
+    rollback_delivery_step_attempts,
 };
 pub use error::KernelError;
 pub use inbox::{InboxAdmitOutcome, InboxEntry, InboxState};

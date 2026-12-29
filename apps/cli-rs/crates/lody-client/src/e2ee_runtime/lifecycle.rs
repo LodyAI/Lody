@@ -353,8 +353,11 @@ impl LoroE2eeRuntimeEngine {
                 slot.unlocked = unlocked;
             }
         }
-        if !unlocked && let Some(ring) = self.at_rest_keys.as_ref() {
-            ring.forget(&workspace_id.0);
+        if !unlocked {
+            self.unsealed_deks.write().evict_workspace(workspace_id);
+            if let Some(ring) = self.at_rest_keys.as_ref() {
+                ring.forget(&workspace_id.0);
+            }
         }
     }
 
@@ -426,6 +429,7 @@ impl LoroE2eeRuntimeEngine {
             slot.revoked_reason.get_or_insert(reason);
         }
         drop(guard);
+        self.unsealed_deks.write().evict_workspace(workspace_id);
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget(&workspace_id.0);
         }
@@ -993,7 +997,19 @@ impl LoroE2eeRuntimeEngine {
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
             self.open_key_rounds.cancel_all();
-            self.desktop_readers.write().clear();
+            let closed_workspaces: Vec<WorkspaceId> = {
+                let mut readers = self.desktop_readers.write();
+                let wss = readers
+                    .iter()
+                    .filter(|(_, m)| !m.is_empty())
+                    .map(|(ws, _)| ws.clone())
+                    .collect();
+                readers.clear();
+                wss
+            };
+            for ws in &closed_workspaces {
+                self.notify_desktop_readers_closed(ws);
+            }
             self.desktop_rpc_originals.write().clear();
             self.desktop_local_pairings.write().clear();
             self.desktop_account_pairing.write().clear();
@@ -1373,6 +1389,7 @@ impl LoroE2eeRuntimeEngine {
             slot.revoked_reason = Some(reason);
             slot.pending_pairing = None;
         }
+        self.unsealed_deks.write().evict_workspace(workspace_id);
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget(&workspace_id.0);
         }

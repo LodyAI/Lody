@@ -6,6 +6,9 @@ import { withClassName } from '@/lib/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 
+const DARK_SCOPE =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
 const styles = stylex.create({
   card: {
     overflow: 'hidden',
@@ -28,16 +31,15 @@ const styles = stylex.create({
     borderRadius: themeRadius.md,
     backgroundColor: {
       default: 'transparent',
-      ':is([data-state=open])': 'color-mix(in oklab, hsl(var(--foreground)) 5%, transparent)',
+      ':is([aria-expanded="true"])': 'color-mix(in oklab, hsl(var(--foreground)) 5%, transparent)',
       '@media (hover: hover)': {
         default: null,
         ':hover': {
           default: 'hsl(var(--foreground) / 0.05)',
-          ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
-            'color-mix(in oklab, var(--color-white) 8%, transparent)',
+          [DARK_SCOPE]: 'color-mix(in oklab, var(--color-white) 8%, transparent)',
         },
       },
-      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *)):is([data-state=open])':
+      [`${DARK_SCOPE}:is([aria-expanded="true"])`]:
         'color-mix(in oklab, var(--color-white) 8%, transparent)',
     },
     paddingInline: themeSpace[2],

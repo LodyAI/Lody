@@ -388,6 +388,9 @@ fn schema_to_authentication_form(schema: &Value) -> Option<Value> {
         } else {
             "text"
         };
+        // JSON Schema's `required` only means the key is present. `minLength: 0`
+        // marks a text prompt whose provider accepts a blank answer.
+        let allows_empty = prop.get("minLength").and_then(Value::as_u64) == Some(0);
         let mut field = serde_json::Map::new();
         field.insert("id".to_string(), json!(id));
         field.insert("type".to_string(), json!(field_type));
@@ -397,7 +400,7 @@ fn schema_to_authentication_form(schema: &Value) -> Option<Value> {
         }
         field.insert(
             "required".to_string(),
-            json!(required_set.contains(id.as_str())),
+            json!(required_set.contains(id.as_str()) && !(field_type != "select" && allows_empty)),
         );
         if field_type != "secret"
             && let Some(def) = prop.get("default").and_then(Value::as_str)
@@ -1737,6 +1740,15 @@ process.exit(0);
         assert_eq!(form["fields"][0]["type"], "select");
         assert_eq!(form["fields"][0]["options"][0]["value"], "us");
         assert_eq!(form["fields"][0]["options"][0]["label"], "United States");
+
+        let blank_allowed = schema_to_authentication_form(&json!({
+            "properties": {
+                "domain": { "type": "string", "title": "Domain", "minLength": 0 }
+            },
+            "required": ["domain"]
+        }))
+        .expect("empty-allowed text form");
+        assert_eq!(blank_allowed["fields"][0]["required"], false);
 
         assert_eq!(
             parse_expires_in_seconds("This code expires in 15 minutes."),

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import type { Meta, StoryObj } from '@storybook/react';
@@ -13,6 +13,10 @@ import {
 import { AnnualReviewInvitationCard } from '@/components/annual-review/annual-review-prompt';
 import { BlankPaper, EmptyPaper, SinceYouCame } from '@/components/annual-review/since-you-came';
 import { EndingSection } from '@/components/annual-review/ending/ending-section';
+import {
+  KeepsakeCard,
+  type KeepsakeInHand,
+} from '@/components/annual-review/keepsake/keepsake-card';
 import { AnnualReviewSheet } from '@/components/annual-review/annual-review-dialog';
 import { buildDayFrames } from '@/components/annual-review/film/day-frames';
 import { atNight } from '@/components/annual-review/dusk';
@@ -31,6 +35,7 @@ import {
   IDENTITY,
   NEWCOMER_QUOTES,
   newcomerStory,
+  tokensFor,
   UNNAMED_IDENTITY,
   YEAR_QUOTES,
   yearStory,
@@ -47,6 +52,27 @@ const styles = stylex.create({
     color: paper.ink,
     fontSize: '17px',
   },
+  breathStage: {
+    display: 'grid',
+    gridTemplateRows: '1fr auto',
+    placeItems: 'center',
+    gap: '16px',
+    width: '100vw',
+    height: '100vh',
+    padding: '24px',
+    boxSizing: 'border-box',
+    backgroundColor: paper.ground,
+    color: paper.ink,
+  },
+  breathCard: {
+    height: 'min(78vh, 720px)',
+    aspectRatio: '1.36 / 1.78',
+  },
+  breathControls: {
+    display: 'flex',
+    gap: '10px',
+    alignItems: 'center',
+  },
 });
 
 const runExport: RunExport = (operation) =>
@@ -60,21 +86,26 @@ function Page({
   quotes = {},
   identity = IDENTITY,
   jellyfish,
+  usage = true,
   fill = false,
 }: {
   readonly build: () => SinceYouCameStory;
   readonly quotes?: StoryQuotes;
   readonly identity?: StoryIdentity;
   readonly jellyfish?: JellyfishId;
+  /** Off: a workspace whose usage cannot be read. */
+  readonly usage?: boolean;
   /** Take the size of the sheet around it instead of the window. */
   readonly fill?: boolean;
 }) {
   const [story] = useState(() => (jellyfish ? { ...build(), jellyfish } : build()));
+  const [tokens] = useState(() => (usage ? tokensFor(story) : null));
   return (
     <div {...stylex.props(fill ? styles.sheet : styles.window)}>
       <SinceYouCame
         story={story}
         quotes={quotes}
+        tokens={tokens}
         identity={identity}
         dark={useResolvedTheme() === 'dark'}
         noteOwner="storybook"
@@ -128,6 +159,9 @@ function OverTheWorkspacePage() {
 export const OverTheWorkspace: StoryObj = { render: () => <OverTheWorkspacePage /> };
 export const CameThreeWeeksAgo: Story = { args: { build: newcomerStory, quotes: NEWCOMER_QUOTES } };
 export const HereForAYear: Story = { args: { build: yearStory, quotes: YEAR_QUOTES } };
+export const WithoutUsage: Story = {
+  args: { build: yearStory, quotes: YEAR_QUOTES, usage: false },
+};
 export const FirstDay: Story = { args: { build: firstDayStory } };
 
 const invitation = { days: 23, sessions: 41, onOpen: fn(), onDismiss: fn() };
@@ -181,6 +215,7 @@ function EndingPage({
     identity,
     frames: buildDayFrames(story),
     quotes: {},
+    tokens: tokensFor(story),
     hidden,
     locale: i18n.language.replace('_', '-'),
     t,
@@ -211,4 +246,50 @@ export const EndingInALongName: StoryObj = {
 };
 export const EndingOnTheFirstDay: StoryObj = {
   render: () => <EndingPage build={firstDayStory} />,
+};
+
+/** Close-up of the keepsake card for testing step-by-step breath condensation and wiping. */
+function KeepsakeBreathPage() {
+  const { t, i18n } = useTranslation();
+  const [story] = useState(yearStory);
+  const [card, setCard] = useState<KeepsakeInHand | null>(null);
+  const handleReady = useCallback((next: KeepsakeInHand | null) => setCard(next), []);
+  const copy = buildStoryCopy({
+    story,
+    identity: IDENTITY,
+    frames: buildDayFrames(story),
+    quotes: {},
+    tokens: tokensFor(story),
+    hidden: false,
+    locale: i18n.language.replace('_', '-'),
+    t,
+  });
+  return (
+    <div {...atNight(styles.breathStage)}>
+      <div {...stylex.props(styles.breathCard)}>
+        <KeepsakeCard
+          story={story}
+          copy={copy.keepsake}
+          still={false}
+          glare
+          onReady={handleReady}
+        />
+      </div>
+      <div {...stylex.props(styles.breathControls)}>
+        <Button variant="primary" size="small" onClick={() => card?.fog?.breathe()}>
+          Breathe once
+        </Button>
+        <Button variant="secondary" size="small" onClick={() => card?.fog?.reset(true)}>
+          Replay auto breaths
+        </Button>
+        <Button variant="secondary" size="small" onClick={() => card?.fog?.reset(false)}>
+          Clear card
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export const KeepsakeBreath: StoryObj = {
+  render: () => <KeepsakeBreathPage />,
 };

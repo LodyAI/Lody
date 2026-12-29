@@ -748,6 +748,7 @@ pub(crate) enum DispatchPromptOutcome {
     Started,
     RetryPreEvent(&'static str, Vec<KernelEvent>),
     FailedDropWarm(&'static str, Vec<KernelEvent>),
+    FailedKeepWarm(&'static str, Vec<KernelEvent>),
 }
 
 async fn resolve_prompt_machine_owner(
@@ -881,9 +882,14 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
         PromptFailureDisposition::RetryPreEvent => {
             DispatchPromptOutcome::RetryPreEvent("stale_acp_pre_event_retry", events)
         }
-        PromptFailureDisposition::Failed { .. } => {
-            DispatchPromptOutcome::FailedDropWarm("prompt_send_failed", events)
-        }
+        PromptFailureDisposition::Failed {
+            keep_warm_agent: true,
+            ..
+        } => DispatchPromptOutcome::FailedKeepWarm("prompt_send_failed", events),
+        PromptFailureDisposition::Failed {
+            keep_warm_agent: false,
+            ..
+        } => DispatchPromptOutcome::FailedDropWarm("prompt_send_failed", events),
     }
 }
 
@@ -1052,6 +1058,9 @@ pub(crate) fn translate_running_acp_event(
         | AcpInboundEvent::ImageGenerationEnd { .. }
         | AcpInboundEvent::InlineImageChunk { .. }
         | AcpInboundEvent::RateLimitsUpdated { .. } => {}
+        AcpInboundEvent::PromptAccepted => {
+            events.push(KernelEvent::AgentPromptAccepted { generation });
+        }
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1166,6 +1175,7 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
             | AcpInboundEvent::ToolCallDetail { .. }
             | AcpInboundEvent::PlanUpdated { .. }
             | AcpInboundEvent::PermissionRequest { .. }
+            | AcpInboundEvent::PromptAccepted
             | AcpInboundEvent::PromptFinished { .. }
             | AcpInboundEvent::PromptFailed { .. }
     )
@@ -1577,6 +1587,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::ImageGenerationBegin { .. }
         | AcpInboundEvent::ImageGenerationEnd { .. }
         | AcpInboundEvent::InlineImageChunk { .. }
+        | AcpInboundEvent::PromptAccepted
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }

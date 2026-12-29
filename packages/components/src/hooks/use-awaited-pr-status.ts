@@ -16,12 +16,16 @@ export type AwaitedPrStatus = {
  * status mark never contradict each other. Gives up after a bounded timeout;
  * a different PR never inherits the wait.
  */
-export function useAwaitedPrStatus(url: string | null, status: PrStatus | null): AwaitedPrStatus {
+export function useAwaitedPrStatus(
+  url: string | null,
+  status: PrStatus | null,
+  settled = true
+): AwaitedPrStatus {
   const [pending, setPending] = useState<{ url: string; targets: readonly PrStatus[] } | null>(
     null
   );
   const active =
-    pending && pending.url === url && !(status && pending.targets.includes(status))
+    pending && pending.url === url && !(status && pending.targets.includes(status) && settled)
       ? pending
       : null;
 

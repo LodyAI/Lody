@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
+import { STATIC_HTML_PREVIEW_PORT, STATIC_HTML_PREVIEW_URL } from '@lody/shared/local-file-preview';
 import * as VA from '@lody/shared/visual-annotation-types';
 import { usePopupWindow } from '@/lib/popup-window-portal';
 import { buildManagedViewerUrlForLogicalUrl, toManagedLogicalUrl } from '@/lib/session-browser-url';
@@ -32,7 +33,7 @@ export type ManagedPreviewFrameOptions = {
   onFrameExitFocus?: () => void;
   onRuntimeMessage?: (data: unknown) => void;
 };
-type StaticPhase = 'pending' | 'reloading' | 'ready' | 'loaded' | 'retired';
+type StaticPhase = 'bootstrap' | 'pending' | 'reloading' | 'ready' | 'loaded' | 'retired';
 
 export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
   const popupWindow = usePopupWindow();
@@ -83,7 +84,6 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
   useLayoutEffect(() => {
     const host = o.hostRef.current;
     if (!host) return;
-    staticPhaseRef.current = 'pending';
     const frame = Cache.acquireManagedPreviewFrame({
       sessionId: o.sessionId,
       viewerUrl: o.viewerUrl,
@@ -93,10 +93,11 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
       scriptsOptedIn: o.scriptsOptedIn ?? false,
     });
     iframeRef.current = frame.iframe;
+    staticPhaseRef.current = frame.iframe.src === STATIC_HTML_PREVIEW_URL ? 'bootstrap' : 'pending';
     const onLoad = () => {
       const c = optRef.current;
       if (c.documentHtml !== undefined) {
-        if (staticPhaseRef.current === 'retired') return;
+        if (staticPhaseRef.current === 'bootstrap' || staticPhaseRef.current === 'retired') return;
         if (staticPhaseRef.current === 'loaded') return h.retire();
         if (staticPhaseRef.current === 'ready') staticPhaseRef.current = 'loaded';
       }
@@ -134,7 +135,7 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
     const c = optRef.current;
     const f = iframeRef.current;
     if (c.documentHtml !== undefined) {
-      if (staticPhaseRef.current === 'retired')
+      if (staticPhaseRef.current === 'retired' || f?.src === STATIC_HTML_PREVIEW_URL)
         return (h.setLoaded(false), setFrameGen((g) => g + 1));
       if (f)
         (h.setLoaded(false), (staticPhaseRef.current = 'reloading'), (f.srcdoc = c.documentHtml));
@@ -149,13 +150,28 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
     }
   }, [o.command, iframeLoaded, postToPreview, h]);
 
-  useEffect(() => {
+  // Listen in the same commit that mounts the frame. The desktop bootstrap
+  // transfers its port once and may already have loaded before passive effects.
+  useLayoutEffect(() => {
     const onMsg = (ev: MessageEvent<unknown>) => {
       const c = optRef.current;
-      if (ev.origin !== c.previewOrigin || ev.source !== iframeRef.current?.contentWindow) return;
+      if (
+        !ev.source ||
+        ev.origin !== c.previewOrigin ||
+        ev.source !== iframeRef.current?.contentWindow
+      )
+        return;
       const d = isRec(ev.data) ? ev.data : null;
       const st = c.documentHtml !== undefined;
       const tp = d?.type;
+      if (staticPhaseRef.current === 'bootstrap') {
+        const port = ev.ports[0];
+        if (tp !== STATIC_HTML_PREVIEW_PORT || !port || c.documentHtml === undefined) return;
+        staticPhaseRef.current = 'pending';
+        port.postMessage(c.documentHtml);
+        port.close();
+        return;
+      }
       if (tp === VA.MANAGED_BROWSER_READY_MESSAGE_TYPE) {
         if (st && (staticPhaseRef.current === 'pending' || staticPhaseRef.current === 'reloading'))
           staticPhaseRef.current = 'ready';

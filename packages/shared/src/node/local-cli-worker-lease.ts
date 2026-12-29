@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { PlatformKind } from '../platform-kind';
 import { getInstallationProfile, getLodyDataDir } from './installation-profile';
-import { ensureLocalDaemonRunDir, getLocalDaemonRunDir } from './local-ipc';
+import { ensureLocalDaemonRunDir } from './local-ipc';
+import { resolveUnixSocketPath } from './local-socket-paths';
 import { isPidAliveSyncLegacy, readProcessStartIdentityLegacy } from './process';
 
-const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 const WORKER_PROBE_TIMEOUT_MS = 800;
 const STALE_LOCK_MTIME_MS = 30_000;
 
@@ -55,10 +55,11 @@ export function getLocalCliWorkerEndpoint(platform?: PlatformKind): LocalCliWork
       path: `\\\\.\\pipe\\${profile.namespace}-worker-${suffix}`,
     };
   }
-  const socketPath = path.join(getLocalDaemonRunDir(platform), `${profile.namespace}-worker.sock`);
-  if (Buffer.byteLength(socketPath, 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
-    throw new Error(`local_ipc_socket_path_too_long:${socketPath}`);
-  }
+  const socketPath = resolveUnixSocketPath(
+    getLodyDataDir(platform),
+    `${profile.namespace}-worker.sock`,
+    'w.sock'
+  );
   return { kind: 'unix', path: socketPath };
 }
 
