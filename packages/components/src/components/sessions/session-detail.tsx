@@ -86,6 +86,7 @@ import {
   isLoroRepoDocDeleted,
   isManagedRemoteProject,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   resolveProjectRepoLabel,
   resolveSessionPullRequestViews,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -2609,10 +2610,13 @@ const SessionDetail = ({
   const selectedProjectMemberId = useAtomValue(
     sessionProjectMemberSelectionAtomFamily(projectMemberOwnerSession?.id ?? ('' as SessionId))
   );
-  const activeProjectRepository = useMemo<string | null | undefined>(() => {
-    if (!projectMemberOwnerSession?.projectRun) return undefined;
+  const activeProjectScope = useMemo(() => {
+    if (!projectMemberOwnerSession?.projectRun) {
+      return { repository: undefined, remoteRepo: undefined };
+    }
     const rows = buildSessionProjectMemberRows(projectMemberOwnerSession);
     const legacyRepoFullName =
+      resolveProjectRemoteRepo(projectMemberOwnerSession.project)?.repoPath ??
       resolveProjectGitHubRepo(projectMemberOwnerSession.project) ??
       projectMemberOwnerSession.repoFullName;
     const selected = resolveSessionProjectMemberRow(
@@ -2620,15 +2624,24 @@ const SessionDetail = ({
       selectedProjectMemberId,
       legacyRepoFullName
     );
-    return selected?.repoFullName ?? null;
+    return {
+      repository: selected?.repoFullName ?? null,
+      remoteRepo: selected?.remoteRepo ?? null,
+    };
   }, [projectMemberOwnerSession, selectedProjectMemberId]);
   const {
     sourceSessionId: prSessionId,
     latestPr,
     repoFullName,
   } = useMemo(
-    () => getSessionGitHubState(activeTabSession, workspaceOwnerSession, activeProjectRepository),
-    [activeProjectRepository, activeTabSession, workspaceOwnerSession]
+    () =>
+      getSessionGitHubState(
+        activeTabSession,
+        workspaceOwnerSession,
+        activeProjectScope.repository,
+        activeProjectScope.remoteRepo
+      ),
+    [activeProjectScope, activeTabSession, workspaceOwnerSession]
   );
   const latestPrNumber = getPullRequestNumber(latestPr);
   const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;

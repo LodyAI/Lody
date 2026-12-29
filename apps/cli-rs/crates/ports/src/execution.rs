@@ -1943,6 +1943,8 @@ impl AutomationSandboxPort for UnavailableAutomationSandbox {
 pub struct GithubMergeQueueFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1963,8 +1965,14 @@ pub struct GithubPullRequestSnapshot {
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_state: Option<String>,
+    #[serde(default)]
+    pub ci_state_unknown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ci_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_state: Option<String>,
+    #[serde(default)]
+    pub merge_queue_enabled: bool,
     #[serde(default)]
     pub queued_for_merge: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
