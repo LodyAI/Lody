@@ -584,7 +584,11 @@ impl DaemonRuntime {
         }
         let retire_budget =
             Duration::from_millis(1_500).min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
-        let _ = crate::sorbet_retire::retire_sorbet_acp_service(&legacy, retire_budget).await;
+        let retired = crate::sorbet_retire::retire_sorbet_acp_service(&legacy, retire_budget).await;
+        lody_telemetry::tracing::debug!(
+            retired,
+            "Sorbet ACP service retire completed before legacy store migration"
+        );
         match lody_agent::sorbet_data_dir::migrate_legacy_sorbet_data_directory(&legacy, target) {
             Ok(true) => {
                 lody_telemetry::tracing::debug!(
