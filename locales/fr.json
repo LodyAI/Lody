@@ -9908,7 +9908,7 @@
   "bot.board.statusPermission": "En attente de votre approbation",
   "bot.board.statusProposed": "Proposée — confirmez pour démarrer",
   "bot.board.taskCardsTitle": "Cartes de tâches",
-  "bot.board.title": "Cartes de tâches",
+  "bot.board.title": "Tâches",
   "bot.board.working": "En cours",
   "bot.board.linkedConversation": "Conversation associée",
   "bot.board.linkedConversationsCount": "Conversations associées ({{count}})",
@@ -10992,5 +10992,17 @@
   "home.week.otherWindowResetsShort": "{{name}} dans {{time}}",
   "home.week.forecastChance": "de probabilité",
   "home.week.forecastScheduled": "Réinitialisation Codex planifiée",
-  "home.week.forecastSource": "Prévision tierce provenant de codex-resets.com, chargée à l’ouverture de cette page. Aucune donnée de compte n’est envoyée. À titre indicatif uniquement."
+  "home.week.forecastSource": "Prévision tierce provenant de codex-resets.com, chargée à l’ouverture de cette page. Aucune donnée de compte n’est envoyée. À titre indicatif uniquement.",
+  "sidebar.rail.label": "Navigation principale",
+  "sidebar.rail.sessions": "Sessions",
+  "bot.navigation.backToBot": "Retour à {{name}}",
+  "bot.navigation.personal": "Vos Bots",
+  "bot.navigation.team": "Bots d’équipe",
+  "bot.navigation.conversations": "Conversations de {{name}}",
+  "bot.navigation.needsYou": "{{count}} en attente de vous",
+  "bot.navigation.working": "{{count}} en cours",
+  "bot.navigation.idle": "Rien en cours",
+  "bot.navigation.emptyTitle": "Créez votre Bot principal",
+  "bot.navigation.emptyBody": "Confiez-lui du travail : il fait avancer chaque conversation.",
+  "bot.navigation.emptyAction": "Créer un Bot"
 }

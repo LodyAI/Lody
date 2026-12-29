@@ -199,6 +199,8 @@ export interface AccountSettingsPureProps {
    * while loading; `null` when unavailable.
    */
   seatPreview?: SeatInvitePreview | null;
+  onRefreshSeatPreview?: () => void;
+  refreshingSeatPreview?: boolean;
   loading?: boolean;
   onSignOut: () => void | Promise<void>;
   onInviteMember: (email: string, role: 'member' | 'admin') => Promise<Invitation | null>;
@@ -266,6 +268,8 @@ export function AccountSettingsPure({
   memberLimitReached = false,
   billingUiAvailable = true,
   seatPreview,
+  onRefreshSeatPreview,
+  refreshingSeatPreview = false,
   loading,
   onSignOut,
   onInviteMember,
@@ -696,6 +700,8 @@ export function AccountSettingsPure({
           memberLimitReached={memberLimitReached}
           billingUiAvailable={billingUiAvailable}
           seatPreview={seatPreview}
+          onRefreshSeatPreview={onRefreshSeatPreview}
+          refreshingSeatPreview={refreshingSeatPreview}
           onSignOut={onSignOut}
           onInviteMember={onInviteMember}
           onRemoveMember={onRemoveMember}
@@ -1352,6 +1358,8 @@ export function AccountSettingsPure({
         billingUiAvailable={billingUiAvailable}
         hasAdminPermission={hasAdminPermission}
         seatPreview={seatPreview}
+        onRefreshSeatPreview={onRefreshSeatPreview}
+        refreshingSeatPreview={refreshingSeatPreview}
         initial={failedInvite}
         onInvite={handleInviteMember}
         {...(onOpenBilling ? { onOpenBilling } : {})}

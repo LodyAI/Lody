@@ -158,7 +158,8 @@ import {
   terminalDockCanCreateAtom,
   terminalDockOpenAtom,
 } from '@/components/terminal/terminal-controller';
-import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
+import { isElectronRenderer } from '@/lib/electron';
 import {
   useMacTrafficLightRowPadStyle,
   useWindowsCaptionPadStyle,
@@ -210,6 +211,7 @@ import {
 } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
+import { BotHostCrumb, useHostBotId } from '@/components/bot/bot-hosted-session';
 import { SessionTabBar, type ViewerTabItem } from './session-tab-bar';
 import {
   getSideChatLauncherState,
@@ -1383,8 +1385,8 @@ const SessionDetail = ({
   const isZenLayoutMode = useAtomValue(zenLayoutModeAtom);
   const setZenLayoutMode = useSetAtom(zenLayoutModeAtom);
   const hidesBillingUi = isMobile || isNativeAppShell();
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const { openSettings } = useOpenSettings();
-  const isElectronFullscreen = useElectronFullscreen();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({
@@ -7426,6 +7428,7 @@ const SessionDetail = ({
     }`
   );
 
+  const hostBotId = useHostBotId();
   const sidebarToggleButton = useMemo(
     () => (
       <Button
@@ -8953,10 +8956,6 @@ const SessionDetail = ({
     );
   }
 
-  // Traffic lights auto-hide in native fullscreen — no inset to reserve then.
-  const hasMacOSTitlebarInset =
-    !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
-
   // Viewers and side chats render their own absolutely positioned surfaces on
   // top; the fixed-panel body only shows when neither owns the panel.
   const showFixedSidePanelBody =
@@ -9211,7 +9210,16 @@ const SessionDetail = ({
       onTabRestore={handleTabRestore}
       onTabReorder={handleSessionTabReorder}
       onMentionSession={handleInsertDroppedSessionMention}
-      leftSlot={leftSidebarExpandButton}
+      leftSlot={
+        hostBotId ? (
+          <>
+            {leftSidebarExpandButton}
+            <BotHostCrumb botId={hostBotId} />
+          </>
+        ) : (
+          leftSidebarExpandButton
+        )
+      }
       rightSlot={desktopHeaderToolbar}
       xstyle={[
         detailStyles.topBarHeight,

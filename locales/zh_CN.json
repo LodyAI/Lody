@@ -9904,7 +9904,7 @@
   "bot.board.statusPermission": "等你批准一个权限请求",
   "bot.board.statusProposed": "已提议，确认后开始",
   "bot.board.taskCardsTitle": "任务卡片",
-  "bot.board.title": "任务卡片",
+  "bot.board.title": "任务",
   "bot.board.working": "进行中",
   "bot.board.linkedConversation": "关联对话",
   "bot.board.linkedConversationsCount": "关联对话（{{count}}）",
@@ -10985,5 +10985,17 @@
   "home.week.otherWindowResetsShort": "{{name}} {{time}}后",
   "home.week.forecastChance": "可能性",
   "home.week.forecastScheduled": "Codex 重置已排期",
-  "home.week.forecastSource": "来自第三方 codex-resets.com 的预测,打开本页时加载,不发送任何账户数据,仅供参考。"
+  "home.week.forecastSource": "来自第三方 codex-resets.com 的预测,打开本页时加载,不发送任何账户数据,仅供参考。",
+  "sidebar.rail.label": "主导航",
+  "sidebar.rail.sessions": "会话",
+  "bot.navigation.backToBot": "返回 {{name}}",
+  "bot.navigation.personal": "你的 Bot",
+  "bot.navigation.team": "团队 Bot",
+  "bot.navigation.conversations": "{{name}} 的对话",
+  "bot.navigation.needsYou": "{{count}} 个等你处理",
+  "bot.navigation.working": "{{count}} 个进行中",
+  "bot.navigation.idle": "没有进行中的任务",
+  "bot.navigation.emptyTitle": "创建你的主 Bot",
+  "bot.navigation.emptyBody": "把事情交给它，它会推进每个对话。",
+  "bot.navigation.emptyAction": "创建 Bot"
 }

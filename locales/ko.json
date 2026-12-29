@@ -9908,7 +9908,7 @@
   "bot.board.statusPermission": "요청 승인을 기다리는 중",
   "bot.board.statusProposed": "제안됨 — 확인하면 시작합니다",
   "bot.board.taskCardsTitle": "작업 카드",
-  "bot.board.title": "작업 카드",
+  "bot.board.title": "작업",
   "bot.board.working": "진행 중",
   "bot.board.linkedConversation": "연결된 대화",
   "bot.board.linkedConversationsCount": "연결된 대화 ({{count}})",
@@ -10990,5 +10990,17 @@
   "home.week.otherWindowResetsShort": "{{name}} {{time}}",
   "home.week.forecastChance": "확률",
   "home.week.forecastScheduled": "Codex 초기화 예정",
-  "home.week.forecastSource": "이 페이지를 열 때 codex-resets.com에서 불러온 외부 예측 정보입니다. 계정 데이터는 전송되지 않으며 참고용으로만 제공됩니다."
+  "home.week.forecastSource": "이 페이지를 열 때 codex-resets.com에서 불러온 외부 예측 정보입니다. 계정 데이터는 전송되지 않으며 참고용으로만 제공됩니다.",
+  "sidebar.rail.label": "기본 탐색",
+  "sidebar.rail.sessions": "세션",
+  "bot.navigation.backToBot": "{{name}}(으)로 돌아가기",
+  "bot.navigation.personal": "내 Bot",
+  "bot.navigation.team": "팀 Bot",
+  "bot.navigation.conversations": "{{name}}의 대화",
+  "bot.navigation.needsYou": "확인 필요 {{count}}개",
+  "bot.navigation.working": "진행 중 {{count}}개",
+  "bot.navigation.idle": "진행 중인 작업 없음",
+  "bot.navigation.emptyTitle": "기본 Bot 만들기",
+  "bot.navigation.emptyBody": "일을 맡기면 모든 대화를 이어서 진행합니다.",
+  "bot.navigation.emptyAction": "Bot 만들기"
 }

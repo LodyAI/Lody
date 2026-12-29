@@ -70,6 +70,27 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
     ).toEqual(['commit-and-push', 'ready-for-review']);
   });
 
+  it('holds ready-for-review while an open PR is still settling mergeability', () => {
+    const openPr = {
+      ...BASE_INPUT,
+      hasExistingPr: true,
+      prStatus: 'open' as const,
+      isReadySettling: true,
+    };
+
+    // Prevents collapsing to an empty action slot before prMergeState arrives.
+    expect(resolveSessionInfoBarGitHubActionIds(openPr)).toEqual(['ready-for-review']);
+    // Hands off immediately once mergeability or a repair action is available.
+    expect(resolveSessionInfoBarGitHubActionIds({ ...openPr, prMergeState: 'c' })).toEqual([
+      'merge',
+    ]);
+    expect(resolveSessionInfoBarGitHubActionIds({ ...openPr, prMergeState: 'd' })).toEqual([
+      'resolve-conflicts',
+    ]);
+    // Releases cleanly once settling ends.
+    expect(resolveSessionInfoBarGitHubActionIds({ ...openPr, isReadySettling: false })).toEqual([]);
+  });
+
   it('ranks conflict repair, CI repair, and direct merge when the worktree is clean', () => {
     const existingPr = {
       ...BASE_INPUT,

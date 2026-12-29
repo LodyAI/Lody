@@ -106,7 +106,8 @@ import { useAppCapability } from '@/lib/app-platform';
 import { useCloudQuery } from '@lody/platform/react';
 import { resolveWorkspaceIdentityLogo } from '@/lib/workspace-identity';
 import {
-  SidebarMachineHoverCard,
+  SIDEBAR_MACHINE_MENU_BOUNDS,
+  SidebarMachineMenuContent,
   SidebarMachineOfflinePill,
   type SidebarMachineInfo,
 } from '@/components/sidebar-machine-card';
@@ -402,7 +403,21 @@ import { openAnnualReviewAtom } from '@/atoms/annual-review';
 import { isAnnualReviewSeason } from '@/lib/annual-review';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
+import { BotNavigationList } from '@/components/bot/bot-navigation-list';
+import {
+  botSidePanelKey,
+  openBotPanelSession,
+  updateBotSidePanelAtom,
+} from '@/components/bot/bot-side-panel-state';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
+import { useBotHostedSessions } from '@/hooks/use-bot-hosted-sessions';
+import {
+  navigationPlacesAtom,
+  navigationSectionAtom,
+  resolveNavigationSection,
+  type NavigationSection,
+} from '@/atoms/navigation-section';
+import { navigationSidebarVisibleAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
@@ -671,6 +686,8 @@ export type LoroAppSidebarProps = {
    * shortcuts, context menus) is unchanged — this is NOT the mobile drawer.
    */
   overlay?: boolean;
+  /** Where the first navigation level mounts; without it every entry stays in this column. */
+  railContainer?: HTMLElement | null;
 };
 
 type LocalProjectRemovalRequest = {
@@ -2167,11 +2184,14 @@ function sameSessionList(prev: readonly SessionMeta[], next: readonly SessionMet
   );
 }
 
+const NO_NAVIGATION_ITEMS: ReturnType<typeof buildSidebarNavigationItems> = [];
+
 export function LoroAppSidebar({
   className,
   xstyle,
   overlay = false,
   pauseSidebarSourcesWhenHidden = false,
+  railContainer = null,
 }: LoroAppSidebarProps) {
   const { t } = useTranslation();
   const router = useRouter();
@@ -2264,11 +2284,26 @@ export function LoroAppSidebar({
   );
   const workspaceDataReady = workspaceDataScope?.status === 'ready';
   const scopedWorkspaceId = workspaceDataReady ? workspaceDataScope.workspaceId : null;
-  const { sessions, allActiveSessions, workspaceHistoryReadable, historyOnlySessionIds } =
-    useVisibleSessionMetas({
-      workspaceId: scopedWorkspaceId,
-      enabled: workspaceDataReady,
-    });
+  const {
+    sessions: visibleSessions,
+    allActiveSessions,
+    workspaceHistoryReadable,
+    historyOnlySessionIds,
+  } = useVisibleSessionMetas({
+    workspaceId: scopedWorkspaceId,
+    enabled: workspaceDataReady,
+  });
+  // A Bot's conversations live on its page. Only the rail layout has the list that
+  // leads there, so every other layout keeps them among the Sessions.
+  const showsRail = railContainer !== null && !isMobile;
+  const botHostedSessions = useBotHostedSessions();
+  const sessions = useMemo(
+    () =>
+      showsRail && botHostedSessions.size > 0
+        ? visibleSessions.filter((session) => !botHostedSessions.has(session.id))
+        : visibleSessions,
+    [botHostedSessions, showsRail, visibleSessions]
+  );
   const {
     members: sharingMembers,
     isLoading: sharingMembersLoading,
@@ -4547,6 +4582,7 @@ export function LoroAppSidebar({
     specialistBots,
     specialistBotItems,
     sharedBotItems,
+    navigation: botNavigation,
   } = useWorkspaceBots({
     enabled: botModeEnabled,
     allActiveSessions,
@@ -4554,9 +4590,13 @@ export function LoroAppSidebar({
     currentUserId: myAccountId,
     liveSessionStatuses,
     sendStates,
+    hostedSessions: showsRail ? botHostedSessions : null,
+    untitledSession: defaultSessionTitle,
   });
   const [specialistBotDialog, setSpecialistBotDialog] = useState<
-    { open: false } | { open: true; mode: 'create' } | { open: true; mode: 'edit'; botId: string }
+    | { open: false }
+    | { open: true; mode: 'create'; visibility?: 'private' | 'workspace' }
+    | { open: true; mode: 'edit'; botId: string }
   >({ open: false });
   const editingSpecialistBot = useMemo(
     () =>
@@ -4580,6 +4620,85 @@ export function LoroAppSidebar({
       params: { workspaceName: workspaceSlug },
     });
   }, [closeMobileDrawer, primaryBot, router, workspaceSlug]);
+
+  const navigateToBot = useCallback(
+    (botId: string) => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      void router.navigate({
+        to: '/$workspaceName/bots/$botId',
+        params: { workspaceName: workspaceSlug, botId },
+      });
+    },
+    [closeMobileDrawer, router, workspaceSlug]
+  );
+  const updateBotSidePanel = useSetAtom(updateBotSidePanelAtom);
+  const openBotConversation = (botId: string, sessionId: string) => {
+    if (!workspaceId) return;
+    updateBotSidePanel({
+      key: botSidePanelKey(workspaceId, botId),
+      // The Bot page fills in its conversation when it opens.
+      conversationId: '',
+      update: (state) => openBotPanelSession(state, sessionId as SessionId),
+    });
+    navigateToBot(botId);
+  };
+
+  const [navigationSection, setNavigationSection] = useAtom(navigationSectionAtom);
+  const setNavigationPlaces = useSetAtom(navigationPlacesAtom);
+  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  const pageSection = resolveNavigationSection({
+    pathname: location.pathname,
+    workspaceSlug,
+    selectedSessionId,
+    botHostedSessions,
+  });
+  const shownSection = pageSection ?? navigationSection;
+  const currentPlace = isNewBotRoute
+    ? null
+    : pageSection === 'bot' && selectedSessionId
+      ? `${location.pathname}?full=true`
+      : location.pathname;
+  useEffect(() => {
+    if (!showsRail || !pageSection || !workspaceSlug) return;
+    setNavigationSection(pageSection);
+    if (!currentPlace) return;
+    setNavigationPlaces((places) =>
+      places[workspaceSlug]?.[pageSection] === currentPlace
+        ? places
+        : {
+            ...places,
+            [workspaceSlug]: { ...places[workspaceSlug], [pageSection]: currentPlace },
+          }
+    );
+  }, [
+    currentPlace,
+    pageSection,
+    setNavigationPlaces,
+    setNavigationSection,
+    showsRail,
+    workspaceSlug,
+  ]);
+  const handleSectionClicked = (section: NavigationSection) => {
+    if (!workspaceSlug) return;
+    if (!store.get(navigationSidebarVisibleAtom)) showNavigationSidebar();
+    if (section === pageSection) return;
+    const place = store.get(navigationPlacesAtom)[workspaceSlug]?.[section];
+    if (place) {
+      router.history.push(place);
+      return;
+    }
+    const firstBot = botNavigation?.primary ?? botNavigation?.personal[0] ?? botNavigation?.team[0];
+    if (section === 'bot' && firstBot) navigateToBot(firstBot.id);
+    else if (section === 'bot') handleBotClicked();
+    else handleHomeClicked();
+  };
+  const allBotsBadge = botNavigation
+    ? [botNavigation.primary, ...botNavigation.personal, ...botNavigation.team].reduce(
+        (total, item) => total + (item?.badgeCount ?? 0),
+        0
+      )
+    : 0;
 
   // Filter after pinned trees and opened-by placement have assigned each row
   // its final group. Keep the catalog above for Updated/Pinned and saved order.
@@ -4665,15 +4784,18 @@ export function LoroAppSidebar({
       (machineId) => !registered.has(machineId) && machineMetaMap.has(machineId)
     );
   }, [catalogLocalProjectSections, machineMetaMap, workspaceRepoSessions]);
-  const reposOnMachine = useCallback(
-    (machineId: MachineId | null | undefined): SessionListRepoState[] => {
-      const rows = machineId ? repoSessionPlacement.byMachine.get(machineId) : undefined;
-      if (!rows?.length) return EMPTY_REPO_STATES;
-      const names = new Set(rows.map((row) => (row.repoFullName ?? '').trim()));
-      return repos.filter((repo) => names.has(repo.repoFullName));
-    },
-    [repoSessionPlacement, repos]
-  );
+  const reposByMachine = useMemo(() => {
+    const byMachine = new Map<MachineId, SessionListRepoState[]>();
+    for (const [machineId, rows] of repoSessionPlacement.byMachine) {
+      if (!rows.length) continue;
+      const names = new Set(rows.map((row) => (row.repoFullName ?? '').trim().toLowerCase()));
+      byMachine.set(
+        machineId,
+        repos.filter((repo) => names.has(repo.repoFullName.toLowerCase()))
+      );
+    }
+    return byMachine;
+  }, [repoSessionPlacement, repos]);
   const repositoriesSectionRepos = useMemo(() => {
     const names = new Set(repoSessionPlacement.rest.map((row) => (row.repoFullName ?? '').trim()));
     return repos.filter((repo) => names.has(repo.repoFullName));
@@ -4852,7 +4974,7 @@ export function LoroAppSidebar({
     return rows?.length ? (
       <SessionList
         sessions={rows}
-        repos={reposOnMachine(machineId)}
+        repos={(machineId ? reposByMachine.get(machineId) : undefined) ?? EMPTY_REPO_STATES}
         isLoading={false}
         selectedSessionId={selectedSessionId}
         activeGroupKey={activeNewSessionGroup}
@@ -4906,30 +5028,15 @@ export function LoroAppSidebar({
           const machineRepoRows = section.machineId
             ? (repoSessionPlacement.byMachine.get(section.machineId) ?? [])
             : [];
+          const machineRepoCount = section.machineId
+            ? (reposByMachine.get(section.machineId)?.length ?? 0)
+            : 0;
+          const machineProjectCount =
+            section.projects.length + (machineGroups?.states.length ?? 0) + machineRepoCount;
           const machineMeta = section.machineId ? machineMetaMap.get(section.machineId) : undefined;
-          const sectionMachine: SidebarMachineInfo | null =
-            section.machineId && machineMeta
-              ? {
-                  machineId: section.machineId,
-                  needsSharingReview: sessionAccessViews?.get(section.machineId)?.needsResign,
-                  onReviewSharing: sessionAccessViews?.get(section.machineId)?.canManage
-                    ? () => openSettings('machines', { machineId: section.machineId! })
-                    : undefined,
-                  name: machineMeta.name,
-                  owner: machineMeta.ownerUserId
-                    ? (membersByUserId.get(machineMeta.ownerUserId) ?? null)
-                    : null,
-                  isOwn:
-                    section.kind === 'local' ||
-                    (Boolean(userId) && machineMeta.ownerUserId === userId),
-                  isCurrent: section.kind === 'local',
-                  os: machineMeta.os,
-                  projectCount: section.projects.length,
-                }
-              : null;
           // A folded machine says whether anything in its projects needs the
-          // user; the mark sits where a row's would, the machine card says how many.
-          // Its multi-repository projects fold with it, so they count too.
+          // user; the mark sits where a row's would, and its tooltip / menu
+          // say how many. Its multi-repository projects fold with it, so they count too.
           const sectionActivity =
             sectionCollapsed && section.machineId
               ? mergeSidebarGroupActivities(
@@ -4946,6 +5053,34 @@ export function LoroAppSidebar({
                   )
                 )
               : null;
+          const sectionMachineInfo: SidebarMachineInfo | null =
+            section.machineId && machineMeta
+              ? {
+                  machineId: section.machineId,
+                  needsSharingReview: sessionAccessViews?.get(section.machineId)?.needsResign,
+                  onReviewSharing: sessionAccessViews?.get(section.machineId)?.canManage
+                    ? () => openSettings('machines', { machineId: section.machineId! })
+                    : undefined,
+                  name: machineMeta.name,
+                  owner: machineMeta.ownerUserId
+                    ? (membersByUserId.get(machineMeta.ownerUserId) ?? null)
+                    : null,
+                  isOwn:
+                    section.kind === 'local' ||
+                    (Boolean(userId) && machineMeta.ownerUserId === userId),
+                  isCurrent: section.kind === 'local',
+                  os: machineMeta.os,
+                  projectCount: machineProjectCount,
+                  activity: sectionActivity,
+                }
+              : null;
+          const getSectionUnreadIds = () => [
+            ...projectSessions().flatMap(({ id }) =>
+              sidebarItemById.get(id)?.hasUnreadMessages ? [id] : []
+            ),
+            ...unreadSessionRowIds(machineGroups?.sessions ?? []),
+            ...unreadSessionRowIds(machineRepoRows),
+          ];
           const dividerRight =
             section.canImport && isElectron ? (
               <Button
@@ -4969,6 +5104,45 @@ export function LoroAppSidebar({
                 {headerFilter}
               </div>
             ) : undefined;
+          const sectionHeader = (
+            <SidebarSectionHeader
+              label={
+                <span {...stylex.props(appStyles.sectionLabel)}>
+                  <span {...stylex.props(appStyles.clipped)}>{section.sectionLabel}</span>
+                  {section.machineId && section.kind === 'remote' ? (
+                    <SidebarMachineOfflinePill machineId={section.machineId} />
+                  ) : null}
+                  {/* Only an encrypted workspace's outage window has an entry, so this
+                      renders nothing for ordinary workspaces. */}
+                  {section.kind === 'local' ? (
+                    <E2eeMachineWindowPill workspaceId={scopedWorkspaceId} />
+                  ) : null}
+                </span>
+              }
+              collapsed={sectionCollapsed}
+              activity={sectionActivity}
+              menu={
+                !isMobile ? (
+                  <SidebarSectionMenu
+                    onMarkSectionRead={handleMarkRead}
+                    getUnreadIds={getSectionUnreadIds}
+                    leading={
+                      sectionMachineInfo ? (
+                        <SidebarMachineMenuContent machine={sectionMachineInfo} />
+                      ) : undefined
+                    }
+                    {...(sectionMachineInfo ? SIDEBAR_MACHINE_MENU_BOUNDS : undefined)}
+                  />
+                ) : null
+              }
+              action={headerAction}
+              isMobile={isMobile}
+              toggleLabel={toggleLabel}
+              onToggleCollapsed={() =>
+                handleToggleLocalProjectsSection(section.sectionKey, section.defaultCollapsed)
+              }
+            />
+          );
 
           return (
             <div key={section.sectionKey} className={SIDEBAR_TOP_GROUP_SPACING(sectionCollapsed)}>
@@ -4979,65 +5153,24 @@ export function LoroAppSidebar({
                 )}
               >
                 {/* No icon: a machine group reads like Repositories and
-                    Chats. "Offline" marks the exception, and hovering the
-                    header tells what the group is (owner, status, OS). */}
-                <SidebarSectionHeader
-                  wrapToggle={(toggle) => (
-                    <SidebarMachineHoverCard
-                      disabled={isMobile || !sectionMachine}
-                      machine={
-                        sectionMachine
-                          ? { ...sectionMachine, activity: sectionActivity }
-                          : {
-                              machineId: '' as MachineId,
-                              name: section.sectionLabel,
-                              isOwn: true,
-                              isCurrent: true,
-                              projectCount: section.projects.length,
-                            }
-                      }
-                    >
-                      {toggle}
-                    </SidebarMachineHoverCard>
-                  )}
-                  label={
-                    <span {...stylex.props(appStyles.sectionLabel)}>
-                      <span {...stylex.props(appStyles.clipped)}>{section.sectionLabel}</span>
-                      {section.machineId && section.kind === 'remote' ? (
-                        <SidebarMachineOfflinePill machineId={section.machineId} />
-                      ) : null}
-                      {/* Only an encrypted workspace's outage window has an entry, so this
-                          renders nothing for ordinary workspaces. */}
-                      {section.kind === 'local' ? (
-                        <E2eeMachineWindowPill workspaceId={scopedWorkspaceId} />
-                      ) : null}
-                    </span>
-                  }
-                  collapsed={sectionCollapsed}
-                  activity={sectionActivity}
-                  // The machine card owns this header's hover and lists the counts.
-                  describeActivity={isMobile || !sectionMachine}
-                  menu={
-                    !isMobile ? (
-                      <SidebarSectionMenu
+                    Chats. "Offline" marks the exception, and the section menu
+                    (or right-clicking the header) holds the machine summary and
+                    settings link. */}
+                {!isMobile && sectionMachineInfo ? (
+                  <ContextMenu.Root>
+                    <ContextMenu.Trigger>{sectionHeader}</ContextMenu.Trigger>
+                    <ContextMenu.Content {...SIDEBAR_MACHINE_MENU_BOUNDS}>
+                      <SidebarMachineMenuContent machine={sectionMachineInfo} contextMenu />
+                      <SidebarSectionReadItem
                         onMarkSectionRead={handleMarkRead}
-                        getUnreadIds={() => [
-                          ...projectSessions().flatMap(({ id }) =>
-                            sidebarItemById.get(id)?.hasUnreadMessages ? [id] : []
-                          ),
-                          ...unreadSessionRowIds(machineGroups?.sessions ?? []),
-                          ...unreadSessionRowIds(machineRepoRows),
-                        ]}
+                        getUnreadIds={getSectionUnreadIds}
+                        contextMenu
                       />
-                    ) : null
-                  }
-                  action={headerAction}
-                  isMobile={isMobile}
-                  toggleLabel={toggleLabel}
-                  onToggleCollapsed={() =>
-                    handleToggleLocalProjectsSection(section.sectionKey, section.defaultCollapsed)
-                  }
-                />
+                    </ContextMenu.Content>
+                  </ContextMenu.Root>
+                ) : (
+                  sectionHeader
+                )}
               </div>
 
               {sectionCollapsed ? null : (
@@ -5623,7 +5756,7 @@ export function LoroAppSidebar({
         projects,
         projectGroups: groups?.states,
         projectGroupSessions: groups?.sessions,
-        repos: reposOnMachine(machineId),
+        repos: reposByMachine.get(machineId) ?? EMPTY_REPO_STATES,
         repoSessions: repoSessionPlacement.byMachine.get(machineId),
       });
     }
@@ -5635,7 +5768,7 @@ export function LoroAppSidebar({
     localProjectsSectionCollapseState,
     projectGroupPlacement,
     parentLookup,
-    reposOnMachine,
+    reposByMachine,
     repoSessionPlacement,
     revealedRowsByGroup,
     statusClockMs,
@@ -5801,7 +5934,7 @@ export function LoroAppSidebar({
       >
         <VisibleSidebarEagerSync sessions={sessions} allActiveSessions={allActiveSessions} />
         <SidebarKeyboardNavReporter
-          items={sidebarNavigationItems}
+          items={showsRail && shownSection === 'bot' ? NO_NAVIGATION_ITEMS : sidebarNavigationItems}
           callbacks={keyboardNavCallbacks}
         />
       </SidebarVisibilityGate>
@@ -5977,6 +6110,38 @@ export function LoroAppSidebar({
         onInviteClicked={handleInviteClicked}
         onLinkRepoClicked={handleLinkRepoClicked}
         overlay={overlay}
+        rail={
+          showsRail && botNavigation
+            ? {
+                container: railContainer,
+                section: shownSection,
+                sectionIsCurrent: pageSection !== null,
+                onSectionClicked: handleSectionClicked,
+                botBadge: allBotsBadge,
+                botList: (
+                  <BotNavigationList
+                    {...botNavigation}
+                    selectedBotId={
+                      selectedBotId ??
+                      (selectedSessionId
+                        ? (botHostedSessions.get(selectedSessionId) ?? null)
+                        : null)
+                    }
+                    showConversations={activeNav === 'today'}
+                    onSelectBot={navigateToBot}
+                    onEditBot={(botId) =>
+                      setSpecialistBotDialog({ open: true, mode: 'edit', botId })
+                    }
+                    onOpenConversation={openBotConversation}
+                    onCreatePrimary={handleBotClicked}
+                    onCreateBot={(visibility) =>
+                      setSpecialistBotDialog({ open: true, mode: 'create', visibility })
+                    }
+                  />
+                ),
+              }
+            : undefined
+        }
       />
       {localWorkspaceMenu.dialog}
 
@@ -6015,6 +6180,9 @@ export function LoroAppSidebar({
             mode={specialistBotDialog.mode}
             editBot={editingSpecialistBot}
             preferredMachineId={primaryBot?.machineId ?? null}
+            initialVisibility={
+              specialistBotDialog.mode === 'create' ? specialistBotDialog.visibility : undefined
+            }
             onCreated={(newBotId) => {
               if (!workspaceSlug) return;
               closeMobileDrawer();

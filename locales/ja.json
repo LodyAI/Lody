@@ -9908,7 +9908,7 @@
   "bot.board.statusPermission": "リクエストの承認待ち",
   "bot.board.statusProposed": "提案済み — 確認すると開始します",
   "bot.board.taskCardsTitle": "タスクカード",
-  "bot.board.title": "タスクカード",
+  "bot.board.title": "タスク",
   "bot.board.working": "進行中",
   "bot.board.linkedConversation": "関連する会話",
   "bot.board.linkedConversationsCount": "関連する会話（{{count}}）",
@@ -10990,5 +10990,17 @@
   "home.week.otherWindowResetsShort": "{{name}}（あと {{time}}）",
   "home.week.forecastChance": "確率",
   "home.week.forecastScheduled": "Codex リセット予定",
-  "home.week.forecastSource": "codex-resets.com によるサードパーティ予測です（このページを開いたときに読み込まれます）。アカウントデータは送信されません。参考情報としてご利用ください。"
+  "home.week.forecastSource": "codex-resets.com によるサードパーティ予測です（このページを開いたときに読み込まれます）。アカウントデータは送信されません。参考情報としてご利用ください。",
+  "sidebar.rail.label": "メインナビゲーション",
+  "sidebar.rail.sessions": "セッション",
+  "bot.navigation.backToBot": "{{name}} に戻る",
+  "bot.navigation.personal": "あなたの Bot",
+  "bot.navigation.team": "チームの Bot",
+  "bot.navigation.conversations": "{{name}} の会話",
+  "bot.navigation.needsYou": "対応待ち {{count}} 件",
+  "bot.navigation.working": "進行中 {{count}} 件",
+  "bot.navigation.idle": "進行中のタスクはありません",
+  "bot.navigation.emptyTitle": "メインの Bot を作成",
+  "bot.navigation.emptyBody": "仕事を任せると、すべての会話を進めてくれます。",
+  "bot.navigation.emptyAction": "Bot を作成"
 }

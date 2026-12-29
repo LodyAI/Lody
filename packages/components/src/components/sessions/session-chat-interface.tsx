@@ -159,7 +159,7 @@ import { useRouter } from '@tanstack/react-router';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Button } from '@lody/ui/button';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
@@ -1015,6 +1015,7 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': 'hsl(var(--foreground) / 0.28)',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--foreground) / 0.28)',
     },
     backgroundColor: 'transparent',
     paddingInline: 'calc(var(--spacing) * 2)',
@@ -1026,6 +1027,7 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': colors.label,
       },
+      ':is([aria-expanded="true"])': colors.label,
     },
     outlineStyle: 'none',
     transitionProperty:
@@ -3011,7 +3013,7 @@ export const SessionChatInterface = memo(
     const isMobile = useIsMobile();
     const isNativeApp = isNativeAppShell();
     const hidesBillingUi = isMobile || isNativeApp;
-    const isElectronFullscreen = useElectronFullscreen();
+    const macWindowControlsOverPage = useMacWindowControlsOverPage();
     const resolvedTheme = useResolvedTheme();
     const isDark = resolvedTheme === 'dark';
     const postHog = usePostHog();
@@ -6505,9 +6507,17 @@ export const SessionChatInterface = memo(
       }
     }, [jotaiStore, latestPr?.status, latestPrView?.displayStatus, prSessionId]);
 
+    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
+    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
+    const isOpenPrMergeStateKnown =
+      effectivePrStatus !== 'open' ||
+      latestPrState?.m != null ||
+      activePrQueuedForMerge ||
+      activePrAutoMergeEnabled;
     const { awaiting: awaitedPrStatus, awaitStatus: awaitPrStatus } = useAwaitedPrStatus(
       latestPr?.url ?? null,
-      effectivePrStatus
+      effectivePrStatus,
+      isOpenPrMergeStateKnown
     );
     const isMergeSettling =
       isActivePrMerging ||
@@ -7157,8 +7167,6 @@ export const SessionChatInterface = memo(
     });
 
     const activePrMergeQueueEnabled = Boolean(activePrData?.pullRequest.mergeQueue?.enabled);
-    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
-    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
     const activePrCanEnableAutoMerge = Boolean(
       activePrData?.pullRequest.autoMerge?.viewerCanEnable && !activePrData?.pullRequest.stack
     );
@@ -7184,6 +7192,7 @@ export const SessionChatInterface = memo(
           effectivePrDisplayStatus === 'queued',
         prAutoMergeEnabled: activePrAutoMergeEnabled,
         canEnableAutoMerge: activePrCanEnableAutoMerge,
+        isReadySettling,
       }).map((actionId) => {
         const disabledForHydration = shouldDisableSessionInfoBarGitHubActionForHydration(
           actionId,
@@ -7232,11 +7241,10 @@ export const SessionChatInterface = memo(
           case 'ready-for-review':
             return {
               id: actionId,
-              label: isReadySettling
-                ? t('sessions.prTab.markingReadyForReview', 'Marking ready…')
-                : t('sessions.prTab.readyForReview', 'Ready for review'),
+              label: t('sessions.prTab.readyForReview', 'Ready for review'),
               onClick: () => void handleMarkReadyForReview(),
               disabled: activePrState !== 'ready' || isReadySettling,
+              isPending: isReadySettling,
             };
           case 'merge':
             return {
@@ -9147,10 +9155,7 @@ export const SessionChatInterface = memo(
                     endSlot={headerEndSlot}
                     nativeApp={isNativeApp}
                     reserveMacTrafficLightInset={
-                      !isNativeApp &&
-                      Boolean(headerStartSlot) &&
-                      isMacOSElectronRenderer() &&
-                      !isElectronFullscreen
+                      Boolean(headerStartSlot) && macWindowControlsOverPage
                     }
                   />
                 </ErrorBoundary>

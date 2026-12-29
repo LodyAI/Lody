@@ -10054,7 +10054,7 @@
   "bot.board.statusPermission": "Ждёт вашего одобрения запроса",
   "bot.board.statusProposed": "Предложено — подтвердите запуск",
   "bot.board.taskCardsTitle": "Карточки задач",
-  "bot.board.title": "Карточки задач",
+  "bot.board.title": "Задачи",
   "bot.board.working": "В работе",
   "bot.board.linkedConversation": "Связанный диалог",
   "bot.board.linkedConversationsCount": "Связанные диалоги ({{count}})",
@@ -11160,5 +11160,17 @@
   "home.week.otherWindowResetsShort": "{{name}} через {{time}}",
   "home.week.forecastChance": "вероятность",
   "home.week.forecastScheduled": "Запланирован сброс Codex",
-  "home.week.forecastSource": "Сторонний прогноз от codex-resets.com, загружается при открытии страницы. Данные аккаунта не отправляются. Только для справки."
+  "home.week.forecastSource": "Сторонний прогноз от codex-resets.com, загружается при открытии страницы. Данные аккаунта не отправляются. Только для справки.",
+  "sidebar.rail.label": "Основная навигация",
+  "sidebar.rail.sessions": "Сессии",
+  "bot.navigation.backToBot": "Назад к {{name}}",
+  "bot.navigation.personal": "Ваши боты",
+  "bot.navigation.team": "Боты команды",
+  "bot.navigation.conversations": "Беседы: {{name}}",
+  "bot.navigation.needsYou": "Ждут вас: {{count}}",
+  "bot.navigation.working": "В работе: {{count}}",
+  "bot.navigation.idle": "Нет текущих задач",
+  "bot.navigation.emptyTitle": "Создайте основного бота",
+  "bot.navigation.emptyBody": "Поручите ему работу, и он продвинет каждую беседу.",
+  "bot.navigation.emptyAction": "Создать бота"
 }

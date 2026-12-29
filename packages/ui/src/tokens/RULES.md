@@ -241,6 +241,11 @@ the anchor (`--transform-origin`), emerging outward from what opened it on
 whichever side it landed and retreating back on close. A context menu is
 anchored to the pointer instead of to a control, so it takes no gap at all.
 
+A separator between menu or list groups is inset to `popup.itemPaddingX` so it
+aligns with row content rather than bleeding into the popup's outer hairline,
+and `popup.separator` derives from `raisedBackground` mixed 8% toward `label`
+like `popup.highlight` and `popup.selected` rather than reusing panel borders.
+
 ### Popovers
 
 A popover is that surface with content on it instead of rows, so it reads `popup`
@@ -743,8 +748,8 @@ token would be a second name for one fact.
 It is announced. Base UI renders `role="separator"` with the orientation, and
 there is no `decorative` escape hatch: a line here is never decoration, because
 the one place it is allowed is structural. Where it sits in a stack is the
-surface's layout, so it carries no margin of its own — a popup's divider has one
-only because it bleeds through an inset the caller cannot see. A vertical line
+surface's layout, so it carries no margin of its own — popup separators carry
+their own inset and vertical rhythm in `popup/surface.ts`. A vertical line
 stretches to its row rather than taking a percentage of a height the row has
 not got.
 
@@ -896,7 +901,8 @@ above `body`, leading tightens monotonically as type grows.
   and tone fills drop `shadow.inkEdge`; a secondary keeps its hairline. Buttons
   anchoring a floating popup (`data-popup-trigger`) skip press shift, sheen drop
   and shadow collapse so the anchor does not jitter or flash while the popup
-  opens and closes.
+  opens and closes, and hold their hover appearance while `aria-expanded="true"`
+  so the trigger stays active once the pointer moves into the open surface.
 - Popups: emerge 4px outward from `--transform-origin` at `scale(0.97)` and
   opacity 0 over `duration.fast` (120ms), closing back in 60ms; opacity-only
   under reduced motion and in-place Select overlap (`side="none"`).

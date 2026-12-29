@@ -16,13 +16,17 @@ import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import {
   advanceBotUnreadTracker,
   advanceBotUnreadTrackers,
+  buildBotTaskBoard,
   countBotNeedsYouTasks,
   EMPTY_BOT_UNREAD_TRACKER,
   resolveBotSidebarBadgeCount,
   type BotUnreadTrackerMap,
   type BotUnreadTrackerState,
 } from './bot-task-board-model';
+import type { BotNavigationItem } from './bot-navigation-list';
 import type { SidebarSpecialistBotItem } from './sidebar-specialist-bots-section';
+
+const NO_CONVERSATIONS: BotNavigationItem['conversations'] = Object.freeze([]);
 
 interface WorkspaceBotsState {
   primaryBot: WorkspaceBot | null;
@@ -33,6 +37,12 @@ interface WorkspaceBotsState {
   specialistBotItems: SidebarSpecialistBotItem[];
   sharedBots: WorkspaceBot[];
   sharedBotItems: SidebarSpecialistBotItem[];
+  /** The desktop Bot list; null while `hostedSessions` is not given. */
+  navigation: {
+    primary: BotNavigationItem | null;
+    personal: BotNavigationItem[];
+    team: BotNavigationItem[];
+  } | null;
 }
 
 /**
@@ -48,6 +58,8 @@ export function useWorkspaceBots({
   currentUserId,
   liveSessionStatuses,
   sendStates,
+  hostedSessions = null,
+  untitledSession = '',
 }: {
   enabled: boolean;
   allActiveSessions: readonly SessionMeta[];
@@ -55,6 +67,9 @@ export function useWorkspaceBots({
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
+  /** Placement from `useBotHostedSessions`, when the Bot list shows conversations. */
+  hostedSessions?: ReadonlyMap<string, string> | null;
+  untitledSession?: string;
 }): WorkspaceBotsState {
   const botRequestsByBotId = useAllWorkspaceBotCollabRequests(enabled);
   const {
@@ -152,6 +167,16 @@ export function useWorkspaceBots({
     return count;
   };
 
+  const hostedIdsByBotId = useMemo(() => {
+    const byBot = new Map<string, Set<string>>();
+    for (const [sessionId, botId] of hostedSessions ?? []) {
+      const ids = byBot.get(botId);
+      if (ids) ids.add(sessionId);
+      else byBot.set(botId, new Set([sessionId]));
+    }
+    return byBot;
+  }, [hostedSessions]);
+
   const primaryNeedsYouBadge = useMemo(
     () =>
       enabled && primaryBot
@@ -160,6 +185,7 @@ export function useWorkspaceBots({
             childSessionsByParent,
             botSessionId: primaryBot.activeSessionId,
             botId: primaryBot.id,
+            hostedSessionIds: hostedIdsByBotId.get(primaryBot.id),
             workItems: undefined,
             currentUserId,
             liveSessionStatuses,
@@ -170,6 +196,7 @@ export function useWorkspaceBots({
       allActiveSessions,
       botRequestsByBotId,
       childSessionsByParent,
+      hostedIdsByBotId,
       currentUserId,
       enabled,
       liveSessionStatuses,
@@ -200,6 +227,7 @@ export function useWorkspaceBots({
             childSessionsByParent,
             botSessionId: bot.activeSessionId,
             botId: bot.id,
+            hostedSessionIds: hostedIdsByBotId.get(bot.id),
             workItems: undefined,
             currentUserId,
             liveSessionStatuses,
@@ -225,6 +253,7 @@ export function useWorkspaceBots({
       avatarsByBotId,
       botRequestsByBotId,
       childSessionsByParent,
+      hostedIdsByBotId,
       currentUserId,
       liveSessionStatuses,
       sendStates,
@@ -244,6 +273,7 @@ export function useWorkspaceBots({
               childSessionsByParent,
               botSessionId: memberSession.id,
               botId: null,
+              hostedSessionIds: hostedIdsByBotId.get(bot.id),
               workItems: undefined,
               currentUserId,
               liveSessionStatuses,
@@ -272,6 +302,7 @@ export function useWorkspaceBots({
       allActiveSessions,
       avatarsByBotId,
       childSessionsByParent,
+      hostedIdsByBotId,
       currentUserId,
       liveSessionStatuses,
       memberNameByUserId,
@@ -282,7 +313,91 @@ export function useWorkspaceBots({
     ]
   );
 
+  const conversationsByBotId = useMemo(() => {
+    const byBot = new Map<string, BotNavigationItem['conversations']>();
+    if (!enabled || !hostedSessions) return byBot;
+    const sessionsByBot = new Map<string, SessionMeta[]>();
+    for (const session of allActiveSessions) {
+      const botId = hostedSessions.get(session.id);
+      if (!botId) continue;
+      const list = sessionsByBot.get(botId);
+      if (list) list.push(session);
+      else sessionsByBot.set(botId, [session]);
+    }
+    for (const [botId, sessions] of sessionsByBot) {
+      const board = buildBotTaskBoard({
+        sessions,
+        childSessionsByParent,
+        coordinatorSessionId: null,
+        hostedSessionIds: new Set(sessions.map((session) => session.id)),
+        currentUserId,
+        liveSessionStatuses,
+        sendStates,
+      });
+      byBot.set(
+        botId,
+        (['needsYou', 'working', 'review', 'accepted'] as const).flatMap((bucket) =>
+          board[bucket].flatMap((row) =>
+            row.members.map(({ session }) => ({
+              id: session.id,
+              title: session.title?.trim() || untitledSession,
+              bucket,
+            }))
+          )
+        )
+      );
+    }
+    return byBot;
+  }, [
+    allActiveSessions,
+    childSessionsByParent,
+    currentUserId,
+    enabled,
+    hostedSessions,
+    liveSessionStatuses,
+    sendStates,
+    untitledSession,
+  ]);
+
+  const navigation = useMemo<WorkspaceBotsState['navigation']>(() => {
+    if (!hostedSessions) return null;
+    const toItem = (item: SidebarSpecialistBotItem): BotNavigationItem => ({
+      id: item.id,
+      name: item.name,
+      description: item.description,
+      avatarUrl: item.avatarUrl,
+      ownerLabel: item.ownerLabel,
+      canManage: item.canManage,
+      badgeCount: item.badgeCount,
+      conversations: conversationsByBotId.get(item.id) ?? NO_CONVERSATIONS,
+    });
+    return {
+      primary: primaryBot
+        ? toItem({
+            id: primaryBot.id,
+            name: primaryBot.name,
+            description: primaryBot.description,
+            avatarUrl: resolveBotAvatarUrl(primaryBot, avatarsByBotId),
+            // Its settings open from its own page.
+            canManage: false,
+            badgeCount: primaryBotBadgeCount > 0 ? primaryBotBadgeCount : undefined,
+          })
+        : null,
+      personal: specialistBotItems.filter((item) => !item.isPublic).map(toItem),
+      team: [...specialistBotItems.filter((item) => item.isPublic), ...sharedBotItems].map(toItem),
+    };
+  }, [
+    avatarsByBotId,
+    conversationsByBotId,
+    hostedSessions,
+    primaryBot,
+    primaryBotBadgeCount,
+    sharedBotItems,
+    specialistBotItems,
+  ]);
+
   return {
+    navigation,
     primaryBot,
     primaryBotAvatarUrl: resolveBotAvatarUrl(primaryBot, avatarsByBotId),
     primaryBotSession,
