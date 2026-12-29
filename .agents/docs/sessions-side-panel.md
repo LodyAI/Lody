@@ -35,9 +35,11 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   storage. Any tab can be dragged horizontally across the strip to reorder freely across kinds;
   `sidePanelTabs` is the SINGLE statement of strip order (ordered by `sidePanelTabOrder`) and every
   close handler takes its fallback neighbour from the derived `sidePanelTabIds`.
-  The strip shrinks tab labels before it scrolls; the selected tab retains a wider minimum and a
-  visible close button. Truncated labels keep their full accessible name and hover title. At the
-  minimum widths the strip scrolls, and selecting a tab brings it into view.
+  Tabs retain the readable 72px minimum and the strip scrolls rather than compressing all tabs.
+  If the actual tab-strip viewport is narrower than one tab, the tab is capped to fit it;
+  labels yield space before close buttons, which remain visible on selected and unselected tabs.
+  Truncated labels keep their full accessible name and hover title. A very narrow viewport omits
+  the edge fade so it cannot obscure a close target; selecting a tab brings it into view.
   Any two splittable device previews (including two iOS Simulator instances, or iOS + Android) can
   be dragged onto each other's center zone to form a split: the tab bar draws the pair as one
   tray-and-key group, and selecting either member shows both side by side (`getFixedPanelPlacement`).
