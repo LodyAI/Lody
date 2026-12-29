@@ -2,8 +2,8 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
-import { ChevronDown, ChevronRight, Plus, Settings2 } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { Plus, Settings2 } from 'lucide-react';
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -27,14 +27,14 @@ export type BotNavigationItem = {
   readonly ownerLabel?: string;
   readonly canManage?: boolean;
   readonly badgeCount?: number;
-  /** Open work, most urgent first. */
+  /** Every conversation it hosts, most urgent first and finished ones last. */
   readonly conversations: readonly BotNavigationConversation[];
 };
 
 type BotRowActions = {
   readonly selectedBotId: string | null;
-  /** Beside Today a Bot unfolds, so its conversations can be dragged into the notes. */
-  readonly expandable: boolean;
+  /** Beside Today each Bot lists its conversations, so they can be dragged into the notes. */
+  readonly showConversations: boolean;
   readonly onSelectBot: (botId: string) => void;
   readonly onEditBot: (botId: string) => void;
   readonly onOpenConversation: (botId: string, sessionId: string) => void;
@@ -161,18 +161,15 @@ function BotGroup({
 function BotRow({
   item,
   selectedBotId,
-  expandable,
+  showConversations,
   onSelectBot,
   onEditBot,
   onOpenConversation,
 }: { item: BotNavigationItem } & BotRowActions) {
   const { t } = useTranslation();
-  const [expanded, setExpanded] = useState(false);
   const active = item.id === selectedBotId;
-  const unfolds = expandable && item.conversations.length > 0;
   const needsYou = item.conversations.filter((row) => row.bucket === 'needsYou').length;
   const working = item.conversations.filter((row) => row.bucket === 'working').length;
-  const Chevron = expanded ? ChevronDown : ChevronRight;
 
   return (
     <div data-bot-navigation-row={item.id}>
@@ -183,19 +180,6 @@ function BotRow({
           active ? sidebarSurface.selected : sidebarSurface.hover
         )}
       >
-        {unfolds ? (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            aria-label={t('bot.navigation.conversations', 'Conversations of {{name}}', {
-              name: item.name,
-            })}
-            onClick={() => setExpanded((current) => !current)}
-            {...stylex.props(sidebarSurface.iconButton, styles.disclosure)}
-          >
-            <Chevron size={14} aria-hidden="true" />
-          </button>
-        ) : null}
         <button
           type="button"
           title={item.description || item.name}
@@ -244,8 +228,13 @@ function BotRow({
           </button>
         ) : null}
       </div>
-      {unfolds && expanded ? (
-        <ul {...stylex.props(styles.conversations)}>
+      {showConversations && item.conversations.length > 0 ? (
+        <ul
+          aria-label={t('bot.navigation.conversations', 'Conversations of {{name}}', {
+            name: item.name,
+          })}
+          {...stylex.props(styles.conversations)}
+        >
           {item.conversations.map((conversation) => (
             <li key={conversation.id}>
               <button
@@ -274,7 +263,8 @@ function BotRow({
                   {...stylex.props(
                     styles.dot,
                     conversation.bucket === 'needsYou' && styles.dotNeedsYou,
-                    conversation.bucket === 'working' && styles.dotWorking
+                    conversation.bucket === 'working' && styles.dotWorking,
+                    conversation.bucket === 'accepted' && styles.dotDone
                   )}
                 />
                 <span {...stylex.props(sidebarSurface.title)}>{conversation.title}</span>
@@ -299,7 +289,6 @@ const styles = stylex.create({
   },
   smallButton: { width: 22, height: 22 },
   row: { display: 'flex', alignItems: 'center', borderRadius: radius.medium },
-  disclosure: { width: 22, height: 32, marginInlineStart: 2 },
   main: {
     display: 'flex',
     alignItems: 'center',
@@ -392,6 +381,7 @@ const styles = stylex.create({
   },
   dotNeedsYou: { backgroundColor: colors.warning },
   dotWorking: { backgroundColor: colors.accent },
+  dotDone: { backgroundColor: colors.tertiaryLabel },
   addRow: {
     display: 'flex',
     alignItems: 'center',

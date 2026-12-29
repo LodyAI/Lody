@@ -17,6 +17,7 @@ const primary = bot('atlas', 'Atlas', {
     { id: 'a', title: 'Fix offline message retries', bucket: 'needsYou' },
     { id: 'b', title: 'Draft the 0.126 release notes', bucket: 'working' },
     { id: 'c', title: 'Audit stale feature flags', bucket: 'review' },
+    { id: 'd', title: 'Rename the export command', bucket: 'accepted' },
   ],
 });
 
@@ -33,7 +34,6 @@ function Scene({
   return (
     <div style={{ display: 'flex', height: 560, background: 'hsl(var(--sidebar))' }}>
       <NavigationRail
-        workspaceControl={null}
         sections={[
           {
             id: 'bot',
@@ -62,13 +62,12 @@ function Scene({
           },
           { id: 'schedules', label: 'Schedules', icon: <ListTodo size={18} strokeWidth={1.5} /> },
         ]}
-        footer={null}
       />
       <div style={{ width: 280, padding: 8 }}>
         <BotNavigationList
           {...list}
           selectedBotId={page ? null : 'atlas'}
-          expandable={page}
+          showConversations={page}
           onSelectBot={noop}
           onEditBot={noop}
           onOpenConversation={noop}
@@ -96,7 +95,7 @@ type Story = StoryObj<typeof meta>;
 
 export const BotPage: Story = {};
 
-/** On Today the list stays, and a Bot unfolds so its conversations can be dragged. */
+/** On Today the list stays, and each Bot lists its conversations so they can be dragged. */
 export const BesideToday: Story = { args: { page: true } };
 
 export const OnlyPrimaryBot: Story = { args: { personal: [], team: [] } };
