@@ -3,6 +3,7 @@ import {
   automationRegistrationSchema,
   automationRunSchema,
   automationSettingsSchema,
+  automationSettingsSnapshotSchema,
 } from './conditions';
 import { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } from '../rpc-secret';
 
@@ -114,7 +115,7 @@ export const remoteAutomationResultSchema = z.discriminatedUnion('type', [
       next: id.optional(),
     })
     .strict(),
-  z.object({ type: z.literal('settings'), settings: automationSettingsSchema }).strict(),
+  z.object({ type: z.literal('settings'), settings: automationSettingsSnapshotSchema }).strict(),
   z.object({ type: z.literal('cancel') }).strict(),
 ]);
 export type RemoteAutomationResult = z.infer<typeof remoteAutomationResultSchema>;

@@ -5,7 +5,10 @@ import {
   LocalMachineRpcRequestSchema,
   type LocalMachineRpcRequest
 } from '@lody/shared/local-machine-rpc'
-import { automationSettingsSchema } from '@lody/shared/automations'
+import {
+  automationSettingsSchema,
+  automationSettingsSnapshotSchema
+} from '@lody/shared/automations'
 import { assertProductWindowSender } from '../assert-sender'
 import { IPC_PUSH_CHANNELS, type SessionControlSendInput } from '@lody/shared/electron-ipc'
 import type { LocalSessionControlRequest } from '@lody/shared/message'
@@ -88,7 +91,7 @@ export class SessionControlIpc extends ProductWindowIpcService {
         ? { type: 'settings', sessionId }
         : { type: 'configure', sessionId, settings: command.settings }
     )
-    return { type: 'settings' as const, settings: automationSettingsSchema.parse(result) }
+    return { type: 'settings' as const, settings: automationSettingsSnapshotSchema.parse(result) }
   }
 
   @IpcMethod()

@@ -47,7 +47,11 @@ because they do not observe pull requests.
 Times are milliseconds. `cacheTtlMs` is an operator estimate, not a detected Provider
 cache expiry or a guaranteed discount; agents that publish cache facts (Sorbet reports the
 real deadline in its usage metadata) take precedence over the estimate. `leadTimeMs` must
-be shorter than `cacheTtlMs`, including when using its default.
+be shorter than `cacheTtlMs`, including when using its default. The `settings` reply also
+carries a read-only `compactWhenIdleDetection` snapshot (context usage, latest reported
+prompt-cache facts with `observedAt`, and native `/compact` capability); the Session UI
+uses it to match a new threshold to 80% of the detected window (capped at 300k) and to show
+the detected facts in the row's hover details. Explicit stored values always win.
 
 Disable a feature by setting it to `false`, including `compactWhenIdle: false`.
 Disabling prevents new submissions; inspect `activities` and cancel the returned

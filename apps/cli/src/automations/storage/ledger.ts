@@ -719,6 +719,16 @@ export class AutomationLedger {
   checkpoint(source: string): SourceCheckpoint | undefined {
     return this.read('sources', source);
   }
+  /** Latest finalized turn fact for a Session, the source of compact-idle detection. */
+  latestFinalizedTurn(sessionId: string): AutomationEvent | undefined {
+    const row = this.connection.raw
+      .prepare(
+        `SELECT payload FROM events WHERE session_id=? AND type='session.turn.finalized'
+        ORDER BY observed_at DESC, sequence DESC LIMIT 1`
+      )
+      .get(sessionId) as JsonRow | undefined;
+    return row ? (JSON.parse(row.payload) as AutomationEvent) : undefined;
+  }
   observe(source: string, checkpoint: SourceCheckpoint, events: AutomationEvent[]): void {
     this.connection.withImmediate(() => {
       const prior = this.checkpoint(source);

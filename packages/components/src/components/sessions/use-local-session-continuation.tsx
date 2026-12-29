@@ -8,7 +8,14 @@ import { useDocumentVisible } from '@/hooks/use-document-visible';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import type { SessionContinuationView } from './session-continuation';
 import type { SessionContinuationTweaksValue } from './session-continuation-tweaks';
-import type { AutoDeliverOptions, AutomationSettings } from '@lody/shared/automations';
+import {
+  matchCompactWhenIdleSettings,
+  type AutoDeliverOptions,
+  type AutomationSettings,
+  type AutomationSettingsSnapshot,
+  type CompactWhenIdleDetection,
+  type CompactWhenIdleOptions,
+} from '@lody/shared/automations';
 import { DEFAULT_AUTO_DELIVER_OPTIONS } from './session-auto-delivery';
 import type { MachineId, SessionId } from '@lody/shared';
 import type { RemoteAutomationOperation } from '@lody/shared/automations';
@@ -61,7 +68,7 @@ function toView(wait: Wait): SessionContinuationView {
 type Snapshot = {
   key: string;
   views: SessionContinuationView[];
-  settings: AutomationSettings | null;
+  settings: AutomationSettingsSnapshot | null;
   listError: boolean;
   settingsUnavailable: boolean;
 };
@@ -214,7 +221,7 @@ export function useLocalSessionContinuation(
   const settings = useMemo(
     () =>
       current?.settings
-        ? pendingSettings.reduce<AutomationSettings>(
+        ? pendingSettings.reduce<AutomationSettingsSnapshot>(
             (merged, pending) =>
               pending.key === key ? { ...merged, ...pending.settings } : merged,
             current.settings
@@ -309,6 +316,10 @@ export function useLocalSessionContinuation(
     : null;
   const autoDeliverOptions =
     typeof settings?.autoDeliver === 'object' ? settings.autoDeliver : null;
+  const compactWhenIdleOptions: CompactWhenIdleOptions | null =
+    typeof settings?.compactWhenIdle === 'object' ? settings.compactWhenIdle : null;
+  const compactDetection: CompactWhenIdleDetection | null =
+    settings?.compactWhenIdleDetection ?? null;
   /** Starts, retunes or (with `false`) stops Auto delivery; the Host keeps its progress. */
   const setAutoDeliver = useCallback(
     (setting: AutoDeliverOptions | false) =>
@@ -323,7 +334,7 @@ export function useLocalSessionContinuation(
         name === 'compactWhenIdle' && checked
           ? typeof compact === 'object'
             ? compact
-            : { contextTokens: 300_000, cacheTtlMs: 600_000, leadTimeMs: 60_000 }
+            : matchCompactWhenIdleSettings(settings?.compactWhenIdleDetection)
           : name === 'autoDeliver' && checked
             ? typeof deliver === 'object'
               ? deliver
@@ -342,6 +353,8 @@ export function useLocalSessionContinuation(
     settingsUnavailable: current?.settingsUnavailable ?? false,
     refresh,
     setTweak,
+    compactWhenIdleOptions,
+    compactDetection,
     autoDeliverOptions,
     setAutoDeliver,
     cancel: (id: string) => void send({ type: 'cancel', id }),
