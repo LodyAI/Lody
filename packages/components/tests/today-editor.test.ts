@@ -3965,6 +3965,119 @@ describe('Today code blocks and node links in the editor', () => {
     ctx.done();
   });
 
+  it('clicking another cell in the same table commits the current edit and Escape cancels only the active cell', async () => {
+    const ctx = await mount('');
+    ctx.controller.appendNode(ctx.store);
+    const rowId = ctx.rows()[0]!.id;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    const cache = {
+      peek: () => ctx.store,
+      acquire: async () => ctx.store,
+      releaseRef: () => {},
+    } as unknown as TodayPageStoreCache;
+    await act(async () => {
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayEditorContext.Provider,
+            { value: ctx.controller },
+            createElement(TodayDaySection, {
+              cache,
+              userId: 'me',
+              date: '2026-12-17' as never,
+              today: '2026-12-17' as never,
+              isTop: true,
+              onEmptyChange: () => {},
+            })
+          ),
+          createTestI18n()
+        )
+      );
+    });
+    const cell = (at: string) =>
+      host.querySelector<HTMLElement>(`[data-today-table-cell="${at}"]`)!;
+    const input = () => host.querySelector<HTMLTextAreaElement>('textarea')!;
+    const type = (value: string) => {
+      const target = input();
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(target, value);
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const key = async (name: string) =>
+      act(async () => {
+        input().dispatchEvent(
+          new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })
+        );
+      });
+    const clickCell = async (at: string) =>
+      act(async () => {
+        cell(at).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+      });
+
+    // Turn into → Table starts editing the first header cell (0:0).
+    await act(async () => {
+      ctx.controller.turnInto(ctx.store, rowId, 'table');
+    });
+    expect(input().closest('[data-today-table-cell]')!.getAttribute('data-today-table-cell')).toBe(
+      '0:0'
+    );
+    await act(async () => type('Owner'));
+
+    // Clicking the second header cell commits "Owner" and starts editing 0:1.
+    await clickCell('0:1');
+    expect(input().closest('[data-today-table-cell]')!.getAttribute('data-today-table-cell')).toBe(
+      '0:1'
+    );
+    expect(parseTodayTable(ctx.store.outline.getNode(rowId)!.text)?.header).toEqual(['Owner', '']);
+    await act(async () => type('Due'));
+    await key('Enter');
+    expect(parseTodayTable(ctx.store.outline.getNode(rowId)!.text)?.header).toEqual([
+      'Owner',
+      'Due',
+    ]);
+
+    // Clicking back into 0:0 confirms "Owner" was kept; modifying an existing cell
+    // and clicking another cell commits the change; Escape in 0:1 cancels only 0:1.
+    await clickCell('0:0');
+    expect(input().value).toBe('Owner');
+    await act(async () => type('Lead'));
+    await clickCell('0:1');
+    expect(input().value).toBe('Due');
+    expect(parseTodayTable(ctx.store.outline.getNode(rowId)!.text)?.header).toEqual([
+      'Lead',
+      'Due',
+    ]);
+    await act(async () => type('Discarded'));
+    await key('Escape');
+    expect(host.querySelector('textarea')).toBeNull();
+    expect(parseTodayTable(ctx.store.outline.getNode(rowId)!.text)?.header).toEqual([
+      'Lead',
+      'Due',
+    ]);
+
+    // Undo steps back one committed cell edit at a time ("Lead" -> "Owner").
+    await act(async () => {
+      ctx.store.undo.undo();
+    });
+    expect(parseTodayTable(ctx.store.outline.getNode(rowId)!.text)?.header).toEqual([
+      'Owner',
+      'Due',
+    ]);
+
+    // Converting back to text keeps the Markdown header "| Owner | Due |".
+    await act(async () => {
+      ctx.controller.turnInto(ctx.store, rowId, 'text');
+    });
+    expect(ctx.store.outline.getNode(rowId)!.text.split('\n')[0]).toBe('| Owner | Due |');
+
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
   it('a read-only controller writes no table, code language, block kind or image change', async () => {
     const { parseTodayPaste } = await import('@lody/shared');
     const ctx = await mount('x');
