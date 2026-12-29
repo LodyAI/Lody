@@ -396,6 +396,14 @@ async fn handle_session_control(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            let new_branch = payload
+                .get("project")
+                .and_then(|p| p.get("newBranch"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("newBranch").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let use_worktree = payload
                 .get("project")
                 .and_then(|p| p.get("useWorktree"))
@@ -427,6 +435,7 @@ async fn handle_session_control(
                 turn_id,
                 local_project_id,
                 base_branch,
+                new_branch,
                 use_worktree,
                 adapter_id,
                 custom_acp,

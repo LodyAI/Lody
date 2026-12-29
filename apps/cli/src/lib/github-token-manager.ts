@@ -5,6 +5,7 @@ import type { CloudGithubTokenManager } from '@lody/platform';
 import { Logger, getLogger } from '@/utils/logger';
 import { normalizeGitHubRepo } from '@/utils/github';
 import { formatErrorMessage } from '@/utils/format-error';
+import { LODY_AUTH_URL } from '@/utils/const';
 import { GITHUB_TOKEN_CLOUD_TIMEOUT_MS } from './github-credential-runtime';
 
 /**
@@ -873,4 +874,30 @@ export function createSharedGitHubTokenManagers(
       await Promise.allSettled(managers.map(async (manager) => await manager.shutdown()));
     },
   };
+}
+
+/**
+ * One-shot GitHub App read token lookup for CLI preflight commands (for example
+ * `lody session create --repo ... --branch ...`), routed through the sanctioned
+ * CLI GitHub token boundary.
+ */
+export async function getWorkspaceGitHubAccessTokenForCliToken(input: {
+  token: string;
+  workspaceId: string;
+  repoFullName: string;
+}): Promise<string | null> {
+  if (!LODY_AUTH_URL) {
+    return null;
+  }
+  const client = new ConvexHttpClient(LODY_AUTH_URL, {
+    logger: false,
+    fetch: withRequestDeadline(GITHUB_TOKEN_CLOUD_TIMEOUT_MS),
+  });
+  const raw = await client.action(api.github.getAccessTokenByRepoNameForCli, {
+    cliToken: input.token,
+    workspaceId: input.workspaceId,
+    repoFullName: input.repoFullName,
+  });
+  const parsed = GitHubTokenResponseSchema.parse(raw);
+  return parsed.success ? parsed.token : null;
 }

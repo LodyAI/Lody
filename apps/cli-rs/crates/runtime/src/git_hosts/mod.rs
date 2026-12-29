@@ -20,7 +20,7 @@ use github_prs::{
 use lody_ports::ClockPort;
 use mr_api::{
     GitHostMrActionInput, GitHostMrCommitSelection, fetch_gitlab_file_pair,
-    fetch_gitlab_mr_changes, fetch_gitlab_mr_details, list_gitlab_branches,
+    fetch_gitlab_mr_changes, fetch_gitlab_mr_details, gitlab_branch_exists, list_gitlab_branches,
     list_gitlab_merge_requests, list_gitlab_projects, perform_gitlab_mr_action,
 };
 use parking_lot::Mutex;
@@ -257,6 +257,29 @@ impl GitHostService {
         self.gh_rest_base_override = Some(rest_base);
         self.gh_token_override = Some(token_harvest);
         self
+    }
+
+    pub async fn check_gitlab_branch_exists(
+        &self,
+        base_url: &str,
+        repo_path: &str,
+        branch: &str,
+    ) -> Option<bool> {
+        let remote_repo = GitLabRepoRefInput {
+            provider: "gitlab".to_string(),
+            base_url: base_url.to_string(),
+            repo_path: repo_path.to_string(),
+        };
+        let (instance, normalized_repo_path) = self.validate_gitlab_ref(&remote_repo)?;
+        let (token, _) = self.resolve_gitlab_cred(&instance).await?;
+        gitlab_branch_exists(
+            &self.transport,
+            &instance,
+            &token,
+            &normalized_repo_path,
+            branch,
+        )
+        .await
     }
 
     fn to_summary(&self, entry: StoredGitHostEntry) -> MachineGitHostSummary {

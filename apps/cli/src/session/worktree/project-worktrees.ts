@@ -328,13 +328,16 @@ export async function materializeProjectGroup(
           let existed = false;
           if (member.placement.kind === 'root') {
             existed = manager.hasWorktree(options.sessionId);
-            const info = await manager.createWorktree(
-              options.sessionId,
-              member.base,
-              member.branch,
-              undefined,
-              auth
-            );
+            const info = await manager.createWorktree(options.sessionId, {
+              target: member.branch
+                ? {
+                    kind: 'restore',
+                    branchName: member.branch,
+                    fallbackBaseBranch: member.base,
+                  }
+                : { kind: 'fresh', baseBranch: member.base },
+              auth,
+            });
             if (member.base === 'HEAD') {
               // Keep a named root base for PR targets; detached/recovered receipts pin the commit.
               const base = info.baseRef;
@@ -445,6 +448,7 @@ function publicProjectFailureReason(cause: unknown): string | undefined {
     )
   )
     return 'branch not found';
+  if (/^BRANCH_ALREADY_EXISTS:/.test(message)) return 'branch already exists';
   if (message.includes('Local repository has no commit')) return 'repository has no commits';
   if (/ENAMETOOLONG|filename too long/i.test(message)) return 'path too long';
   if (/EACCES|EPERM|permission denied/i.test(message)) return 'permission denied';

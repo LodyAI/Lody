@@ -701,6 +701,7 @@ async fn session_actor_concurrent_managed_run_holds_until_both_finish() {
                 turn_id: TurnId("turn-actor-1".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "custom".to_string(),
                 custom_acp: Some(lody_ports::CustomCommandSpec {

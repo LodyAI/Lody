@@ -1570,29 +1570,41 @@ impl DaemonRuntime {
         requester: &UserId,
         context: &Map<String, Value>,
     ) -> Result<Value, McpStructuredError> {
-        let (name, branch) = github_context(context)?;
+        let (name, branch, new_branch) = github_context(context)?;
         let repos = self
             .github_repositories(workspace, requester, Some(name), None)
             .await
             .map_err(crate::mcp_session_orchestration::map_port_err)?;
-        github_project_ref(name, branch, repos)
+        let project = github_project_ref(name, branch, new_branch, repos)?;
+        if let Some(repo_full_name) = project.get("repoFullName").and_then(Value::as_str) {
+            Box::pin(crate::session_branch_preflight::preflight_github_branches(
+                self,
+                workspace,
+                requester,
+                repo_full_name,
+                branch,
+                new_branch,
+            ))
+            .await?;
+        }
+        Ok(project)
     }
 }
 
 fn github_context(
     context: &Map<String, Value>,
-) -> Result<(&str, Option<&str>), McpStructuredError> {
+) -> Result<(&str, Option<&str>, Option<&str>), McpStructuredError> {
     let invalid = || {
         McpStructuredError::new(
             "INVALID_INPUT",
-            "Expected GitHub owner/repo and optional base branch",
+            "Expected GitHub owner/repo and optional base branch / newBranch",
             false,
         )
     };
     if context.get("kind").and_then(Value::as_str) != Some("github")
         || context
             .keys()
-            .any(|k| !matches!(k.as_str(), "kind" | "repo" | "branch"))
+            .any(|k| !matches!(k.as_str(), "kind" | "repo" | "branch" | "newBranch"))
     {
         return Err(invalid());
     }
@@ -1603,22 +1615,22 @@ fn github_context(
         .filter(|name| GithubRepository::valid_full_name(name))
         .ok_or_else(invalid)?;
     let branch = match context.get("branch") {
-        None => None,
-        Some(Value::String(s))
-            if !s.trim().is_empty()
-                && !s.trim().starts_with('-')
-                && !s.contains(['\0', '\r', '\n']) =>
-        {
-            Some(s.trim())
-        }
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if lody_ports::is_valid_git_branch_name(s.trim()) => Some(s.trim()),
         _ => return Err(invalid()),
     };
-    Ok((repo, branch))
+    let new_branch = match context.get("newBranch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if lody_ports::is_valid_git_branch_name(s.trim()) => Some(s.trim()),
+        _ => return Err(invalid()),
+    };
+    Ok((repo, branch, new_branch))
 }
 
 fn github_project_ref(
     name: &str,
     branch: Option<&str>,
+    new_branch: Option<&str>,
     repos: Vec<GithubRepository>,
 ) -> Result<Value, McpStructuredError> {
     let repo = repos
@@ -1634,13 +1646,21 @@ fn github_project_ref(
     // ProjectRefSchema requires a branch. Match the TS sender's synthesized
     // value for older catalogs. The execution host resolves omitted bases via HEAD.
     let base = branch.or(repo.default_branch.as_deref()).unwrap_or("main");
-    Ok(json!({"kind":"github","repoFullName":repo.full_name,"branch":base}))
+    let mut out = Map::from_iter([
+        ("kind".to_string(), json!("github")),
+        ("repoFullName".to_string(), json!(repo.full_name)),
+        ("branch".to_string(), json!(base)),
+    ]);
+    if let Some(nb) = new_branch {
+        out.insert("newBranch".to_string(), json!(nb));
+    }
+    Ok(Value::Object(out))
 }
 
 #[cfg(test)]
 mod github_tests {
     use super::*;
-    use crate::loro_workdir::prepare_github_worktree;
+    use crate::loro_workdir::{GithubWorktreeRequest, prepare_github_worktree};
 
     #[tokio::test]
     async fn target_port_uses_managed_cache_and_reports_missing_branches() {
@@ -1706,10 +1726,20 @@ mod github_tests {
         );
         let port: Arc<dyn WorktreePort> = Arc::new(GitWorktreeManager::new(&root));
         let sid = SessionId("child".into());
-        let lease =
-            prepare_github_worktree(port.clone(), sid.clone(), "Org/Repo", None, None, None)
-                .await
-                .unwrap();
+        let lease = prepare_github_worktree(
+            port.clone(),
+            GithubWorktreeRequest {
+                session: sid.clone(),
+                repo: "Org/Repo",
+                branch: None,
+                restore: None,
+                credential: None,
+                local_fork_source: None,
+                new_branch: None,
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(lease.base_branch.as_deref(), Some("trunk"));
         assert_eq!(
             lease.worktree_path,
@@ -1718,11 +1748,15 @@ mod github_tests {
         );
         let err = prepare_github_worktree(
             port,
-            SessionId("next".into()),
-            "Org/Repo",
-            Some("main"),
-            None,
-            None,
+            GithubWorktreeRequest {
+                session: SessionId("next".into()),
+                repo: "Org/Repo",
+                branch: Some("main"),
+                restore: None,
+                credential: None,
+                local_fork_source: None,
+                new_branch: None,
+            },
         )
         .await
         .unwrap_err();
@@ -1738,17 +1772,18 @@ mod github_tests {
             }]
         };
         let wc = json!({"kind":"github","repo":"org/repo","branch":"feature/topic"});
-        let (repo, branch) = github_context(wc.as_object().unwrap()).unwrap();
+        let (repo, branch, new_branch) = github_context(wc.as_object().unwrap()).unwrap();
+        assert_eq!(new_branch, None);
         assert_eq!(
-            github_project_ref(repo, branch, enabled()).unwrap(),
+            github_project_ref(repo, branch, new_branch, enabled()).unwrap(),
             json!({"kind":"github","repoFullName":"Org/Repo","branch":"feature/topic"})
         );
         assert_eq!(
-            github_project_ref(repo, None, enabled()).unwrap()["branch"],
+            github_project_ref(repo, None, None, enabled()).unwrap()["branch"],
             "trunk"
         );
         assert_eq!(
-            github_project_ref("org/rep", None, enabled())
+            github_project_ref("org/rep", None, None, enabled())
                 .unwrap_err()
                 .code,
             "PROJECT_NOT_FOUND"

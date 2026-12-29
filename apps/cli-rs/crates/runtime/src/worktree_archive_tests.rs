@@ -108,6 +108,7 @@ impl ArchiveFakeDataPlane {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             project_branch: None,
+            project_new_branch: None,
             base_branch: None,
             branch_name: fields
                 .get("branchName")

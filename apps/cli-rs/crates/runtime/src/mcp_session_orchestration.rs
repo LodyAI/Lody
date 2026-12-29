@@ -38,6 +38,7 @@ use lody_ports::{
 use lody_telemetry::ResultObserveExt as _;
 use mcp_operation_reconcile::find_assistant_preview_in_entries;
 pub(crate) use mcp_operation_reconcile::parse_canonical_command_object;
+pub(crate) use mcp_session_create::LocalProjectRequest;
 use mcp_session_create::{CreateInput, NewSession, ResolveCreateError};
 pub(crate) use mcp_session_orchestration_media::notify_wait_operation;
 use mcp_session_orchestration_media::{
