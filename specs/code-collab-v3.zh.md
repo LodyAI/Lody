@@ -56,17 +56,19 @@ Translation: current
 
 | 方法        | 参数与返回值                                                                                                                                                                                             | 普通工作区   | E2EE         |
 | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ------------ |
-| `query`     | `kind=index \| dir(path) \| search(q) \| check(paths) \| file(path,knownDigest?,requireDigest?,locateLine?,seekCursor?)`。前四种接受 cursor?、limit? 并返回页，file 返回 `unchanged`、描述符或文件状态。 | sessionRead  | machineRead  |
-| `read`      | `{handle,offset,length}` → 连续块。仅接受授权的 file 或冲突描述符。                                                                                                                                      | sessionRead  | machineRead  |
-| `diff`      | `{source,focusPath?,path?,paths?,comparisonId?,cursor?,limit?}` → 比较信息和页。指定 path 时只返回单文件详情。                                                                                           | sessionRead  | sessionRead  |
-| `diff-read` | `{comparisonId,reads:[{handle,offset,length}]}` → 按输入序号返回结果。仅限该比较的 base、head 或 patch。                                                                                                 | sessionRead  | sessionRead  |
+| `query`     | `kind=index \| dir(path) \| search(q) \| check(paths) \| file(path,knownDigest?,requireDigest?,locateLine?,seekCursor?)`。前四种接受 cursor?、limit? 并返回页，file 返回 `unchanged`、描述符或文件状态。 | rootRead     | machineRead  |
+| `read`      | `{handle,offset,length}` → 连续块。仅接受授权的 file 或冲突描述符。                                                                                                                                      | rootRead     | machineRead  |
+| `diff`      | `{source,focusPath?,path?,paths?,comparisonId?,cursor?,limit?}` → 比较信息和页。指定 path 时只返回单文件详情。                                                                                           | 按来源       | 按来源       |
+| `diff-read` | `{comparisonId,reads:[{handle,offset,length}]}` → 按输入序号返回结果。仅限该比较的 base、head 或 patch。                                                                                                 | 按来源       | 按来源       |
 | `save`      | `op=single \| begin \| put \| status \| commit \| abort`，均绑定一次保存。                                                                                                                               | machineWrite | machineWrite |
 
 表中读方法还允许第 2 节的编码选项和第 4 节对应的内联选项。所有选项均属于受校验的请求，不能由客户端指定传输平面。
 
 列表首页额外接受第 4 节的 `ifRevision`，可返回 `{status:"unchanged",revision}`。
 
-**普通工作区。** 能读会话的用户（包括 Guest）可浏览、搜索、检查和读取该会话已注册根内的文件，查看实时 Diff 和历史 Turn Diff。无需额外的机器读授权，也不要求目录独占。共享目录中的实时内容包括其他会话或用户尚未提交的改动，分享会话时应说明这一范围。该权限不扩展到其他会话的历史、根外路径或其他机器方法。
+**普通工作区。** 历史 Turn Diff 要 sessionRead，限本会话有证据的历史内容。读取当前文件、实时 Diff 或混合了工作树的比较都要 rootRead。它表示当前会话可读，且机主已按[单会话访问](session-access.zh.md)明确把这个注册根开放给对应受众，或调用者另有覆盖该根的有效机器权限。两条路径都须验证会话。Guest 适用同一读规则。此判断不增加 RPC 参数，不授予根外访问、其他会话历史或写入。
+
+共享范围由受信的授权方保存，绑定工作区、机主与机器、会话、受众、实际根及授权代次。只按仍有效的同一条授权核验范围。机主确认团队即覆盖该团队的当前成员。撤回后重建分享、换机、换根或增加根都不能套用旧确认。仅凭旧分享、可变会话元数据、导入记录或父子关系不能授权。使用父授权时还须证明该子会话及实际根在已确认范围内。无法核验时只保留独立获准的历史。
 
 **E2EE 工作区。** 复用 Feature RPC 已签名的请求帧。Host 验签后，从已验证的当前账本解析签名设备和成员身份，再检查对应的授权。无需在业务参数重复签名，不信任自报用户或角色。文件查询和读取保留 machineRead，且 v3 规定只供机主使用。sessionRead 可以查看本会话的 Turn 证据和确属该会话独占根的实时 Diff。共享或隔离不明的根查看实时 Diff 还需 machineRead。逐根验证，不能只看 worktree 标记。
 
@@ -78,7 +80,7 @@ Translation: current
 - 缓存与原件重放在查找前及交付前重验授权。去重绑定已验证的主体、设备（E2EE 必需）、授权代际、会话、owner、根、方法及意图摘要。同一请求标识换意图必须拒绝。已替换后撤权不撤销写入，也不重新执行或泄露原回执。重新加入不能复用旧授权。
 - 仅在当前仍获授权时保留过期视图。观察到失权后隐藏旧路径、统计和正文，隔离缓存，拒绝旧异步回填。普通远程缓存按账号、工作区、授权代际分区。权限未知时暂停展示受保护内容。失权不代表文件删除。
 
-**普通 Streams 的启用条件。** Host 验证当前会话读授权即可启用对应只读能力。可在有效期内本地复核绑定工作区、目标机器、会话、授权主体及代次的短期凭据，获知撤权立即失效。无需每块回源或另设 Guest 权限。仅有内容密钥、信封 owner 或客户端自报身份均不充分。Save 独立要求可验证的、绑定目标与写入意图的写授权，缺失时不声明 Save。所有凭据均计入字节预算。
+**普通 Streams 的启用条件。** Host 须能对具体来源、根和动作验证上述权限。可在有效期内本地复核绑定工作区、目标机器、会话、授权主体、用途、范围及代次的短期凭据，获知撤权立即失效。无需每块回源。仅有内容密钥、信封 owner 或客户端自报身份均不充分。Save 独立要求可验证的、绑定目标与写入意图的写授权，缺失时不声明 Save。所有凭据均计入字节预算。路径只支持机主时，其他用户不能使用该路径。旧接口也要满足相同范围和原有更严格的限制，否则停用相应读取。
 
 ## 4. 分页、局部读取和 Diff
 
@@ -175,7 +177,7 @@ Host 每次启动生成随机 128 位 hostInstance（32 位小写十六进制）
 | get-file-index、init-directory                           | 保留 machineWrite 和原有监听或发布行为。新查询无这些副作用。                                                      |
 | search-files、list-dir、check-paths                      | 仅在 codeCollabOnDemandQueries v1 完整支持时整组使用。否则沿用 Flock 和既有有权的初始化流程。                     |
 | open-text、refresh-text、save-text                       | 保留旧文本编码、大小和冲突契约。旧预览调用方继续使用独立的 file/preview。                                         |
-| open-diff-manifest、read-blob                            | 优先协商 codeCollabDiffBlobs v1，保留原有分页、完整校验及 sessionRead。                                           |
+| open-diff-manifest、read-blob                            | 优先协商 codeCollabDiffBlobs v1，保留分页和完整校验，另按来源核验读权。                                           |
 | open-current-diff、open-turn-diff、open-all-changes-diff | 不支持 blob 时仅有写权的旧路径可用，显式 scope 还需 codeCollabAllChangesScope。不能把不可用的 Turn 改成当前比较。 |
 | lsp-definition、lsp-references                           | 旧入口保持 lsp_not_wired，v3 不声明 LSP。                                                                         |
 
@@ -214,7 +216,7 @@ v3 的 Files 和 Diff 必须在不打开、不初始化、不发布 `:fi:` 和 `
 - 校验空文件、缺失、BOM、跨块字符、混合换行、二进制、模式变更、基线移动、历史回收、补丁超限。比较与文件引用互换、跨根重放、父链变化或中途撤权均须拒绝。补测冷跳行、跨块 CRLF、单行超长、跨页差异段以及 Git 和 Turn 重建次数。
 - 比较已知路径 500 字节补丁、视口 10 项、256 KiB 源码和高熵数据的冷暖请求数、实际双向字节、首段可见时间、CPU 和峰值内存。验证内联溢出不改变页边界，短读续传无漏重，批中撤权不交付，伪造 knownKeys 不泄露内容。覆盖损坏帧、解压超限、尾随数据、本机二进制与 JSON 等价。
 - 两个新旧保存竞争同一基线，最多一个不同内容成功。覆盖乱序、重复、缺块、摘要错误、断电、提交回执丢失、配额耗尽和清理。草稿不丢，结果未知不重复写。覆盖同内容删除重建、640/641 块、过期 put 回执、single 与分块竞争、替换与回执之间重启。
-- 双向新旧组合、单平面缺能力、旧 schema 丢弃未知方法、能力过期和 Host 回滚都需实测。验证普通工作区 Guest 可搜索、读取根内未改动文件和共享目录实时 Diff，拒绝越根、敏感路径、其他会话历史和所有保存操作。E2EE 覆盖伪造签名、已撤销设备及仅有会话读授权时拒绝机器级读取。核对旧 Web 包和服务工作线程最终到达的 Host 方法。模拟提交后回执前撤权及重新加入，验证旧结果无法读回。
+- 双向新旧组合、单平面缺能力、旧 schema 丢弃未知方法、能力过期和 Host 回滚都需实测。验证普通工作区只有旧分享的 Guest 可看历史 Turn Diff，不能查路径、读文件或看实时 Diff。机主确认范围且路径支持后，可搜索、读取已授权根内未改动文件和共享目录实时 Diff。换根、撤回、从子会话或旧端重入都重新核验。拒绝越根、敏感路径、其他会话历史和所有保存操作。E2EE 覆盖伪造签名、已撤销设备及仅有会话读授权时拒绝机器级读取。核对旧 Web 包和服务工作线程最终到达的 Host 方法。模拟提交后回执前撤权及重新加入，验证旧结果无法读回。
 
 ## 8. 基准与证据
 

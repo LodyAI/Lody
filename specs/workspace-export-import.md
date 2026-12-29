@@ -68,6 +68,13 @@ chunk hashes, blobs, gaps and a digest of itself. A higher major version is reje
   published atomically, and never uploaded. Export warns that anyone holding it can
   read every conversation.
 
+### Workspace plugins and legacy Today (proposal)
+
+- Register `plugin/v1` once on the platform. Keep raw room bytes and bundle blobs. Rust verifies a fixed outer format identifying publisher and package ID, data type and version, logical address and generation within the source workspace, dependencies, object references and content digests. Include directories, history, pending migrations and recovery data in validation. Export readable collaborative data only. Exclude execution queues, private staging, grants and key-bearing manifests. The service verifies and decrypts protected objects into the user-selected local plaintext bundle.
+- For a known format without an installed plugin the host still validates and retains data using the fixed format. Report unavailable features. Import never runs, installs or grants a package. Manifest identity proves neither publisher nor provenance nor write authority. If ownership, references or isolation cannot be established, isolate verified safe copies from active data. An unknown codec, unknown outer encoding or integrity failure still rejects the entire bundle before writing. For an older reader the user can export an explicitly incomplete bundle excluding plugins.
+- Check permissions, lineage, target deletions and address conflicts in preview and at write time. Merge only proven compatible data of common origin. Preserve raw references. Create target mappings scoped to source, package, document and object. Matching names cannot confer access to existing data. Persist dependencies and mappings before publishing references in the normal order. Reopen each recovery unit with its progress and reuse mappings on retry. Apply local or target workspace protection without copying credentials or automatically uploading objects. If dependencies, equivalent protection or publication rights are missing, retain a recoverable local copy and report gaps per item without claiming shared availability.
+- When Lody-managed keys, credential fields or key-bearing manifests cannot be excluded from history, including a legacy Today page retaining a removed image manifest, **omit the entire raw room and sensitive dependencies** and record a gap. Warn before export that secrets users wrote in text or files travel with the content. Separately offer an explicit lossy current-state copy outside the raw bundle. Rust selects only currently authorized and safely decoded text, structure and readable images, constructs allowlisted references and lists omissions. Exclude history, original manifests and implied authority. Recheck target write access and preview recovery. Use fresh document and object identities with retry deduplication by import identity. An existing page for that date gets only a separate copy. Never overwrite or merge rebuilt state into the original. Report unsafe portions as gaps and keep the source.
+
 ## Import
 
 1. **Verify** every hash; any failure leaves the target untouched.
@@ -75,6 +82,10 @@ chunk hashes, blobs, gaps and a digest of itself. A higher major version is reje
    rejects the whole bundle.
 3. **Dry run** on detached copies and report additions, updates, skipped rooms with
    reasons and gaps. Nothing is written until the user confirms.
+   Rust binds confirmation to the importer, destination workspace, verified bundle digest
+   and plan revision. Apply the same verified content. A path or picker token alone is
+   insufficient. Preview and confirm affected parts again if content, destination or
+   material merge conditions change. Preserve receipts for steps already committed.
 4. **Write** bodies, then catalogs, then Meta, so titles appear only once their bodies
    exist. An interrupted import on today's storage may briefly show untitled rows until
    it is rerun.
@@ -145,8 +156,7 @@ local OSS composition makes no cloud requests.
   unless `--yes` is given.
 - Desktop: Settings → General → Import & export, for owners and admins: export through a save dialog, import
   through an open dialog, a review of the dry run, then the merge.
-- The work runs on the Node side (one-shot CLI or local daemon); the renderer sees only
-  results, never the import file path.
+- Current work runs on the Node side (one-shot CLI or local daemon). Under the [app-server protocol](rust-app-server-protocol.md), Rust owns validation, cryptography and I/O. The renderer sees only results, never the import file path.
 
 ## Native migration
 

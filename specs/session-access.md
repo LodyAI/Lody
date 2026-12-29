@@ -8,7 +8,7 @@ Translation: current
 A machine owner can share one conversation for team or selected-member reading
 while keeping the machine private. Recipients can read its full Loro or Roost
 history and reference it from their own conversations. They cannot send input,
-execute work or manage that conversation. Both workspace modes use the same rules.
+execute work or manage that conversation. History sharing follows the same rules in both workspace modes. Live files have separate checks below.
 Owner decisions of 2026-11-10 are pending approval of this draft in PR #2487.
 
 ## Authority and effective access
@@ -84,9 +84,9 @@ purpose-bound proof while the serving machine checks current membership and
 target metadata online (CLI proofs bind the credential account, declared
 requester and source machine); encrypted requests use the verified device and v4
 policy with a revocable ledger-generation/policy permit through the response.
-Contained children resolve the same root. Read admission grants no writes,
-execution, file or terminal methods, or other sessions. Loro retains its
-document reader.
+Contained children resolve the same root. Read admission confers no write, execution, terminal, machine-wide file or other session rights. Loro retains its document reader.
+
+**Code Collab scope.** Read access covers evidence-backed historical Turn Diff for this session. Ordinary workspaces exclude files and live Diff by default. During or after sharing the machine owner can separately grant registered roots for this session and audience. Show directories and audience before confirmation and explain that other users’ or sessions’ uncommitted changes are included. Older shares require fresh confirmation to add that scope. It can be revoked separately. The service applies the [protocol permission table](code-collab-v3.md). Encrypted workspaces omit this extension. Files still require the owner with machine read, and live Diff depends on root exclusivity.
 
 ## Interface
 
