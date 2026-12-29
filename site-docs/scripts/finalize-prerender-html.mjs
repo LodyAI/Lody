@@ -2,41 +2,33 @@ import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { isCriticalModulePreloadHref } from '../lib/module-preload.ts';
+import { bindWaterControls } from '../lib/water-controls.ts';
 import { collectSitePaths, isSitemapPath, localePrefix, SITE_LOCALES } from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** Keep in sync with `lib/module-preload.ts`. */
-export function isCriticalModulePreloadHref(href) {
-  return /(?:^|\/)(?:index|rolldown-runtime|react-dom|react|jsx-runtime|preload-helper)-[^/]+\.js(?:\?|$)/u.test(
-    href
-  );
-}
-
-/**
- * Vite / TanStack prerender injects `<link rel="modulepreload">` for every
- * statically discovered route chunk. That list is identical on the homepage
- * and every docs URL, so first paint competes with landing/pricing/blog JS
- * the visitor has not asked for.
- *
- * Keep only the hydration runtime. The entry `<script type="module">` still
- * loads; the browser fetches the current route through the module graph.
- * Client navigation keeps `defaultPreload: 'intent'`.
- */
+export { isCriticalModulePreloadHref };
 
 export function stripNonCriticalModulePreload(html) {
+  // These pages have only the runtime and one small, matched route module.
+  // Fetch them together to avoid another round trip after parsing the entry.
+  // Let the browser choose the visible hero before starting those requests.
+  const landing = isLandingDocument(html);
+  if (isPricingDocument(html)) return html;
   return html.replace(/<link\b[^>]*\brel=["']modulepreload["'][^>]*>/giu, (tag) => {
+    if (landing) return `<template data-lody-module>${tag}</template>`;
     const href = /(?:^|\s)href=["']([^"']+)["']/iu.exec(tag)?.[1] ?? '';
     return isCriticalModulePreloadHref(href) ? tag : '';
   });
 }
 
 export function isLandingDocument(html) {
-  return html.includes('landing-hero__title');
+  return /<h1\b[^>]*\blanding-hero__title\b/u.test(html);
 }
 
 export function isPricingDocument(html) {
-  return /\bpricing-page\b/.test(html) || /\bpricing-hero\b/.test(html);
+  return /<main\b[^>]*\bpricing-page\b/u.test(html);
 }
 
 export function isLegalDocument(html) {
@@ -61,15 +53,8 @@ function stylesheetHref(tag) {
 }
 
 /**
- * Landing: start downloading shared styles after the first painted frame so
- * the inlined first-screen CSS can become LCP. That inlined sheet must already
- * match final hero/nav layout, background, and type — applying the bundle must
- * not restyle first-screen chrome.
- *
- * Docs and other pages: only unused leaked page-only sheets are deferred, and
- * they apply on load. A pricing or legal document keeps its own
- * `pricing-*.css` / `legal-*.css` render-blocking. `index-*.css` stays
- * render-blocking so reading chrome cannot FOUC.
+ * Documents with a self-contained first paint can download styles after it.
+ * Other pages keep shared and own styles blocking to avoid unstyled content.
  */
 export function deferStylesheetTag(tag, { applyAfterPaint } = { applyAfterPaint: false }) {
   if (/data-lody-defer-css/iu.test(tag) || /media=["']print["']/iu.test(tag)) return tag;
@@ -81,9 +66,10 @@ export function deferStylesheetTag(tag, { applyAfterPaint } = { applyAfterPaint:
 }
 
 export function deferNonCriticalStylesheets(html) {
-  const landing = isLandingDocument(html);
+  const afterPaint =
+    html.includes('data-landing-first-paint') || html.includes('data-pricing-first-paint');
   return html.replace(/<link\b[^>]*\brel=["']stylesheet["'][^>]*>/giu, (tag) => {
-    if (landing) return deferStylesheetTag(tag, { applyAfterPaint: true });
+    if (afterPaint) return deferStylesheetTag(tag, { applyAfterPaint: true });
     const href = stylesheetHref(tag);
     if (isPageOnlyStylesheetHref(href) && !documentOwnsPageStylesheet(html, href)) {
       return deferStylesheetTag(tag, { applyAfterPaint: false });
@@ -92,16 +78,14 @@ export function deferNonCriticalStylesheets(html) {
   });
 }
 
-// Inlined by the static build. The HTML already contains the landing layout and
-// modulepreload fetches the entry in parallel. Let the browser paint before it
-// discovers the rest of the module graph and downloads the full site CSS.
-function startLanding(entry) {
+// Inlined by the static build. Give the hero a head start on slow connections.
+// Pricing has no hero and can preload its modules during HTML parsing.
+function startMarketingPage(entry) {
   // The theme bootstrap has run. Start only the visible responsive picture
   // before hydration and the shared stylesheet compete for bandwidth.
   const theme = document.documentElement.classList.contains('light') ? 'light' : 'dark';
   const hero = document.querySelector(`.landing-screen picture[data-theme="${theme}"] img`);
   if (hero) hero.loading = 'eager';
-
   let observer;
   let started = false;
   function start() {
@@ -111,13 +95,18 @@ function startLanding(entry) {
     observer?.disconnect();
     window.removeEventListener('pointerdown', start);
     window.removeEventListener('keydown', start);
+    for (const template of document.querySelectorAll('template[data-lody-module]')) {
+      template.replaceWith(template.content);
+    }
     for (const link of document.querySelectorAll('link[data-lody-defer-css]')) {
       link.href = link.dataset.lodyDeferCss;
       link.removeAttribute('data-lody-defer-css');
     }
     if (!entry) return;
     if (!location.hash) {
-      void import(entry);
+      void import(entry).catch((error) => {
+        console.error('Keeping the static page because the client entry failed.', error);
+      });
     } else {
       const script = document.createElement('script');
       script.type = 'module';
@@ -144,9 +133,13 @@ function startLanding(entry) {
 }
 
 export function injectApplyDeferredCssScript(html) {
-  if (/data-lody-apply-css/u.test(html) || !/data-lody-defer-css/u.test(html)) return html;
+  if (/data-lody-apply-css/u.test(html) || !/data-lody-(?:defer-css|module)/u.test(html))
+    return html;
+  const water = isLandingDocument(html)
+    ? `(${bindWaterControls})(document.querySelector('.landing-water'));`
+    : '';
   const script = (entry) =>
-    `<script type="module" data-lody-apply-css>(${startLanding})(${JSON.stringify(entry)})</script>`;
+    `<script type="module" data-lody-apply-css>(${startMarketingPage})(${JSON.stringify(entry)});${water}</script>`;
   const moduleTag = /<script type="module" async="" src="(\/assets\/index-[\w-]+\.js)"><\/script>/u;
   // If the bundler changes its entry tag, leave it intact and still apply the CSS.
   if (!moduleTag.test(html)) return html.replace('</head>', () => script(null) + '</head>');
@@ -161,27 +154,35 @@ export function stripLandingImagePreloads(html) {
 }
 
 function minifyCss(css) {
+  // Compact declarations while keeping descendant selectors and calc() spacing.
   return css
     .replace(/\/\*[\s\S]*?\*\//gu, '')
     .replace(/\s+/gu, ' ')
     .replace(/\s*([{};,])\s*/gu, '$1')
+    .replace(/([{;][\w-]+): /gu, '$1:')
+    .replaceAll(';}', '}')
     .trim();
 }
 
-export function injectLandingFirstPaintStyle(html, css) {
-  if (!isLandingDocument(html) || /data-landing-first-paint/u.test(html)) return html;
+function injectFirstPaintStyle(html, css, page) {
+  if (html.includes(`data-${page}-first-paint`)) return html;
   const compact = minifyCss(css);
   if (!compact) return html;
-  const style = `<style data-landing-first-paint>${compact}</style>`;
+  const style = `<style data-${page}-first-paint>${compact}</style>`;
   // Keep the encoding declaration within the first 1024 bytes and let mobile
   // browsers resolve the viewport before parsing the responsive styles.
   return html.replace(/<head\b[^>]*>(?:\s*<meta\b[^>]*>)*/iu, (head) => head + style);
 }
 
-export function finalizePrerenderHtml(html, landingCss = '') {
+export function injectLandingFirstPaintStyle(html, css) {
+  return isLandingDocument(html) ? injectFirstPaintStyle(html, css, 'landing') : html;
+}
+
+export function finalizePrerenderHtml(html, landingCss = '', pricingCss = '') {
   let next = stripNonCriticalModulePreload(html);
   next = stripLandingImagePreloads(next);
-  next = injectLandingFirstPaintStyle(next, landingCss);
+  if (isPricingDocument(next)) next = injectFirstPaintStyle(next, pricingCss, 'pricing');
+  else next = injectLandingFirstPaintStyle(next, landingCss);
   next = deferNonCriticalStylesheets(next);
   next = injectApplyDeferredCssScript(next);
   return next;
@@ -203,13 +204,14 @@ function walkHtmlFiles(dir, files = []) {
 }
 
 export function finalizePrerenderHtmlTree(clientRoot) {
-  const landingCss = ['site-nav.css', 'landing-first-paint.css', 'landing-home.css']
-    .map((file) => readFileSync(path.join(packageRoot, 'app', file), 'utf8'))
-    .join('\n');
+  const css = (file) => readFileSync(path.join(packageRoot, 'app', file), 'utf8');
+  const shared = ['site-nav.css', 'landing.css', 'landing-first-paint.css'].map(css).join('\n');
+  const landingCss = [shared, css('landing-home.css')].join('\n');
+  const pricingCss = [shared, css('marketing-shell.css'), css('pricing.css')].join('\n');
   const files = walkHtmlFiles(clientRoot);
   for (const file of files) {
     const html = readFileSync(file, 'utf8');
-    const next = finalizePrerenderHtml(html, landingCss);
+    const next = finalizePrerenderHtml(html, landingCss, pricingCss);
     if (next !== html) {
       writeFileSync(file, next);
     }

@@ -1,6 +1,6 @@
 /**
  * Typed `build.modulePreload.resolveDependencies` policy for `vite.config.ts`.
- * Keep the HTML href allowlist in sync with `scripts/finalize-prerender-html.mjs`.
+ * Also used by `scripts/finalize-prerender-html.mjs` after prerendering.
  *
  * HTML hosts: keep only the hydration runtime so every prerendered document
  * does not modulepreload the whole route graph.
@@ -12,7 +12,7 @@
  */
 
 export function isCriticalModulePreloadHref(href: string): boolean {
-  return /(?:^|\/)(?:index|rolldown-runtime|react-dom|react|jsx-runtime|preload-helper)-[^/]+\.js(?:\?|$)/u.test(
+  return /(?:^|\/)(?:index|site-runtime|rolldown-runtime|react-dom|react|jsx-runtime|preload-helper)-[^/]+\.js(?:\?|$)/u.test(
     href
   );
 }

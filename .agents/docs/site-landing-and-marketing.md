@@ -21,8 +21,9 @@ has a normal link and only opening it loads the full article. The article
 compiler adds dimensions and lazy loading to inline screenshots.
 
 Subpages animate only the CSS glint while visible, once on touch devices.
-Devices reporting at most four logical processors or 4 GiB of memory skip
-subpage motion. Reduced motion and data saving disable all water animation.
+Reduced motion and data saving disable all water animation. Browser estimates
+of CPU, memory and connection speed can vary for privacy and do not control
+the site's visual effects.
 To check for regressions, profile a fresh page on mobile with normal motion
 settings, scroll to the end and check idle frames after scrolling stops.
 Opening a subpage should never create a WebGL context.
@@ -47,14 +48,16 @@ with controls. Community quotes appear only for locales that
 have attributed quotes with source links in `landing.tsx`.
 The closing download links lead to platform downloads and plan comparison.
 
-The hero loads one WebGL canvas after load and idle. Touch devices use a
-320,000-pixel budget. A fixed portrait crop keeps the light near the navigation
-gap. The hero and in-chat preview use CSS lighting until the first frame.
+The hero loads one WebGL canvas after load and idle. Desktop and touch devices
+share a limit of 850,000 pixels at 30 fps. A fixed portrait crop keeps the
+light near the navigation gap. The hero and in-chat preview use CSS lighting
+until the first frame.
 `landing-light.ts` builds a repeating slope texture once and filters fine
-reflections at the canvas resolution. The renderer follows the GenUI controls,
-targets 30 fps and pauses when both views are offscreen or the tab is hidden.
-Reduced motion, data saving and constrained hardware keep the CSS light. Only the top of the page has
-a water surface. The feature sections keep a solid background. Static CSS
+reflections at the canvas resolution. The renderer follows the GenUI controls
+and pauses when both views are offscreen or the tab is hidden.
+Reduced motion, data saving and unavailable WebGL keep the CSS light.
+Only the top of the page has a water surface. The feature sections keep a
+solid background. Static CSS
 gradients shine up from below the footer, with the same fine grain as the
 header to soften color bands. The light needs no extra images or rendering
 loop and stays behind the closing links in both themes.
