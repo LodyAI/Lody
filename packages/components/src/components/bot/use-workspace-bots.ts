@@ -67,7 +67,7 @@ export function useWorkspaceBots({
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
-  /** Placement from `useBotHostedSessions`, when the Bot list shows open work. */
+  /** Placement from `useBotHostedSessions`, when the Bot list shows conversations. */
   hostedSessions?: ReadonlyMap<string, string> | null;
   untitledSession?: string;
 }): WorkspaceBotsState {
@@ -336,7 +336,7 @@ export function useWorkspaceBots({
       });
       byBot.set(
         botId,
-        (['needsYou', 'working', 'review'] as const).flatMap((bucket) =>
+        (['needsYou', 'working', 'review', 'accepted'] as const).flatMap((bucket) =>
           board[bucket].flatMap((row) =>
             row.members.map(({ session }) => ({
               id: session.id,
