@@ -10993,5 +10993,8 @@
   "bot.navigation.idle": "没有进行中的任务",
   "bot.navigation.emptyTitle": "创建你的主 Bot",
   "bot.navigation.emptyBody": "把事情交给它，它会推进每个对话。",
-  "bot.navigation.emptyAction": "创建 Bot"
+  "bot.navigation.emptyAction": "创建 Bot",
+  "bot.board.createdByYou": "你创建的",
+  "bot.navigation.following": "{{name}} 在跟进",
+  "bot.triggers.channel.conversations": "对话"
 }

@@ -10998,5 +10998,8 @@
   "bot.navigation.idle": "진행 중인 작업 없음",
   "bot.navigation.emptyTitle": "기본 Bot 만들기",
   "bot.navigation.emptyBody": "일을 맡기면 모든 대화를 이어서 진행합니다.",
-  "bot.navigation.emptyAction": "Bot 만들기"
+  "bot.navigation.emptyAction": "Bot 만들기",
+  "bot.board.createdByYou": "직접 만듦",
+  "bot.navigation.following": "{{name}}이(가) 팔로우 중",
+  "bot.triggers.channel.conversations": "대화"
 }

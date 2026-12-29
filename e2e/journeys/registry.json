@@ -2386,6 +2386,63 @@
       "blockedReason": null,
       "estimatedMinutes": 2,
       "fingerprint": "6c511251a9b6355dc54daa73e49829d924cfb44c9b3bbaac58d59f4944db0d3f"
+    },
+    {
+      "id": "LODY-BOT-008",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Keep a conversation the user started in the Session list after handing it to a Bot",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-session-placement.spec.ts",
+      "fixture": "scripted-acp-bot-mcp",
+      "ownerPaths": [
+        "packages/components/src/lib/bot-hosted-sessions.ts",
+        "packages/components/src/components/bot/bot-hosted-session.tsx",
+        "packages/components/src/components/bot/bot-task-board-model.ts",
+        "apps/cli/src/mcp/bot-tools.ts"
+      ],
+      "actions": [
+        {
+          "id": "session.createOwn"
+        },
+        {
+          "id": "bot.seedPrimaryWithScriptedAcp"
+        },
+        {
+          "id": "acp.addOwnSessionToWorkItem"
+        },
+        {
+          "id": "session.openFollowingBot"
+        }
+      ],
+      "checkpoints": [
+        "The Bot's task card marks the conversation as created by the user",
+        "The conversation stays in the Session list",
+        "Its header names the following Bot and opens the same conversation as a tab on the Bot page"
+      ],
+      "cleanup": [
+        "Bot and child sessions archived and deleted",
+        "Seeded Bot row and custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotTaskBoard handover mark, Session list placement, and BotFollowingButton",
+        "electronIpc": "Real window and Session RPC",
+        "bundledCli": "lody_bot_work_item MCP execution",
+        "durableState": "Work item membership stamped on the user's own Session",
+        "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 2,
+      "fingerprint": "84c46e474cca2e17e1c1d608450855d8615da00ef2b2c6bd9ae7d5dedfb5fd73"
     }
   ]
 }

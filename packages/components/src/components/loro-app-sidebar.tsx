@@ -404,11 +404,7 @@ import { isAnnualReviewSeason } from '@/lib/annual-review';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
 import { BotNavigationList } from '@/components/bot/bot-navigation-list';
-import {
-  botSidePanelKey,
-  openBotPanelSession,
-  updateBotSidePanelAtom,
-} from '@/components/bot/bot-side-panel-state';
+import { useOpenBotConversation } from '@/components/bot/bot-hosted-session';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
 import { useBotHostedSessions } from '@/hooks/use-bot-hosted-sessions';
 import {
@@ -4632,17 +4628,7 @@ export function LoroAppSidebar({
     },
     [closeMobileDrawer, router, workspaceSlug]
   );
-  const updateBotSidePanel = useSetAtom(updateBotSidePanelAtom);
-  const openBotConversation = (botId: string, sessionId: string) => {
-    if (!workspaceId) return;
-    updateBotSidePanel({
-      key: botSidePanelKey(workspaceId, botId),
-      // The Bot page fills in its conversation when it opens.
-      conversationId: '',
-      update: (state) => openBotPanelSession(state, sessionId as SessionId),
-    });
-    navigateToBot(botId);
-  };
+  const openBotConversation = useOpenBotConversation();
 
   const [navigationSection, setNavigationSection] = useAtom(navigationSectionAtom);
   const setNavigationPlaces = useSetAtom(navigationPlacesAtom);
