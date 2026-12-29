@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { canUseRichEffects } from '@site/lib/site-effects';
+import { bindWaterControls } from '@site/lib/water-controls';
 import grid from './landing-working-grid.json';
 
 // The positions and two layer timings come from the same Storybook render as the workspace.
@@ -84,22 +85,17 @@ export function WaterControls({
   memphis?: boolean;
   language: 'en' | 'zh' | 'zh-hant';
 }) {
-  const [speed, setSpeed] = useState(1);
-  const [rays, setRays] = useState(true);
   const en = language === 'en';
   const label = en ? 'Ripple speed' : language === 'zh' ? '波纹速度' : '波紋速度';
-  const amount = speed.toFixed(Math.round(speed * 100) % 10 ? 2 : 1) + '×';
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const hero = ref.current?.closest<HTMLElement>('.landing-hero');
-    if (!hero) return;
-    if (memphis) {
-      for (const animation of ref.current?.querySelector('.mem-waves')?.getAnimations() ?? [])
-        animation.updatePlaybackRate(speed);
-    }
-    hero.style.setProperty('--water-rays', String(Number(rays)));
-    hero.dispatchEvent(new Event('waterchange'));
-  }, [speed, rays, memphis]);
+  useLayoutEffect(() => {
+    const root = ref.current;
+    if (!root) return;
+    bindWaterControls(root);
+    return () => {
+      root.oninput = null;
+    };
+  }, [memphis]);
   return (
     <>
       {!memphis && <RunningSessions />}
@@ -123,23 +119,16 @@ export function WaterControls({
             min="0"
             max="2"
             step=".05"
-            value={speed}
+            defaultValue={1}
             aria-label={label}
-            aria-valuetext={
-              speed === 0 ? (en ? 'Paused' : language === 'zh' ? '暂停' : '暫停') : amount
-            }
-            style={{ '--position': speed * 50 + '%' } as CSSProperties}
-            onChange={(e) => setSpeed(e.currentTarget.valueAsNumber)}
+            data-paused={en ? 'Paused' : language === 'zh' ? '暂停' : '暫停'}
+            suppressHydrationWarning
           />
-          <output htmlFor="water-speed">{amount}</output>
+          <output htmlFor="water-speed" suppressHydrationWarning>
+            1.0×
+          </output>
           <label className="landing-water__toggle">
-            <input
-              id="water-rays"
-              type="checkbox"
-              role="switch"
-              checked={rays}
-              onChange={(e) => setRays(e.currentTarget.checked)}
-            />
+            <input id="water-rays" type="checkbox" role="switch" defaultChecked />
             {en ? 'Light rays' : '光束'}
           </label>
         </div>

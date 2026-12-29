@@ -1348,9 +1348,10 @@ html.light .landing-home {
   --closing-fill: 215 95% 58%;
 }
 
-/* Anchor the glow and grain to the page so they continue under the footer. */
-.landing-home:not([data-memphis])::before,
-.landing-home:not([data-memphis])::after {
+/* Wait for the footer. During a streamed response the page bottom can still
+   be in the first viewport, moving the closing glow through the hero. */
+.landing-home:not([data-memphis]):has(> footer)::before,
+.landing-home:not([data-memphis]):has(> footer)::after {
   content: '';
   position: absolute;
   z-index: -1;
