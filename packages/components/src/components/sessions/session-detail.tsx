@@ -157,7 +157,8 @@ import {
   terminalDockCanCreateAtom,
   terminalDockOpenAtom,
 } from '@/components/terminal/terminal-controller';
-import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
+import { isElectronRenderer } from '@/lib/electron';
 import {
   useMacTrafficLightRowPadStyle,
   useWindowsCaptionPadStyle,
@@ -1383,8 +1384,8 @@ const SessionDetail = ({
   const isZenLayoutMode = useAtomValue(zenLayoutModeAtom);
   const setZenLayoutMode = useSetAtom(zenLayoutModeAtom);
   const hidesBillingUi = isMobile || isNativeAppShell();
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const { openSettings } = useOpenSettings();
-  const isElectronFullscreen = useElectronFullscreen();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({
@@ -8941,10 +8942,6 @@ const SessionDetail = ({
       </PrLinkProvider>
     );
   }
-
-  // Traffic lights auto-hide in native fullscreen — no inset to reserve then.
-  const hasMacOSTitlebarInset =
-    !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
 
   // Viewers and side chats render their own absolutely positioned surfaces on
   // top; the fixed-panel body only shows when neither owns the panel.

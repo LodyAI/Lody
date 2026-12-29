@@ -38,8 +38,7 @@ import { Skeleton } from '@lody/ui/skeleton';
 import { Tooltip } from '@lody/ui/tooltip';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
-import { isNativeAppShell } from '@/lib/native-platform';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { cn } from '@lody/views/lib/cn';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import {
@@ -972,7 +971,6 @@ export function ScheduleListView({
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
-  const isElectronFullscreen = useElectronFullscreen();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -980,8 +978,7 @@ export function ScheduleListView({
     includeDesktopWeb: !isMobile,
   });
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
-  const hasMacOSTitlebarInset =
-    !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const showSidebarToggle = !isMobile && isLeftSidebarHidden;
   const besideTrafficLights = showSidebarToggle && hasMacOSTitlebarInset;
   const [localQuery, setLocalQuery] = useState('');

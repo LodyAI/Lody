@@ -83,7 +83,7 @@ import {
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import {
@@ -464,8 +464,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
 
-  const isElectronFullscreen = useElectronFullscreen();
-  const hasMacOSTitlebarInset = isMacOSElectronRenderer() && !isElectronFullscreen;
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({ bottomBorder: true });
