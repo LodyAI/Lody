@@ -146,6 +146,7 @@ struct WorkspaceEvictionHandles {
     plaintext_rpc_tokens: Arc<Mutex<BTreeMap<WorkspaceId, CachedPlaintextRpcToken>>>,
     plaintext_rpc_token_gen: Arc<AtomicU64>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
+    control_backend: Arc<RwLock<Arc<dyn LodyControlBackend>>>,
 }
 
 impl WorkspaceEvictionHandles {
@@ -205,6 +206,10 @@ impl WorkspaceEvictionHandles {
             self.plaintext_rpc_token_gen.fetch_add(1, Ordering::AcqRel);
             map.remove(workspace_id);
         }
+        let backend = Arc::clone(&self.control_backend.read());
+        backend.release_streams_grant(&format!("ws:{}", workspace_id.0));
+        backend.release_streams_grant(&format!("e2ee:{}", workspace_id.0));
+        backend.release_streams_grant(&format!("rpc:{}", workspace_id.0));
 
         if reason == WorkspaceEvictionReason::Revoked
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -256,7 +261,7 @@ pub struct LodyClientRuntime {
     pub(crate) plaintext_rpc_token_gen: Arc<AtomicU64>,
     pub(crate) mobile_cursor_key: std::sync::OnceLock<zeroize::Zeroizing<[u8; 32]>>,
     repo_client: Arc<RepoClient>,
-    control_backend: RwLock<Arc<dyn LodyControlBackend>>,
+    control_backend: Arc<RwLock<Arc<dyn LodyControlBackend>>>,
     host_bridge: Arc<dyn ClientHostBridge>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<dyn ClockPort>,
@@ -327,6 +332,7 @@ impl LodyClientRuntime {
         let plaintext_rpc_tokens = Arc::new(Mutex::new(BTreeMap::new()));
         let plaintext_rpc_token_gen = Arc::new(AtomicU64::new(0));
         let state = Arc::new(Mutex::new(RuntimePhase::Stopped));
+        let control_backend = Arc::new(RwLock::new(control_backend));
         let eviction = WorkspaceEvictionHandles {
             repo_client: Arc::clone(&repo_client),
             doc_bridge: Arc::clone(&doc_bridge),
@@ -337,6 +343,7 @@ impl LodyClientRuntime {
             plaintext_rpc_tokens: Arc::clone(&plaintext_rpc_tokens),
             plaintext_rpc_token_gen: Arc::clone(&plaintext_rpc_token_gen),
             role_policies: Arc::clone(&role_policies),
+            control_backend: Arc::clone(&control_backend),
         };
         let bus_for_e2ee_v1 = Arc::clone(&event_bus);
         let session_sync_v1 = Arc::clone(&session_sync);
@@ -409,7 +416,7 @@ impl LodyClientRuntime {
             plaintext_rpc_token_gen,
             mobile_cursor_key: std::sync::OnceLock::new(),
             repo_client,
-            control_backend: RwLock::new(control_backend),
+            control_backend,
             host_bridge,
             e2ee_engine,
             clock,
@@ -514,6 +521,7 @@ impl LodyClientRuntime {
             plaintext_rpc_tokens: Arc::clone(&self.plaintext_rpc_tokens),
             plaintext_rpc_token_gen: Arc::clone(&self.plaintext_rpc_token_gen),
             role_policies: Arc::clone(&self.role_policies),
+            control_backend: Arc::clone(&self.control_backend),
         }
     }
 
@@ -1308,6 +1316,14 @@ impl LodyClientRuntime {
     /// at-rest key rings that a newer start generation may already be using.
     pub fn abort_unpublished_start(&self) {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
+        if let RuntimePhase::Running { ref workspaces, .. } = prev {
+            let backend = self.control_backend();
+            for ws in workspaces.keys() {
+                backend.release_streams_grant(&format!("ws:{}", ws.0));
+                backend.release_streams_grant(&format!("e2ee:{}", ws.0));
+                backend.release_streams_grant(&format!("rpc:{}", ws.0));
+            }
+        }
         self.close_plain_reads();
         self.clear_plaintext_rpc_tokens();
         self.e2ee_engine.clear_content_remotes();
@@ -1602,7 +1618,7 @@ impl LodyClientRuntime {
                     .map(|tok| (tok, None)),
             }
         };
-        let (sync_url, auth_token) = match minted {
+        let (sync_url, auth_token, shard_host_suffix) = match minted {
             Ok((tok, host_tok_opt)) => {
                 // Token-minted `gatewayBaseUrl` is authoritative; `configured_sync_url`
                 // may only be a fallback control-API origin when no Streams URL env is set.
@@ -1614,7 +1630,15 @@ impl LodyClientRuntime {
                 };
                 let token = tok.token.trim().to_string();
                 let valid = !token.is_empty() && host_tok_opt.is_none_or(|ht| ht != token);
-                (url, valid.then_some(token))
+                let owner_prefix =
+                    if matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }) {
+                        "e2ee"
+                    } else {
+                        "ws"
+                    };
+                self.control_backend()
+                    .observe_streams_grant(&format!("{owner_prefix}:{}", workspace_id.0), &tok);
+                (url, valid.then_some(token), tok.shard_host_suffix)
             }
             Err(err) => {
                 lody_telemetry::tracing::warn!(
@@ -1622,7 +1646,7 @@ impl LodyClientRuntime {
                     error = %err,
                     "failed to mint streams sync token during attach_workspace; deferring to AuthTokenProvider"
                 );
-                (configured_sync_url.as_str().to_string(), None)
+                (configured_sync_url.as_str().to_string(), None, None)
             }
         };
         ns.configure_remote(workspace_remote_config(
@@ -1630,6 +1654,7 @@ impl LodyClientRuntime {
             security_mode,
             sync_url,
             auth_token,
+            shard_host_suffix.as_deref(),
         )?)
         .await
         .map_err(map_client_err)?;
@@ -2004,6 +2029,14 @@ impl LodyClientPort for LodyClientRuntime {
 
     async fn stop(&self) -> PortResult<()> {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
+        if let RuntimePhase::Running { ref workspaces, .. } = prev {
+            let backend = self.control_backend();
+            for ws in workspaces.keys() {
+                backend.release_streams_grant(&format!("ws:{}", ws.0));
+                backend.release_streams_grant(&format!("e2ee:{}", ws.0));
+                backend.release_streams_grant(&format!("rpc:{}", ws.0));
+            }
+        }
         self.close_plain_reads();
         self.clear_plaintext_rpc_tokens();
         let was_started = prev.is_running();
@@ -2454,7 +2487,13 @@ mod tests {
         let ws = WorkspaceId("ws-bucket-check".to_string());
         let genesis = "ab".repeat(32);
         let config = |mode| {
-            crate::rooms::workspace_remote_config(&ws, &mode, "https://streams.test".into(), None)
+            crate::rooms::workspace_remote_config(
+                &ws,
+                &mode,
+                "https://streams.test".into(),
+                None,
+                None,
+            )
         };
 
         let plain = config(WorkspaceSecurityMode::Plaintext).expect("plaintext");

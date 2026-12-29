@@ -240,6 +240,8 @@ impl StreamsTokenPort for MockStreamsTokens {
         Ok(StreamsSyncToken {
             token: "streams-tok".to_string(),
             sync_url: STREAMS_URL.to_string(),
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_at_epoch_ms: TOKEN_EXPIRES_AT_MS,
         })
     }
@@ -259,6 +261,8 @@ impl E2eeControlPort for MockE2eeControl {
         Ok(StreamsSyncToken {
             token: format!("enc-tok:{}:{credential}", workspace_id.0),
             sync_url: STREAMS_URL.to_string(),
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_at_epoch_ms: TOKEN_EXPIRES_AT_MS,
         })
     }

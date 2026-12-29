@@ -157,11 +157,69 @@ pub enum CloudMachineWakeDecision {
     },
 }
 
+const MAX_STREAMS_SHARD_HOST_SUFFIX_LEN: usize = 253;
+const MAX_STREAMS_ROUTE_CANDIDATES: usize = 8;
+const MAX_STREAMS_ROUTE_CANDIDATE_LEN: usize = 32;
+
+/// Validates a bare DNS shard host suffix (dot-separated ASCII labels, no scheme/port/path),
+/// matching TS `normalizeLoroStreamsShardHostSuffix`.
+#[must_use]
+pub fn normalize_streams_shard_host_suffix(value: &str) -> Option<String> {
+    let trimmed = value.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > MAX_STREAMS_SHARD_HOST_SUFFIX_LEN {
+        return None;
+    }
+    let mut labels = trimmed.split('.');
+    let mut count = 0usize;
+    for label in &mut labels {
+        count += 1;
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    (count >= 2).then_some(trimmed)
+}
+
+/// Normalizes server-supplied Streams `routeCandidates` (bounded count & length, matching TS
+/// `LoroStreamsTokenResponseSchema.routeCandidates`). Unknown route names are preserved as
+/// sanitized strings so callers can ignore unsupported ones cleanly.
+#[must_use]
+pub fn sanitize_streams_route_candidates(raw: Option<Vec<String>>) -> Vec<String> {
+    let Some(items) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.into_iter().take(MAX_STREAMS_ROUTE_CANDIDATES) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_STREAMS_ROUTE_CANDIDATE_LEN {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamsSyncToken {
     pub token: String,
     pub sync_url: String,
     pub expires_at_epoch_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_host_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_candidates: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,5 +614,61 @@ pub trait BackendPort: Send + Sync {
     }
     fn usage_reporting(&self) -> Option<&dyn UsageReportingPort> {
         None
+    }
+}
+
+#[cfg(test)]
+mod streams_grant_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_streams_shard_host_suffix_matching_ts_contract() {
+        assert_eq!(
+            normalize_streams_shard_host_suffix("  Streams-Example.Loro.Dev "),
+            Some("streams-example.loro.dev".to_string())
+        );
+        for invalid in [
+            "",
+            "   ",
+            "localhost",
+            "https://streams.example.test",
+            "streams.example.test/path",
+            "streams.example.test:443",
+            "-bad.example.test",
+            "bad-.example.test",
+            "bad..example.test",
+            "bad_label.example.test",
+        ] {
+            assert_eq!(
+                normalize_streams_shard_host_suffix(invalid),
+                None,
+                "expected invalid suffix to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitizes_streams_route_candidates_preserving_order_and_bounds() {
+        assert_eq!(
+            sanitize_streams_route_candidates(None),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            sanitize_streams_route_candidates(Some(vec![
+                " tokyo ".to_string(),
+                "".to_string(),
+                "gcp".to_string(),
+                "tokyo".to_string(),
+                "future-route".to_string(),
+                "x".repeat(33),
+            ])),
+            vec![
+                "tokyo".to_string(),
+                "gcp".to_string(),
+                "future-route".to_string()
+            ]
+        );
+        let many: Vec<String> = (0..12).map(|i| format!("r{i}")).collect();
+        assert_eq!(sanitize_streams_route_candidates(Some(many)).len(), 8);
     }
 }

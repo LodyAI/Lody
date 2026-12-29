@@ -2615,7 +2615,8 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
     ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let (client_io, mut server_io) = duplex(256 * 1024);
-    let configured_urls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    type ConfiguredRemoteEntry = (String, String, Option<Vec<String>>);
+    let configured_urls: Arc<Mutex<Vec<ConfiguredRemoteEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let urls_srv = Arc::clone(&configured_urls);
 
     let srv = tokio::spawn(async move {
@@ -2630,9 +2631,11 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
                 namespace, remote, ..
             } = &env.request
             {
-                urls_srv
-                    .lock()
-                    .push((namespace.clone(), remote.base_url.clone()));
+                urls_srv.lock().push((
+                    namespace.clone(),
+                    remote.base_url.clone(),
+                    remote.shard_urls.as_ref().map(|s| s.large_post.clone()),
+                ));
             }
             let frame = encode_length_prefixed(&ServerMessage::Ok {
                 req_id: env.req_id,
@@ -2679,9 +2682,12 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
         }
     }
 
+    type MintedGrantSpec = (String, Option<String>, Vec<String>);
     struct MintedUrlBackend {
         profile: ServerProfile,
-        minted_by_ws: Mutex<BTreeMap<WorkspaceId, String>>,
+        minted_by_ws: Mutex<BTreeMap<WorkspaceId, MintedGrantSpec>>,
+        observed_grants: Mutex<Vec<(String, String, Vec<String>)>>,
+        released_owners: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -2716,7 +2722,7 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
             &self,
             workspace_id: &WorkspaceId,
         ) -> PortResult<StreamsSyncToken> {
-            let sync_url = self
+            let (sync_url, shard_host_suffix, route_candidates) = self
                 .minted_by_ws
                 .lock()
                 .get(workspace_id)
@@ -2725,6 +2731,8 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
             Ok(StreamsSyncToken {
                 token: "streams-tok-1".to_string(),
                 sync_url,
+                shard_host_suffix,
+                route_candidates,
                 expires_at_epoch_ms: 1_760_003_600_000,
             })
         }
@@ -2747,6 +2755,16 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
         fn streams_tokens(&self) -> &dyn StreamsTokenPort {
             self
         }
+        fn observe_streams_grant(&self, owner_id: &str, grant: &StreamsSyncToken) {
+            self.observed_grants.lock().push((
+                owner_id.to_string(),
+                grant.sync_url.clone(),
+                grant.route_candidates.clone(),
+            ));
+        }
+        fn release_streams_grant(&self, owner_id: &str) {
+            self.released_owners.lock().push(owner_id.to_string());
+        }
     }
 
     let ws_minted = WorkspaceId("ws-minted-gateway".to_string());
@@ -2759,9 +2777,18 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
     let backend = Arc::new(MintedUrlBackend {
         profile: profile.clone(),
         minted_by_ws: Mutex::new(BTreeMap::from([
-            (ws_minted.clone(), "https://streams.lody.ai".to_string()),
-            (ws_fallback.clone(), String::new()),
+            (
+                ws_minted.clone(),
+                (
+                    "https://streams.lody.ai".to_string(),
+                    Some("streams.example.test".to_string()),
+                    vec!["tokyo".to_string(), "gcp".to_string()],
+                ),
+            ),
+            (ws_fallback.clone(), (String::new(), None, Vec::new())),
         ])),
+        observed_grants: Mutex::new(Vec::new()),
+        released_owners: Mutex::new(Vec::new()),
     });
 
     let runtime = Arc::new(LodyClientRuntime::new(
@@ -2769,7 +2796,7 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
             Box::new(FramedStreamTransport::new(client_io)),
             ClientOptions::default(),
         ),
-        backend,
+        Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
         Arc::new(TestBridge),
         Arc::new(AlwaysPlaintextE2ee),
         Arc::new(VirtualClock::new(1_760_000_000_000)),
@@ -2797,13 +2824,45 @@ async fn configure_workspace_remote_prefers_minted_sync_url_over_profile_fallbac
     assert_eq!(
         recorded,
         vec![
-            (ws_minted.0.clone(), "https://streams.lody.ai".to_string()),
-            (ws_fallback.0.clone(), "https://api.lody.ai".to_string()),
+            (
+                ws_minted.0.clone(),
+                "https://streams.lody.ai".to_string(),
+                Some(vec![
+                    "https://write-a.streams.example.test".to_string(),
+                    "https://write-b.streams.example.test".to_string(),
+                    "https://write-c.streams.example.test".to_string(),
+                    "https://write-d.streams.example.test".to_string(),
+                ]),
+            ),
+            (
+                ws_fallback.0.clone(),
+                "https://api.lody.ai".to_string(),
+                None
+            ),
         ],
-        "minted gatewayBaseUrl must override the fallback profile streams_sync_url, falling back only when empty"
+        "minted gatewayBaseUrl and shardHostSuffix must override the fallback profile streams_sync_url"
+    );
+    assert_eq!(
+        backend.observed_grants.lock().clone(),
+        vec![
+            (
+                format!("ws:{}", ws_minted.0),
+                "https://streams.lody.ai".to_string(),
+                vec!["tokyo".to_string(), "gcp".to_string()],
+            ),
+            (format!("ws:{}", ws_fallback.0), String::new(), Vec::new(),),
+        ],
+        "connecting a workspace must report its Streams grant to the control backend"
     );
 
     drop(runtime.stop().await);
+    assert!(
+        backend
+            .released_owners
+            .lock()
+            .contains(&format!("ws:{}", ws_minted.0)),
+        "stopping the runtime must release workspace Streams grant owners"
+    );
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
