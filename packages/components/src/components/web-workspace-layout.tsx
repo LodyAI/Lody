@@ -88,7 +88,8 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   const [railContainer, setRailContainer] = useState<HTMLDivElement | null>(null);
   const railShown = useAtomValue(navigationRailShownAtom);
   const macWindowControls = useMacWindowControls();
-  const railWidth = railShown ? getNavigationRailWidth(macWindowControls) : 0;
+  // The list's own first row holds the window buttons; only without it must the rail.
+  const railWidth = railShown ? getNavigationRailWidth(macWindowControls && !sidebarVisible) : 0;
   const setSidebarCollapsed = useSetAtom(sidebarCollapsedAtom);
   const sidebarLastWidth = useAtomValue(sidebarLastWidthAtom);
   const shouldReduceMotion = useReducedMotion();
@@ -193,6 +194,12 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
                   ref={setRailContainer}
                   hidden={!railShown}
                   {...stylex.props(styles.rail, !railShown && styles.railHidden)}
+                  style={{
+                    width: railWidth,
+                    transitionProperty: 'width',
+                    transitionDuration: shouldReduceMotion ? '0ms' : '220ms',
+                    transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
+                  }}
                 />
               ) : null}
               <div
