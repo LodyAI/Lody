@@ -27,6 +27,7 @@ test(
     let handledDispatch = false;
     let handledDecision = false;
     let handledThreadReply = false;
+    let childSessionId: string | null = null;
 
     const acp = await startAcp({
       capabilities: { systemPrompt: true, httpMcp: true, connectMcp: true },
@@ -146,7 +147,9 @@ test(
             calls: [
               {
                 name: 'lody_bot_send_message',
-                arguments: { markdown: THREAD_REPLY_TEXT },
+                arguments: {
+                  markdown: `${THREAD_REPLY_TEXT} [${CHILD_TASK_TITLE}](lody://session/${childSessionId})`,
+                },
               },
             ],
           };
@@ -298,6 +301,13 @@ test(
     await expect(replyBanner).toBeVisible({ timeout: 10_000 });
     await replyBanner.locator('button').first().click();
 
+    childSessionId = await desktop.page
+      .locator('[data-bot-task-board-session-id]')
+      .filter({ hasText: CHILD_TASK_TITLE })
+      .first()
+      .getAttribute('data-bot-task-board-session-id');
+    expect(childSessionId).toBeTruthy();
+
     const threadComposer = desktop.page.locator('[data-coordinator-thread-composer]');
     await expect(threadComposer).toBeVisible({ timeout: 10_000 });
     await threadComposer
@@ -318,6 +328,15 @@ test(
       timeout: 20_000,
     });
 
+    // A conversation linked from the thread opens beside the Bot.
+    const childTab = desktop.page.getByRole('tab', { name: CHILD_TASK_TITLE, exact: true });
+    await desktop.page
+      .locator('[data-conversation-scroll-engine]')
+      .last()
+      .locator(`[data-session-link="${childSessionId}"]`)
+      .click();
+    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+
     await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
     const reviewBucket = desktop.page.locator('[data-bot-task-board-bucket="review"]');
     const workItemCard = reviewBucket.locator(`[data-project-task-card="${WORK_ITEM_ID}"]`);
@@ -334,7 +353,6 @@ test(
 
     // The child opens beside the Bot and is still there after visiting another page.
     await childCard.getByText(CHILD_TASK_TITLE).first().click();
-    const childTab = desktop.page.getByRole('tab', { name: CHILD_TASK_TITLE, exact: true });
     await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
     await desktop.navigate('/$workspaceName/chat', { workspaceName: 'local' });
     await expect(childTab).toHaveCount(0);
