@@ -166,8 +166,9 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 - The painting runs to the edge and dyes the sides of the block. There is no white rim.
 - The back sheet is always the night painting: light and breath do not show on pale paper.
 - `fog.ts` holds the breath and the beads and knows nothing about drawing. The card is
-  clear first, then clouds over, so the reader has seen what is under the fog. Once about
-  half is wiped the rest lifts and it stays clear, so a screenshot shows the card.
+  clear first, then clouds over in stepped exhales with an evaporating outer halo, so the
+  reader has seen what is under the fog. Once about half is wiped the rest lifts and it
+  stays clear, so a screenshot shows the card.
 - A mouse wipes without pressing. On a phone the card takes the touch and the paper
   around it scrolls.
 - Saved pictures keep breath only along the edges, whatever state the card is in.
