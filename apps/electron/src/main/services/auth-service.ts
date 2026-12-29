@@ -1,3 +1,4 @@
+import { isDate } from 'node:util/types'
 import { app, safeStorage, shell } from 'electron'
 import { authClient, offlineAuthIdentity } from '../auth'
 import { captureElectronMainException } from '../posthog-error-reporting'
@@ -304,6 +305,9 @@ function hasResponseError(response: unknown): boolean {
 // timeout so an offline/hung network serves the cached session instead of
 // surfacing ElectronAuthQueryTimeoutError to every consumer.
 const AUTH_SESSION_NETWORK_TIMEOUT_MS = 5_000
+// One desktop operation can ask for the same host credential many times in
+// sequence. Bound reuse from the network answer, never from the last read.
+const APP_SERVER_SESSION_REUSE_MS = 5_000
 
 // The timeout bounds the caller's wait, not the request: a slow first request
 // (e.g. proxy resolution at startup) may still succeed, and `onLateResult`
@@ -560,7 +564,7 @@ export class AuthService {
           this.authGeneration += 1
           this.rememberSessionToken(session.session.token)
           this.lastResolvedSessionResponse = session
-          this.lastVerifiedBootstrapSession = null
+          this.verifiedCookie = null
           this.retainOfflineIdentity(session.session.token, session.user.id)
           this.notifyCachedSessionIdentity()
           return session
@@ -584,7 +588,7 @@ export class AuthService {
     if (isLocalPlatform()) throw new Error('Cloud authentication is unavailable in local mode')
     if (this.login.getState().phase === 'exchanging') return
     this.authGeneration += 1
-    this.lastVerifiedBootstrapSession = null
+    this.verifiedCookie = null
     await this.login.start()
   }
   // The desktop renderer holds the working Better Auth session token in its own
@@ -611,14 +615,12 @@ export class AuthService {
   // unauthenticated responses clear it; transport failures never sign the user
   // out by themselves.
   private lastResolvedSessionResponse: unknown = null
-  private lastVerifiedBootstrapSession: {
-    token: string
-    userId: string
+  private verifiedCookie: {
     generation: number
-    cookieToken: string | null
-    verifiedAtMs: number
+    cookie: string
+    verifiedAt: number
+    expiresAt: number
   } | null = null
-  private static readonly VERIFIED_BOOTSTRAP_CACHE_TTL_MS = 30_000
   private readonly inFlightSessionRequests = new Map<
     string,
     {
@@ -722,62 +724,6 @@ export class AuthService {
     }
   }
 
-  private readCurrentAuthCookieTokenSafe(): { ok: true; token: string | null } | { ok: false } {
-    try {
-      return { ok: true, token: readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) }
-    } catch {
-      return { ok: false }
-    }
-  }
-
-  private rememberVerifiedBootstrapSession(
-    token: string | null | undefined,
-    userId: string | null | undefined
-  ): void {
-    if (
-      typeof token === 'string' &&
-      token.length > 0 &&
-      typeof userId === 'string' &&
-      userId.length > 0
-    ) {
-      const cookie = this.readCurrentAuthCookieTokenSafe()
-      if (cookie.ok) {
-        this.lastVerifiedBootstrapSession = {
-          token,
-          userId,
-          generation: this.authGeneration,
-          cookieToken: cookie.token,
-          verifiedAtMs: Date.now()
-        }
-        return
-      }
-    }
-    this.lastVerifiedBootstrapSession = null
-  }
-
-  /**
-   * Returns a recently server-verified `{ token, userId }` pair bound to the
-   * current `authGeneration` and persisted auth cookie without issuing a fresh
-   * Better Auth `getSession` network round-trip. Fails closed (`null`) on any
-   * generation change, cookie change, unreadable cookie, or TTL expiry.
-   */
-  getCachedBootstrapSession(): BootstrapSession | null {
-    const cached = this.lastVerifiedBootstrapSession
-    if (!cached) return null
-    if (cached.generation !== this.authGeneration) {
-      this.lastVerifiedBootstrapSession = null
-      return null
-    }
-    if (Date.now() - cached.verifiedAtMs >= AuthService.VERIFIED_BOOTSTRAP_CACHE_TTL_MS) {
-      return null
-    }
-    const cookie = this.readCurrentAuthCookieTokenSafe()
-    if (!cookie.ok || cookie.token !== cached.cookieToken) {
-      return null
-    }
-    return { token: cached.token, userId: cached.userId }
-  }
-
   private async enqueueAuthOperation<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.authOperation.then(operation, operation)
     this.authOperation = result.then(
@@ -798,7 +744,6 @@ export class AuthService {
 
     const generation = ++this.authGeneration
     this.lastResolvedSessionResponse = null
-    this.lastVerifiedBootstrapSession = null
     this.clearInFlightSessionRequests()
     this.login.cancel()
     return await this.enqueueAuthOperation(async () => {
@@ -832,7 +777,6 @@ export class AuthService {
   async signOut(): Promise<void> {
     this.authGeneration += 1
     this.lastResolvedSessionResponse = null
-    this.lastVerifiedBootstrapSession = null
     this.clearInFlightSessionRequests()
     this.clearOfflineIdentity()
     this.notifyCachedSessionIdentity()
@@ -843,7 +787,7 @@ export class AuthService {
       } finally {
         this.lastKnownSessionToken = null
         this.lastResolvedSessionResponse = null
-        this.lastVerifiedBootstrapSession = null
+        this.verifiedCookie = null
       }
     })
   }
@@ -881,6 +825,22 @@ export class AuthService {
     return session?.token ?? null
   }
 
+  /** Only ordinary host requests may reuse a recent, verified session cookie. */
+  getCachedBootstrapSession(): BootstrapSession | null {
+    const verified = this.verifiedCookie
+    if (!verified || verified.generation !== this.authGeneration) return null
+    const now = Date.now()
+    if (now < verified.verifiedAt || now >= verified.expiresAt) return null
+    try {
+      if (readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) !== verified.cookie)
+        return null
+    } catch {
+      return null
+    }
+    const { token, userId } = readSessionFromResponse(this.lastResolvedSessionResponse)
+    return token && userId ? { token, userId } : null
+  }
+
   async getBootstrapSession(signal?: AbortSignal): Promise<BootstrapSession | null> {
     signal?.throwIfAborted()
     const generation = this.authGeneration
@@ -894,7 +854,6 @@ export class AuthService {
       if (token) {
         if (generation !== this.authGeneration) return null
         this.rememberSessionToken(token)
-        this.rememberVerifiedBootstrapSession(token, userId)
         return { token, userId }
       }
     } catch (error) {
@@ -927,9 +886,7 @@ export class AuthService {
           const { token, userId } = readSessionFromResponse(verified)
           // getSession may not echo the token back even for a valid session, so
           // fall back to the cached bearer — it IS the session token.
-          const resolvedToken = token ?? cachedToken
-          this.rememberVerifiedBootstrapSession(resolvedToken, userId)
-          return { token: resolvedToken, userId }
+          return { token: token ?? cachedToken, userId }
         }
       } catch (error) {
         if (signal?.aborted) throw error
@@ -947,26 +904,51 @@ export class AuthService {
   private commitResolvedSession(
     response: unknown,
     sessionToken: string | null,
-    confirmedToken: string | null
+    confirmedToken: string | null,
+    verifiedCookie?: string
   ): unknown {
     const resolved = withSessionTokenInResponse(response, sessionToken)
-    const resolvedUserId = readSessionFromResponse(resolved).userId
     this.sessionAnswerRevision += 1
-    if (!confirmedToken) {
-      this.clearOfflineIdentity()
-      this.lastVerifiedBootstrapSession = null
+    this.verifiedCookie = null
+    if (
+      verifiedCookie &&
+      confirmedToken &&
+      (verifiedCookie === confirmedToken || verifiedCookie.startsWith(`${confirmedToken}.`))
+    ) {
+      const verifiedAt = Date.now()
+      const data = asRecord(asRecord(response)?.data) ?? asRecord(response)
+      const expiry = asRecord(data?.session)?.expiresAt
+      let expiresAt = verifiedAt + APP_SERVER_SESSION_REUSE_MS
+      if (expiry != null) {
+        const end =
+          typeof expiry === 'string'
+            ? Date.parse(expiry)
+            : isDate(expiry)
+              ? expiry.getTime()
+              : expiry
+        expiresAt = typeof end === 'number' && Number.isFinite(end) ? Math.min(expiresAt, end) : 0
+      }
+      if (expiresAt > verifiedAt) {
+        this.verifiedCookie = {
+          generation: this.authGeneration,
+          cookie: verifiedCookie,
+          verifiedAt,
+          expiresAt
+        }
+      }
     }
+    if (!confirmedToken) this.clearOfflineIdentity()
     this.rememberSessionToken(confirmedToken)
     this.lastResolvedSessionResponse = resolved
-    this.retainOfflineIdentity(confirmedToken, resolvedUserId)
+    this.retainOfflineIdentity(confirmedToken, readSessionFromResponse(resolved).userId)
     this.notifyCachedSessionIdentity()
     return resolved
   }
 
   private commitDefinitiveRejection(): void {
     this.sessionAnswerRevision += 1
+    this.verifiedCookie = null
     this.lastResolvedSessionResponse = null
-    this.lastVerifiedBootstrapSession = null
     this.clearOfflineIdentity()
     this.notifyCachedSessionIdentity()
   }
@@ -994,6 +976,7 @@ export class AuthService {
   }
 
   private clearInFlightSessionRequests(): void {
+    this.verifiedCookie = null
     this.inFlightSessionRequests.clear()
   }
 
@@ -1001,15 +984,18 @@ export class AuthService {
     signal?.throwIfAborted()
     const generation = this.authGeneration
     const parsedOptions = parseSessionQueryOptions(options)
+    let cookieAtStart: string | null = null
     let cookieKey = ''
     try {
-      cookieKey = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) ?? ''
+      cookieAtStart = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      cookieKey = cookieAtStart ?? ''
     } catch {
       cookieKey = `unreadable:${++this.sessionCookieErrorSeq}`
     }
     const dedupeKey = `${generation}\0${parsedOptions?.fetchOptions?.headers?.Authorization ?? ''}\0${cookieKey}`
     let entry = this.inFlightSessionRequests.get(dedupeKey)
     if (!entry) {
+      this.verifiedCookie = null
       const controller = new AbortController()
       const created: {
         promise: Promise<unknown>
@@ -1024,6 +1010,7 @@ export class AuthService {
         generation,
         options,
         parsedOptions,
+        cookieAtStart,
         controller.signal
       ).finally(() => {
         if (this.inFlightSessionRequests.get(dedupeKey) === created) {
@@ -1086,6 +1073,7 @@ export class AuthService {
     generation: number,
     options: unknown,
     parsedOptions: SessionQueryOptions | undefined,
+    cookieAtStart: string | null,
     signal: AbortSignal
   ) {
     if (signedOutLocally(options)) {
@@ -1152,7 +1140,12 @@ export class AuthService {
       return this.commitResolvedSession(
         response,
         sessionToken,
-        readSessionTokenFromResponse(response) ?? readBearerTokenFromInput(options) ?? cookieToken
+        readSessionTokenFromResponse(response) ?? readBearerTokenFromInput(options) ?? cookieToken,
+        // Only a live, cookie-only response for an unchanged cookie can be
+        // reused. Offline, late, and renderer bearer answers never qualify.
+        !existingAuthorization && cookieAtStart && cookieToken === cookieAtStart
+          ? cookieAtStart
+          : undefined
       )
     }
 

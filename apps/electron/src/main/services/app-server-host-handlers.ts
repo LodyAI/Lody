@@ -617,9 +617,10 @@ export function createHostRequestHandlers(
       const before = source.getCachedSessionIdentity()
       let token: string | null = null
       let verifiedUserId: string | null = null
-      const cachedBootstrap = !p.forceRefresh
-        ? (source.getCachedBootstrapSession?.() ?? null)
-        : null
+      const cachedBootstrap =
+        credentialKind === 'session' && !p.forceRefresh
+          ? source.getCachedBootstrapSession?.()
+          : null
       if (cachedBootstrap?.token && cachedBootstrap.userId) {
         token = cachedBootstrap.token
         verifiedUserId = cachedBootstrap.userId

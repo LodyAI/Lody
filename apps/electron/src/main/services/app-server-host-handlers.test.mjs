@@ -416,14 +416,17 @@ void test('offline launch reuses an existing sealed CLI key via getVerifiedSessi
     {}
   )
 
-  // 3. Offline cold launch with no sealed key returns {} and mints nothing.
+  // 3. A recent session cache hit cannot authorize minting a missing CLI key offline.
   const offlineNoKey = createHostRequestHandlers({
     ...base,
     dataDir: emptyDir,
     authSiteOrigin: 'https://auth.lody.example',
     controlApiOrigin: 'https://convex.lody.example',
     fetchFn: fakeFetch,
-    authService: offlineAuth
+    authService: {
+      ...offlineAuth,
+      getCachedBootstrapSession: () => ({ token: 'cookie-a', userId: 'user-a' })
+    }
   })['host/auth-token']
 
   assert.deepEqual(

@@ -5,6 +5,7 @@ use crate::desktop_workspace::test_support::{
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2, PlaintextStubE2eeEngine};
 use crate::port::{ClientStartConfig, LodyClientPort};
 use crate::rooms::wire_value_from_json;
+use crate::roost_index_client::MC_IDX_TURN_TABLE;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_core::ExecutionIntentV2;
@@ -73,7 +74,7 @@ impl ClientE2eeEngine for TestEncryptedE2eeEngine {
 
 struct TestRoostStore {
     turns_oldest_first: Vec<Value>,
-    events: Vec<(u64, String, u64)>, // (cursor, turn_id, seq)
+    events: Vec<(u64, Value)>, // (cursor, change)
     index_tables: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     once_keys: HashMap<String, String>, // key_b64 -> turn_id_hex
     next_turn_seq: usize,
@@ -109,7 +110,7 @@ impl TestRoostStore {
     }
 
     fn max_cursor(&self) -> u64 {
-        self.events.last().map_or(0, |(c, _, _)| *c)
+        self.events.last().map_or(0, |(c, _)| *c)
     }
 
     fn push_turn(&mut self, owner_hex: &str, envelope: &Value) -> String {
@@ -128,7 +129,10 @@ impl TestRoostStore {
         });
         let cursor = self.max_cursor() + 1;
         self.turns_oldest_first.push(turn);
-        self.events.push((cursor, turn_id.clone(), 0));
+        self.events.push((
+            cursor,
+            json!({"kind":"changed", "turn_id":turn_id, "seq":"0", "origin":"local"}),
+        ));
         turn_id
     }
 }
@@ -256,27 +260,16 @@ fn spawn_test_roost_engine(
                         }
                         RoostQuery::Events { after, limit } => {
                             let after_val = after.parse::<u64>().unwrap_or(0);
-                            let page: Vec<(u64, String, u64)> = st
+                            let page: Vec<_> = st
                                 .events
                                 .iter()
-                                .filter(|(c, _, _)| *c > after_val)
+                                .filter(|(c, _)| *c > after_val)
                                 .take(limit)
-                                .cloned()
                                 .collect();
-                            let next_cursor = page.last().map_or(after_val, |(c, _, _)| *c);
+                            let next_cursor = page.last().map_or(after_val, |(c, _)| *c);
                             let events: Vec<Value> = page
                                 .into_iter()
-                                .map(|(c, tid, seq)| {
-                                    json!({
-                                        "cursor": c.to_string(),
-                                        "change": {
-                                            "kind": "changed",
-                                            "turn_id": tid,
-                                            "seq": seq.to_string(),
-                                            "origin": "local",
-                                        }
-                                    })
-                                })
+                                .map(|(c, change)| json!({"cursor": c.to_string(), "change": change}))
                                 .collect();
                             json!({
                                 "data": {
@@ -881,6 +874,7 @@ async fn streamed_update_reaches_two_windows_on_the_same_session() {
         assert_eq!(list[0].channel, DesktopChannel::Roost);
         assert_eq!(list[0].payload["observationId"], json!(expected_obs));
         assert_eq!(list[0].payload["change"]["kind"], json!("structure"));
+        assert_eq!(list[0].payload["change"]["ids"], json!(["u-live-1"]));
     }
 
     // 2. Replace turn via state:* -> both windows receive `changed` with ["u-live-1"].
@@ -908,6 +902,59 @@ async fn streamed_update_reaches_two_windows_on_the_same_session() {
 
     win1.close();
     win2.close();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn roost_append_reports_edits_in_the_same_interval_and_falls_back_on_gaps() {
+    let ws = WorkspaceId("ws-batch".to_owned());
+    let (runtime, store, owner, srv) = setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let roost = runtime
+        .open_namespace(&ws)
+        .await
+        .expect("open")
+        .roost(session_roost_id(&ws, &SessionId("s-batch".to_owned())));
+    {
+        let mut st = store.lock();
+        for (id, segment) in [
+            ("old", "primary"),
+            ("new", "primary"),
+            ("old", "state:edit"),
+        ] {
+            st.push_turn(
+                &owner,
+                &build_lody_message_envelope(id, segment, &user_turn(id, id, "handled")),
+            );
+        }
+    }
+    let index_change = |table: &str| json!({ "kind": "index_changed", "table": table });
+    store
+        .lock()
+        .events
+        .push((4, index_change(MC_IDX_TURN_TABLE)));
+    let (cursor, change) = classify_roost_events_since(&roost, 1, 4).await;
+    assert_eq!(cursor, 4);
+    let change = change.expect("append");
+    assert_eq!(change["kind"], "structure");
+    let ids = change["ids"].as_array().expect("all affected ids");
+    assert!(ids.contains(&json!("new")) && ids.contains(&json!("old")));
+
+    // Hiding a prior primary can change the prefix even when the tail still matches.
+    store
+        .lock()
+        .events
+        .push((5, index_change(MC_IDX_SUPP_TABLE)));
+    assert_eq!(
+        classify_roost_events_since(&roost, 1, 5).await,
+        (5, Some(json!({ "kind": "structure" })))
+    );
+    // A gap can hide a content edit even when the new tail itself looks fine.
+    store.lock().events.pop();
+    store.lock().events.remove(1);
+    assert_eq!(
+        classify_roost_events_since(&roost, 1, 4).await,
+        (4, Some(json!({ "kind": "structure" })))
+    );
     srv.abort();
 }
 

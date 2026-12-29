@@ -15,7 +15,7 @@ use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::{DesktopEncryptedMachineSharing, E2eeStateV2};
 use crate::e2ee_runtime::desktop_sharing_policy_epoch;
 use crate::error::map_client_err;
-use crate::port::{CatalogEvent, ClientEventKind};
+use crate::port::{CatalogEvent, ClientEventKind, E2eeState};
 use crate::rooms::{SESSION_DOC_PREFIX, flock_key, session_doc_id};
 use crate::runtime::LodyClientRuntime;
 use lody_mobile_projection::{FlockRow, doc_fields_from_meta, session_present};
@@ -375,20 +375,32 @@ impl DesktopAccessState {
     }
 }
 
+// Refreshing a window samples and publishes the state again. Only a change in
+// its write hold needs a new refresh. Normal opens start without a hold, and
+// the shared access cache still sees every event independently.
 fn emit_v1_e2ee_desktop_event(
     sink: &DesktopEventSink,
-    state: &crate::port::E2eeState,
-    last_sealing_held: &mut HashMap<WorkspaceId, bool>,
+    held_workspaces: &mut HashSet<WorkspaceId>,
+    state: &E2eeState,
 ) {
-    match state {
-        crate::port::E2eeState::PinRejected {
+    let (workspace_id, held) = match state {
+        E2eeState::Unlocked { workspace_id, .. } => (workspace_id, false),
+        E2eeState::PinRejected {
+            workspace_id,
+            reason,
+        } if reason.starts_with(crate::e2ee::E2EE_REASON_SEALING_HELD)
+            || reason.starts_with(crate::e2ee::E2EE_REASON_AWAITING_KEYS) =>
+        {
+            (workspace_id, true)
+        }
+        E2eeState::PinRejected {
             workspace_id,
             reason,
         } => {
+            held_workspaces.remove(workspace_id);
             if reason.starts_with(crate::e2ee::E2EE_REASON_REVOKED)
                 || reason.starts_with(crate::e2ee::E2EE_REASON_PENDING_WIPE)
             {
-                last_sealing_held.remove(workspace_id);
                 sink(DesktopEvent {
                     channel: DesktopChannel::E2ee,
                     payload: json!({
@@ -396,47 +408,44 @@ fn emit_v1_e2ee_desktop_event(
                         "workspaceId": workspace_id.0,
                     }),
                 });
-            } else if (reason.starts_with(crate::e2ee::E2EE_REASON_SEALING_HELD)
-                || reason.starts_with(crate::e2ee::E2EE_REASON_AWAITING_KEYS))
-                && last_sealing_held.insert(workspace_id.clone(), true) != Some(true)
-            {
-                sink(DesktopEvent {
-                    channel: DesktopChannel::E2ee,
-                    payload: json!({
-                        "kind": "sealingHeld",
-                        "workspaceId": workspace_id.0,
-                        "held": true,
-                    }),
-                });
             }
+            return;
         }
-        crate::port::E2eeState::Unlocked { workspace_id, .. } => {
-            // Only notify on true -> false transitions (matching TS notifySealingHeld).
-            // Steady-state desktop_refresh emits Unlocked on every call; pushing held:false
-            // unconditionally would re-trigger the renderer's sealingHeld refresh loop.
-            if last_sealing_held.insert(workspace_id.clone(), false) == Some(true) {
-                sink(DesktopEvent {
-                    channel: DesktopChannel::E2ee,
-                    payload: json!({
-                        "kind": "sealingHeld",
-                        "workspaceId": workspace_id.0,
-                        "held": false,
-                    }),
-                });
-            }
+        E2eeState::Locked { workspace_id } => {
+            held_workspaces.remove(workspace_id);
+            return;
         }
-        crate::port::E2eeState::Locked { workspace_id } => {
-            last_sealing_held.remove(workspace_id);
-        }
+    };
+    let changed = if held {
+        held_workspaces.insert(workspace_id.clone())
+    } else {
+        held_workspaces.remove(workspace_id)
+    };
+    if changed {
+        emit_sealing_hint(sink, workspace_id, held);
     }
+}
+
+fn emit_sealing_hint(sink: &DesktopEventSink, workspace_id: &WorkspaceId, held: bool) {
+    sink(DesktopEvent {
+        channel: DesktopChannel::E2ee,
+        payload: json!({
+            "kind": "sealingHeld",
+            "workspaceId": workspace_id.0,
+            "held": held,
+        }),
+    });
 }
 
 async fn resync_e2ee_states_on_lag(
     runtime: &Arc<LodyClientRuntime>,
     access: &Arc<DesktopAccessState>,
     sink: &DesktopEventSink,
-    last_sealing_held: &mut HashMap<WorkspaceId, bool>,
+    held_workspaces: &mut HashSet<WorkspaceId>,
 ) {
+    // A dropped transition can leave the renderer out of sync. Replay the
+    // authoritative state, then use it as the baseline for subsequent events.
+    held_workspaces.clear();
     let mut candidates: BTreeSet<WorkspaceId> = runtime.attached_workspaces().into_iter().collect();
     candidates.extend(access.known_e2ee_workspaces());
     let e2ee = runtime.e2ee_engine();
@@ -446,7 +455,6 @@ async fn resync_e2ee_states_on_lag(
                 E2eeStateV2::PendingWipe { workspace_id, .. }
                 | E2eeStateV2::Wiped { workspace_id, .. },
             )) => {
-                last_sealing_held.remove(&workspace_id);
                 sink(DesktopEvent {
                     channel: DesktopChannel::E2ee,
                     payload: json!({
@@ -459,15 +467,8 @@ async fn resync_e2ee_states_on_lag(
                 E2eeStateV2::SealingHeld { workspace_id, .. }
                 | E2eeStateV2::AwaitingKeys { workspace_id, .. },
             )) => {
-                if last_sealing_held.insert(workspace_id.clone(), true) != Some(true) {
-                    sink(DesktopEvent {
-                        channel: DesktopChannel::E2ee,
-                        payload: json!({
-                            "kind": "sealingHeld",
-                            "workspaceId": workspace_id.0,
-                            "held": true,
-                        }),
-                    });
+                if held_workspaces.insert(workspace_id.clone()) {
+                    emit_sealing_hint(sink, &workspace_id, true);
                 }
             }
             Ok(Some(E2eeStateV2::Unlocked {
@@ -475,18 +476,10 @@ async fn resync_e2ee_states_on_lag(
                 can_seal_writes,
                 ..
             })) => {
-                let held = !can_seal_writes;
-                let prev = last_sealing_held.insert(workspace_id.clone(), held);
-                if (held && prev != Some(true)) || (!held && prev == Some(true)) {
-                    sink(DesktopEvent {
-                        channel: DesktopChannel::E2ee,
-                        payload: json!({
-                            "kind": "sealingHeld",
-                            "workspaceId": workspace_id.0,
-                            "held": held,
-                        }),
-                    });
+                if !can_seal_writes {
+                    held_workspaces.insert(workspace_id.clone());
                 }
+                emit_sealing_hint(sink, &workspace_id, !can_seal_writes);
             }
             _ => {}
         }
@@ -552,7 +545,7 @@ pub(super) fn spawn_access_event_watcher(
     let runtime = Arc::clone(runtime);
     let mut rx = runtime.event_bus().subscribe();
     drop(handle.spawn(async move {
-        let mut last_sealing_held: HashMap<WorkspaceId, bool> = HashMap::new();
+        let mut held_workspaces = HashSet::new();
         loop {
             tokio::select! {
                 () = closed.cancelled() => break,
@@ -563,18 +556,14 @@ pub(super) fn spawn_access_event_watcher(
                                 if let Some(ws) = e2ee_state_workspace(&state) {
                                     access.track_e2ee_workspace(ws);
                                 }
-                                emit_v1_e2ee_desktop_event(&sink, &state, &mut last_sealing_held);
+                                emit_v1_e2ee_desktop_event(&sink, &mut held_workspaces, &state);
                             }
                             ClientEventKind::Catalog(
-                                CatalogEvent::WorkspaceAttached { workspace_id, .. },
+                                CatalogEvent::WorkspaceAttached { workspace_id, .. }
+                                | CatalogEvent::WorkspaceDetached { workspace_id },
                             ) => {
+                                held_workspaces.remove(&workspace_id);
                                 access.track_e2ee_workspace(&workspace_id);
-                            }
-                            ClientEventKind::Catalog(
-                                CatalogEvent::WorkspaceDetached { workspace_id },
-                            ) => {
-                                access.track_e2ee_workspace(&workspace_id);
-                                last_sealing_held.remove(&workspace_id);
                             }
                             _ => {}
                         },
@@ -583,7 +572,7 @@ pub(super) fn spawn_access_event_watcher(
                                 &runtime,
                                 &access,
                                 &sink,
-                                &mut last_sealing_held,
+                                &mut held_workspaces,
                             )
                             .await;
                         }
