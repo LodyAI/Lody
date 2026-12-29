@@ -57,26 +57,26 @@ w2 → view/watch {replace: w1, window: around(m9)}
 
 仅在投影、范围、续页及状态均未变时可答未变。只改一行不重取全部，改序按当前锚点换页。时钟越界、索引就绪、目标能力和权限变化也触发。暂停时释放观察。重复关闭、首包前取消和旧连接迟到的响应不能复活它。流控耗尽显式失效，无法送达则关闭受影响连接。撤权走独立控制，不等滚动或提示确认。
 
-## 32 MB 是整机上限
+## 每个 Renderer 的内存峰值上限为 32 MB
 
-验收用一台只有 **32,000,000 字节**的显示设备连接另一台已获用户授权的个人 app-server。设备只需轻量原生渲染、输入和系统安全连接。Lody 密钥、密文处理、签名、验证、文档、数据库、插件执行与解码原件全部留在服务侧。远端 Agent 机器不因此成为个人解密终端。桌面与手机也可本机运行服务，仍遵守同一种读法。
+从冷启动到退出，单个 Renderer 的内存峰值不得超过 **32,000,000 字节**。桌面和 Web 按渲染进程计，原生 iOS 和 Android 按承担同样职责的界面层计。同一 Renderer 的所有窗口、视图、插件界面、专用 Worker 和连接共享预算，隐藏后仍持有的内存照计。不同 Renderer 分别验收，同时报告总占用。
 
-下表是分配示例。打开第二个视图不能再领一份。实际启动以系统和显示所需内存为先，剩余量限制所有窗口合计的普通分配。留不出控制和最小交互空间时明确报告机型或模式不支持。
+操作系统、桌面主进程、系统合成器和 Rust app-server 自身的开销另计。服务可在本机、原生应用的同一进程或另一台已授权设备上运行。Lody 的密钥、加解密、签名与验证、文档副本、数据库、插件 Service 和媒体原件解码都由个人服务负责。远端 Agent 机器不因此获得解密权。以下仅为分配示例。为 Renderer 的实测基础开销、控制动作和输入收尾留足空间，余量才能分给数据和显示。最小交互无法容纳时明确报告该模式不支持。
 
 | 用途 | 字节 | 必须计入 |
 | --- | ---: | --- |
-| 系统及基础客户端 | 16,000,000 | 内核、驱动、系统服务、字体、基础运行时、栈、显示缓冲、共享显存和保留内存 |
-| 连接 | 2,000,000 | 系统安全通道、套接字、在途请求、编码、解析与桥接副本 |
+| Renderer 基础开销 | 16,000,000 | 运行时、已加载代码、线程栈、框架、基础界面和字体缓存 |
+| 连接 | 2,000,000 | Renderer 持有的收发缓冲、在途请求、编码、解析与桥接副本 |
 | 数据与输入 | 4,000,000 | 全部行模型、字符串、锚点、缓存、编辑片段、未确认输入和组合文字 |
-| 显示 | 4,000,000 | 组件、布局、文本、高亮、虚拟列表索引、新旧帧重叠 |
+| 显示 | 4,000,000 | 组件、DOM 或原生视图、布局、文本、高亮、虚拟列表索引、同存的新旧帧 |
 | 媒体 | 4,000,000 | 缩略图、瓦片、动画帧、转换临时区及纹理副本 |
 | 控制和余量 | 2,000,000 | 取消、失效、撤权、停止、用户答复、关闭、输入收尾、碎片与峰值余量 |
 
 - 应用层协议每个方向单个完整消息含包装至多 65,536 字节，控制消息至多 4,096 字节。页默认 32 行，至多 128 行，条数与字节先到为准。其余通道取各跳更小值。超长字段、搜索词、参数、设置值、单条错误或文件名需要有界预览与引用。连最小合法行和游标都装不下时返回 `budgetTooSmall`，不空转、不截掉内容后报成功。命令用已封存的输入引用，完整校验后才提交。
-- 由显示设备统一分配所有连接的额度，各连接向服务声明自己的上限。服务同时执行自己的上限，不能信任客户端报价。读请求只授权一份有上限的结果，发起前按最坏同时占用预留，超出估算则停止解码。窗口释放所有副本后才归还。取消不提前复用在途额度，断连后先清理再回收。持续流按实际字节分配额度，不能把超大消息按窗口大小记账。为提示预留槽位并限制活跃观察数，前台输入优先于预取。超限依次停预取、逐出远页、缩小片段或暂停视图，保住活动输入和可恢复位置。接受输入前按上限预留编辑和组字收尾空间。不够时暂停接受新输入。`accepted` 仍占预算，`saved` 覆盖对应片段或用户明确丢弃后才释放。大粘贴走受限流。组字期间的远端变化由服务合并，UI 只记版本与待刷新标志。断连保留受短期显示许可限制。显示端锁定、挂起、过期或撤权时先清理，宿主系统锁屏和原设备重连按主协议单独判断。
-- 还要核对分辨率与缓冲数。单张 3840 × 2160 四字节帧需 33,177,600 字节，必须降低分辨率或选支持局部更新的显示路径。图片只取目标像素的缩略图或瓦片，计入行对齐、缩放和双缓冲。由受信的个人服务分块转换、分页排版、导出和写入用户选定的目的地。大粘贴、长输入、语法树、日志、图表、PDF、Office 和整页截图亦然。系统 API 必须整包且没有可用预算时，提供文件交付或明确受限，剪切不能删源。第三方嵌入按可见性激活，无法证明预算则保留外部链接。
+- 每个 Renderer 在自己的所有连接间分配额度，各连接向服务声明自己的上限。服务同时执行自己的上限，不能信任客户端报价。读请求只授权一份有上限的结果，发起前按最坏同时占用预留，超出估算则停止解码。Renderer 释放所有副本后才归还。取消不提前复用在途额度，断连后先清理再回收。持续流按实际字节分配额度，不能把超大消息按窗口大小记账。为提示预留槽位并限制活跃观察数，前台输入优先于预取。超限依次停预取、逐出远页、缩小片段或暂停视图，保住活动输入和可恢复位置。接受输入前按上限预留编辑和组字收尾空间。不够时暂停接受新输入。`accepted` 仍占预算，`saved` 覆盖对应片段或用户明确丢弃后才释放。大粘贴走受限流。组字期间的远端变化由服务合并，UI 只记版本与待刷新标志。断连保留受短期显示许可限制。显示端锁定、挂起、过期或撤权时先清理，宿主系统锁屏和原设备重连按主协议单独判断。
+- 按 Renderer 实际持有的缓冲计。一张 3840 × 2160、每像素四字节的整帧副本就需 33,177,600 字节，Renderer 应分块处理或降低预览分辨率。仅由系统合成器持有的帧不占此预算。图片只取目标像素的缩略图或瓦片，计入行对齐、缩放和双缓冲。由受信的个人服务分块转换、分页排版、导出和写入用户选定的目的地。大粘贴、长输入、语法树、日志、图表、PDF、Office 和整页截图亦然。系统 API 必须整包且没有可用预算时，提供文件交付或明确受限，剪切不能删源。第三方嵌入按可见性激活，无法证明预算则保留外部链接。
 - 所有层都有按主体及全局的资源上限。Rust 对打开文档、读快照、索引、临时文件、队列、任务和插件实例另限内存、磁盘、数量与空闲时间。热读按索引定位并只访所需行和依赖。冷读限制每步候选数、字节、CPU 和并发，交还续点及进度。共享索引增量更新，淘汰时允许重建。禁止为每页全扫、为精确总数阻塞首屏或默认翻到末页。整库备份等显式工作可分步扫完，由服务直接写目的地。
-- 用受限整机验证，禁用交换和借用外部内存。报告物理可用量、启动、稳态、并发峰值、未能归因的部分和每类高水位。驻留共享页只计一次，独立副本各计。另列服务所在机器的 Rust、插件和运行时成本。若服务同机，也计入整机。模拟额度、业务增量或单进程堆都不能证明目标。没有声称现有 Electron、iOS 或 Android 可在这台设备上运行。
+- 在各平台实测启动、稳态及并发操作，按同一时刻的总占用取全程峰值。计入 JS 堆、原生分配和可归属的共享缓冲，包含加载新页时仍存活的旧页。共享同一块内存只计一次，独立副本分别计。与 Rust 同进程时仅扣除同一时刻可证实由服务独占的部分，不能归因的部分保守计入。报告测量口径和各项开销。仅看 JS 堆、扣除启动基线或模拟额度都不能证明达标。现有客户端尚无达标实测数据。
 
 ## 哪些内容必须能直接取
 
@@ -153,7 +153,7 @@ Rust 先按 `requireDigest` 验全本并保留原始版本、格式和摘要。U
 
 - 冷开和热开分别用相同视口、增加十倍的总行数。热首屏传输、行对象和读放大不得随全库线性增长。冷开只等本页依赖，搜索和总数另报进度。统计首个可操作页面、按键本地回显、翻页、停止、撤权清屏的延迟分位数及峰值，分别列出服务时间和连接往返。
 - 用同值、缺值、跨页父子、相反方向、空中间页、超长单行、并发插删和时区跳变，与同一授权同一快照的完整查询对照。任意页预算下，完整遍历结果逐项相等。滚回、过期、换筛选、撤权和关窗后旧结果不能污染新视图。
-- 在 32 MB 设备上同时滚动历史、输入中文、翻 3 万节点大纲、浏览 1600 万像素图和读取大 Diff。覆盖双缓冲、密集变更、连接变慢、重复开关窗口、重连和长时间反向滚动。不能累计已翻页数，不能分配整图、整棵树或两侧全文。耗尽普通额度时仍能停止、关闭、撤权。
+- 在同一 Renderer 内同时滚动历史、输入中文、翻 3 万节点大纲、浏览 1600 万像素图和读取大 Diff。覆盖双缓冲、密集变更、连接变慢、重复开关窗口、重连和长时间反向滚动。全程峰值须在 32 MB 内。内存不能随已翻页数持续增长，不能分配整图、整棵树或两侧全文。耗尽普通额度时仍能停止、关闭、撤权。
 - 对桌面和两端原生分别交叉验证本机、普通远程和加密 V3，含旧能力、部分根、过期 Turn、切基线、短读、只读和保存回包丢失。确保服务端也没有为下一页反复重建整个比较。
 
 ## 证据和差距
@@ -164,6 +164,6 @@ Rust 先按 `requireDigest` 验全本并保留原始版本、格式和摘要。U
 - [仓库路径](../packages/components/src/lib/repo-file-paths-cache.ts#L126-L140)、[PR 选择](../packages/components/src/lib/github-pr-diff.ts#L8-L55)和 [MR 内容](../packages/components/src/hooks/use-gitlab-mr-diff.ts#L61-L95)独立于 V3 会话根。[外部历史](imported-acp-session-identity.zh.md)另有[目录排序](../apps/cli/src/lib/local-project-history-sync-service.ts#L312-L335)。
 - 区分[文件路径和宿主操作](local-file-link-actions.zh.md)、[实际存储会话](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Cloud/DataRuntime+Sessions.swift#L10-L47)、[HTML 引用](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/chat/HtmlFilePreview.kt#L145-L176)与[监控采样](../packages/components/src/hooks/use-machine-monitor.ts#L31-L46)。
 - 独立汇总对照[桌面角标](../packages/components/src/hooks/use-workspace-badge.ts#L20-L46)、[通知去重](../packages/components/src/lib/terminal-notification-consumer.ts#L102-L114)、[iOS 小组件](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Widgets/HomeWidgetCoordinator.swift#L125-L151)与 [Android 常驻通知](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/notifications/ConversationLiveActivities.kt#L398-L470)。
-- 在 `821ddecef6`，[Meta 初载](../apps/cli-rs/crates/lody-client/src/desktop_workspace/meta.rs#L842-L881)、[Flock 导出](../apps/cli-rs/crates/lody-client/src/desktop_workspace/flock.rs#L228-L241)、[历史读取](../apps/cli-rs/crates/lody-client/src/desktop_workspace/roost.rs#L781-L890)和[范围读取](../packages/components/src/providers/native-remote-session-store.ts#L523-L558)仍有整包或全扫。[搜索](../apps/cli-rs/crates/lody-client/src/desktop_workspace/search.rs#L505-L522)存在覆盖缺口。原有[帧](../apps/cli-rs/crates/lody-app-protocol/src/frame.rs#L9-L19)与[桥](../packages/shared/src/app-server-wire.ts#L242-L246)各有限制，不能代替总预算。
+- 在 `821ddecef6`，[Meta 初载](../apps/cli-rs/crates/lody-client/src/desktop_workspace/meta.rs#L842-L881)、[Flock 导出](../apps/cli-rs/crates/lody-client/src/desktop_workspace/flock.rs#L228-L241)、[历史读取](../apps/cli-rs/crates/lody-client/src/desktop_workspace/roost.rs#L781-L890)和[范围读取](../packages/components/src/providers/native-remote-session-store.ts#L523-L558)仍有整包或全扫。[搜索](../apps/cli-rs/crates/lody-client/src/desktop_workspace/search.rs#L505-L522)存在覆盖缺口。原有[帧](../apps/cli-rs/crates/lody-app-protocol/src/frame.rs#L9-L19)与[桥](../packages/shared/src/app-server-wire.ts#L242-L246)各有限制，不能代替 Renderer 内存上限。
 - [V3 限额](../packages/shared/src/code-collab-v3.ts#L5-L24)、[能力选择](../apps/cli-rs/crates/lody-client/src/streams_remote_rpc/plain_reads.rs#L182-L205)与[普通通道](../packages/loro-streams-rpc/README.md#L17-L68)有独立条件。现有[文本缓存](../packages/components/src/lib/code-collab-session-file-provider.ts#L121-L127)和[文件重组](../packages/components/src/lib/code-collab-v3-content.ts#L690-L703)会超出轻端预算。
-- [iOS 目录](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Files/LodyFilesController.swift#L170-L175)、[Android 分页](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/chat/CodeCollabPaging.kt#L102-L115)和[两端锁定的 Rust](https://github.com/LodyAI/Lody/blob/f18b38f797dd05da951daecdb845baba753cefb8/apps/cli-rs/crates/lody-client/src/rpc/collab/paging.rs#L56-L77)并非同一路径。尚未验证换用本协议后的功能与整机开销。
+- [iOS 目录](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Files/LodyFilesController.swift#L170-L175)、[Android 分页](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/chat/CodeCollabPaging.kt#L102-L115)和[两端锁定的 Rust](https://github.com/LodyAI/Lody/blob/f18b38f797dd05da951daecdb845baba753cefb8/apps/cli-rs/crates/lody-client/src/rpc/collab/paging.rs#L56-L77)并非同一路径。尚未验证换用本协议后的功能与 Renderer 内存峰值。
