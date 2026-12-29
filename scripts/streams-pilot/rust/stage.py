@@ -40,6 +40,10 @@ else:
         # Keep compile-time asset references working in the isolated clone.
         (out / "packages").symlink_to(lody / "packages", target_is_directory=True)
         (out / "apps/cli").symlink_to(lody / "apps/cli", target_is_directory=True)
+        node_assets = source / "target/node-assets"
+        if node_assets.is_dir():
+            (workspace / "target").mkdir(exist_ok=True)
+            (workspace / "target/node-assets").symlink_to(node_assets, target_is_directory=True)
         patch(workspace, "backend.patch")
         shutil.copy(here / "backend.rs", workspace / "crates/backend/src/streams_pilot.rs")
     with (workspace / "Cargo.toml").open("a") as manifest:
