@@ -67,7 +67,16 @@ export const BUILTIN_AGENTS = [
 export type BuiltinAgent = (typeof BUILTIN_AGENTS)[number];
 export type BuiltinAgentType = BuiltinAgent['agentType'];
 /** Builtin agent types eligible for host credential auto-detection and `lody start --cli-types`. */
-export const DEFAULT_BUILTIN_AGENT_TYPES = ['kimi', 'grok', 'claude', 'codex', 'deepseek'] as const;
+export const DEFAULT_BUILTIN_AGENT_TYPES = [
+  'kimi',
+  'grok',
+  'claude',
+  'codex',
+  'deepseek',
+  'antigravity',
+  'devin',
+  'pi',
+] as const;
 export type DefaultBuiltinAgentType = (typeof DEFAULT_BUILTIN_AGENT_TYPES)[number];
 /** Builtin agent types that may be auto-registered at startup and opted out on deletion. */
 export type AutoRegisteredBuiltinAgentType = ManagedBuiltinAgentType | 'deepseek';
@@ -276,6 +285,23 @@ export const hasBuiltinRuntimeOverrideValues = (
         ? value.length > 0
         : typeof value === 'string' && value.trim().length > 0
   );
+
+/**
+ * Whether launching this Agent uses the runtime Lody downloads, rather than a
+ * binary the user pointed it at.
+ */
+export const usesManagedBuiltinRuntime = (config: {
+  cliType: AgentConfigCliType;
+  agentType: string;
+  runtimeOverrides?: BuiltinRuntimeOverrides;
+}): boolean => {
+  if (config.cliType !== 'builtin') return false;
+  const runtime = getManagedBuiltinRuntimeByAgentType(config.agentType);
+  if (!runtime) return false;
+  // `piPath` is the CLI that Lody's downloaded Pi adapter spawns, not a replacement for it.
+  if (runtime.agentType === 'pi') return true;
+  return !config.runtimeOverrides?.[runtime.pathKey]?.trim();
+};
 
 /** Whether `runtimeOverrides` carries anything a stored Provider must keep. */
 export const hasPersistedBuiltinRuntimeOverrides = (
