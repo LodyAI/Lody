@@ -11,6 +11,7 @@ import type {
   SessionDirectoryRow,
   SessionHistoryDirectoryPage,
   SessionHistoryReader,
+  SessionTurn,
   SessionTurnRead,
 } from '@lody/shared/session-data';
 import { pickIndexInputConfig, pickIndexScalars } from './index-row';
@@ -1409,7 +1410,8 @@ export function createConversationViewFromReader(
   // concurrent insertions and branch changes must still take the full refresh.
   const applyCursorAppend = async (
     page: SessionHistoryDirectoryPage,
-    affected: ReadonlySet<string>
+    affected: ReadonlySet<string>,
+    body?: SessionTurn
   ): Promise<boolean> => {
     const from = ids.length;
     if (
@@ -1431,6 +1433,11 @@ export function createConversationViewFromReader(
       indexById.set(row.id, ids.length);
       ids.push(row.id);
       rows.push(row);
+    }
+    if (body && appended.length === 1 && body.id === ids[from] && from >= tailStart()) {
+      const turn = displayBody({ state: 'ready', turn: body });
+      rows[from] = withBodyFacts(rows[from]!, turn);
+      touch(body.id, turn);
     }
     structureEpoch++;
     const tailReady = await hydrateStructuralTail();
@@ -1460,14 +1467,26 @@ export function createConversationViewFromReader(
             affected &&
             [...affected].every((id) => !indexById.has(id))
           ) {
-            const suffix = await pagedReader.readLatest(affected.size + 1);
+            let suffix: SessionHistoryDirectoryPage;
+            let body: SessionTurn | undefined;
+            if (reader.readAppend && !displayReader && affected.size === 1) {
+              const id = affected.values().next().value!;
+              const token = turnToken(id);
+              const result = await reader.readAppend(id);
+              suffix = result.page;
+              // A separate content edit can race a stable directory. Only
+              // reuse the body while both its membership and content match.
+              if (result.turn?.id === id && acceptsToken(id, token)) body = result.turn;
+            } else {
+              suffix = await pagedReader.readLatest(affected.size + 1);
+            }
             validatePage(suffix, true);
             if (disposed) return;
             if (structureEpoch !== structureBefore) {
               mergeDirty(from, to, [...affected]);
               return;
             }
-            if (await applyCursorAppend(suffix, affected)) {
+            if (await applyCursorAppend(suffix, affected, body)) {
               noteFlushSuccess();
               return;
             }

@@ -69,6 +69,7 @@ const MAX_SYNC_TIMEOUT_MS: u64 = 60_000;
 const OBSERVE_EVENTS_LIMIT: usize = 256;
 const SCAN_BATCH_MIN: usize = 64;
 const SCAN_BATCH_MAX: usize = 256;
+const MAX_INLINE_TURN_BYTES: usize = 64 * 1024;
 const PERMISSION_SCAN_PAGE_SIZE: usize = 40;
 
 #[derive(Deserialize)]
@@ -92,6 +93,7 @@ struct ReadPageParams {
     direction: PageDirection,
     cursor: Option<String>,
     limit: usize,
+    append_turn_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -777,6 +779,8 @@ async fn handle_read_page(
     };
 
     let target = input.limit;
+    let append =
+        input.direction == PageDirection::Latest && target == 2 && input.append_turn_id.is_some();
     let scan_batch = target
         .saturating_mul(2)
         .clamp(SCAN_BATCH_MIN, SCAN_BATCH_MAX);
@@ -785,8 +789,15 @@ async fn handle_read_page(
     let mut raw_rows: usize = 0;
     loop {
         scan_rounds += 1;
+        // An append usually needs just three primary rows (the anchor,
+        // the new turn and one older row). Widen for interleaved patches.
+        let limit = if append && scan_rounds == 1 {
+            8
+        } else {
+            scan_batch
+        };
         let (rows, used_limit) =
-            scan_turn_entries(roost, reverse, scan_batch, scan_cursor.as_deref()).await?;
+            scan_turn_entries(roost, reverse, limit, scan_cursor.as_deref()).await?;
         raw_rows += rows.len();
         let exhausted = rows.len() < used_limit;
         let next_cursor = rows.last().map(|(tid, _)| tid.clone());
@@ -812,6 +823,17 @@ async fn handle_read_page(
     let oldest_turn_id = kept.first().map(|p| p.turn_id.clone());
     let newest_turn_id = kept.last().map(|p| p.turn_id.clone());
 
+    // A live append needs the previous tail as an anchor and one complete
+    // body. Project that body with the same permissions as roostReadTurns.
+    let append_id = input
+        .append_turn_id
+        .as_deref()
+        .filter(|id| append && kept.last().and_then(|p| p.business_id.as_deref()) == Some(*id));
+    if append_id.is_some()
+        && let Some(newest) = kept.pop()
+    {
+        kept.push(newest.with_permissions(true));
+    }
     let project_start_ms = clock.now_epoch_ms().as_i64();
     let projected = read_entries(roost, kept, &opts).await?;
 
@@ -857,11 +879,23 @@ async fn handle_read_page(
         }))
     } else {
         let cursor = if has_more { oldest_turn_id } else { None };
-        Ok(json!({
+        let mut page = json!({
             "rows": rows,
             "hasMoreOlder": cursor.is_some(),
             "cursor": cursor,
-        }))
+        });
+        if let Some(id) = append_id
+            && let Some(newest) = projected.into_iter().next_back()
+            && newest.entry.get("id").and_then(Value::as_str) == Some(id)
+        {
+            // Limit the extra IPC payload even for a single very large turn.
+            // The regular body reader handles these and older hosts.
+            let mut budget = vec![0; MAX_INLINE_TURN_BYTES];
+            if serde_json::to_writer(&mut budget[..], &newest.entry).is_ok() {
+                page["appendTurn"] = newest.entry;
+            }
+        }
+        Ok(page)
     }
 }
 

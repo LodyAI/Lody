@@ -2408,6 +2408,11 @@ it('hydrates a Roost append without rereading old bodies and batches an ambiguou
   let truncateNextRefresh = false;
   const reader: SessionHistoryReader = {
     ...harness.reader,
+    async readAppend(id) {
+      const turn = allTurns.at(id === 'wrong-body' ? -2 : -1) as SessionTurn;
+      const page = await harness.reader.readLatestDirectoryPage!(2);
+      return id === 'peer' ? { page } : { page, turn };
+    },
     readTurn: async (id) => {
       singleCalls.push(id);
       return harness.reader.readTurn(id);
@@ -2440,7 +2445,7 @@ it('hydrates a Roost append without rereading old bodies and batches an ambiguou
       expect(view.turnCount).toBe(12);
       expect(view.turn(11)?.items).toEqual([{ type: 'text', text: 'turn-11' }]);
 
-      const append = async (id: string, affected?: string[]) => {
+      const append = async (id: string, affected?: string[], expected = id) => {
         const applied = new Deferred();
         const from = view.turnCount;
         const unsubscribe = view.subscribe((change) => {
@@ -2451,13 +2456,31 @@ it('hydrates a Roost append without rereading old bodies and batches an ambiguou
         harness.notify({ kind: 'structure', ids: affected });
         await applied.promise;
         unsubscribe();
-        expect(view.turn(from)?.items).toEqual([{ type: 'text', text: id }]);
+        expect(view.turn(from)?.items).toEqual([{ type: 'text', text: expected }]);
         expect(singleCalls).toEqual([]);
       };
       const oldIndex = view.index(0);
       await append('peer', ['peer']);
       expect(view.index(0)).toBe(oldIndex);
       expect(batchCalls).toEqual([['peer']]);
+
+      await append('inline', ['inline']);
+      expect(batchCalls).toEqual([]);
+      await append('wrong-body', ['wrong-body']);
+      expect(batchCalls).toEqual([['wrong-body']]);
+
+      // A body edit may arrive after the page was projected, before even
+      // the first structural notification reaches the view's subscribers.
+      beforePageReturns = () => {
+        beforePageReturns = undefined;
+        allTurns[allTurns.length - 1] = {
+          ...allTurns.at(-1)!,
+          items: [{ type: 'text', text: 'latest edit' }],
+        };
+        harness.notify({ kind: 'changed', ids: ['edited-during-read'] });
+      };
+      await append('edited-during-read', ['edited-during-read'], 'latest edit');
+      await flushReaderChanges();
 
       // Metadata cannot distinguish an edit with the same number of items.
       allTurns[0] = { ...allTurns[0]!, items: [{ type: 'text', text: 'edited' }] };

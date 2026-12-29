@@ -684,6 +684,38 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
         st.push_turn(&owner_hex, &state_env);
     }
 
+    let latest = json!({
+        "workspaceId": ws.0, "sessionId": sid, "direction": "latest", "limit": 2,
+    });
+    let directory = win
+        .execute("roostReadPage", latest.clone())
+        .await
+        .expect("latest directory");
+    assert!(directory.get("appendTurn").is_none());
+    let mut request = latest;
+    request["appendTurnId"] = json!("t-4");
+    assert_eq!(
+        win.execute("roostReadPage", request.clone())
+            .await
+            .expect("older body omitted"),
+        directory
+    );
+    request["appendTurnId"] = json!("t-5");
+    let appended = win
+        .execute("roostReadPage", request)
+        .await
+        .expect("latest with body");
+    let bodies = win
+        .execute(
+            "roostReadTurns",
+            json!({ "workspaceId": ws.0, "sessionId": sid, "turnIds": ["t-5"] }),
+        )
+        .await
+        .expect("read latest body separately");
+    assert_eq!(appended["rows"], directory["rows"]);
+    assert_eq!(appended["appendTurn"]["id"], "t-5");
+    assert_eq!(appended["appendTurn"], bodies[0]["turn"]);
+
     // 1. Page backward: latest -> older -> older (limit = 2)
     let mut backward_pages: Vec<Vec<String>> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -818,6 +850,24 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
         .await
         .expect("compare");
     assert_eq!(cmp, json!(-1));
+
+    let large = user_turn("t-large", &"z".repeat(MAX_INLINE_TURN_BYTES), "handled");
+    store.lock().push_turn(
+        &owner_hex,
+        &build_lody_message_envelope("t-large", "primary", &large),
+    );
+    let page = win
+        .execute(
+            "roostReadPage",
+            json!({
+                "workspaceId": ws.0, "sessionId": sid, "direction": "latest",
+                "limit": 2, "appendTurnId": "t-large",
+            }),
+        )
+        .await
+        .expect("large append still delivers directory");
+    assert_eq!(page["rows"][1]["turnId"], "t-large");
+    assert!(page.get("appendTurn").is_none());
 
     srv.abort();
 }
