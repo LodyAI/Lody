@@ -1444,6 +1444,7 @@ const MachineAcpAuthenticationFormFieldSchema = z.discriminatedUnion('type', [
       type: z.literal('text'),
       label: z.string().trim().min(1).max(ACP_AUTH_LABEL_MAX_LENGTH),
       description: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
+      placeholder: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
       required: z.boolean(),
       defaultValue: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
     })
@@ -1454,6 +1455,7 @@ const MachineAcpAuthenticationFormFieldSchema = z.discriminatedUnion('type', [
       type: z.literal('secret'),
       label: z.string().trim().min(1).max(ACP_AUTH_LABEL_MAX_LENGTH),
       description: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
+      placeholder: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
       required: z.boolean(),
     })
     .strict(),

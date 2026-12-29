@@ -1727,25 +1727,39 @@ export function AcpAuthenticationInteractionView({
     );
   }
 
-  const invalid = interaction.form.fields.some(
-    (field) => field.required && !(values[field.id] ?? '').trim()
-  );
+  const fields = interaction.form.fields;
+  const invalid = fields.some((field) => field.required && !(values[field.id] ?? '').trim());
+  const soleField = fields.length === 1 ? fields[0] : undefined;
+  const heading =
+    interaction.form.title ??
+    t('agents.authentication.additionalInformation', 'Additional information');
+  const hint = interaction.message || interaction.form.description;
+  const sameText = (left: string | undefined, right: string | undefined): boolean =>
+    left !== undefined && right !== undefined && left.trim() === right.trim();
+  // A single-field prompt carries the same sentence as heading, hint, and field
+  // label. Show it once, on the field label, instead of repeating it above.
+  const showHeading = !dialog && !sameText(heading, soleField?.label) && !sameText(heading, hint);
+  const showHint =
+    !!hint && !sameText(hint, soleField?.label) && !(showHeading && sameText(hint, heading));
+  const submit = (): void => {
+    if (submitting || invalid) return;
+    const content: Record<string, unknown> = {};
+    for (const field of fields) {
+      const value = values[field.id];
+      if (field.type === 'text') content[field.id] = value ?? '';
+      else if (value) content[field.id] = value;
+    }
+    onSubmit({ action: 'accept', content });
+  };
   return (
     <div {...stylex.props(!dialog && surface.formBlock, styles.block)}>
-      <div {...stylex.props(styles.text)}>
-        {!dialog ? (
-          <p {...stylex.props(styles.title)}>
-            {interaction.form.title ??
-              t('agents.authentication.additionalInformation', 'Additional information')}
-          </p>
-        ) : null}
-        {interaction.message || interaction.form.description ? (
-          <p {...stylex.props(styles.hint, styles.titleHint)}>
-            {interaction.message || interaction.form.description}
-          </p>
-        ) : null}
-      </div>
-      {interaction.form.fields.map((field) => (
+      {showHeading || showHint ? (
+        <div {...stylex.props(styles.text)}>
+          {showHeading ? <p {...stylex.props(styles.title)}>{heading}</p> : null}
+          {showHint ? <p {...stylex.props(styles.hint, styles.titleHint)}>{hint}</p> : null}
+        </div>
+      ) : null}
+      {fields.map((field, index) => (
         <div key={field.id} {...stylex.props(styles.stack)}>
           <UiField.Label>
             {field.label}
@@ -1790,10 +1804,18 @@ export function AcpAuthenticationInteractionView({
             <Input
               type={field.type === 'secret' ? 'password' : 'text'}
               value={values[field.id] ?? ''}
+              placeholder={field.placeholder}
+              autoFocus={index === 0}
               disabled={submitting}
               autoComplete={field.type === 'secret' ? 'off' : undefined}
               spellCheck={false}
               onChange={(event) => onValuesChange({ ...values, [field.id]: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  submit();
+                }
+              }}
             />
           )}
           {field.description ? <p {...stylex.props(styles.hint)}>{field.description}</p> : null}
@@ -1804,23 +1826,14 @@ export function AcpAuthenticationInteractionView({
           <Button type="button" variant="secondary" onClick={onCancel}>
             {t('common.cancel', 'Cancel')}
           </Button>
-          <Button
-            type="button"
-            disabled={submitting || invalid}
-            onClick={() => onSubmit({ action: 'accept', content: values })}
-          >
+          <Button type="button" disabled={submitting || invalid} onClick={submit}>
             {submitting ? <Spinner size="small" /> : null}
             {submitLabel ?? t('common.continue', 'Continue')}
           </Button>
         </Dialog.Footer>
       ) : (
         <div {...stylex.props(styles.answer)}>
-          <Button
-            type="button"
-            size="small"
-            disabled={submitting || invalid}
-            onClick={() => onSubmit({ action: 'accept', content: values })}
-          >
+          <Button type="button" size="small" disabled={submitting || invalid} onClick={submit}>
             {submitting ? <Spinner size="small" /> : null}
             {t('common.continue', 'Continue')}
           </Button>
