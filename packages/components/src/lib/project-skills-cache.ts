@@ -101,6 +101,12 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
+export function peekProjectSkillsCache(key: string): ProjectSkillsCacheEntry | null {
+  const cached = memoryCache.get(key);
+  if (!cached) return null;
+  return isCurrentCacheEntry(cached) ? cached : null;
+}
+
 export async function readProjectSkillsCacheEntry(
   key: string
 ): Promise<ProjectSkillsCacheEntry | null> {

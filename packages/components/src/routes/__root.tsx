@@ -140,7 +140,7 @@ export const Route = createRootRouteWithContext<RouterContext>()({
   }),
 });
 
-function MachineRpcQueryCacheGuard() {
+export function MachineRpcQueryCacheGuard() {
   const queryClient = useQueryClient();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const previousWorkspaceIdRef = useRef<string | null>(null);
@@ -150,8 +150,17 @@ function MachineRpcQueryCacheGuard() {
     previousWorkspaceIdRef.current = workspaceId ?? null;
     if (previous && previous !== workspaceId) {
       queryClient.removeQueries({ queryKey: machineRpcKeys.workspace(previous) });
+      queryClient.removeQueries({ queryKey: ['pr-diff', previous] });
     }
   }, [queryClient, workspaceId]);
+
+  useEffect(
+    () =>
+      subscribeLocalAuthStateCleared(() => {
+        queryClient.clear();
+      }),
+    [queryClient]
+  );
 
   return null;
 }

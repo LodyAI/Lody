@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
     | null
     | { identityPending?: boolean; repositoryId?: number; repoFullName?: string },
   repair: vi.fn(async () => ({ resolved: false })),
+  fetchComments: vi.fn(async () => [] as unknown[]),
 }));
 vi.mock('@lody/platform/react', async (original) => ({
   ...(await original<typeof import('@lody/platform/react')>()),
@@ -31,7 +32,7 @@ vi.mock('react-i18next', () => ({
 }));
 vi.mock('@lody/shared', async (original) => ({
   ...(await original<typeof import('@lody/shared')>()),
-  githubFetchPRReviewComments: async () => [],
+  githubFetchPRReviewComments: (...args: unknown[]) => mocks.fetchComments(...args),
 }));
 
 let root: Root;
@@ -71,6 +72,8 @@ beforeEach(() => {
   writes.length = 0;
   mocks.versions = { repositoryId: 101, repoFullName: 'org/new' };
   mocks.repair.mockClear();
+  mocks.fetchComments.mockReset();
+  mocks.fetchComments.mockResolvedValue([]);
   invalidateGitHubTokensForWorkspace('review-identity');
   dispose = installGitHubTokenPort({
     getRepoToken: async () => ({
@@ -163,4 +166,116 @@ it('allows anonymous review reads without allowing comment writes', async () => 
     })
   ).rejects.toThrow('repository identity');
   expect(writes).toEqual([]);
+});
+
+it('hydrates cached review comments synchronously on remount and keeps them visible while refreshing', async () => {
+  remoteId = 505;
+  mocks.versions = { repositoryId: 505, repoFullName: 'org/new' };
+  const initialThread = {
+    id: 1,
+    path: 'src/a.ts',
+    line: 10,
+    side: 'RIGHT' as const,
+    comments: [],
+  };
+  const updatedThread = {
+    id: 2,
+    path: 'src/b.ts',
+    line: 20,
+    side: 'RIGHT' as const,
+    comments: [],
+  };
+  mocks.fetchComments.mockResolvedValueOnce([initialThread]);
+  await render();
+  for (let i = 0; i < 10 && result.status !== 'success'; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+  expect(result.status).toBe('success');
+  expect(result.threads).toEqual([initialThread]);
+
+  // Remounting reads the memory cache synchronously on Frame 0.
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  let firstFrame: { status: string; count: number } | null = null;
+  function Frame0Probe() {
+    const value = useGitHubReviewComments({
+      workspaceId: 'review-identity',
+      sessionId: 'session',
+      repoFullName: 'org/old',
+      prNumber: 7,
+    });
+    if (!firstFrame) firstFrame = { status: value.status, count: value.threads.length };
+    useEffect(() => {
+      result = value;
+    });
+    return null;
+  }
+  await act(async () => {
+    root.render(
+      <TestOrdinaryWorkspaceProvider workspaceId="review-identity">
+        <Frame0Probe />
+      </TestOrdinaryWorkspaceProvider>
+    );
+  });
+  expect(firstFrame).toEqual({ status: 'success', count: 1 });
+
+  // Refreshing keeps existing threads visible instead of clearing to loading.
+  let resolveRefresh!: (threads: unknown[]) => void;
+  mocks.fetchComments.mockReturnValueOnce(
+    new Promise((resolve) => {
+      resolveRefresh = resolve;
+    })
+  );
+  let refreshPromise!: Promise<void>;
+  await act(async () => {
+    refreshPromise = result.refresh();
+  });
+  expect(result.status).toBe('success');
+  expect(result.threads).toEqual([initialThread]);
+
+  await act(async () => {
+    resolveRefresh([updatedThread]);
+    await refreshPromise;
+  });
+  expect(result.threads).toEqual([updatedThread]);
+});
+
+it('re-enters loading and stays in error when retrying an uncached fetch that fails twice', async () => {
+  remoteId = 606;
+  mocks.versions = { repositoryId: 606, repoFullName: 'org/new' };
+  mocks.fetchComments.mockRejectedValueOnce(new Error('first failure'));
+
+  await render();
+  for (let i = 0; i < 10 && result.status !== 'error'; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+  expect(result.status).toBe('error');
+  expect(result.error?.message).toBe('first failure');
+  expect(result.threads).toEqual([]);
+
+  let rejectSecond!: (error: Error) => void;
+  mocks.fetchComments.mockReturnValueOnce(
+    new Promise((_resolve, reject) => {
+      rejectSecond = reject;
+    })
+  );
+
+  let retryPromise!: Promise<void>;
+  await act(async () => {
+    retryPromise = result.refresh();
+  });
+  expect(result.status).toBe('loading');
+  expect(result.error).toBeNull();
+
+  await act(async () => {
+    rejectSecond(new Error('second failure'));
+    await retryPromise;
+  });
+  expect(result.status).toBe('error');
+  expect(result.error?.message).toBe('second failure');
+  expect(result.threads).toEqual([]);
 });

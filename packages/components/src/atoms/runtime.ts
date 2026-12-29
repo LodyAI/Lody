@@ -362,6 +362,11 @@ export type WorkspaceRuntime = {
     sourceId: string,
     sessionIds: readonly SessionId[] | null
   ) => void;
+  /**
+   * Nudge the background eager-sync coordinator to catch up a session in the
+   * off-thread worker without materializing a foreground UI store.
+   */
+  requestSessionPrefetch?: (sessionId: SessionId) => void;
   setAuthToken: (token: string | null) => Promise<void>;
   subscribePromptSuggestion: (
     machineId: MachineId,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import {
   KNOWN_SKILL_DIRS_VERSION,
@@ -22,6 +22,7 @@ import {
   getGitHubProjectSkillsCacheKey,
   getLocalProjectSkillsCacheKey,
   getMachineGlobalSkillsCacheKey,
+  peekProjectSkillsCache,
   readProjectSkillsCacheEntry,
   writeProjectSkillsCacheEntry,
   type ProjectSkillsCacheEntry,
@@ -97,6 +98,12 @@ const EMPTY_INTERNAL_STATE: ProjectSkillsInternalState = {
   rawGroups: [],
   stale: false,
 };
+
+const SKILLS_FRESHNESS_WINDOW_MS = 60_000;
+
+function isFreshSkillsCacheEntry(entry: ProjectSkillsCacheEntry, now: number): boolean {
+  return now - entry.fetchedAt < SKILLS_FRESHNESS_WINDOW_MS;
+}
 
 const LOCAL_PROJECT_FINGERPRINT_PREFIX = 'project:';
 const LOCAL_GLOBAL_FINGERPRINT_PREFIX = 'global:';
@@ -292,17 +299,6 @@ export function useProjectSkills(
     }
     return null;
   }, [inputKind, inputLocalProjectId, inputMachineId, inputRepoFullName, inputWorkspaceId]);
-  const [refreshNonce, setRefreshNonce] = useState(0);
-  const [loadedState, setState] = useState<ProjectSkillsInternalState>(EMPTY_INTERNAL_STATE);
-  const scanDirs = useMemo(() => getSkillScanCandidateDirs(), []);
-  const registeredDirs = useMemo(
-    () => getRegisteredDirsForSource(source, agentConfigs),
-    [agentConfigs, source]
-  );
-  const refresh = useCallback(() => {
-    setRefreshNonce((value) => value + 1);
-  }, []);
-
   const baseCacheKey = useMemo(() => {
     if (!source || !requestedByUserId) {
       return null;
@@ -334,8 +330,38 @@ export function useProjectSkills(
       ? baseCacheKey + ':magpie:' + encodeURIComponent(magpieGatewayUrl)
       : baseCacheKey;
 
-  const state =
-    loadedState.key && loadedState.key !== sourceCacheKey ? EMPTY_INTERNAL_STATE : loadedState;
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const handledRefreshNonceRef = useRef(0);
+  const [loadedState, setState] = useState<ProjectSkillsInternalState>(() => {
+    if (!sourceCacheKey) return EMPTY_INTERNAL_STATE;
+    const cached = peekProjectSkillsCache(sourceCacheKey);
+    if (!cached) return EMPTY_INTERNAL_STATE;
+    return stateFromCache(
+      cached,
+      isFreshSkillsCacheEntry(cached, getServerNow()) ? 'ready' : 'refreshing'
+    );
+  });
+  const scanDirs = useMemo(() => getSkillScanCandidateDirs(), []);
+  const registeredDirs = useMemo(
+    () => getRegisteredDirsForSource(source, agentConfigs),
+    [agentConfigs, source]
+  );
+  const refresh = useCallback(() => {
+    setRefreshNonce((value) => value + 1);
+  }, []);
+
+  const state = useMemo(() => {
+    if (!sourceCacheKey) return EMPTY_INTERNAL_STATE;
+    if (loadedState.key === sourceCacheKey) return loadedState;
+    const cached = peekProjectSkillsCache(sourceCacheKey);
+    if (cached) {
+      return stateFromCache(
+        cached,
+        isFreshSkillsCacheEntry(cached, getServerNow()) ? 'ready' : 'refreshing'
+      );
+    }
+    return EMPTY_INTERNAL_STATE;
+  }, [loadedState, sourceCacheKey]);
   const groups = useMemo(
     () => annotateAndSortGroups(state.rawGroups, registeredDirs),
     [registeredDirs, state.rawGroups]
@@ -347,17 +373,25 @@ export function useProjectSkills(
     }
 
     let cancelled = false;
+    const forceRefresh = refreshNonce > handledRefreshNonceRef.current;
 
     const load = async (): Promise<void> => {
-      const cached = await readProjectSkillsCacheEntry(sourceCacheKey);
+      const cached =
+        peekProjectSkillsCache(sourceCacheKey) ??
+        (await readProjectSkillsCacheEntry(sourceCacheKey));
       if (cancelled) {
+        return;
+      }
+
+      if (!forceRefresh && cached && isFreshSkillsCacheEntry(cached, getServerNow())) {
+        setState(stateFromCache(cached, 'ready'));
         return;
       }
 
       if (cached) {
         setState(stateFromCache(cached, 'refreshing'));
       } else {
-        setState({ status: 'loading', rawGroups: [], stale: false });
+        setState({ key: sourceCacheKey, status: 'loading', rawGroups: [], stale: false });
       }
 
       // SWR cache hit: the source is unchanged, so keep the cached groups and
@@ -367,6 +401,7 @@ export function useProjectSkills(
         const refreshed: ProjectSkillsCacheEntry = { ...entry, fetchedAt: getServerNow() };
         await writeProjectSkillsCacheEntry(refreshed);
         if (!cancelled) {
+          handledRefreshNonceRef.current = refreshNonce;
           setState(stateFromCache(refreshed, 'ready'));
         }
       };
@@ -420,6 +455,7 @@ export function useProjectSkills(
           };
           await writeProjectSkillsCacheEntry(nextEntry);
           if (!cancelled) {
+            handledRefreshNonceRef.current = refreshNonce;
             setState(stateFromCache(nextEntry, 'ready'));
           }
           return;
@@ -460,6 +496,7 @@ export function useProjectSkills(
           };
           await writeProjectSkillsCacheEntry(nextEntry);
           if (!cancelled) {
+            handledRefreshNonceRef.current = refreshNonce;
             setState(stateFromCache(nextEntry, 'ready'));
           }
           return;
@@ -498,19 +535,27 @@ export function useProjectSkills(
         };
         await writeProjectSkillsCacheEntry(nextEntry);
         if (!cancelled) {
+          handledRefreshNonceRef.current = refreshNonce;
           setState(stateFromCache(nextEntry, 'ready'));
         }
       } catch (error) {
         if (cancelled) {
           return;
         }
+        handledRefreshNonceRef.current = refreshNonce;
         const message = error instanceof Error ? error.message : String(error);
-        setState((previous) => ({
-          ...previous,
-          status: 'error',
-          error: message,
-          stale: previous.rawGroups.length > 0,
-        }));
+        setState((previous) => {
+          const sameKey = previous.key === sourceCacheKey;
+          const rawGroups = sameKey ? previous.rawGroups : [];
+          return {
+            ...(sameKey ? previous : EMPTY_INTERNAL_STATE),
+            key: sourceCacheKey,
+            rawGroups,
+            status: 'error',
+            error: message,
+            stale: rawGroups.length > 0,
+          };
+        });
       }
     };
 

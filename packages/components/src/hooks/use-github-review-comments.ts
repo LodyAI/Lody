@@ -131,22 +131,51 @@ export function useGitHubReviewComments({
     [workspaceId, normalizedRepoFullName, prNumber, repositoryId, publicRead]
   );
 
-  const [threads, setThreads] = useState<GitHubReviewThread[]>([]);
-  const [status, setStatus] = useState<GitHubReviewCommentsStatus>('idle');
-  const [error, setError] = useState<Error | null>(null);
-  const [fetchedAt, setFetchedAt] = useState<number | null>(null);
-  const requestSeqRef = useRef(0);
+  const [initialCache] = useState<{
+    readonly cacheKey: string | null;
+    readonly entry: GitHubReviewCommentsCacheEntry | null;
+  }>(() => ({
+    cacheKey,
+    entry: enabledWithInputs && cacheKey ? (memoryCache.get(cacheKey) ?? null) : null,
+  }));
 
-  const applyCacheEntry = useCallback((entry: GitHubReviewCommentsCacheEntry) => {
-    setThreads(entry.threads);
-    setFetchedAt(entry.fetchedAt);
-    setStatus('success');
-    setError(null);
-  }, []);
+  const [threads, setThreads] = useState<GitHubReviewThread[]>(
+    () => initialCache.entry?.threads ?? []
+  );
+  const [loadedCacheKey, setLoadedCacheKey] = useState<string | null>(() =>
+    initialCache.entry ? initialCache.cacheKey : null
+  );
+  const [status, setStatus] = useState<GitHubReviewCommentsStatus>(() =>
+    initialCache.entry ? 'success' : 'idle'
+  );
+  const [error, setError] = useState<Error | null>(null);
+  const [fetchedAt, setFetchedAt] = useState<number | null>(
+    () => initialCache.entry?.fetchedAt ?? null
+  );
+  const requestSeqRef = useRef(0);
+  const loadedCacheKeyRef = useRef<string | null>(loadedCacheKey);
+  loadedCacheKeyRef.current = loadedCacheKey;
+  const hasLoadedDataRef = useRef<boolean>(Boolean(initialCache.entry));
+
+  const applyCacheEntry = useCallback(
+    (entry: GitHubReviewCommentsCacheEntry, targetKey: string) => {
+      loadedCacheKeyRef.current = targetKey;
+      hasLoadedDataRef.current = true;
+      setLoadedCacheKey(targetKey);
+      setThreads(entry.threads);
+      setFetchedAt(entry.fetchedAt);
+      setStatus('success');
+      setError(null);
+    },
+    []
+  );
 
   const load = useCallback(
     async (options?: { force?: boolean; silent?: boolean }) => {
       if (!enabledWithInputs || !workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) {
+        loadedCacheKeyRef.current = null;
+        hasLoadedDataRef.current = false;
+        setLoadedCacheKey(null);
         setThreads([]);
         setFetchedAt(null);
         setStatus('idle');
@@ -159,22 +188,28 @@ export function useGitHubReviewComments({
       const force = options?.force ?? false;
       const silent = options?.silent ?? false;
       const now = getServerNow();
-      const cached = memoryCache.get(cacheKey) ?? (await idbGet(cacheKey));
+      const memoryHit = memoryCache.get(cacheKey) ?? null;
+      const cached = memoryHit ?? (await idbGet(cacheKey));
       if (requestSeqRef.current !== seq) return;
 
+      const hasVisibleDataForKey =
+        loadedCacheKeyRef.current === cacheKey && hasLoadedDataRef.current;
       if (cached) {
         memoryCache.set(cacheKey, cached);
-        applyCacheEntry(cached);
+        applyCacheEntry(cached, cacheKey);
         if (!force && isFresh(cached, now)) {
           return;
         }
-      } else if (!silent) {
+      } else if (!silent && !hasVisibleDataForKey) {
         setStatus('loading');
         setError(null);
       }
 
       if (!isOnline()) {
         if (!cached && requestSeqRef.current === seq) {
+          loadedCacheKeyRef.current = cacheKey;
+          hasLoadedDataRef.current = false;
+          setLoadedCacheKey(cacheKey);
           setStatus('error');
           setError(new Error('GitHub comments are unavailable while offline'));
         }
@@ -199,12 +234,17 @@ export function useGitHubReviewComments({
         };
         memoryCache.set(cacheKey, entry);
         void idbSet(cacheKey, entry);
-        applyCacheEntry(entry);
+        applyCacheEntry(entry, cacheKey);
       } catch (err) {
         if (requestSeqRef.current !== seq) {
           return;
         }
-        setStatus(cached ? 'success' : 'error');
+        loadedCacheKeyRef.current = cacheKey;
+        if (!cached && !hasVisibleDataForKey) {
+          hasLoadedDataRef.current = false;
+        }
+        setLoadedCacheKey(cacheKey);
+        setStatus(cached || hasVisibleDataForKey ? 'success' : 'error');
         setError(err instanceof Error ? err : new Error(String(err)));
       }
     },
@@ -221,13 +261,23 @@ export function useGitHubReviewComments({
   );
 
   useEffect(() => {
-    setThreads([]);
-    setFetchedAt(null);
+    if (loadedCacheKeyRef.current !== cacheKey) {
+      const memoryHit = enabledWithInputs && cacheKey ? (memoryCache.get(cacheKey) ?? null) : null;
+      if (memoryHit && cacheKey) {
+        applyCacheEntry(memoryHit, cacheKey);
+      } else {
+        loadedCacheKeyRef.current = null;
+        hasLoadedDataRef.current = false;
+        setLoadedCacheKey(null);
+        setThreads([]);
+        setFetchedAt(null);
+      }
+    }
     void load();
     return () => {
       requestSeqRef.current += 1;
     };
-  }, [load]);
+  }, [applyCacheEntry, cacheKey, enabledWithInputs, load]);
 
   useEffect(() => {
     if (!enabledWithInputs || !serverVersions) {
@@ -297,11 +347,24 @@ export function useGitHubReviewComments({
     ]
   );
 
+  const stateMatchesKey = loadedCacheKey === cacheKey;
+  const syncSwitchedEntry =
+    !stateMatchesKey && enabledWithInputs && cacheKey ? (memoryCache.get(cacheKey) ?? null) : null;
+  const effectiveThreads = stateMatchesKey ? threads : (syncSwitchedEntry?.threads ?? []);
+  const effectiveStatus: GitHubReviewCommentsStatus = stateMatchesKey
+    ? status
+    : syncSwitchedEntry
+      ? 'success'
+      : enabledWithInputs && cacheKey
+        ? 'loading'
+        : 'idle';
+  const effectiveFetchedAt = stateMatchesKey ? fetchedAt : (syncSwitchedEntry?.fetchedAt ?? null);
+
   return {
-    threads: enabledWithInputs ? threads : [],
-    status: identity.error ? 'error' : status,
+    threads: enabledWithInputs ? effectiveThreads : [],
+    status: identity.error ? 'error' : effectiveStatus,
     error: identity.error ?? error,
-    fetchedAt,
+    fetchedAt: enabledWithInputs ? effectiveFetchedAt : null,
     refresh,
     runWithToken,
   };

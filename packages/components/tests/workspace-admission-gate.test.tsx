@@ -20,7 +20,8 @@ import type {
   PlatformProvider,
 } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
-import { createStaticStore } from '@lody/platform';
+import { createStaticStore, createStore as createPlatformStore } from '@lody/platform';
+import type { WorkspacesState } from '@lody/platform';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const navigation = vi.hoisted(() => ({ calls: [] as unknown[] }));
@@ -33,7 +34,8 @@ vi.mock('@tanstack/react-router', async (original) => ({
 }));
 
 import { WorkspaceAdmissionGate } from '../src/components/workspace-admission-gate';
-import { userAtom } from '../src/atoms';
+import { currentWorkspaceIdAtom, userAtom } from '../src/atoms';
+import type { WorkspaceId } from '@lody/shared';
 
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
@@ -398,5 +400,175 @@ describe('WorkspaceAdmissionGate', () => {
     expect(gate!.textContent).not.toContain('Retry');
     const buttons = [...container.querySelectorAll('button')].map((b) => b.textContent);
     expect(buttons).toEqual(['Back to workspaces']);
+  });
+
+  it('keeps mounted layout across ordinary workspace switch only when local ordinary proof matches currentWorkspaceIdAtom', async () => {
+    let mounts = 0;
+    function LayoutProbe() {
+      React.useEffect(() => {
+        mounts += 1;
+      }, []);
+      return <div>mounted layout</div>;
+    }
+    const renderWorkspace = (slug: string) =>
+      act(async () => {
+        root.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={store}>
+              <WorkspaceAdmissionGate workspaceName={slug}>
+                <LayoutProbe />
+              </WorkspaceAdmissionGate>
+            </Provider>
+          </PlatformContext.Provider>
+        );
+      });
+
+    store.set(currentWorkspaceIdAtom, 'ws-alpha' as WorkspaceId);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'account',
+      workspaceSlug: 'alpha',
+      workspaceId: 'ws-alpha',
+      descriptor: { workspaceId: 'ws-alpha', contentMode: 'plaintext', contentModeVersion: 1 },
+    });
+    await renderWorkspace('alpha');
+    expect(mounts).toBe(1);
+    expect(text()).toContain('mounted layout');
+
+    retainWorkspaceModeProof(localStorage, 'account', 'beta', {
+      workspaceId: 'ws-beta',
+      contentMode: 'plaintext',
+      contentModeVersion: 1,
+    });
+    // Switch to beta with matching currentWorkspaceIdAtom while mode still holds alpha.
+    store.set(currentWorkspaceIdAtom, 'ws-beta' as WorkspaceId);
+    await renderWorkspace('beta');
+    expect(mounts).toBe(1);
+    expect(text()).toContain('mounted layout');
+
+    // Without matching currentWorkspaceIdAtom (e.g. unverified gamma), gate waits and unmounts.
+    store.set(currentWorkspaceIdAtom, 'ws-gamma' as WorkspaceId);
+    await renderWorkspace('gamma');
+    expect(text()).not.toContain('mounted layout');
+  });
+
+  it('forces cachedOrdinaryMode=false and unmounts layout when leaving an admitted E2EE workspace', async () => {
+    let mounts = 0;
+    function LayoutProbe() {
+      React.useEffect(() => {
+        mounts += 1;
+      }, []);
+      return <div>mounted layout</div>;
+    }
+    const renderWorkspace = (slug: string) =>
+      act(async () => {
+        root.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={store}>
+              <WorkspaceAdmissionGate workspaceName={slug}>
+                <LayoutProbe />
+              </WorkspaceAdmissionGate>
+            </Provider>
+          </PlatformContext.Provider>
+        );
+      });
+
+    retainWorkspaceModeProof(localStorage, 'account', 'beta', {
+      workspaceId: 'ws-beta',
+      contentMode: 'plaintext',
+      contentModeVersion: 1,
+    });
+
+    store.set(currentWorkspaceIdAtom, 'ws-secret' as WorkspaceId);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'account',
+      workspaceSlug: 'secret',
+      workspaceId: 'ws-secret',
+      descriptor: {
+        workspaceId: 'ws-secret',
+        contentMode: 'e2ee',
+        contentModeVersion: 1,
+        activation: 'control-only',
+        genesisHash: hash,
+        cryptoOrgId: hash,
+      },
+    });
+    store.set(runtimeAtom, {
+      accountId: 'account',
+      workspaceSlug: 'secret',
+      workspaceId: 'ws-secret',
+      contentMode: 'e2ee',
+    } as never);
+    await renderWorkspace('secret');
+    expect(mounts).toBe(1);
+    expect(text()).toContain('mounted layout');
+
+    // Switching directly from E2EE to ordinary beta must fail-closed (unmount), even with valid proof.
+    store.set(currentWorkspaceIdAtom, 'ws-beta' as WorkspaceId);
+    await renderWorkspace('beta');
+    expect(text()).not.toContain('mounted layout');
+
+    // Even after RuntimeProvider clears mode & runtime to null mid-transition, remain fail-closed until beta mode arrives.
+    store.set(workspaceContentModeAtom, null);
+    store.set(runtimeAtom, null);
+    await renderWorkspace('beta');
+    expect(text()).not.toContain('mounted layout');
+
+    // Once beta's ordinary mode verdict arrives, layout mounts fresh.
+    store.set(workspaceContentModeAtom, {
+      accountId: 'account',
+      workspaceSlug: 'beta',
+      workspaceId: 'ws-beta',
+      descriptor: { workspaceId: 'ws-beta', contentMode: 'plaintext', contentModeVersion: 1 },
+    });
+    await renderWorkspace('beta');
+    expect(mounts).toBe(2);
+    expect(text()).toContain('mounted layout');
+  });
+
+  it('reactively invalidates cached ordinary mode when platform.workspaces.state lists the workspace as encrypted', async () => {
+    const workspacesStore = createPlatformStore<WorkspacesState>({
+      status: 'ready',
+      workspaces: [{ id: 'ws-beta', name: 'Beta', slug: 'beta', role: 'member' }],
+      activeWorkspaceId: 'ws-beta',
+    });
+    const reactivePlatform: PlatformProvider = {
+      ...platform,
+      workspaces: {
+        ...platform.workspaces,
+        state: workspacesStore,
+      },
+    };
+
+    retainWorkspaceModeProof(localStorage, 'account', 'beta', {
+      workspaceId: 'ws-beta',
+      contentMode: 'plaintext',
+      contentModeVersion: 1,
+    });
+    store.set(currentWorkspaceIdAtom, 'ws-beta' as WorkspaceId);
+    store.set(workspaceContentModeAtom, null);
+
+    await act(async () => {
+      root.render(
+        <PlatformContext.Provider value={reactivePlatform}>
+          <Provider store={store}>
+            <WorkspaceAdmissionGate workspaceName="beta">
+              <div>mounted layout</div>
+            </WorkspaceAdmissionGate>
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+    expect(text()).toContain('mounted layout');
+
+    await act(async () => {
+      workspacesStore.set({
+        status: 'ready',
+        workspaces: [
+          { id: 'ws-beta', name: 'Beta', slug: 'beta', role: 'member', contentMode: 'e2ee' },
+        ],
+        activeWorkspaceId: 'ws-beta',
+      });
+    });
+    expect(text()).not.toContain('mounted layout');
   });
 });

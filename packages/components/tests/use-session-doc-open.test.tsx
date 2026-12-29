@@ -11,7 +11,7 @@ import {
   type WorkspaceRuntime,
 } from '../src/atoms/runtime';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
-import { useSessionDoc } from '../src/hooks/use-session-doc';
+import { useSessionDoc, useSessionDocSyncState } from '../src/hooks/use-session-doc';
 import type { ConversationView } from '../src/lib/conversation-view';
 import {
   FIXTURE_SESSION_ID,
@@ -96,6 +96,47 @@ describe('useSessionDoc opening', () => {
     expect(commits[0]).toEqual({ ready: true, turns: open.history.turnCount });
     expect(commits.every((commit) => commit.ready)).toBe(true);
     // The first render only reads; the effect still takes the reference.
+    await act(async () => {});
+    expect(acquired).toBe(1);
+  });
+
+  it('hydrates useSessionDocSyncState synchronously on Frame 0 for an already-open store', async () => {
+    const open = await openStore();
+    let acquired = 0;
+    const store = createStore();
+    store.set(runtimeAtom, {
+      workspaceId: 'workspace-id',
+      workspaceSlug: 'workspace-slug',
+      peekSessionStore: (id) => (id === FIXTURE_SESSION_ID ? open : undefined),
+      acquireSessionStore: async () => {
+        acquired += 1;
+        return open;
+      },
+      releaseSessionStoreRef: () => {},
+    } as WorkspaceRuntime);
+
+    const commits: Array<{ ready: boolean; syncState: RoomSyncState; hasLocalHistory: boolean }> =
+      [];
+    function Probe() {
+      const { ready, syncState, hasLocalHistory } = useSessionDocSyncState(FIXTURE_SESSION_ID);
+      commits.push({ ready, syncState, hasLocalHistory });
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <Provider store={store}>
+          <Probe />
+        </Provider>
+      );
+    });
+
+    expect(commits[0]).toEqual({
+      ready: true,
+      syncState: 'synced',
+      hasLocalHistory: true,
+    });
+    expect(commits.every((commit) => commit.ready && commit.syncState === 'synced')).toBe(true);
     await act(async () => {});
     expect(acquired).toBe(1);
   });

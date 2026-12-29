@@ -7416,6 +7416,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
   const isEagerSyncSessionVisible = (sessionId: SessionId): boolean =>
     eagerSyncVisibleSessionIds?.has(sessionId) ?? false;
+  const requestSessionPrefetch = (sessionId: SessionId) => {
+    if (disposePromise) return;
+    backgroundSyncCoordinator?.requestPrefetch(sessionId);
+  };
 
   const beginBackgroundSyncCoordinator = () => {
     if (backgroundSyncCoordinator || backgroundSyncCoordinatorStartPromise || disposePromise) {
@@ -8199,6 +8203,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }),
     setLocalMachineId,
     setEagerSyncVisibleSessionIds,
+    requestSessionPrefetch,
     setAuthToken,
     subscribePromptSuggestion: (machineId, sessionId, listener) =>
       promptSuggestions.subscribeSession(machineId, sessionId, listener),

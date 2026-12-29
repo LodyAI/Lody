@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ProjectSkillGroup } from '@lody/shared';
@@ -21,6 +21,7 @@ vi.mock('../src/atoms', async () => {
 });
 vi.mock('../src/lib/project-skills-cache', async (importOriginal) => ({
   ...(await importOriginal<object>()),
+  peekProjectSkillsCache: (key: string) => state.cache.get(key) ?? null,
   readProjectSkillsCacheEntry: async (key: string) => state.cache.get(key) ?? null,
   writeProjectSkillsCacheEntry: async (entry: { key: string }) => {
     state.cache.set(entry.key, entry);
@@ -183,4 +184,109 @@ it('offers a Clear button on empty skill search results that resets the query', 
   await act(async () => clearButton!.click());
   expect(search.value).toBe('');
   expect(container.textContent).toContain('code-review');
+});
+
+it('hydrates fresh cached skills synchronously within 60s and honors manual refresh under StrictMode', async () => {
+  const key = getLocalProjectSkillsCacheKey('user-1', 'ws', 'machine-1', 'lp-1');
+  state.cache.set(key, {
+    key,
+    source: 'local',
+    groups: [group('project', '.agents/skills', 'CachedSkill')],
+    contentFingerprint: 'project:P1|global:G1',
+    knownDirsVersion: KNOWN_SKILL_DIRS_VERSION,
+    fetchedAt: Date.now(),
+  });
+  state.control.mockImplementation(async (request: { type: string }) =>
+    request.type === 'local-project/list-skills'
+      ? {
+          ok: true,
+          type: request.type,
+          result: {
+            groups: [group('project', '.agents/skills', 'RefreshedSkill')],
+            contentFingerprint: 'P2',
+          },
+        }
+      : {
+          ok: true,
+          type: request.type,
+          result: { groups: [], contentFingerprint: 'G1' },
+        }
+  );
+
+  let firstFrameStatus: string | null = null;
+  let triggerRefresh: (() => void) | null = null;
+  function StrictProbe() {
+    const skills = useProjectSkills({
+      kind: 'local',
+      workspaceId: 'ws',
+      machineId: 'machine-1',
+      localProjectId: 'lp-1',
+    });
+    if (firstFrameStatus === null) firstFrameStatus = skills.status;
+    triggerRefresh = skills.refresh;
+    return (
+      <span>
+        {skills.status}:{skills.rawGroups.map((g) => g.skills[0]?.name).join(',')}
+      </span>
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <StrictMode>
+        <StrictProbe />
+      </StrictMode>
+    )
+  );
+  expect(firstFrameStatus).toBe('ready');
+  expect(container.textContent).toBe('ready:CachedSkill');
+  expect(state.control).not.toHaveBeenCalled();
+
+  await act(async () => {
+    triggerRefresh?.();
+  });
+  await act(async () => {});
+  expect(state.control).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toBe('ready:RefreshedSkill');
+});
+
+it('transitions an uncached mount to loading while pending and to error with the message on rejection', async () => {
+  let rejectRpc!: (error: Error) => void;
+  state.control.mockImplementation(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectRpc = reject;
+      })
+  );
+
+  let latestSkills: ReturnType<typeof useProjectSkills> | null = null;
+  function UncachedProbe() {
+    const skills = useProjectSkills({
+      kind: 'local',
+      workspaceId: 'ws',
+      machineId: 'machine-1',
+      localProjectId: 'lp-uncached',
+    });
+    latestSkills = skills;
+    return (
+      <span>
+        {skills.status}:{skills.error ?? ''}
+      </span>
+    );
+  }
+
+  await act(async () => root.render(<UncachedProbe />));
+  await act(async () => {});
+  expect(latestSkills?.status).toBe('loading');
+  expect(latestSkills?.stale).toBe(false);
+  expect(container.textContent).toBe('loading:');
+
+  await act(async () => {
+    rejectRpc(new Error('Skills RPC failed'));
+  });
+  await act(async () => {});
+  expect(latestSkills?.status).toBe('error');
+  expect(latestSkills?.error).toBe('Skills RPC failed');
+  expect(latestSkills?.stale).toBe(false);
+  expect(container.textContent).toBe('error:Skills RPC failed');
 });

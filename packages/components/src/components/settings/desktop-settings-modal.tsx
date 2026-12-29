@@ -19,6 +19,7 @@ import {
   loadMcpSetting,
   loadShareManagementSetting,
   loadWorkspaceDataSetting,
+  peekSettingsPanel,
   preloadSettingsPanel,
 } from './settings-code';
 import {
@@ -635,57 +636,66 @@ export function SettingsModalNav({
   );
 }
 
+const SIMPLE_LAZY_PANELS = {
+  preferences: GeneralSettingsComponent,
+  workspace: WorkspaceSettings,
+  billing: BillingSettingsComponent,
+  'ai-usage': StatsSettingsComponent,
+  projects: ProjectSettingsComponent,
+  'lody-agent': Harness,
+  bot: BotSetting,
+  memory: MemorySetting,
+  'agent-roles': AgentRolesSetting,
+  'prompt-shortcuts': PromptShortcutsSetting,
+  mcp: McpSetting,
+  shares: ShareManagementSetting,
+  data: WorkspaceDataSetting,
+  github: IntegrationsSettingsComponent,
+  'keyboard-shortcuts': KeyboardShortcutsSetting,
+  plugins: PluginsSettings,
+  feedback: FeedbackSettingsComponent,
+  about: AboutSettingsComponent,
+} as const;
+
 function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
   // Mobile routes keep the machine in URL search. The modal uses a shared atom
   // so Account shortcuts can select a machine before switching tabs.
   const [selectedMachineId, setSelectedMachineId] = useAtom(settingsSelectedMachineIdAtom);
   const [machineOwnerFilter, setMachineOwnerFilter] = useAtom(settingsMachineOwnerFilterAtom);
   const encryptionSection = useAtomValue(settingsEncryptionSectionAtom);
+  // Latch readiness on tab entry so preloaded panels bypass `<Suspense>` without
+  // swapping React element types mid-visit if an unpreloaded panel resolves later.
+  const usePrepared = useMemo(() => peekSettingsPanel(tabId) !== undefined, [tabId]);
+  const panel = <T extends SettingsTabId, L>(tab: T, fallback: L) =>
+    (usePrepared ? peekSettingsPanel(tab) : undefined) ?? fallback;
 
   switch (tabId) {
-    case 'preferences':
-      return <GeneralSettingsComponent />;
-    case 'account':
-      return <AccountSettingsComponent surface="account" />;
-    case 'workspace':
-      return <WorkspaceSettings />;
-    case 'people':
-      return <WorkspaceSettings surface="members" />;
-    case 'encryption':
-      return <WorkspaceSettings surface="encryption" section={encryptionSection} />;
-    case 'billing':
-      return <BillingSettingsComponent />;
-    case 'ai-usage':
-      return <StatsSettingsComponent />;
-    case 'projects':
-      return <ProjectSettingsComponent />;
-    case 'agents':
+    case 'account': {
+      const Panel = panel('account', AccountSettingsComponent);
+      return <Panel surface="account" />;
+    }
+    case 'people': {
+      const Panel = panel('people', WorkspaceSettings);
+      return <Panel surface="members" />;
+    }
+    case 'encryption': {
+      const Panel = panel('encryption', WorkspaceSettings);
+      return <Panel surface="encryption" section={encryptionSection} />;
+    }
+    case 'agents': {
+      const Panel = panel('agents', MachineAgentSettings);
       return (
-        <MachineAgentSettings
+        <Panel
           mode="agents"
           selectedMachineId={selectedMachineId}
           onSelectedMachineChange={setSelectedMachineId}
         />
       );
-    case 'lody-agent':
-      return <Harness />;
-    case 'bot':
-      return <BotSetting />;
-    case 'memory':
-      return <MemorySetting />;
-    case 'agent-roles':
-      return <AgentRolesSetting />;
-    case 'prompt-shortcuts':
-      return <PromptShortcutsSetting />;
-    case 'mcp':
-      return <McpSetting />;
-    case 'shares':
-      return <ShareManagementSetting />;
-    case 'data':
-      return <WorkspaceDataSetting />;
-    case 'machines':
+    }
+    case 'machines': {
+      const Panel = panel('machines', MachineAgentSettings);
       return (
-        <MachineAgentSettings
+        <Panel
           mode="machines"
           selectedMachineId={selectedMachineId}
           onSelectedMachineChange={setSelectedMachineId}
@@ -693,18 +703,10 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
           onOwnerFilterClear={() => setMachineOwnerFilter(null)}
         />
       );
-    case 'github':
-      return <IntegrationsSettingsComponent />;
-    case 'keyboard-shortcuts':
-      return <KeyboardShortcutsSetting />;
-    case 'plugins':
-      return <PluginsSettings />;
-    case 'feedback':
-      return <FeedbackSettingsComponent />;
-    case 'about':
-      return <AboutSettingsComponent />;
+    }
+    default: {
+      const Panel = panel(tabId, SIMPLE_LAZY_PANELS[tabId]);
+      return <Panel />;
+    }
   }
-
-  const exhaustive: never = tabId;
-  return exhaustive;
 }

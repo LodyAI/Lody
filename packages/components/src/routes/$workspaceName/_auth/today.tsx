@@ -1,12 +1,12 @@
 import { Navigate, createFileRoute } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { lazy, useEffect } from 'react';
+import { lazy, useEffect, useRef } from 'react';
 import { mobileWorkspaceBaseContextAtom } from '@/atoms';
 import { todayPinnedAtom, todayPinnedTargetAtom } from '@/atoms/sidebar-state';
 import { todayRouteOutcome, validateTodaySearch } from '@/components/today/today-stream';
 import { useIsCompactDesktop, useIsMobile } from '@/hooks/use-mobile';
 import { RouteSuspense } from '@/components/route-suspense';
-import { loadTodayPage } from '@/lib/workspace-route-code';
+import { loadTodayPage, peekTodayPage } from '@/lib/workspace-route-code';
 
 const LazyTodayPage = lazy(loadTodayPage);
 
@@ -16,6 +16,7 @@ export const Route = createFileRoute('/$workspaceName/_auth/today')({
 });
 
 function TodayRoute() {
+  const TodayPage = useRef(peekTodayPage() ?? LazyTodayPage).current;
   const pinned = useAtomValue(todayPinnedAtom);
   const { workspaceName } = Route.useParams();
   const search = Route.useSearch();
@@ -54,7 +55,7 @@ function TodayRoute() {
   }
   return (
     <RouteSuspense>
-      <LazyTodayPage memberId={search.member} anchorDate={search.date} focus={search.focus} />
+      <TodayPage memberId={search.member} anchorDate={search.date} focus={search.focus} />
     </RouteSuspense>
   );
 }

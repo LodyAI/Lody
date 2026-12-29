@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useAtomValue, useStore } from 'jotai';
 import {
   getServerNow,
@@ -46,12 +47,18 @@ import { runWithRetry } from '@/lib/async-retry';
 import {
   EMPTY_PR_CACHE_VERSIONS,
   getPrCacheKey,
+  peekPrCacheEntry,
   readPrCacheEntry,
   writePrCacheEntry,
   type PrCacheEntry,
   type PrCachePayload,
   type PrCacheSliceTimestamps,
 } from '@/lib/github-pr-cache';
+import {
+  MACHINE_RPC_DEFAULT_STALE_TIME_MS,
+  machineRpcKeys,
+  useLodyQueryClient,
+} from '@/lib/query-client';
 import {
   isDraftPr,
   isPullRequestMergeabilityPending,
@@ -325,6 +332,18 @@ function sliceToFetchedAtKey(slice: Slice): keyof PrCacheSliceTimestamps {
   throw new Error(`Unknown PR cache slice: ${slice}`);
 }
 
+type MachineGhDetailsResult =
+  | { readonly status: 'ready'; readonly data: GitHubPrDetailsData }
+  | { readonly status: 'unavailable' };
+
+function splitRepoOwnerAndName(repoFullName: string | null): readonly [string, string] {
+  if (!repoFullName) return ['', ''];
+  const normalized = repoFullName.toLowerCase();
+  const slashIndex = normalized.indexOf('/');
+  if (slashIndex === -1) return [normalized, ''];
+  return [normalized.slice(0, slashIndex), normalized.slice(slashIndex + 1)];
+}
+
 export function useGitHubPrDetails({
   sessionId,
   workspaceId,
@@ -336,21 +355,33 @@ export function useGitHubPrDetails({
   visible = true,
 }: UseGitHubPrDetailsInput): UseGitHubPrDetailsResult {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const queryClient = useLodyQueryClient();
+
   const requestedRepo = repoFullName?.trim() || null;
   const machineFallbackKey =
     enabled && fallbackMachineId && runtime && requestedRepo && prNumber && prNumber > 0
       ? `${fallbackMachineId}:${requestedRepo.toLowerCase()}#${prNumber}`
       : null;
-  const [machineFallback, setMachineFallback] = useState<{
-    key: string;
-    status: 'loading' | 'ready' | 'unavailable';
-    data: GitHubPrDetailsData | null;
-    revalidating: boolean;
-  } | null>(null);
-  const activeMachineFallback =
-    machineFallbackKey && machineFallback?.key === machineFallbackKey ? machineFallback : null;
+  const [requestedOwner, requestedRepoName] = splitRepoOwnerAndName(requestedRepo);
+  const machineFallbackQueryKey = useMemo(
+    () =>
+      [
+        ...machineRpcKeys.machine(workspaceId ?? '', fallbackMachineId ?? ''),
+        'github-pr-details',
+        requestedOwner,
+        requestedRepoName,
+        prNumber ?? 0,
+      ] as const,
+    [fallbackMachineId, prNumber, requestedOwner, requestedRepoName, workspaceId]
+  );
+  const [machineFallbackErrorKey, setMachineFallbackErrorKey] = useState<string | null>(null);
+  const cachedMachineFallback = machineFallbackKey
+    ? queryClient.getQueryData<MachineGhDetailsResult>(machineFallbackQueryKey)
+    : undefined;
   const deferPublicProbe = Boolean(
-    machineFallbackKey && activeMachineFallback?.status !== 'unavailable'
+    machineFallbackKey &&
+    cachedMachineFallback?.status !== 'unavailable' &&
+    machineFallbackErrorKey !== machineFallbackKey
   );
 
   const identity = useGitHubPrIdentity({
@@ -374,6 +405,59 @@ export function useGitHubPrDetails({
     retry: retryIdentity,
   } = identity;
 
+  const machineFallbackQuery = useQuery<MachineGhDetailsResult>(
+    {
+      queryKey: machineFallbackQueryKey,
+      enabled: Boolean(identityUnresolved && visible && machineFallbackKey),
+      staleTime: MACHINE_RPC_DEFAULT_STALE_TIME_MS,
+      queryFn: async (): Promise<MachineGhDetailsResult> => {
+        if (!fallbackMachineId || !runtime || !requestedRepo || !prNumber) {
+          return { status: 'unavailable' };
+        }
+        const res = await runtime.requestMachineGitHostControl(fallbackMachineId, {
+          action: 'github-pr-get-details',
+          repoFullName: requestedRepo,
+          prNumber,
+        });
+        if (res.ok && res.mrDetails && !res.pullRequestsUnavailableReason) {
+          return {
+            status: 'ready',
+            data: {
+              pullRequest: res.mrDetails.pullRequest,
+              reviewThreads: res.mrDetails.reviewThreads,
+              reviews: res.mrDetails.reviews,
+              issueComments: res.mrDetails.issueComments,
+              checkRuns: res.mrDetails.checkRuns,
+            },
+          };
+        }
+        if (res.ok && res.pullRequestsUnavailableReason) {
+          return { status: 'unavailable' };
+        }
+        throw new Error(
+          (!res.ok ? res.error : undefined) || 'Machine GitHub PR details request failed.'
+        );
+      },
+    },
+    queryClient
+  );
+  const machineFallbackFailedWithoutData =
+    Boolean(machineFallbackKey) &&
+    machineFallbackQuery.isError &&
+    !machineFallbackQuery.isFetching &&
+    !machineFallbackQuery.data;
+
+  useEffect(() => {
+    setMachineFallbackErrorKey(
+      machineFallbackFailedWithoutData && machineFallbackKey ? machineFallbackKey : null
+    );
+  }, [machineFallbackFailedWithoutData, machineFallbackKey]);
+
+  const activeMachineFallback: MachineGhDetailsResult | null = machineFallbackKey
+    ? (machineFallbackQuery.data ??
+      (machineFallbackFailedWithoutData ? { status: 'unavailable' } : null))
+    : null;
+
   // Gate token fetches on Convex auth readiness. The token action returns
   // `unauthorized` whenever the request lands without a valid session, which is
   // exactly the window right after a long idle while the WS reconnects and the
@@ -383,17 +467,49 @@ export function useGitHubPrDetails({
   const canFetch =
     enabledWithInputs && (publicRead || canRunAuthedWorkspaceQuery(workspaceId, isAuthenticated));
 
+  const cacheKey =
+    enabledWithInputs && workspaceId && normalizedRepoFullName && prNumber
+      ? `${publicRead ? 'public:' : ''}${getPrCacheKey(workspaceId, normalizedRepoFullName, prNumber, repositoryId)}`
+      : null;
+
+  const peekCachedEntry = (): PrCacheEntry | null => {
+    if (!enabledWithInputs || !workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) {
+      return null;
+    }
+    return publicRead
+      ? readPublicPrMemoryCache(cacheKey)
+      : peekPrCacheEntry(workspaceId, normalizedRepoFullName, prNumber, repositoryId);
+  };
+
   const store = useStore();
   const sharedMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(sessionId ?? ''));
-  const [payload, setPayload] = useState<PrCachePayload | null>(null);
+  const [initialHydration] = useState<{
+    readonly cacheKey: string | null;
+    readonly entry: PrCacheEntry | null;
+  }>(() => ({
+    cacheKey,
+    entry: peekCachedEntry(),
+  }));
+  const [payload, setPayload] = useState<PrCachePayload | null>(
+    () => initialHydration.entry?.payload ?? null
+  );
   // The PR `payload`/`state` describe. A switched view keeps the previous PR's
   // values until its cache read lands; they must not render (or enable Merge)
   // as the new PR's.
-  const [loadedCacheKey, setLoadedCacheKey] = useState<string | null>(null);
-  const [state, setState] = useState<GitHubPrDetailsState>(enabledWithInputs ? 'loading' : 'idle');
+  const [loadedCacheKey, setLoadedCacheKey] = useState<string | null>(() =>
+    initialHydration.entry ? initialHydration.cacheKey : null
+  );
+  const [state, setState] = useState<GitHubPrDetailsState>(() => {
+    if (initialHydration.entry) {
+      return isPayloadReady(initialHydration.entry.payload) ? 'ready' : 'loading';
+    }
+    return enabledWithInputs ? 'loading' : 'idle';
+  });
   const [isRevalidating, setIsRevalidating] = useState(false);
   const [error, setError] = useState<Error | null>(null);
-  const [checksPermissionError, setChecksPermissionError] = useState(false);
+  const [checksPermissionError, setChecksPermissionError] = useState(
+    () => initialHydration.entry?.payload.checksPermissionError ?? false
+  );
   const [isPostingComment, setIsPostingComment] = useState(false);
   const [localIsMerging, setLocalIsMerging] = useState(false);
   const [isUpdatingMergeQueue, setIsUpdatingMergeQueue] = useState(false);
@@ -410,76 +526,10 @@ export function useGitHubPrDetails({
     };
   }, []);
 
-  const machineFallbackKeyRef = useRef(machineFallbackKey);
-  machineFallbackKeyRef.current = machineFallbackKey;
-
-  const fetchMachineGhDetails = useCallback(
-    async (options?: { force?: boolean }): Promise<GitHubPrDetailsData | null> => {
-      if (!machineFallbackKey || !fallbackMachineId || !runtime || !requestedRepo || !prNumber) {
-        return null;
-      }
-      const targetKey = machineFallbackKey;
-      setMachineFallback((prev) =>
-        prev?.key === targetKey && prev.data
-          ? { ...prev, revalidating: true }
-          : { key: targetKey, status: 'loading', data: null, revalidating: Boolean(options?.force) }
-      );
-      try {
-        const res = await runtime.requestMachineGitHostControl(fallbackMachineId, {
-          action: 'github-pr-get-details',
-          repoFullName: requestedRepo,
-          prNumber,
-        });
-        if (!mountedRef.current || machineFallbackKeyRef.current !== targetKey) return null;
-        if (res.ok && res.mrDetails && !res.pullRequestsUnavailableReason) {
-          const nextData: GitHubPrDetailsData = {
-            pullRequest: res.mrDetails.pullRequest,
-            reviewThreads: res.mrDetails.reviewThreads,
-            reviews: res.mrDetails.reviews,
-            issueComments: res.mrDetails.issueComments,
-            checkRuns: res.mrDetails.checkRuns,
-          };
-          setMachineFallback({
-            key: targetKey,
-            status: 'ready',
-            data: nextData,
-            revalidating: false,
-          });
-          return nextData;
-        }
-        setMachineFallback((prev) =>
-          prev?.key === targetKey && prev.data
-            ? { ...prev, revalidating: false }
-            : { key: targetKey, status: 'unavailable', data: null, revalidating: false }
-        );
-        return null;
-      } catch {
-        if (!mountedRef.current || machineFallbackKeyRef.current !== targetKey) return null;
-        setMachineFallback((prev) =>
-          prev?.key === targetKey && prev.data
-            ? { ...prev, revalidating: false }
-            : { key: targetKey, status: 'unavailable', data: null, revalidating: false }
-        );
-        return null;
-      }
-    },
-    [fallbackMachineId, machineFallbackKey, prNumber, requestedRepo, runtime]
+  const payloadRef = useRef<PrCachePayload | null>(initialHydration.entry?.payload ?? null);
+  const versionsRef = useRef<PrCacheSliceTimestamps>(
+    initialHydration.entry?.versions ?? EMPTY_PR_CACHE_VERSIONS
   );
-
-  useEffect(() => {
-    if (!identityUnresolved || !visible || !machineFallbackKey) return;
-    if (activeMachineFallback !== null) return;
-    void fetchMachineGhDetails();
-  }, [
-    activeMachineFallback,
-    fetchMachineGhDetails,
-    identityUnresolved,
-    machineFallbackKey,
-    visible,
-  ]);
-
-  const payloadRef = useRef<PrCachePayload | null>(null);
-  const versionsRef = useRef<PrCacheSliceTimestamps>(EMPTY_PR_CACHE_VERSIONS);
   // Tracks the currently running fetch per slice. Lets refresh() (and the
   // convex-driven revalidation) await the existing Promise instead of
   // short-circuiting to a no-op, so the button's loading state stays in sync
@@ -487,7 +537,9 @@ export function useGitHubPrDetails({
   const inFlightPromisesRef = useRef<
     Map<Slice, { promise: Promise<void>; sharing: GitHubReadSharing }>
   >(new Map());
-  const cacheKeyRef = useRef<string | null>(null);
+  const cacheKeyRef = useRef<string | null>(
+    initialHydration.entry ? initialHydration.cacheKey : null
+  );
   // Survives effect re-runs so "resume from a pause" stays distinguishable from
   // "the effect restarted while still visible".
   const pollPausedRef = useRef(false);
@@ -504,11 +556,6 @@ export function useGitHubPrDetails({
     }
     branchProbeGenerationRef.current += 1;
   }, []);
-
-  const cacheKey =
-    enabledWithInputs && workspaceId && normalizedRepoFullName && prNumber
-      ? `${publicRead ? 'public:' : ''}${getPrCacheKey(workspaceId, normalizedRepoFullName, prNumber, repositoryId)}`
-      : null;
 
   // --- Convex subscription for cache invalidation -------------------------
 
@@ -538,7 +585,6 @@ export function useGitHubPrDetails({
     cacheKeyRef.current = cacheKey;
     setBranchExists(null);
     setError(null);
-    setChecksPermissionError(false);
     setIsPostingComment(false);
     setLocalIsMerging(false);
     setIsUpdatingMergeQueue(false);
@@ -550,11 +596,29 @@ export function useGitHubPrDetails({
     // but its Promise is still held in `inFlightPromisesRef`. Clear it so the
     // new fetchSlice call below isn't deduped onto the abandoned fetch.
     inFlightPromisesRef.current.clear();
+
+    const memoryEntry = publicRead
+      ? cacheKey
+        ? readPublicPrMemoryCache(cacheKey)
+        : null
+      : peekPrCacheEntry(workspaceId, normalizedRepoFullName, prNumber, repositoryId);
+    if (memoryEntry) {
+      setLoadedCacheKey(cacheKey);
+      payloadRef.current = memoryEntry.payload;
+      versionsRef.current = memoryEntry.versions;
+      setPayload(memoryEntry.payload);
+      setChecksPermissionError(memoryEntry.payload.checksPermissionError);
+      setState(isPayloadReady(memoryEntry.payload) ? 'ready' : 'loading');
+      return () => {
+        cancelled = true;
+        cancelPendingBranchProbe();
+      };
+    }
+
+    setChecksPermissionError(false);
     void (async () => {
       const entry = publicRead
-        ? cacheKey
-          ? readPublicPrMemoryCache(cacheKey)
-          : null
+        ? null
         : await readPrCacheEntry(workspaceId, normalizedRepoFullName, prNumber, repositoryId);
       if (cancelled || cacheKeyRef.current !== cacheKey) return;
       setLoadedCacheKey(cacheKey);
@@ -1001,10 +1065,13 @@ export function useGitHubPrDetails({
   }, [cacheKey, fetchSlice, isAuthenticated, serverVersions]);
 
   // --- Public refresh() ---------------------------------------------------
+  const machineFallbackRefetchRef = useRef(machineFallbackQuery.refetch);
+  machineFallbackRefetchRef.current = machineFallbackQuery.refetch;
+
   const refresh = useCallback(async () => {
     if (identityUnresolved && machineFallbackKey) {
-      const refreshed = await fetchMachineGhDetails({ force: true });
-      if (refreshed) return refreshed;
+      const refreshed = await machineFallbackRefetchRef.current();
+      if (refreshed.data?.status === 'ready') return refreshed.data.data;
     }
     if (!enabledWithInputs) {
       await retryIdentity();
@@ -1018,14 +1085,7 @@ export function useGitHubPrDetails({
       fetchSlice('checkRuns', 'fresh'),
     ]);
     return payloadToData(payloadRef.current);
-  }, [
-    enabledWithInputs,
-    fetchMachineGhDetails,
-    fetchSlice,
-    identityUnresolved,
-    machineFallbackKey,
-    retryIdentity,
-  ]);
+  }, [enabledWithInputs, fetchSlice, identityUnresolved, machineFallbackKey, retryIdentity]);
 
   const fetchCurrentPullRequestDetails = useCallback(
     async (
@@ -1710,7 +1770,9 @@ export function useGitHubPrDetails({
   // state: this hook owns token refresh + retry, while RootApp owns the only
   // confirmed-expiry redirect in the product.
   const payloadIsCurrent = loadedCacheKey === cacheKey;
-  const data = payloadToData(payloadIsCurrent ? payload : null);
+  const syncSwitchedEntry = !payloadIsCurrent ? peekCachedEntry() : null;
+  const effectivePayload = payloadIsCurrent ? payload : (syncSwitchedEntry?.payload ?? null);
+  const data = payloadToData(effectivePayload);
   const settledUnauthenticated =
     !publicRead && enabledWithInputs && !isConvexAuthLoading && !isAuthenticated;
   const unauthedAndEmpty = settledUnauthenticated && !data;
@@ -1718,9 +1780,13 @@ export function useGitHubPrDetails({
   const recoverableAuthError = (unauthedAndEmpty || hasUnauthorizedError) && !data;
   const currentState: GitHubPrDetailsState = payloadIsCurrent
     ? state
-    : cacheKey !== null
-      ? 'loading'
-      : 'idle';
+    : syncSwitchedEntry
+      ? isPayloadReady(syncSwitchedEntry.payload)
+        ? 'ready'
+        : 'loading'
+      : cacheKey !== null
+        ? 'loading'
+        : 'idle';
   const effectiveState: GitHubPrDetailsState = recoverableAuthError ? 'loading' : currentState;
 
   // Silent recovery from an apparent session expiry. Each refresh goes through
@@ -1770,25 +1836,22 @@ export function useGitHubPrDetails({
     sharedMergeStatus.prNumber === prNumber &&
     sharedMergeStatus.repoFullName === normalizedRepoFullName;
 
-  const machineGhReady =
-    identityUnresolved &&
-    activeMachineFallback?.status === 'ready' &&
-    activeMachineFallback.data !== null;
+  const machineGhReady = (!identity.ready || !data) && activeMachineFallback?.status === 'ready';
   const machineGhLoading =
     identityUnresolved &&
     Boolean(machineFallbackKey) &&
     activeMachineFallback?.status !== 'unavailable' &&
     !machineGhReady;
-  const resolvedReadSource: 'hosted' | 'machine-gh' | 'public' | undefined = identity.ready
-    ? 'hosted'
-    : machineGhReady
-      ? 'machine-gh'
+  const resolvedReadSource: 'hosted' | 'machine-gh' | 'public' | undefined = machineGhReady
+    ? 'machine-gh'
+    : identity.ready
+      ? 'hosted'
       : publicRead
         ? 'public'
         : undefined;
 
   return {
-    canWrite: identity.ready,
+    canWrite: identity.ready && !machineGhReady,
     readSource: resolvedReadSource,
     state: machineGhReady
       ? 'ready'
@@ -1800,8 +1863,12 @@ export function useGitHubPrDetails({
     data: machineGhReady ? activeMachineFallback.data : enabledWithInputs ? data : null,
     error: machineGhReady || machineGhLoading ? null : (identity.error ?? error),
 
-    checksPermissionError: machineGhReady ? false : checksPermissionError,
-    isRevalidating: machineGhReady ? activeMachineFallback.revalidating : isRevalidating,
+    checksPermissionError: machineGhReady
+      ? false
+      : payloadIsCurrent
+        ? checksPermissionError
+        : (syncSwitchedEntry?.payload.checksPermissionError ?? false),
+    isRevalidating: machineGhReady ? machineFallbackQuery.isFetching : isRevalidating,
     refresh,
     refreshCheckRuns,
     postComment,

@@ -1,76 +1,61 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import { usePostHog } from '@/lib/posthog-context';
 import { getIpcServices, type IpcServices } from '@/lib/electron-ipc-client';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { useLodyQueryClient } from '@/lib/query-client';
+import {
+  electronAutoLaunchQueryOptions,
+  electronIpcQueryKeys,
+  type ElectronAutoLaunchSnapshot,
+} from '@/queries/settings';
 
-type PendingAutoLaunchOperation = 'read' | 'enabled' | 'hide-window' | null;
+type PendingAutoLaunchOperation = 'enabled' | 'hide-window' | null;
 type AutoLaunchStatus = Awaited<ReturnType<IpcServices['app']['getAutoLaunchStatus']>>;
+
+const DEFAULT_AUTO_LAUNCH: ElectronAutoLaunchSnapshot = {
+  supported: false,
+  enabled: false,
+  hideWindowOnAutoLaunch: false,
+};
 
 export function useElectronAutoLaunch(isElectron: boolean) {
   const { t } = useTranslation();
   const postHog = usePostHog();
-  const [supported, setSupported] = useState(false);
-  const [enabled, setEnabled] = useState(false);
-  const [hideWindowOnAutoLaunch, setHideWindowOnAutoLaunch] = useState(false);
-  const [pendingOperation, setPendingOperation] = useState<PendingAutoLaunchOperation>(
-    isElectron ? 'read' : null
-  );
+  const queryClient = useLodyQueryClient();
+  const query = useQuery(electronAutoLaunchQueryOptions(isElectron), queryClient);
+  const [pendingOperation, setPendingOperation] = useState<PendingAutoLaunchOperation>(null);
 
-  useEffect(() => {
-    const services = getIpcServices();
-    const getAutoLaunchStatus = services
-      ? services.app.getAutoLaunchStatus.bind(services.app)
-      : undefined;
-    if (!isElectron || typeof window === 'undefined' || !getAutoLaunchStatus) {
-      setSupported(false);
-      setEnabled(false);
-      setHideWindowOnAutoLaunch(false);
-      setPendingOperation(null);
-      return undefined;
-    }
+  const snapshot = isElectron && query.data ? query.data : DEFAULT_AUTO_LAUNCH;
+  const reading = isElectron && query.isLoading;
 
-    let active = true;
-    setPendingOperation('read');
-    void getAutoLaunchStatus()
-      .then((result) => {
-        if (!active) return;
-        setSupported(result.supported);
-        setEnabled(result.enabled);
-        setHideWindowOnAutoLaunch(result.hideWindowOnAutoLaunch);
-      })
-      .catch(() => {
-        if (!active) return;
-        setSupported(false);
-        setEnabled(false);
-        setHideWindowOnAutoLaunch(false);
-      })
-      .finally(() => {
-        if (active) {
-          setPendingOperation(null);
-        }
+  const updateStateFromResult = useCallback(
+    (result: AutoLaunchStatus) => {
+      queryClient.setQueryData<ElectronAutoLaunchSnapshot>(electronIpcQueryKeys.autoLaunch, {
+        supported: Boolean(result.supported),
+        enabled: Boolean(result.enabled),
+        hideWindowOnAutoLaunch: Boolean(result.hideWindowOnAutoLaunch),
       });
-
-    return () => {
-      active = false;
-    };
-  }, [isElectron]);
-
-  const updateStateFromResult = useCallback((result: AutoLaunchStatus) => {
-    setSupported(result.supported);
-    setEnabled(result.enabled);
-    setHideWindowOnAutoLaunch(result.hideWindowOnAutoLaunch);
-  }, []);
+    },
+    [queryClient]
+  );
 
   const updateEnabled = useCallback(
     async (checked: boolean) => {
       const services = getIpcServices();
       if (!isElectron || !services) return;
 
-      const previous = enabled;
-      setEnabled(checked);
       setPendingOperation('enabled');
+      await queryClient.cancelQueries({ queryKey: electronIpcQueryKeys.autoLaunch, exact: true });
+      queryClient.setQueryData<ElectronAutoLaunchSnapshot>(
+        electronIpcQueryKeys.autoLaunch,
+        (prev) => ({
+          ...(prev ?? DEFAULT_AUTO_LAUNCH),
+          enabled: checked,
+        })
+      );
       try {
         const result = await services.app.setAutoLaunchEnabled(checked);
         updateStateFromResult(result);
@@ -85,13 +70,20 @@ export function useElectronAutoLaunch(isElectron: boolean) {
           );
         }
       } catch {
-        setEnabled(previous);
+        queryClient.setQueryData<ElectronAutoLaunchSnapshot>(
+          electronIpcQueryKeys.autoLaunch,
+          (prev) => (prev ? { ...prev, enabled: !checked } : prev)
+        );
+        void queryClient.invalidateQueries({
+          queryKey: electronIpcQueryKeys.autoLaunch,
+          exact: true,
+        });
         toast.error(t('settings.general.autoLaunch.toggleFailed', 'Failed to update auto launch'));
       } finally {
         setPendingOperation(null);
       }
     },
-    [enabled, isElectron, postHog, t, updateStateFromResult]
+    [isElectron, postHog, queryClient, t, updateStateFromResult]
   );
 
   const updateHideWindow = useCallback(
@@ -99,9 +91,15 @@ export function useElectronAutoLaunch(isElectron: boolean) {
       const services = getIpcServices();
       if (!isElectron || !services) return;
 
-      const previous = hideWindowOnAutoLaunch;
-      setHideWindowOnAutoLaunch(checked);
       setPendingOperation('hide-window');
+      await queryClient.cancelQueries({ queryKey: electronIpcQueryKeys.autoLaunch, exact: true });
+      queryClient.setQueryData<ElectronAutoLaunchSnapshot>(
+        electronIpcQueryKeys.autoLaunch,
+        (prev) => ({
+          ...(prev ?? DEFAULT_AUTO_LAUNCH),
+          hideWindowOnAutoLaunch: checked,
+        })
+      );
       try {
         const result = await services.app.setAutoLaunchHideWindow(checked);
         updateStateFromResult(result);
@@ -119,7 +117,14 @@ export function useElectronAutoLaunch(isElectron: boolean) {
           );
         }
       } catch {
-        setHideWindowOnAutoLaunch(previous);
+        queryClient.setQueryData<ElectronAutoLaunchSnapshot>(
+          electronIpcQueryKeys.autoLaunch,
+          (prev) => (prev ? { ...prev, hideWindowOnAutoLaunch: !checked } : prev)
+        );
+        void queryClient.invalidateQueries({
+          queryKey: electronIpcQueryKeys.autoLaunch,
+          exact: true,
+        });
         toast.error(
           t(
             'settings.general.autoLaunch.hideWindowToggleFailed',
@@ -130,17 +135,17 @@ export function useElectronAutoLaunch(isElectron: boolean) {
         setPendingOperation(null);
       }
     },
-    [hideWindowOnAutoLaunch, isElectron, postHog, t, updateStateFromResult]
+    [isElectron, postHog, queryClient, t, updateStateFromResult]
   );
 
-  const loading = pendingOperation !== null;
+  const loading = reading || pendingOperation !== null;
   return {
-    supported,
-    enabled,
-    hideWindowOnAutoLaunch,
+    supported: snapshot.supported,
+    enabled: snapshot.enabled,
+    hideWindowOnAutoLaunch: snapshot.hideWindowOnAutoLaunch,
     loading,
-    enabledLoading: pendingOperation === 'read' || pendingOperation === 'enabled',
-    hideWindowLoading: pendingOperation === 'read' || pendingOperation === 'hide-window',
+    enabledLoading: reading || pendingOperation === 'enabled',
+    hideWindowLoading: reading || pendingOperation === 'hide-window',
     updateEnabled,
     updateHideWindow,
   };

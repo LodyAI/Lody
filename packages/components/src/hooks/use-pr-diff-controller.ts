@@ -1,6 +1,31 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { QueryClientContext, type QueryClient } from '@tanstack/react-query';
+import { useAtomValue } from 'jotai';
 import type { GitHubPullRequestCommit, GitHubPullRequestFile } from '@lody/shared';
+import { userAtom } from '@/atoms';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { resolvePrCompareRange, type PrCommitSelection } from '@/lib/github-pr-diff';
+import { subscribeGitHubWorkspaceInvalidation } from '@/lib/github-token';
+import { MACHINE_RPC_DEFAULT_GC_TIME_MS } from '@/lib/query-client';
+
+const PR_DIFF_CHANGES_STALE_TIME_MS = 30_000;
+const PR_DIFF_FILE_ERROR_SENTINEL = 'pr-diff-file-error';
+const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+function resolvePrDiffFileStaleTime(baseSha: string, headSha: string): number {
+  return FULL_COMMIT_SHA_RE.test(baseSha) && FULL_COMMIT_SHA_RE.test(headSha)
+    ? Infinity
+    : PR_DIFF_CHANGES_STALE_TIME_MS;
+}
 
 export type PrDiffState = 'idle' | 'loading' | 'ready' | 'error';
 export type PrFileContent =
@@ -30,6 +55,9 @@ export interface UsePrDiffControllerInput {
   enabled: boolean;
   visible?: boolean;
   requestKey: string;
+  workspaceId?: string | null;
+  userId?: string | null;
+  scopeKey?: string;
   baseRef?: string;
   baseSha?: string;
   headSha?: string;
@@ -43,10 +71,101 @@ export interface UsePrDiffControllerInput {
   }) => Promise<PrFileContent>;
 }
 
+function prDiffChangesQueryKey(workspaceId: string, userId: string, scopeKey: string) {
+  return ['pr-diff', workspaceId, userId, scopeKey, 'changes'] as const;
+}
+
+function prDiffFileQueryKey(
+  workspaceId: string,
+  userId: string,
+  scopeKey: string,
+  baseSha: string,
+  headSha: string,
+  path: string,
+  status: GitHubPullRequestFile['status'],
+  previousPath: string
+) {
+  return [
+    'pr-diff',
+    workspaceId,
+    userId,
+    scopeKey,
+    'file',
+    baseSha,
+    headSha,
+    path,
+    status,
+    previousPath,
+  ] as const;
+}
+
+function readFreshCachedPrDiffFile(
+  queryClient: QueryClient,
+  queryKey: ReturnType<typeof prDiffFileQueryKey>,
+  staleTime: number
+): PrFileContent | null {
+  const queryState = queryClient.getQueryState<PrFileContent>(queryKey);
+  if (!queryState?.data) return null;
+  if (staleTime === Infinity) return queryState.data;
+  return Date.now() - queryState.dataUpdatedAt < staleTime ? queryState.data : null;
+}
+
+function readCachedFilesForChanges(
+  queryClient: QueryClient | undefined,
+  params: {
+    readonly workspaceId: string;
+    readonly userId: string;
+    readonly scopeKey: string;
+    readonly baseRef?: string;
+    readonly baseSha?: string;
+    readonly headSha?: string;
+    readonly selection: PrCommitSelection;
+    readonly changes: PrDiffChangesPayload;
+  }
+): Map<string, PrFileContent> {
+  const map = new Map<string, PrFileContent>();
+  if (!queryClient) return map;
+  const computedRange =
+    params.baseRef && params.headSha
+      ? resolvePrCompareRange({
+          baseRef: params.baseRef,
+          baseSha: params.baseSha,
+          headSha: params.headSha,
+          commits: params.changes.commits,
+          selection: params.selection,
+        })
+      : null;
+  const effectiveBaseSha = params.changes.mergeBaseSha ?? computedRange?.from ?? params.baseSha;
+  const effectiveHeadSha = computedRange?.to ?? params.headSha;
+  if (!effectiveBaseSha || !effectiveHeadSha) return map;
+  const staleTime = resolvePrDiffFileStaleTime(effectiveBaseSha, effectiveHeadSha);
+  for (const file of params.changes.files) {
+    const cached = readFreshCachedPrDiffFile(
+      queryClient,
+      prDiffFileQueryKey(
+        params.workspaceId,
+        params.userId,
+        params.scopeKey,
+        effectiveBaseSha,
+        effectiveHeadSha,
+        file.path,
+        file.status,
+        file.previousPath ?? ''
+      ),
+      staleTime
+    );
+    if (cached) map.set(file.path, cached);
+  }
+  return map;
+}
+
 export function usePrDiffController({
   enabled,
   visible,
   requestKey,
+  workspaceId: workspaceIdInput,
+  userId: userIdInput,
+  scopeKey: scopeKeyInput,
   baseRef,
   baseSha,
   headSha,
@@ -55,14 +174,63 @@ export function usePrDiffController({
   loadChanges,
   loadFileContent,
 }: UsePrDiffControllerInput): UsePrDiffResult {
-  const [state, setState] = useState<PrDiffState>('idle');
-  const [commits, setCommits] = useState<GitHubPullRequestCommit[]>([]);
-  const [files, setFiles] = useState<GitHubPullRequestFile[]>([]);
-  const [mergeBaseSha, setMergeBaseSha] = useState<string | null>(null);
-  const [error, setError] = useState<Error | null>(null);
-  const [contentByPath, setContentByPath] = useState<Map<string, PrFileContent>>(() => new Map());
+  const queryClient = useContext(QueryClientContext);
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const runtimeWorkspaceId = useAtomValue(activeWorkspaceRuntimeAtom)?.workspaceId ?? null;
+  const atomUserId = useAtomValue(userAtom)?.id ?? null;
 
-  const requestKeyRef = useRef(requestKey);
+  const workspaceId = workspaceIdInput ?? currentWorkspaceId ?? runtimeWorkspaceId ?? 'local';
+  const userId = userIdInput ?? atomUserId ?? 'anon';
+  const scopeKey = scopeKeyInput ?? requestKey;
+  const fullTargetKey = `${workspaceId}:${userId}:${scopeKey}`;
+
+  const [initialCache] = useState<{
+    readonly targetKey: string;
+    readonly changes: PrDiffChangesPayload | null;
+    readonly files: Map<string, PrFileContent>;
+  }>(() => {
+    if (!enabled || !queryClient) {
+      return { targetKey: fullTargetKey, changes: null, files: new Map() };
+    }
+    const cached =
+      queryClient.getQueryData<PrDiffChangesPayload>(
+        prDiffChangesQueryKey(workspaceId, userId, scopeKey)
+      ) ?? null;
+    if (!cached) {
+      return { targetKey: fullTargetKey, changes: null, files: new Map() };
+    }
+    return {
+      targetKey: fullTargetKey,
+      changes: cached,
+      files: readCachedFilesForChanges(queryClient, {
+        workspaceId,
+        userId,
+        scopeKey,
+        baseRef,
+        baseSha,
+        headSha,
+        selection,
+        changes: cached,
+      }),
+    };
+  });
+
+  const [state, setState] = useState<PrDiffState>(() => (initialCache.changes ? 'ready' : 'idle'));
+  const [commits, setCommits] = useState<GitHubPullRequestCommit[]>(
+    () => initialCache.changes?.commits ?? []
+  );
+  const [files, setFiles] = useState<GitHubPullRequestFile[]>(
+    () => initialCache.changes?.files ?? []
+  );
+  const [mergeBaseSha, setMergeBaseSha] = useState<string | null>(
+    () => initialCache.changes?.mergeBaseSha ?? null
+  );
+  const [error, setError] = useState<Error | null>(null);
+  const [contentByPath, setContentByPath] = useState<Map<string, PrFileContent>>(
+    () => initialCache.files
+  );
+
+  const targetKeyRef = useRef(fullTargetKey);
   const loadedKeyRef = useRef<string | null>(null);
   const contentByPathRef = useRef(contentByPath);
   const changesInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
@@ -71,10 +239,32 @@ export function usePrDiffController({
   loadChangesRef.current = loadChanges;
   const loadFileContentRef = useRef(loadFileContent);
   loadFileContentRef.current = loadFileContent;
+  const queryClientRef = useRef(queryClient);
+  queryClientRef.current = queryClient;
+  const scopeParamsRef = useRef({
+    workspaceId,
+    userId,
+    scopeKey,
+    baseRef,
+    baseSha,
+    headSha,
+    selection,
+  });
+  scopeParamsRef.current = {
+    workspaceId,
+    userId,
+    scopeKey,
+    baseRef,
+    baseSha,
+    headSha,
+    selection,
+  };
+  const mergeBaseShaRef = useRef(mergeBaseSha);
+  mergeBaseShaRef.current = mergeBaseSha;
 
   useLayoutEffect(() => {
-    requestKeyRef.current = requestKey;
-  }, [requestKey]);
+    targetKeyRef.current = fullTargetKey;
+  }, [fullTargetKey]);
 
   useLayoutEffect(() => {
     contentByPathRef.current = contentByPath;
@@ -82,12 +272,21 @@ export function usePrDiffController({
 
   useEffect(() => {
     return () => {
-      requestKeyRef.current = '';
+      targetKeyRef.current = '';
       loadedKeyRef.current = null;
       changesInFlightRef.current = null;
       fileInFlightRef.current.clear();
     };
   }, []);
+
+  useEffect(() => {
+    if (!queryClient || typeof subscribeGitHubWorkspaceInvalidation !== 'function') {
+      return undefined;
+    }
+    return subscribeGitHubWorkspaceInvalidation((invalidatedWorkspaceId) => {
+      queryClient.removeQueries({ queryKey: ['pr-diff', invalidatedWorkspaceId] });
+    });
+  }, [queryClient]);
 
   const range = useMemo(() => {
     if (!baseRef || !headSha) return null;
@@ -99,48 +298,94 @@ export function usePrDiffController({
       selection,
     });
   }, [commits, baseRef, baseSha, headSha, selection]);
+  const rangeRef = useRef(range);
+  rangeRef.current = range;
 
-  const refresh = useCallback(async () => {
-    if (!enabled) return;
-    const targetKey = requestKey;
-    if (changesInFlightRef.current?.key === targetKey) {
-      return await changesInFlightRef.current.promise;
-    }
-
-    setState('loading');
-    setError(null);
-    setFiles([]);
-    setMergeBaseSha(null);
-    const empty = new Map<string, PrFileContent>();
-    contentByPathRef.current = empty;
-    setContentByPath(empty);
-    fileInFlightRef.current.clear();
-
-    let work!: Promise<void>;
-    work = (async () => {
-      try {
-        const result = await loadChangesRef.current();
-        if (requestKeyRef.current !== targetKey) return;
-        setCommits(result.commits);
-        setFiles(result.files);
-        setMergeBaseSha(result.mergeBaseSha);
-        loadedKeyRef.current = targetKey;
-        setState('ready');
-      } catch (caught) {
-        if (requestKeyRef.current !== targetKey) return;
-        loadedKeyRef.current = null;
-        setError(caught instanceof Error ? caught : new Error(String(caught)));
-        setState('error');
-      } finally {
-        if (changesInFlightRef.current?.promise === work) {
-          changesInFlightRef.current = null;
-        }
+  const fetchChanges = useCallback(
+    async (options?: { readonly force?: boolean }) => {
+      if (!enabled) return;
+      const force = options?.force === true;
+      const targetKey = fullTargetKey;
+      if (!force && changesInFlightRef.current?.key === targetKey) {
+        return await changesInFlightRef.current.promise;
       }
-    })();
 
-    changesInFlightRef.current = { key: targetKey, promise: work };
-    await work;
-  }, [enabled, requestKey]);
+      const client = queryClientRef.current;
+      const params = scopeParamsRef.current;
+      const changesKey = prDiffChangesQueryKey(params.workspaceId, params.userId, params.scopeKey);
+      const cachedChanges = client?.getQueryData<PrDiffChangesPayload>(changesKey) ?? null;
+
+      if (cachedChanges && !force) {
+        const cachedFiles = readCachedFilesForChanges(client, {
+          ...params,
+          changes: cachedChanges,
+        });
+        setCommits(cachedChanges.commits);
+        setFiles(cachedChanges.files);
+        setMergeBaseSha(cachedChanges.mergeBaseSha);
+        contentByPathRef.current = cachedFiles;
+        setContentByPath(cachedFiles);
+        setError(null);
+        setState('ready');
+      } else if (!cachedChanges) {
+        setState('loading');
+        setError(null);
+        setFiles([]);
+        setMergeBaseSha(null);
+        const empty = new Map<string, PrFileContent>();
+        contentByPathRef.current = empty;
+        setContentByPath(empty);
+        fileInFlightRef.current.clear();
+      } else {
+        setError(null);
+      }
+
+      let work!: Promise<void>;
+      work = (async () => {
+        try {
+          const result = client
+            ? await client.fetchQuery<PrDiffChangesPayload>({
+                queryKey: changesKey,
+                staleTime: force ? 0 : PR_DIFF_CHANGES_STALE_TIME_MS,
+                gcTime: MACHINE_RPC_DEFAULT_GC_TIME_MS,
+                retry: false,
+                queryFn: () => loadChangesRef.current(),
+              })
+            : await loadChangesRef.current();
+          if (targetKeyRef.current !== targetKey) return;
+          const hydratedFiles = readCachedFilesForChanges(client, {
+            ...scopeParamsRef.current,
+            changes: result,
+          });
+          setCommits(result.commits);
+          setFiles(result.files);
+          setMergeBaseSha(result.mergeBaseSha);
+          contentByPathRef.current = hydratedFiles;
+          setContentByPath(hydratedFiles);
+          setError(null);
+          loadedKeyRef.current = targetKey;
+          setState('ready');
+        } catch (caught) {
+          if (targetKeyRef.current !== targetKey) return;
+          loadedKeyRef.current = null;
+          setError(caught instanceof Error ? caught : new Error(String(caught)));
+          if (!cachedChanges) {
+            setState('error');
+          }
+        } finally {
+          if (changesInFlightRef.current?.promise === work) {
+            changesInFlightRef.current = null;
+          }
+        }
+      })();
+
+      changesInFlightRef.current = { key: targetKey, promise: work };
+      await work;
+    },
+    [enabled, fullTargetKey]
+  );
+
+  const refresh = useCallback(() => fetchChanges({ force: true }), [fetchChanges]);
 
   useEffect(() => {
     if (!enabled) {
@@ -158,15 +403,16 @@ export function usePrDiffController({
       return;
     }
     if (visible === false) return;
-    if (loadedKeyRef.current === requestKey) return;
-    void refresh();
-  }, [enabled, visible, requestKey, refresh]);
+    if (loadedKeyRef.current === fullTargetKey) return;
+    void fetchChanges({ force: false });
+  }, [enabled, visible, fullTargetKey, fetchChanges]);
 
   const loadFile = useCallback(
     async (file: GitHubPullRequestFile) => {
       if (!enabled) return;
-      const effectiveBaseSha = mergeBaseSha ?? range?.from ?? baseSha;
-      const effectiveHeadSha = range?.to ?? headSha;
+      const params = scopeParamsRef.current;
+      const effectiveBaseSha = mergeBaseShaRef.current ?? rangeRef.current?.from ?? params.baseSha;
+      const effectiveHeadSha = rangeRef.current?.to ?? params.headSha;
       if (!effectiveBaseSha || !effectiveHeadSha) return;
 
       const existing = contentByPathRef.current.get(file.path);
@@ -178,30 +424,68 @@ export function usePrDiffController({
       ) {
         return;
       }
-      const inflight = fileInFlightRef.current.get(file.path);
-      if (inflight) return inflight;
 
-      const targetKey = requestKey;
+      const client = queryClientRef.current;
+      const staleTime = resolvePrDiffFileStaleTime(effectiveBaseSha, effectiveHeadSha);
+      const fileKey = prDiffFileQueryKey(
+        params.workspaceId,
+        params.userId,
+        params.scopeKey,
+        effectiveBaseSha,
+        effectiveHeadSha,
+        file.path,
+        file.status,
+        file.previousPath ?? ''
+      );
+      const cachedFile = client ? readFreshCachedPrDiffFile(client, fileKey, staleTime) : null;
       const writeEntry = (entry: PrFileContent) => {
         const next = new Map(contentByPathRef.current);
         next.set(file.path, entry);
         contentByPathRef.current = next;
         setContentByPath(next);
       };
+      if (cachedFile) {
+        writeEntry(cachedFile);
+        return;
+      }
+
+      const inflight = fileInFlightRef.current.get(file.path);
+      if (inflight) return inflight;
+
+      const targetKey = fullTargetKey;
       writeEntry({ status: 'loading' });
 
       let work!: Promise<void>;
       work = (async () => {
         try {
-          const nextEntry = await loadFileContentRef.current({
-            file,
-            baseSha: effectiveBaseSha,
-            headSha: effectiveHeadSha,
-          });
-          if (requestKeyRef.current !== targetKey) return;
+          const nextEntry = client
+            ? await client.fetchQuery<PrFileContent>({
+                queryKey: fileKey,
+                staleTime,
+                gcTime: MACHINE_RPC_DEFAULT_GC_TIME_MS,
+                retry: false,
+                queryFn: async () => {
+                  const loaded = await loadFileContentRef.current({
+                    file,
+                    baseSha: effectiveBaseSha,
+                    headSha: effectiveHeadSha,
+                  });
+                  // Never pin transient fetch errors in the immutable SHA cache.
+                  if (loaded.status === 'unavailable' && loaded.reason === 'error') {
+                    throw new Error(PR_DIFF_FILE_ERROR_SENTINEL);
+                  }
+                  return loaded;
+                },
+              })
+            : await loadFileContentRef.current({
+                file,
+                baseSha: effectiveBaseSha,
+                headSha: effectiveHeadSha,
+              });
+          if (targetKeyRef.current !== targetKey) return;
           writeEntry(nextEntry);
         } catch {
-          if (requestKeyRef.current !== targetKey) return;
+          if (targetKeyRef.current !== targetKey) return;
           writeEntry({ status: 'unavailable', reason: 'error' });
         } finally {
           if (fileInFlightRef.current.get(file.path) === work) {
@@ -213,7 +497,7 @@ export function usePrDiffController({
       fileInFlightRef.current.set(file.path, work);
       await work;
     },
-    [baseSha, enabled, headSha, mergeBaseSha, range?.from, range?.to, requestKey]
+    [enabled, fullTargetKey]
   );
 
   return {

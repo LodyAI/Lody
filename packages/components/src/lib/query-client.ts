@@ -4,7 +4,7 @@ import {
   QueryClientContext,
   QueryClientProvider,
 } from '@tanstack/react-query';
-import { createElement, useContext, useState, type ReactNode } from 'react';
+import { createElement, useContext, useEffect, useState, type ReactNode } from 'react';
 
 // React 19 batches updates automatically across microtasks; scheduling TanStack
 // Query notifications on the microtask queue commits optimistic state before
@@ -73,15 +73,32 @@ export const machineRpcKeys = {
 };
 
 /**
+ * Returns the ambient QueryClient when inside `QueryClientProvider`, or an
+ * isolated fallback client whose cache is cleared on unmount so standalone
+ * mounts/tests never leak 5-minute GC timers.
+ */
+export function useLodyQueryClient(): QueryClient {
+  const existing = useContext(QueryClientContext);
+  const [fallbackClient] = useState(() => (existing ? null : createLodyQueryClient({ gcTime: 0 })));
+  useEffect(() => {
+    if (!fallbackClient) return undefined;
+    return () => {
+      fallbackClient.clear();
+    };
+  }, [fallbackClient]);
+  return existing ?? fallbackClient!;
+}
+
+/**
  * Ensures a QueryClientProvider is present for standalone mounts (Storybook,
  * isolated dialogs, or unit tests that mount a surface directly without RootApp).
  * Under the real app shell, it is a zero-overhead pass-through.
  */
 export function EnsureQueryClientProvider({ children }: { children: ReactNode }) {
   const existing = useContext(QueryClientContext);
-  const [fallbackClient] = useState(() => (existing ? null : createLodyQueryClient()));
+  const client = useLodyQueryClient();
   if (existing) {
     return children;
   }
-  return createElement(QueryClientProvider, { client: fallbackClient! }, children);
+  return createElement(QueryClientProvider, { client }, children);
 }

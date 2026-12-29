@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClientProvider } from '@tanstack/react-query';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -6,6 +7,8 @@ import { Provider, createStore } from 'jotai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PlatformContext } from '@lody/platform/react';
 import type { CloudApi, PlatformProvider } from '@lody/platform';
+import { createLodyQueryClient } from '../src/lib/query-client';
+import { toast } from '../src/lib/toast';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
 const mocks = vi.hoisted(() => {
@@ -44,21 +47,43 @@ const mocks = vi.hoisted(() => {
         delete: vi.fn(),
       },
       deleteUser: vi.fn(),
+      listAccounts: undefined as
+        | (() => Promise<{
+            data?: Array<{ id: string; providerId: string; accountId: string }>;
+            error?: { message?: string } | null;
+          }>)
+        | undefined,
     },
     session: {
-      data: { user: { id: 'owner-user' } },
-      rawData: null,
+      data: { user: { id: 'owner-user' } } as {
+        user: { id: string };
+        session?: { token?: string | null };
+      },
+      rawData: null as { session?: { token?: string | null } } | null,
       refetch: noop,
     },
     i18n: { t: (key: string) => key },
     guards: [] as unknown[],
     recoveryCallbacks: [] as Array<(() => void) | undefined>,
+    linkedAccountsSnapshots: [] as unknown[],
+    cliApiKeysSnapshots: [] as unknown[],
+    listWebCliApiKeys: vi.fn<
+      (args: {
+        authBaseUrl?: string;
+        sessionToken: string;
+      }) => Promise<{ ok: true; records: unknown[] } | { ok: false; error: string }>
+    >(async () => ({ ok: true, records: [] })),
   };
 });
 
 vi.mock('@tanstack/react-router', () => ({ useRouter: () => mocks.router }));
 vi.mock('react-i18next', () => ({ useTranslation: () => mocks.i18n }));
 vi.mock('../src/lib/app-platform', () => ({ useAppCapability: () => true }));
+vi.mock('../src/lib/cli-api-key', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/lib/cli-api-key')>()),
+  listWebCliApiKeys: (args: { authBaseUrl?: string; sessionToken: string }) =>
+    mocks.listWebCliApiKeys(args),
+}));
 vi.mock('../src/hooks/use-legacy-workspace-query', () => ({
   useLegacyWorkspaceMutation: () => mocks.noop,
 }));
@@ -81,9 +106,13 @@ vi.mock('../src/components/settings/account-setting-pure', async (importOriginal
     deleteBillingGuard?: unknown;
     onOpenRecovery?: () => void;
     onDeleteAccount: () => Promise<void>;
+    linkedAccounts?: unknown;
+    cliApiKeys?: unknown;
   }) => {
     mocks.guards.push(props.deleteBillingGuard ?? null);
     mocks.recoveryCallbacks.push(props.onOpenRecovery);
+    mocks.linkedAccountsSnapshots.push(props.linkedAccounts);
+    mocks.cliApiKeysSnapshots.push(props.cliApiKeys);
     return (
       <div data-testid="pure-account-settings">
         <button onClick={props.onDeleteAccount}>Delete account</button>
@@ -161,9 +190,19 @@ describe('account settings', () => {
     root = undefined;
     mocks.guards.length = 0;
     mocks.recoveryCallbacks.length = 0;
+    mocks.linkedAccountsSnapshots.length = 0;
+    mocks.cliApiKeysSnapshots.length = 0;
     mocks.router.navigate.mockClear();
     mocks.recoverySection = undefined;
     mocks.contentMode = 'e2ee';
+    mocks.authClient.listAccounts = undefined;
+    mocks.session.data = { user: { id: 'owner-user' } };
+    mocks.session.rawData = null;
+    mocks.i18n = { t: (key: string) => key };
+    mocks.listWebCliApiKeys.mockReset();
+    mocks.listWebCliApiKeys.mockResolvedValue({ ok: true, records: [] });
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('waits for both deletion services and continues account deletion after a refusal', async () => {
@@ -288,5 +327,127 @@ describe('account settings', () => {
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
     expect(store.get(settingsActiveTabAtom)).toBe('encryption');
     expect(store.get(settingsEncryptionSectionAtom)).toBe('recovery');
+  });
+
+  it('caches linked accounts across remounts and scopes them by userId', async () => {
+    const listAccounts = vi.fn(async () => ({
+      data:
+        mocks.session.data.user.id === 'owner-user'
+          ? [{ id: 'acc-1', providerId: 'github', accountId: 'gh-owner' }]
+          : [{ id: 'acc-2', providerId: 'google', accountId: 'g-other' }],
+    }));
+    mocks.authClient.listAccounts = listAccounts;
+    const queryClient = createLodyQueryClient();
+
+    const mount = async () => {
+      const container = document.createElement('div');
+      root = createRoot(container);
+      await act(async () =>
+        root!.render(
+          <QueryClientProvider client={queryClient}>
+            <PlatformContext.Provider value={stubCloudPlatform}>
+              <AccountSettingsComponent surface="account" />
+            </PlatformContext.Provider>
+          </QueryClientProvider>
+        )
+      );
+    };
+
+    await mount();
+    expect(listAccounts).toHaveBeenCalledTimes(1);
+    expect(mocks.linkedAccountsSnapshots.at(-1)).toEqual([
+      { id: 'acc-1', providerId: 'github', accountId: 'gh-owner', createdAt: null },
+    ]);
+
+    // Remounting for the same user reuses the cached linked accounts with no extra fetch.
+    await act(async () => root?.unmount());
+    await mount();
+    expect(listAccounts).toHaveBeenCalledTimes(1);
+    expect(mocks.linkedAccountsSnapshots.at(-1)).toEqual([
+      { id: 'acc-1', providerId: 'github', accountId: 'gh-owner', createdAt: null },
+    ]);
+
+    // Switching users fetches the new user's linked accounts instead of leaking the old cache.
+    await act(async () => root?.unmount());
+    mocks.session.data = { user: { id: 'other-user' } };
+    await mount();
+    expect(listAccounts).toHaveBeenCalledTimes(2);
+    expect(mocks.linkedAccountsSnapshots.at(-1)).toEqual([
+      { id: 'acc-2', providerId: 'google', accountId: 'g-other', createdAt: null },
+    ]);
+  });
+
+  it('toasts CLI API key load failure once across locale changes and remounts, and retries on sessionToken rotation', async () => {
+    vi.stubEnv('VITE_CONVEX_SITE_URL', 'https://auth.example.test');
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => '');
+    mocks.session.rawData = { session: { token: 'token-expired' } };
+    mocks.listWebCliApiKeys.mockImplementation(async ({ sessionToken }) => {
+      if (sessionToken === 'token-expired') {
+        return { ok: false, error: 'unauthorized' };
+      }
+      return {
+        ok: true,
+        records: [
+          {
+            id: 'key-1',
+            name: 'Laptop',
+            keyStart: 'lody_1234',
+            keyPreview: 'lody_1234...',
+            note: null,
+            source: 'manual',
+            createdAt: 1,
+            lastRequest: null,
+            expiresAt: null,
+            enabled: true,
+          },
+        ],
+      };
+    });
+
+    const queryClient = createLodyQueryClient();
+    const container = document.createElement('div');
+    root = createRoot(container);
+    const renderCurrent = async () => {
+      await act(async () =>
+        root!.render(
+          <QueryClientProvider client={queryClient}>
+            <PlatformContext.Provider value={stubCloudPlatform}>
+              <AccountSettingsComponent surface="account" />
+            </PlatformContext.Provider>
+          </QueryClientProvider>
+        )
+      );
+    };
+
+    await renderCurrent();
+    expect(toastError).toHaveBeenCalledTimes(1);
+
+    // Changing locale (`t` function reference) must NOT fire a duplicate error toast.
+    mocks.i18n = { t: (key: string) => `zh:${key}` };
+    await renderCurrent();
+    expect(toastError).toHaveBeenCalledTimes(1);
+
+    // Remounting with the same cached error must NOT fire a duplicate toast while refetching.
+    const remountDeferred = Promise.withResolvers<
+      { ok: true; records: unknown[] } | { ok: false; error: string }
+    >();
+    mocks.listWebCliApiKeys.mockImplementationOnce(() => remountDeferred.promise);
+    await act(async () => root!.unmount());
+    root = createRoot(container);
+    await renderCurrent();
+    expect(toastError).toHaveBeenCalledTimes(1);
+
+    // Let the remount fetch settle as an error (new failure -> 2nd toast).
+    await act(async () => {
+      remountDeferred.resolve({ ok: false, error: 'unauthorized' });
+      await remountDeferred.promise;
+    });
+    expect(toastError).toHaveBeenCalledTimes(2);
+
+    // Rotating sessionToken (non-null -> different non-null) while isError triggers refetch and recovers.
+    mocks.session.rawData = { session: { token: 'token-fresh' } };
+    await renderCurrent();
+    expect(mocks.cliApiKeysSnapshots.at(-1)).toMatchObject([{ id: 'key-1', name: 'Laptop' }]);
+    expect(toastError).toHaveBeenCalledTimes(2);
   });
 });
